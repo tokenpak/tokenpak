@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.cli.test_uninstall_claude_settings import seed_legacy_claude_route
 from tests.cli.test_uninstall_claude_settings import settings_path as settings_path
 from tokenpak.cli.commands import install, integrate, setup, uninstall
 
@@ -29,7 +30,7 @@ def test_soft_uninstall_after_repeated_localhost_integration(settings_path):
     original = {"env": {"ANTHROPIC_BASE_URL": "https://gateway.example", "USER_SETTING": "keep"}}
     settings_path.write_text(json.dumps(original), encoding="utf-8")
 
-    assert integrate._apply_claude_code(LOCALHOST).ok
+    seed_legacy_claude_route("integrate", LOCALHOST)
     second = integrate._apply_claude_code(LOCALHOST)
     assert second.ok
     assert second.backup_path is not None
@@ -57,9 +58,19 @@ def test_soft_uninstall_after_repeated_localhost_integration(settings_path):
 )
 def test_soft_uninstall_recognized_openai_route(settings_path, monkeypatch, url):
     monkeypatch.setattr(setup, "OPENAI_PROXY_URL", "http://openai-proxy.example:9000")
-    env = {"OPENAI_BASE_URL": url, "ANTHROPIC_BASE_URL": "https://gateway.example"}
-    settings_path.write_text(json.dumps({"env": env}), encoding="utf-8")
+    # Unreceipted OPENAI_BASE_URL is never deleted by address match alone (TRU-02).
+    unreceipted = {"OPENAI_BASE_URL": url, "ANTHROPIC_BASE_URL": "https://gateway.example"}
+    settings_path.write_text(json.dumps({"env": unreceipted}), encoding="utf-8")
+    assert uninstall.run_uninstall(soft=True, output_json=True) == 0
+    assert install._load_settings_for_update() == {"env": unreceipted}
 
+    # With affirmative ownership receipt, uninstall removes both keys cleanly.
+    receipted = {
+        "OPENAI_BASE_URL": url,
+        install._INSTALLED_OPENAI_BASE_URL_KEY: url,
+        "ANTHROPIC_BASE_URL": "https://gateway.example",
+    }
+    settings_path.write_text(json.dumps({"env": receipted}), encoding="utf-8")
     assert uninstall.run_uninstall(soft=True, output_json=True) == 0
     assert install._load_settings_for_update() == {
         "env": {"ANTHROPIC_BASE_URL": "https://gateway.example"}

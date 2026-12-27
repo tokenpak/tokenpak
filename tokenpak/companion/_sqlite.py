@@ -315,6 +315,7 @@ def connect(
     check_same_thread: bool = True,
     foreign_keys: bool = False,
     wait_ms: int = BUSY_TIMEOUT_MS,
+    uri: bool = False,
 ) -> sqlite3.Connection:
     """Open a companion database with concurrency-safe pragmas.
 
@@ -326,7 +327,9 @@ def connect(
     converts the file persistently for everyone. ``wait_ms`` is the longest
     wait for a lock, for a caller that has only a short time.
     """
-    conn = sqlite3.connect(str(db_path), timeout=timeout, check_same_thread=check_same_thread)
+    conn = sqlite3.connect(
+        str(db_path), timeout=timeout, check_same_thread=check_same_thread, uri=uri
+    )
     try:
         conn.execute(f"PRAGMA busy_timeout={int(wait_ms)}")
         conn.execute("PRAGMA journal_mode=WAL")

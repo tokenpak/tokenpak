@@ -605,6 +605,51 @@ def test_main_reports_inherited_routing_when_it_selects_no_proxy(tmp_path, capsy
     assert "Proxy active" not in err
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["inherited", "proxy-url"])
+def test_the_banner_does_not_show_the_credential_of_a_gateway(
+    tmp_path, capsys, monkeypatch, explicit
+):
+    """The client gets the whole address. The terminal gets the host only."""
+    address = "https://user:DEMO_USER@gateway.invalid/tenant/DEMO_PATH?key=DEMO_QUERY"
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path / "journal"))
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", address if explicit else "")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9" if explicit else address)
+    monkeypatch.setattr(CompanionConfig, "run_dir", property(lambda self: tmp_path / "run"))
+    monkeypatch.setattr(launcher, "_proxy_healthy", lambda *_args: True)
+    (tmp_path / "run").mkdir()
+    launched = {}
+    monkeypatch.setattr(launcher.os, "execvpe", lambda cmd, args, env: launched.update(env))
+    monkeypatch.setattr(
+        launcher.subprocess, "call", lambda args, env=None, **_kw: launched.update(env or {}) or 0
+    )
+    with patch.dict(os.environ):  # The Windows launcher writes to it.
+        launcher.main([])
+    assert launched["ANTHROPIC_BASE_URL"] == address
+    err = capsys.readouterr().err
+    assert "gateway.invalid" in err and "DEMO_" not in err
+
+
+def test_the_refusal_does_not_show_the_credential_of_a_proxy(monkeypatch):
+    address = "https://user:DEMO_USER@gateway.invalid/DEMO_PATH?key=DEMO_QUERY"
+    monkeypatch.setenv("TOKENPAK_PROXY_URL", address)
+    monkeypatch.setenv("TOKENPAK_PROXY_WAIT_SECONDS", "0")
+    monkeypatch.delenv("TOKENPAK_ALLOW_DIRECT", raising=False)
+    monkeypatch.setattr(launcher, "_proxy_healthy", lambda *_args: False)
+    selected, refusal = launcher._resolve_proxy(inherited_base_url=None)
+    assert selected == "" and "gateway.invalid" in refusal and "DEMO_" not in refusal
+
+
+@pytest.mark.parametrize("named", ["", "http://127.0.0.1:8767"])
+def test_the_windows_setup_does_not_select_a_proxy_for_a_kept_gateway(monkeypatch, named):
+    from tokenpak.companion import windows_claude
+
+    gateway = "https://gateway.invalid/tenant"
+    monkeypatch.setattr(launcher, "_proxy_healthy", lambda *_args: True)
+    with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": gateway, "TOKENPAK_PROXY_URL": named}):
+        windows_claude.prepare_environment()
+        assert launcher._resolve_proxy(inherited_base_url=gateway) == (named, None)
+
+
 def test_main_does_not_report_inherited_routing_when_it_selects_the_proxy(tmp_path, capsys):
     """TokenPak's own selection keeps the plain banner, with no second line.
 

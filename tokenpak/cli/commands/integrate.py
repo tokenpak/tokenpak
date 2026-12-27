@@ -22,9 +22,11 @@ import argparse
 import importlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -274,6 +276,8 @@ class ApplyResult:
     backup_path: Optional[str] = None  # where the old config was preserved
     error: Optional[str] = None  # populated when ok=False
     rollback_cmd: Optional[str] = None  # if ok=True but user wants to revert
+    permission_warning: str = ""  # only relevant when retaining the current mode
+    tier_result: Optional[Any] = None  # bound tier outcome when applied in one atomic write
 
 
 def _instr_claude_code(proxy_url: str) -> str:
@@ -420,6 +424,15 @@ def _redact_url(url: object) -> str:
     )
 
 
+def _shown(url: object) -> str:
+    """How a line of output shows a stored URL, which can hold a credential."""
+    if url in (None, "", "(unset)"):
+        return "(unset)"
+    if isinstance(url, str) and url.endswith("/v1"):  # TokenPak adds this path itself.
+        return _redact_url(url.removesuffix("/v1")) + "/v1"
+    return _redact_url(url)
+
+
 def _url_or_placeholder(url: object) -> str:
     """Return *url* when it has nothing to redact, else a placeholder."""
     if isinstance(url, str) and _redact_url(url) == url.strip():
@@ -460,11 +473,13 @@ def _instr_gemini_cli(proxy_url: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _apply_claude_code(proxy_url: str) -> ApplyResult:
-    """Write ANTHROPIC_BASE_URL + TOKENPAK_PROFILE into Claude Code settings.json.
+def _apply_claude_code(proxy_url: str, *, tier: Optional[str] = None) -> ApplyResult:
+    """Write ANTHROPIC_BASE_URL + TOKENPAK_PROFILE (and optional tier) atomically.
 
     Saves a timestamped backup of existing settings before writing so users
     can restore it with `tokenpak integrate claude-code --revert`.
+    When ``tier`` is a persistent tier, routing and permissions are bound to the
+    same snapshot and committed in one compare-and-swap atomic replacement.
 
     An existing settings.json that cannot be parsed is a failure, reported
     before anything is written: neither the file nor an earlier ``.bak`` is
@@ -473,13 +488,30 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
     try:
         from tokenpak.cli.commands.install import (
             _INSTALLED_BASE_URL_KEY,
+            _INSTALLED_MODE_KEY,
             MODE_PROFILE_MAP,
             ClaudeSettingsError,
+            _advance_route_record,
             _atomic_write_settings,
+            _backup_digest,
             _backup_settings,
-            _load_settings_for_update,
+            _check_claude_gateway,
+            _claude_settings_lock,
+            _latest_settings_backup,
+            _load_settings_snapshot,
+            _record_integrated_mode,
+            _retire_stale_mode,
+            _route_mode_note,
+            _routing_backup_stamp,
             _settings_path,
+            _valid_mode_stamp,
+            _verified_backup_digest,
             auto_detect_mode,
+        )
+        from tokenpak.cli.commands.permissions import (
+            CLAUDE_TIER_TO_MODE,
+            PERSISTENT_TIERS,
+            TierApplyResult,
         )
     except Exception as exc:  # pragma: no cover — import failure
         return ApplyResult(
@@ -488,42 +520,164 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             error=str(exc),
         )
 
-    try:
-        settings = _load_settings_for_update()
-    except ClaudeSettingsError as exc:
-        return ApplyResult(
-            ok=False,
-            summary="Could not parse existing Claude Code settings.json — left unchanged.",
-            error=str(exc),
-        )
-
+    settings_p = _settings_path()
     bak: Optional[Path] = None
     try:
-        env = settings.setdefault("env", {})
-        prev_base = env.get("ANTHROPIC_BASE_URL")
-        prev_profile = env.get("TOKENPAK_PROFILE")
+        with _claude_settings_lock(settings_p):
+            try:
+                settings, expected_bytes = _load_settings_snapshot(settings_p)
+            except ClaudeSettingsError as exc:
+                return ApplyResult(
+                    ok=False,
+                    summary="Could not parse existing Claude Code settings.json — left unchanged.",
+                    error=str(exc),
+                )
 
-        mode = auto_detect_mode()
-        profile = MODE_PROFILE_MAP.get(mode, "balanced")
+            try:
+                _check_claude_gateway(settings, proxy_url)
+            except ValueError as exc:
+                return ApplyResult(ok=False, summary=str(exc))
 
-        env["ANTHROPIC_BASE_URL"] = proxy_url
-        env[_INSTALLED_BASE_URL_KEY] = proxy_url
-        env["TOKENPAK_PROFILE"] = profile
-        settings_p = _settings_path()
-        # An empty snapshot keeps uninstall and revert within this routing cycle.
-        record_missing = not settings_p.exists()
-        bak = _backup_settings(settings_p, record_missing=record_missing)
-        try:
-            _atomic_write_settings(settings, settings_p)
-        except BaseException:
-            if record_missing and bak is not None:
-                bak.unlink(missing_ok=True)
-                bak = None
-            raise
+            if tier in PERSISTENT_TIERS:
+                if "permissions" in settings and not isinstance(settings["permissions"], dict):
+                    return ApplyResult(
+                        ok=False,
+                        summary="settings.json 'permissions' is not an object — refusing to touch.",
+                        error="permissions_not_dict",
+                    )
+                perms_obj = settings.get("permissions")
+                if isinstance(perms_obj, dict) and "defaultMode" in perms_obj:
+                    existing_mode = perms_obj["defaultMode"]
+                    if not isinstance(existing_mode, str) or not existing_mode.strip():
+                        return ApplyResult(
+                            ok=False,
+                            summary="settings.json 'permissions.defaultMode' is not a valid string — refusing to touch.",
+                            error="invalid_default_mode",
+                        )
+
+            env = settings.setdefault("env", {})
+            prev_base = env.get("ANTHROPIC_BASE_URL")
+            prev_profile = env.get("TOKENPAK_PROFILE")
+            previous_marker = env.get(_INSTALLED_BASE_URL_KEY)
+            prev_mode_key = env.get(_INSTALLED_MODE_KEY)
+
+            mode = auto_detect_mode()
+            profile = MODE_PROFILE_MAP.get(mode, "balanced")
+
+            _retire_stale_mode(settings)
+            mode_retired = env.get(_INSTALLED_MODE_KEY) != prev_mode_key
+
+            route_changed = (
+                prev_base != proxy_url or prev_profile != profile or previous_marker != proxy_url
+            )
+            tier_changed = (
+                tier in PERSISTENT_TIERS
+                and (settings.get("permissions") or {}).get("defaultMode")
+                != CLAUDE_TIER_TO_MODE[tier]
+            )
+            had_record = _routing_backup_stamp(settings) is not None
+            needs_advance = not had_record or route_changed or tier_changed
+
+            tier_result: Optional[TierApplyResult] = None
+            bak = None
+            if not needs_advance and not mode_retired:
+                pinned_stamp = _routing_backup_stamp(settings)
+                if pinned_stamp == "0":
+                    existing_bak = None
+                elif pinned_stamp is not None:
+                    candidate_bak = settings_p.with_name(f"{settings_p.name}.bak.{pinned_stamp}")
+                    existing_bak = candidate_bak if candidate_bak.is_file() else None
+                else:
+                    existing_bak = _latest_settings_backup(settings_p)
+                if tier in PERSISTENT_TIERS:
+                    tier_result = TierApplyResult(
+                        ok=True,
+                        summary=f"Claude Code already at tier {tier} — no changes.",
+                        changes=[],
+                        backup_path=None,
+                        rollback_cmd=None,
+                    )
+                return ApplyResult(
+                    ok=True,
+                    summary="Claude Code already configured — no changes.",
+                    backup_path=str(existing_bak) if existing_bak else None,
+                    permission_warning=_route_mode_note(settings),
+                    tier_result=tier_result,
+                )
+
+            env["ANTHROPIC_BASE_URL"] = proxy_url
+            env[_INSTALLED_BASE_URL_KEY] = proxy_url
+            env["TOKENPAK_PROFILE"] = profile
+
+            record_missing = expected_bytes is None
+            bak_digest: Optional[str] = None
+            if needs_advance:
+                # An empty snapshot keeps uninstall and revert within this routing cycle.
+                bak = _backup_settings(
+                    settings_p, record_missing=record_missing, expected_bytes=expected_bytes
+                )
+                if (bak is None and not record_missing) or (
+                    bak is not None
+                    and (not _valid_mode_stamp(bak.suffix[1:]) or bak.suffix == ".0")
+                ):
+                    return ApplyResult(
+                        ok=False, summary="Missing or invalid settings backup. No changes made."
+                    )
+                bak_digest = _verified_backup_digest(bak, expected_bytes)
+                _advance_route_record(
+                    settings,
+                    bak,
+                    integrating=True,
+                    settings_path=settings_p,
+                    backup_digest=bak_digest,
+                )
+            elif mode_retired:
+                # Preserve the pre-retirement 5-field mode record (and its backup
+                # digests) in the active interval without advancing the route pointer.
+                bak = _backup_settings(settings_p, expected_bytes=expected_bytes)
+                bak_digest = _verified_backup_digest(bak, expected_bytes)
+
+            if tier in PERSISTENT_TIERS:
+                perms = settings.setdefault("permissions", {})
+                prev_mode = perms.get("defaultMode")
+                new_mode = CLAUDE_TIER_TO_MODE[tier]
+                tier_changes: list[str] = []
+                stamp = bak.suffix[1:] if bak else "0"
+                if prev_mode != new_mode:
+                    _record_integrated_mode(
+                        settings,
+                        new_mode,
+                        stamp,
+                        backup_digest=bak_digest if bak_digest is not None else _backup_digest(bak),
+                        settings_path=settings_p,
+                    )
+                    perms["defaultMode"] = new_mode
+                    tier_changes.append(
+                        f"permissions.defaultMode: {prev_mode or '(unset)'} → {new_mode} (tier: {tier})"
+                    )
+                tier_result = TierApplyResult(
+                    ok=True,
+                    summary=(
+                        f"Claude Code persistent tier set to {tier}."
+                        if tier_changes
+                        else f"Claude Code already at tier {tier} — no changes."
+                    ),
+                    changes=tier_changes,
+                    backup_path=None,
+                    rollback_cmd=None,
+                )
+
+            try:
+                _atomic_write_settings(settings, settings_p, expected_bytes=expected_bytes)
+            except BaseException:
+                if record_missing and bak is not None:
+                    bak.unlink(missing_ok=True)
+                    bak = None
+                raise
 
         changes: list[str] = []
         if prev_base != proxy_url:
-            changes.append(f"env.ANTHROPIC_BASE_URL: {prev_base or '(unset)'} → {proxy_url}")
+            changes.append(f"env.ANTHROPIC_BASE_URL: {_shown(prev_base)} → {_shown(proxy_url)}")
         if prev_profile != profile:
             changes.append(
                 f"env.TOKENPAK_PROFILE: {prev_profile or '(unset)'} → {profile} "
@@ -534,6 +688,8 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
                 ok=True,
                 summary="Claude Code already configured — no changes.",
                 backup_path=str(bak) if bak else None,
+                permission_warning=_route_mode_note(settings),
+                tier_result=tier_result,
             )
 
         rollback = f"cp {bak} {settings_p}" if bak else f"edit {settings_p} manually"
@@ -543,6 +699,8 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
             changes=changes,
             backup_path=str(bak) if bak else None,
             rollback_cmd=rollback,
+            permission_warning=_route_mode_note(settings),
+            tier_result=tier_result,
         )
     except Exception as exc:
         return ApplyResult(
@@ -554,48 +712,16 @@ def _apply_claude_code(proxy_url: str) -> ApplyResult:
 
 
 def _cursor_settings_path() -> Optional[Path]:
-    """Return the platform's Cursor user settings.json path IF Cursor is installed.
+    """Delegate to the single canonical local Cursor settings resolver."""
+    from tokenpak._repair_inventory import cursor_settings_path
 
-    Detection requires the Cursor User/ directory to already exist — Cursor
-    creates it on first launch. Returning None means "Cursor not installed
-    here"; callers should refuse to apply rather than creating config files
-    for an app that isn't present.
-    """
-    import sys as _sys
-
-    home = Path.home()
-    candidates: list[Path] = []
-    if _sys.platform == "darwin":
-        candidates.append(home / "Library/Application Support/Cursor/User/settings.json")
-    elif _sys.platform == "win32":
-        appdata = os.environ.get("APPDATA", "")
-        if appdata:
-            candidates.append(Path(appdata) / "Cursor" / "User" / "settings.json")
-    else:  # linux + everything else
-        candidates.append(home / ".config/Cursor/User/settings.json")
-        candidates.append(home / ".config/cursor/User/settings.json")
-    # Only return a path where the Cursor User/ dir already exists — that's
-    # proof Cursor has been launched at least once on this host.
-    for p in candidates:
-        if p.parent.exists():
-            return p
-    return None
+    return cursor_settings_path()
 
 
 _CURSOR_MANAGED_KEYS: tuple[str, ...] = (
     "cursor.general.openaiBaseUrl",
     "cursor.general.anthropicBaseUrl",
 )
-_AIDER_MANAGED_KEYS: tuple[str, ...] = (
-    "openai-api-base",
-    "anthropic-api-base",
-)
-_CONTINUE_MANAGED_TITLES: tuple[str, ...] = (
-    "tokenpak-sonnet",
-    "tokenpak-opus",
-    "tokenpak-gpt4o",
-)
-_CLAUDE_TIER_DEFAULT_MODES: frozenset[str] = frozenset({"plan", "acceptEdits", "bypassPermissions"})
 
 
 def _latest_file_backup(path: Path) -> Optional[Path]:
@@ -631,6 +757,9 @@ def _create_timestamped_backup(path: Path) -> Optional[Path]:
             if suffix.isascii() and suffix.isdigit():
                 timestamp = max(timestamp, int(suffix) + 1)
     while True:
+        # The offline verifier recognizes a timestamp of at most 20 digits.
+        if not 0 <= timestamp < 10**20:
+            raise ValueError("unusable backup timestamp")
         bak = path.with_name(f"{path.name}.bak.{timestamp}")
         try:
             fd = os.open(bak, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -683,6 +812,140 @@ def _load_json_dict(path: Path) -> dict[str, Any]:
     return data
 
 
+def _validate_client_proxy_url(proxy_url: str) -> None:
+    """Require an HTTP(S) proxy URL without credentials, query or fragment."""
+    from tokenpak.cli.commands.setup import _is_http_url
+
+    if (
+        not isinstance(proxy_url, str)
+        or not _is_http_url(proxy_url)
+        or any(char in proxy_url for char in "@?# \t\r\n")
+    ):
+        raise ValueError("Choose an HTTP(S) proxy URL without credentials, query or fragment.")
+
+
+def _check_env_gateways(
+    proxy_url: str,
+    *,
+    anthropic_vars: tuple[str, ...] = (),
+    openai_vars: tuple[str, ...] = (),
+) -> None:
+    """Refuse routing when process environment already selects another gateway."""
+    from tokenpak.cli.commands._loopback_url import same_endpoint
+    from tokenpak.cli.commands.setup import _is_http_url
+
+    def usable(url: str) -> bool:
+        return _is_http_url(url) and not any(char in url for char in "@?#")
+
+    openai_target = proxy_url.rstrip("/") + "/v1"
+    for var, target in [
+        *((name, proxy_url) for name in anthropic_vars),
+        *((name, openai_target) for name in openai_vars),
+    ]:
+        inherited = os.environ.get(var)
+        if inherited and (not usable(inherited) or not same_endpoint(inherited, target)):
+            raise ValueError(
+                f"{var} in the current environment selects an existing gateway. "
+                "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                "To switch, first review the gateway and its credentials, then remove "
+                "the existing address yourself and rerun this command."
+            )
+
+
+def _check_cursor_gateway(
+    settings_path: Path,
+    original: bytes | None,
+    receipt: bytes | None,
+    proxy_url: str,
+) -> None:
+    """Require a deliberate routing choice before replacing a Cursor gateway."""
+    from tokenpak._offline_repair import _prior_install
+    from tokenpak._repair_routes import _cursor
+
+    _validate_client_proxy_url(proxy_url)
+    _check_env_gateways(
+        proxy_url,
+        anthropic_vars=("ANTHROPIC_BASE_URL",),
+        openai_vars=("OPENAI_BASE_URL",),
+    )
+    previous = _prior_install("cursor", original, receipt, target=settings_path)
+    if previous is None and original:
+        data = _cursor(original)
+        for key in _CURSOR_MANAGED_KEYS:
+            if data.get(key) not in (None, ""):
+                raise ValueError(
+                    f"{key} in Cursor settings selects an existing gateway. "
+                    "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                    "To switch, first review the gateway and its credentials, then remove "
+                    "the existing address yourself and rerun this command."
+                )
+
+
+def _check_aider_gateway(
+    original: bytes | None,
+    receipt: bytes | None,
+    proxy_url: str,
+) -> None:
+    """Require a deliberate routing choice before replacing an Aider gateway."""
+    from tokenpak._offline_repair import _prior_install
+    from tokenpak._repair_routes import _aider
+
+    _validate_client_proxy_url(proxy_url)
+    _check_env_gateways(
+        proxy_url,
+        anthropic_vars=("ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL"),
+        openai_vars=("OPENAI_API_BASE", "OPENAI_BASE_URL"),
+    )
+    previous = _prior_install("aider", original, receipt)
+    if previous is None and original:
+        lines, keys = _aider(original)
+        for key in ("openai-api-base", "anthropic-api-base"):
+            if key in keys:
+                val = lines[keys[key]].split(":", 1)[1].strip()
+                if val:
+                    raise ValueError(
+                        f"{key} in Aider settings selects an existing gateway. "
+                        "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                        "To switch, first review the gateway and its credentials, then remove "
+                        "the existing address yourself and rerun this command."
+                    )
+
+
+def _check_continue_gateway(
+    original: bytes | None,
+    receipt: bytes | None,
+    proxy_url: str,
+) -> None:
+    """Require a deliberate routing choice before replacing a Continue gateway."""
+    from tokenpak._offline_repair import _prior_install
+    from tokenpak._repair_routes import _MODELS, _continue
+
+    _validate_client_proxy_url(proxy_url)
+    _check_env_gateways(
+        proxy_url,
+        anthropic_vars=("ANTHROPIC_BASE_URL",),
+        openai_vars=("OPENAI_BASE_URL",),
+    )
+    previous = _prior_install("continue", original, receipt)
+    if previous is None and original:
+        data, titles = _continue(original)
+        if data.get("apiBase") not in (None, ""):
+            raise ValueError(
+                "apiBase in Continue.dev settings selects an existing gateway. "
+                "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                "To switch, first review the gateway and its credentials, then remove "
+                "the existing address yourself and rerun this command."
+            )
+        for title in _MODELS:
+            if title in titles:
+                raise ValueError(
+                    f"models.{title} in Continue.dev settings selects an existing gateway. "
+                    "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                    "To switch, first review the gateway and its credentials, then remove "
+                    "the existing address yourself and rerun this command."
+                )
+
+
 def _apply_cursor(proxy_url: str) -> ApplyResult:
     """Write cursor.general.openaiBaseUrl + anthropic equivalents into Cursor settings.json.
 
@@ -691,7 +954,14 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
     ones (`cursor.general.*`). We never touch the user's API key; the user
     must set that themselves through Cursor's UI.
     """
-    settings_path = _cursor_settings_path()
+    try:
+        settings_path = _cursor_settings_path()
+    except (OSError, ValueError) as exc:
+        return ApplyResult(
+            ok=False,
+            summary="Cursor settings location is indirect, ambiguous, or inaccessible — left unchanged.",
+            error=str(exc),
+        )
     if settings_path is None:
         return ApplyResult(
             ok=False,
@@ -701,10 +971,16 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
 
     bak: Optional[Path] = None
     try:
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        if settings_path.exists():
+        from tokenpak._offline_repair import _bounded, _rollback_hint, _route_input, _write_route
+
+        original, receipt = _route_input("cursor", target=settings_path)
+        if original is not None:
             try:
-                config = _load_json_dict(settings_path)
+                config = json.loads(original)
+                if not isinstance(config, dict):
+                    raise ValueError(
+                        f"expected a JSON object at the top level, found {type(config).__name__}"
+                    )
             except Exception as exc:
                 return ApplyResult(
                     ok=False,
@@ -713,6 +989,11 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
                 )
         else:
             config = {}
+
+        try:
+            _check_cursor_gateway(settings_path, original, receipt, proxy_url)
+        except ValueError as exc:
+            return ApplyResult(ok=False, summary=str(exc))
 
         # Keys Cursor respects at time of writing. Harmless if the user's
         # Cursor version ignores one — they'll still be in the file.
@@ -725,7 +1006,7 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
             prev = config.get(k)
             if prev != v:
                 config[k] = v
-                changes.append(f"{k}: {prev or '(unset)'} → {v}")
+                changes.append(f"{k}: {_shown(prev)} → {_shown(v)}")
 
         if not changes:
             existing_bak = _latest_file_backup(settings_path)
@@ -735,14 +1016,12 @@ def _apply_cursor(proxy_url: str) -> ApplyResult:
                 backup_path=str(existing_bak) if existing_bak else None,
             )
 
+        result = _bounded((json.dumps(config, indent=2) + "\n").encode())
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
         bak = _create_timestamped_backup(settings_path)
-        _atomic_write_text(settings_path, json.dumps(config, indent=2) + "\n")
+        _write_route("cursor", settings_path, bak, proxy_url, result, original, receipt)
 
-        rollback = (
-            f"cp {bak} {settings_path}"
-            if bak
-            else f"remove cursor.general.openaiBaseUrl / anthropicBaseUrl from {settings_path}"
-        )
+        rollback = _rollback_hint("cursor", proxy_url)
         return ApplyResult(
             ok=True,
             summary=f"Updated {settings_path} ({len(changes)} key{'s' if len(changes) != 1 else ''}). "
@@ -773,7 +1052,7 @@ def _apply_cline(proxy_url: str) -> ApplyResult:
         error="cline_globalstate_not_writable_externally",
         rollback_cmd=(
             "Set manually: open the Cline panel in VS Code (gear icon) →"
-            f" Provider: Anthropic → Base URL: {proxy_url} → API Key: your own"
+            f" Provider: Anthropic → Base URL: {_url_or_placeholder(proxy_url)} → API Key: your own"
         ),
     )
 
@@ -790,9 +1069,14 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
 
     bak: Optional[Path] = None
     try:
-        existing = ""
-        if conf.exists():
-            existing = conf.read_bytes().decode("utf-8")
+        from tokenpak._offline_repair import _bounded, _rollback_hint, _route_input, _write_route
+
+        original, receipt = _route_input("aider")
+        try:
+            _check_aider_gateway(original, receipt, proxy_url)
+        except ValueError as exc:
+            return ApplyResult(ok=False, summary=str(exc))
+        existing = (original or b"").decode("utf-8")
 
         newline = "\r\n" if "\r\n" in existing else "\n"
         # Simple key-rewrite over the YAML text. Aider's config is flat, so we
@@ -813,14 +1097,14 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
                     desired = f"{key}: {val}"
                     if line != desired:
                         lines[i] = desired
-                        changes.append(f"set {key}: {val}")
+                        changes.append(f"set {key}: {_shown(val)}")
                     seen[key] = i
                     break
 
         for key, val in managed_keys.items():
             if key not in seen:
                 lines.append(f"{key}: {val}")
-                changes.append(f"added {key}: {val}")
+                changes.append(f"added {key}: {_shown(val)}")
 
         if not changes:
             existing_bak = _latest_file_backup(conf)
@@ -830,15 +1114,11 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
                 backup_path=str(existing_bak) if existing_bak else None,
             )
 
-        new_text = newline.join(lines) + newline
+        result = _bounded((newline.join(lines) + newline).encode())
         bak = _create_timestamped_backup(conf)
-        _atomic_write_text(conf, new_text)
+        _write_route("aider", conf, bak, proxy_url, result, original, receipt)
 
-        rollback = (
-            f"cp {bak} {conf}"
-            if bak
-            else f"remove openai-api-base / anthropic-api-base from {conf}"
-        )
+        rollback = _rollback_hint("aider", proxy_url)
         return ApplyResult(
             ok=True,
             summary=f"Updated {conf} ({len(changes)} change{'s' if len(changes) != 1 else ''}). "
@@ -879,10 +1159,14 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
 
     bak: Optional[Path] = None
     try:
-        continue_dir.mkdir(parents=True, exist_ok=True)
-        if config_json.exists():
+        from tokenpak._offline_repair import _bounded, _rollback_hint, _route_input, _write_route
+
+        original, receipt = _route_input("continue")
+        if original is not None:
             try:
-                config = _load_json_dict(config_json)
+                config = json.loads(original)
+                if not isinstance(config, dict):
+                    raise ValueError("expected a JSON object at the top level")
             except Exception as exc:
                 return ApplyResult(
                     ok=False,
@@ -891,6 +1175,11 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
                 )
         else:
             config = {}
+
+        try:
+            _check_continue_gateway(original, receipt, proxy_url)
+        except ValueError as exc:
+            return ApplyResult(ok=False, summary=str(exc))
 
         models = config.setdefault("models", [])
         if not isinstance(models, list):
@@ -948,14 +1237,12 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
                 backup_path=str(existing_bak) if existing_bak else None,
             )
 
+        result = _bounded((json.dumps(config, indent=2) + "\n").encode())
+        continue_dir.mkdir(parents=True, exist_ok=True)
         bak = _create_timestamped_backup(config_json)
-        _atomic_write_text(config_json, json.dumps(config, indent=2) + "\n")
+        _write_route("continue", config_json, bak, proxy_url, result, original, receipt)
 
-        rollback = (
-            f"cp {bak} {config_json}"
-            if bak
-            else f"remove the tokenpak-* entries from {config_json}"
-        )
+        rollback = _rollback_hint("continue", proxy_url)
         return ApplyResult(
             ok=True,
             summary=f"Updated {config_json} ({len(changes)} change{'s' if len(changes) != 1 else ''}).",
@@ -989,7 +1276,10 @@ def _bak_claude_code() -> Optional[Path]:
 
 
 def _bak_cursor() -> Optional[Path]:
-    p = _cursor_settings_path()
+    try:
+        p = _cursor_settings_path()
+    except (OSError, ValueError):
+        return None
     if p is None:
         return None
     return _latest_file_backup(p)
@@ -1012,6 +1302,7 @@ def _preview_claude_code(proxy_url: str) -> str:
     try:
         from tokenpak.cli.commands.install import (
             ClaudeSettingsError,
+            _check_claude_gateway,
             _load_settings_for_update,
             _settings_path,
         )
@@ -1023,42 +1314,75 @@ def _preview_claude_code(proxy_url: str) -> str:
             return (
                 f"  File:  {exc.path}\n  Cannot apply — the file could not be parsed: {exc.reason}"
             )
+        try:
+            _check_claude_gateway(settings, proxy_url)
+        except ValueError as exc:
+            return f"  Cannot apply — {exc}"
         current = settings.get("env", {}).get("ANTHROPIC_BASE_URL", "(unset)")
-        return f"  File:  {_settings_path()}\n  env.ANTHROPIC_BASE_URL: {current!r} → {proxy_url!r}"
+        return f"  File:  {_settings_path()}\n  env.ANTHROPIC_BASE_URL: {_shown(current)!r} → {_shown(proxy_url)!r}"
     except Exception:
-        return f"  Will set env.ANTHROPIC_BASE_URL={proxy_url} in Claude Code settings.json"
+        return f"  Will set env.ANTHROPIC_BASE_URL={_shown(proxy_url)} in Claude Code settings.json"
 
 
 def _preview_cursor(proxy_url: str) -> str:
-    p = _cursor_settings_path()
+    try:
+        p = _cursor_settings_path()
+    except ValueError as exc:
+        return f"  Cannot apply — {exc}"
+    except Exception:
+        return "  Cannot apply — Cursor settings location could not be verified"
     if p is None:
         return "  Cursor settings not found — will create a new settings.json"
     try:
         import json as _json
 
-        config = _json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        from tokenpak._offline_repair import _route_input
+
+        original, receipt = _route_input("cursor", target=p)
+        _check_cursor_gateway(p, original, receipt, proxy_url)
+        config = _json.loads(original) if original is not None else {}
         current = config.get("cursor.general.anthropicBaseUrl", "(unset)")
-        return f"  File:  {p}\n  cursor.general.anthropicBaseUrl: {current!r} → {proxy_url!r}"
+        return f"  File:  {p}\n  cursor.general.anthropicBaseUrl: {_shown(current)!r} → {_shown(proxy_url)!r}"
+    except ValueError as exc:
+        return f"  Cannot apply — {exc}"
     except Exception:
         return f"  Will update cursor.general.anthropicBaseUrl in {p}"
 
 
 def _preview_aider(proxy_url: str) -> str:
     conf = Path.home() / ".aider.conf.yml"
+    try:
+        from tokenpak._offline_repair import _route_input
+
+        original, receipt = _route_input("aider")
+        _check_aider_gateway(original, receipt, proxy_url)
+    except ValueError as exc:
+        return f"  Cannot apply — {exc}"
+    except Exception:
+        return f"  Will update anthropic-api-base in {conf}"
     if not conf.exists():
-        return f"  Will create {conf} with anthropic-api-base: {proxy_url}"
+        return f"  Will create {conf} with anthropic-api-base: {_shown(proxy_url)}"
     try:
         for line in conf.read_text(encoding="utf-8").splitlines():
             if line.strip().startswith("anthropic-api-base:"):
                 current = line.split(":", 1)[1].strip()
-                return f"  File:  {conf}\n  anthropic-api-base: {current!r} → {proxy_url!r}"
-        return f"  File:  {conf}\n  Will add anthropic-api-base: {proxy_url}"
+                return f"  File:  {conf}\n  anthropic-api-base: {_shown(current)!r} → {_shown(proxy_url)!r}"
+        return f"  File:  {conf}\n  Will add anthropic-api-base: {_shown(proxy_url)}"
     except Exception:
         return f"  Will update anthropic-api-base in {conf}"
 
 
 def _preview_continue(proxy_url: str) -> str:
     config_json = Path.home() / ".continue" / "config.json"
+    try:
+        from tokenpak._offline_repair import _route_input
+
+        original, receipt = _route_input("continue")
+        _check_continue_gateway(original, receipt, proxy_url)
+    except ValueError as exc:
+        return f"  Cannot apply — {exc}"
+    except Exception:
+        pass
     if not config_json.exists():
         return f"  Will create {config_json} with tokenpak-* model entries"
     return (
@@ -1079,24 +1403,27 @@ def _verify_claude_code(proxy_url: str) -> tuple[bool, str]:
         settings = _read_settings()
         got = settings.get("env", {}).get("ANTHROPIC_BASE_URL", "")
         if got == proxy_url:
-            return (True, f"ANTHROPIC_BASE_URL={got} — proxy route active")
-        return (False, f"ANTHROPIC_BASE_URL={got!r} (expected {proxy_url!r})")
+            return (True, f"ANTHROPIC_BASE_URL={_shown(got)} — proxy route active")
+        return (False, f"ANTHROPIC_BASE_URL={_shown(got)!r} (expected {_shown(proxy_url)!r})")
     except Exception as exc:
         return (False, f"verify read failed: {exc}")
 
 
 def _verify_cursor(proxy_url: str) -> tuple[bool, str]:
-    p = _cursor_settings_path()
-    if p is None or not p.exists():
-        return (False, "Cursor settings.json not found after apply")
     try:
+        p = _cursor_settings_path()
+        if p is None or not p.exists():
+            return (False, "Cursor settings.json not found after apply")
         import json as _json
 
         config = _json.loads(p.read_text(encoding="utf-8"))
         got = config.get("cursor.general.anthropicBaseUrl", "")
         if got == proxy_url:
-            return (True, f"cursor.general.anthropicBaseUrl={got} — proxy route active")
-        return (False, f"cursor.general.anthropicBaseUrl={got!r} (expected {proxy_url!r})")
+            return (True, f"cursor.general.anthropicBaseUrl={_shown(got)} — proxy route active")
+        return (
+            False,
+            f"cursor.general.anthropicBaseUrl={_shown(got)!r} (expected {_shown(proxy_url)!r})",
+        )
     except Exception as exc:
         return (False, f"verify read failed: {exc}")
 
@@ -1110,8 +1437,11 @@ def _verify_aider(proxy_url: str) -> tuple[bool, str]:
             if line.strip().startswith("anthropic-api-base:"):
                 got = line.split(":", 1)[1].strip()
                 if got == proxy_url:
-                    return (True, f"anthropic-api-base={got} — proxy route active")
-                return (False, f"anthropic-api-base={got!r} (expected {proxy_url!r})")
+                    return (True, f"anthropic-api-base={_shown(got)} — proxy route active")
+                return (
+                    False,
+                    f"anthropic-api-base={_shown(got)!r} (expected {_shown(proxy_url)!r})",
+                )
         return (False, "anthropic-api-base key not found in .aider.conf.yml")
     except Exception as exc:
         return (False, f"verify read failed: {exc}")
@@ -1173,196 +1503,711 @@ def _surgical_revert_cursor(target: Path, bak: Path) -> ApplyResult:
     )
 
 
-def _surgical_revert_continue(target: Path, bak: Path) -> ApplyResult:
-    """Restore only TokenPak-managed Continue.dev model entries, preserving user edits."""
-    try:
-        current = _load_json_dict(target)
-    except Exception as exc:
-        return ApplyResult(
-            ok=False,
-            summary=f"Could not parse current {target} for safe revert — left unchanged.",
-            error=str(exc),
-            backup_path=str(bak),
-            rollback_cmd=f"cp {bak} {target}",
-        )
-    original = _load_json_dict(bak)
-    orig_models = original.get("models")
-    orig_managed: dict[str, dict[str, Any]] = {}
-    if isinstance(orig_models, list):
-        for item in orig_models:
-            if isinstance(item, dict) and item.get("title") in _CONTINUE_MANAGED_TITLES:
-                orig_managed[str(item["title"])] = item
+def _surgical_revert_claude_code(
+    target: Path,
+    bak: Optional[Path],
+    *,
+    _locked_snapshot: Optional[tuple[dict[str, Any], Optional[bytes]]] = None,
+    _validated_backup_out: Optional[list[tuple[bytes, dict[str, Any]]]] = None,
+) -> Optional[ApplyResult]:
+    """Use this apply's snapshot, even if a later or older backup is present."""
+    import hashlib
+    from contextlib import nullcontext
 
-    cur_models = current.get("models")
-    changes: list[str] = []
-    if isinstance(cur_models, list):
-        new_models: list[Any] = []
-        restored_titles: set[str] = set()
-        for item in cur_models:
-            if isinstance(item, dict) and item.get("title") in _CONTINUE_MANAGED_TITLES:
-                title = str(item["title"])
-                if title in orig_managed and title not in restored_titles:
-                    new_models.append(orig_managed[title])
-                    restored_titles.add(title)
-                    if item != orig_managed[title]:
-                        changes.append(f"restored model: {title}")
-                else:
-                    changes.append(f"removed model: {title}")
+    from tokenpak.cli.commands.install import (
+        _INSTALLED_BASE_URL_KEY,
+        _INSTALLED_MODE_KEY,
+        _INSTALLED_OPENAI_BASE_URL_KEY,
+        _INSTALLED_OPENAI_ROUTE_KEY,
+        _UNKNOWN_MODE_NOTE,
+        MODE_PROFILE_MAP,
+        ClaudeSettingsError,
+        _all_recorded_digests,
+        _atomic_write_settings,
+        _backup_settings,
+        _claude_settings_lock,
+        _format_retired_route_marker,
+        _legacy_unverified_mode_record,
+        _load_settings_snapshot,
+        _malformed_provenance_marker,
+        _mode_evidence,
+        _ModeRecoveryError,
+        _openai_recorded_digests,
+        _openai_route_evidence,
+        _owns_openai_base_url,
+        _routing_backup_stamp,
+        _undo_integrated_mode,
+        _verified_backup_digest,
+        _verify_retained_backup_digest,
+    )
+    from tokenpak.cli.commands.uninstall import _is_default_claude_endpoint, _owns_base_url
+
+    lock_ctx = nullcontext() if _locked_snapshot is not None else _claude_settings_lock(target)
+    with lock_ctx:
+        if _locked_snapshot is not None:
+            current, expected_bytes = _locked_snapshot
+        else:
+            current, expected_bytes = _load_settings_snapshot(target)
+        if expected_bytes is None:
+            return ApplyResult(
+                ok=True, summary="Kept the user's removed Claude Code settings file."
+            )
+        bad_marker = _malformed_provenance_marker(current)
+        if bad_marker is not None:
+            raise _ModeRecoveryError(
+                f"Malformed or contradictory {bad_marker} provenance marker in {target.name}; "
+                "refusing automatic revert."
+            )
+        stamp = _routing_backup_stamp(current)
+        has_legacy = _legacy_unverified_mode_record(current) is not None
+        if stamp is not None:
+            if stamp == "0":
+                # First apply created the file. Preserve any later user keys.
+                bak = None
             else:
-                new_models.append(item)
-        for title, orig_item in orig_managed.items():
-            if title not in restored_titles:
-                new_models.append(orig_item)
-                changes.append(f"restored model: {title}")
-        if "models" not in original and not new_models:
-            current.pop("models", None)
-        else:
-            current["models"] = new_models
+                bak = target.with_name(f"{target.name}.bak.{stamp}")
+                if not bak.is_file() or bak.is_symlink():
+                    suffix = f" {_UNKNOWN_MODE_NOTE}" if has_legacy else ""
+                    raise ValueError(f"Restore the missing backup {bak.name} and retry.{suffix}")
+        elif bak is None:
+            return None
 
-    _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
+        backup_bytes: Optional[bytes] = None
+        if bak is not None:
+            if bak.is_symlink() or not bak.is_file():
+                raise ValueError(f"Backup {bak.name} is not a regular file.")
+            backup_bytes = bak.read_bytes()
+            try:
+                original = json.loads(backup_bytes)
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+                raise ValueError(f"Backup {bak.name} is not valid JSON: {exc}") from exc
+            if not isinstance(original, dict):
+                raise ValueError(
+                    f"expected a JSON object at the top level, found {type(original).__name__}"
+                )
+            bad_orig = _malformed_provenance_marker(original)
+            if bad_orig is not None:
+                raise _ModeRecoveryError(
+                    f"Malformed or contradictory {bad_orig} provenance marker in {bak.name}; "
+                    "refusing automatic revert."
+                )
+        else:
+            original = {}
+        source = bak.name if bak else "the initial empty settings"
+        if (
+            bak
+            and bak.suffix == ".bak"
+            and not {"env", "permissions"}.intersection(current.keys() | original.keys())
+        ):
+            if current:
+                # Nothing here is from TokenPak, so every setting is the user's.
+                return ApplyResult(
+                    ok=True,
+                    summary="Kept settings without a TokenPak routing record.",
+                    backup_path=str(bak),
+                )
+            if _validated_backup_out is not None and backup_bytes is not None:
+                _validated_backup_out.append((backup_bytes, original))
+            return None
+
+        orig_env = original.get("env") if isinstance(original.get("env"), dict) else {}
+        route_keys = {"ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"}
+        # Retain legacy recovery ONLY for pre-route-stamp routing-only reinstalls
+        # (never modern `route:<ts>` intermediate backups, so an exhausted undo
+        # chain stays idempotent and never reinstalls an earlier proxy).
+        if (
+            not current
+            and set(original) == {"env"}
+            and set(orig_env) == route_keys
+            and _owns_base_url(orig_env)
+        ):
+            if _validated_backup_out is not None and backup_bytes is not None:
+                _validated_backup_out.append((backup_bytes, original))
+            return None
+        if stamp is not None:
+            _verify_retained_backup_digest(current, target, stamp, backup_bytes)
+        before_current = deepcopy(current)
+        before_ev = _mode_evidence(current)
+        before_digests = _all_recorded_digests(before_current)
+
+        def _verify_backup_digest_on_disk(d_stamp: str, recorded_hash: str, label: str) -> None:
+            if d_stamp == "0":
+                return
+            d_bak = target.with_name(f"{target.name}.bak.{d_stamp}")
+            if d_bak.is_symlink() or not d_bak.is_file():
+                raise _ModeRecoveryError(
+                    f"Backup {d_bak.name} is unavailable; cannot verify {label}."
+                )
+            # Always re-read fresh bytes from disk (never trusting stale
+            # cached backup_bytes) so post-read mutations fail closed before commit.
+            fresh_bytes = d_bak.read_bytes()
+            if d_stamp == stamp and backup_bytes is not None and fresh_bytes != backup_bytes:
+                raise _ModeRecoveryError(
+                    f"Settings backup {d_bak.name} changed during revert; "
+                    "restore the original backup and retry revert."
+                )
+            if hashlib.sha256(fresh_bytes).hexdigest() != recorded_hash:
+                raise _ModeRecoveryError(
+                    f"Settings backup {d_bak.name} does not match recorded {label} digest; "
+                    "restore the original backup and retry revert."
+                )
+
+        def _validate_post_revert_receipts(candidate_doc: dict[str, Any]) -> None:
+            """Validate combined post-revert receipts and verify every surviving OpenAI digest."""
+            bad_after = _malformed_provenance_marker(candidate_doc)
+            if bad_after is not None:
+                raise _ModeRecoveryError(
+                    f"Post-revert {bad_after} provenance marker is malformed or contradictory; "
+                    "refusing automatic revert."
+                )
+            # Revalidate the active revert backup fresh from disk before
+            # creating any pre-retirement backup or committing live settings.json.
+            if bak is not None and backup_bytes is not None:
+                if bak.is_symlink() or not bak.is_file() or bak.read_bytes() != backup_bytes:
+                    raise _ModeRecoveryError(
+                        f"Settings backup {bak.name} changed during revert; "
+                        "restore the original backup and retry revert."
+                    )
+            for d_stamp, recorded_hash in _openai_recorded_digests(candidate_doc).items():
+                _verify_backup_digest_on_disk(d_stamp, recorded_hash, "OpenAI provenance")
+
+        def _ensure_surviving_openai_provenance(target_env: dict[str, Any]) -> None:
+            """Preserve, upgrade, verify, or backfill."""
+            if _INSTALLED_OPENAI_ROUTE_KEY in target_env:
+                # Upgrade stamp-only pre-R14 OpenAI receipts
+                # (`route:<o_stamp>`) using ONLY previously recorded verified digest
+                # evidence. If none exists for a nonzero stamp, refuse automatic revert
+                # fail-closed instead of leaving an unverified receipt behind.
+                o_ev = _openai_route_evidence({"env": target_env})
+                if o_ev is not None and o_ev[0] != "0":
+                    o_stamp = o_ev[0]
+                    if o_stamp not in o_ev[1]:
+                        verified_hash = before_digests.get(o_stamp)
+
+                        def _merge_digest(candidate: Optional[str]) -> None:
+                            nonlocal verified_hash
+                            if candidate is None:
+                                return
+                            if verified_hash is not None and verified_hash != candidate:
+                                raise _ModeRecoveryError(
+                                    f"Contradictory digest evidence for "
+                                    f"{target.name}.bak.{o_stamp}; refusing automatic revert."
+                                )
+                            verified_hash = candidate
+
+                        _merge_digest(_all_recorded_digests(original).get(o_stamp))
+                        _merge_digest(_openai_recorded_digests(original).get(o_stamp))
+                        from .uninstall import _list_all_backups
+
+                        try:
+                            stamped_files, _legacy = _list_all_backups(target)
+                        except OSError:
+                            stamped_files = []
+                        o_ts = int(o_stamp)
+                        for ts, cand in stamped_files:
+                            if ts <= o_ts or cand.is_symlink() or not cand.is_file():
+                                continue
+                            try:
+                                cand_doc, cand_raw = _load_settings_snapshot(cand)
+                            except (ClaudeSettingsError, OSError, RecursionError):
+                                continue
+                            if cand_raw is None:
+                                continue
+                            _merge_digest(_all_recorded_digests(cand_doc).get(o_stamp))
+                            _merge_digest(_openai_recorded_digests(cand_doc).get(o_stamp))
+                        if verified_hash is None:
+                            raise _ModeRecoveryError(
+                                f"Cannot verify surviving OpenAI provenance: "
+                                f"{_INSTALLED_OPENAI_ROUTE_KEY}=route:{o_stamp} has no "
+                                "recorded backup digest; refusing automatic revert."
+                            )
+                        _verify_backup_digest_on_disk(o_stamp, verified_hash, "OpenAI provenance")
+                        target_env[_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{o_stamp}:{verified_hash}"
+                    else:
+                        # Verify EVERY surviving nonzero OpenAI digest (both latest
+                        # and first in five-field OpenAI route markers) before commit.
+                        for d_stamp, recorded_hash in o_ev[1].items():
+                            _verify_backup_digest_on_disk(
+                                d_stamp, recorded_hash, "OpenAI provenance"
+                            )
+                return
+
+            if not (
+                _owns_openai_base_url(target_env) or _INSTALLED_OPENAI_BASE_URL_KEY in target_env
+            ):
+                return
+
+            if stamp is None:
+                return
+            if stamp == "0":
+                target_env[_INSTALLED_OPENAI_ROUTE_KEY] = "route:0"
+                return
+
+            # Never bless a Claude-only backup that captured a temporary
+            # non-empty unrouted OpenAI gateway alongside an active OpenAI receipt. Trace
+            # back to the earlier origin so uninstall catches the intermediate snapshot.
+            cur_doc = original
+            cur_stamp = stamp
+            cur_bytes = backup_bytes
+            seen_stamps = {stamp}
+            while True:
+                c_env = cur_doc.get("env") if isinstance(cur_doc.get("env"), dict) else {}
+                raw_openai_url = c_env.get("OPENAI_BASE_URL")
+                has_nonempty_unowned_openai = (
+                    not _owns_openai_base_url(c_env)
+                    and isinstance(raw_openai_url, str)
+                    and bool(raw_openai_url.strip())
+                )
+                captured_temp_openai = has_nonempty_unowned_openai and (
+                    _INSTALLED_OPENAI_BASE_URL_KEY in c_env
+                    or _routing_backup_stamp(cur_doc) is not None
+                    or _owns_base_url(c_env)
+                )
+                if not captured_temp_openai:
+                    if cur_stamp == "0":
+                        target_env[_INSTALLED_OPENAI_ROUTE_KEY] = "route:0"
+                    elif cur_bytes is not None:
+                        target_env[_INSTALLED_OPENAI_ROUTE_KEY] = (
+                            f"route:{cur_stamp}:{hashlib.sha256(cur_bytes).hexdigest()}"
+                        )
+                    else:
+                        target_env[_INSTALLED_OPENAI_ROUTE_KEY] = f"route:{cur_stamp}"
+                    return
+                prev_s = _routing_backup_stamp(cur_doc)
+                if prev_s is None or prev_s in seen_stamps:
+                    raise _ModeRecoveryError(
+                        "Cannot verify surviving OpenAI provenance: Claude backup captured "
+                        "an unrouted OPENAI_BASE_URL without a verifiable earlier origin."
+                    )
+                if prev_s == "0":
+                    target_env[_INSTALLED_OPENAI_ROUTE_KEY] = "route:0"
+                    return
+                if int(prev_s) >= int(cur_stamp):
+                    raise _ModeRecoveryError(
+                        "Cannot verify surviving OpenAI provenance: non-monotonic backup "
+                        f"chain at {target.name}.bak.{cur_stamp}."
+                    )
+                seen_stamps.add(prev_s)
+                prev_bak = target.with_name(f"{target.name}.bak.{prev_s}")
+                if prev_bak.is_symlink() or not prev_bak.is_file():
+                    raise _ModeRecoveryError(
+                        f"Restore the missing backup {prev_bak.name} and retry."
+                    )
+                prev_doc, prev_raw = _load_settings_snapshot(prev_bak)
+                if prev_raw is None:
+                    raise _ModeRecoveryError(
+                        f"Restore the missing backup {prev_bak.name} and retry."
+                    )
+                bad_prev = _malformed_provenance_marker(prev_doc)
+                if bad_prev is not None:
+                    raise _ModeRecoveryError(
+                        f"Malformed or contradictory {bad_prev} provenance marker in "
+                        f"{prev_bak.name}; refusing automatic revert."
+                    )
+                prev_actual = hashlib.sha256(prev_raw).hexdigest()
+                for dmap in (_all_recorded_digests(cur_doc), _openai_recorded_digests(cur_doc)):
+                    expected_prev = dmap.get(prev_s)
+                    if expected_prev is not None and prev_actual != expected_prev:
+                        raise _ModeRecoveryError(
+                            f"Settings backup {prev_bak.name} was modified after "
+                            "installation; restore the original backup and retry revert."
+                        )
+                cur_doc = prev_doc
+                cur_stamp = prev_s
+                cur_bytes = prev_raw
+
+        orig_mode_marker = (
+            current["env"].get(_INSTALLED_MODE_KEY)
+            if isinstance(current.get("env"), dict)
+            else None
+        )
+        preserved_marker = (
+            _format_retired_route_marker(before_ev)
+            if before_ev is not None
+            else (
+                orig_mode_marker
+                if isinstance(orig_mode_marker, str)
+                else (f"route:{stamp}" if stamp is not None else None)
+            )
+        )
+        changes: list[str] = []
+        mode_note = _undo_integrated_mode(
+            current, original, backup_bytes=backup_bytes, settings_path=target
+        )
+        if mode_note:
+            changes.append(mode_note)
+        cur_env = current.get("env")
+        if not isinstance(cur_env, dict) or _INSTALLED_BASE_URL_KEY not in cur_env:
+            if (
+                preserved_marker is not None
+                and isinstance(cur_env, dict)
+                and _mode_evidence(current) is None
+                and _owns_base_url(cur_env)
+            ):
+                # Revert did not remove the surviving managed Claude route (e.g.
+                # default-proxy `setup` without TOKENPAK_INSTALLED_BASE_URL); keep
+                # its current routing provenance without clobbering any restored
+                # active 5-field permission ownership record.
+                cur_env[_INSTALLED_MODE_KEY] = preserved_marker
+            if isinstance(cur_env, dict):
+                _ensure_surviving_openai_provenance(cur_env)
+            # Validate combined post-revert receipts and every
+            # surviving nonzero digest BEFORE creating any pre-retirement backup
+            # or committing live settings.json.
+            _validate_post_revert_receipts(current)
+            if current != before_current:
+                pre_bak: Optional[Path] = None
+                try:
+                    if before_ev is not None and _mode_evidence(current) is None:
+                        pre_bak = _backup_settings(target, expected_bytes=expected_bytes)
+                        # Verify pre_bak INSIDE cleanup try so immediate
+                        # corruption unlinks pre_bak instead of stranding a corrupt file.
+                        _verified_backup_digest(pre_bak, expected_bytes)
+
+                    def _final_validate() -> None:
+                        _validate_post_revert_receipts(current)
+                        if pre_bak is not None:
+                            _verified_backup_digest(pre_bak, expected_bytes)
+
+                    # Revalidate active backup bytes, surviving OpenAI
+                    # digests, and pre_bak inside the final before_replace callback.
+                    _atomic_write_settings(
+                        current,
+                        target,
+                        expected_bytes=expected_bytes,
+                        trailing_newline=True,
+                        before_replace=_final_validate,
+                    )
+                except BaseException:
+                    if pre_bak is not None:
+                        pre_bak.unlink(missing_ok=True)
+                    raise
+            return ApplyResult(
+                ok=True,
+                summary="Kept settings without a TokenPak routing record.",
+                changes=changes,
+                backup_path=str(bak) if bak else None,
+            )
+        owned = _owns_base_url(cur_env)
+        remaining_endpoint = (
+            orig_env.get("ANTHROPIC_BASE_URL") if owned else cur_env.get("ANTHROPIC_BASE_URL")
+        )
+        endpoint_source = orig_env if owned else cur_env
+        keep_record = (
+            _is_default_claude_endpoint(remaining_endpoint)
+            and _INSTALLED_BASE_URL_KEY in endpoint_source
+            and not _owns_base_url(endpoint_source)
+        )
+        for key in ("ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"):
+            if key == "ANTHROPIC_BASE_URL" and not owned:
+                continue
+            if key == _INSTALLED_BASE_URL_KEY and keep_record:
+                cur_env[key] = endpoint_source[key]
+                continue
+            if key == "TOKENPAK_PROFILE" and cur_env.get(key) not in MODE_PROFILE_MAP.values():
+                continue
+            if key in orig_env:
+                if cur_env.get(key) != orig_env[key]:
+                    cur_env[key] = orig_env[key]
+                    changes.append(f"restored env.{key} from {source}")
+            elif key in cur_env:
+                cur_env.pop(key, None)
+                changes.append(f"removed env.{key}")
+        # Keep Claude's undo position independent of surviving OpenAI routing.
+        # Only preserve Claude provenance when Claude routing itself remains
+        # active without a marker; upgrade/backfill surviving OpenAI provenance
+        # via TOKENPAK_INSTALLED_OPENAI_ROUTE without hijacking Claude's marker.
+        if (
+            preserved_marker is not None
+            and _INSTALLED_MODE_KEY not in cur_env
+            and _owns_base_url(cur_env)
+        ):
+            cur_env[_INSTALLED_MODE_KEY] = preserved_marker
+        _ensure_surviving_openai_provenance(cur_env)
+        if not cur_env and "env" not in original:
+            current.pop("env", None)
+
+        # Validate combined post-revert receipts before
+        # staging AND revalidate fresh from disk inside the final before_replace callback.
+        _validate_post_revert_receipts(current)
+
+        _atomic_write_settings(
+            current,
+            target,
+            expected_bytes=expected_bytes,
+            trailing_newline=True,
+            before_replace=lambda: _validate_post_revert_receipts(current),
+        )
     return ApplyResult(
         ok=True,
-        summary=f"Reverted TokenPak models in {target} from {bak.name} (other edits preserved).",
-        changes=changes or [f"verified TokenPak models in {target} match {bak.name}"],
-        backup_path=str(bak),
-    )
-
-
-def _surgical_revert_aider(target: Path, bak: Path) -> ApplyResult:
-    """Restore only TokenPak-managed Aider base-URL keys, preserving user lines."""
-    current_text = target.read_bytes().decode("utf-8")
-    orig_text = bak.read_bytes().decode("utf-8")
-    newline = "\r\n" if "\r\n" in current_text else "\n"
-
-    orig_lines: dict[str, str] = {}
-    for line in orig_text.splitlines():
-        if line != line.lstrip():
-            continue
-        for key in _AIDER_MANAGED_KEYS:
-            if line.startswith(f"{key}:"):
-                orig_lines[key] = line
-                break
-
-    out_lines: list[str] = []
-    restored: set[str] = set()
-    changes: list[str] = []
-    for line in current_text.splitlines():
-        matched_key: Optional[str] = None
-        if line == line.lstrip():
-            for key in _AIDER_MANAGED_KEYS:
-                if line.startswith(f"{key}:"):
-                    matched_key = key
-                    break
-        if matched_key is None:
-            out_lines.append(line)
-            continue
-        if matched_key in orig_lines and matched_key not in restored:
-            if line != orig_lines[matched_key]:
-                changes.append(f"restored {matched_key}")
-            out_lines.append(orig_lines[matched_key])
-            restored.add(matched_key)
-        else:
-            changes.append(f"removed {matched_key}")
-
-    for key, orig_line in orig_lines.items():
-        if key not in restored:
-            out_lines.append(orig_line)
-            changes.append(f"restored {key}")
-
-    rendered = (newline.join(out_lines) + newline) if out_lines else ""
-    _atomic_write_text(target, rendered)
-    return ApplyResult(
-        ok=True,
-        summary=f"Reverted TokenPak settings in {target} from {bak.name} (other edits preserved).",
-        changes=changes or [f"verified TokenPak keys in {target} match {bak.name}"],
-        backup_path=str(bak),
-    )
-
-
-def _surgical_revert_claude_code(target: Path, bak: Path) -> Optional[ApplyResult]:
-    """Surgically revert TokenPak keys in Claude Code settings when TokenPak-managed.
-
-    Returns ``None`` to fall back to whole-file restore when *target* does not
-    carry TokenPak's installed marker (e.g. a wiped or synthetic file).
-    """
-    from tokenpak.cli.commands.install import _INSTALLED_BASE_URL_KEY
-
-    try:
-        current = _load_json_dict(target)
-        original = _load_json_dict(bak)
-    except Exception:
-        return None
-    cur_env = current.get("env")
-    if not isinstance(cur_env, dict) or _INSTALLED_BASE_URL_KEY not in cur_env:
-        return None
-
-    orig_env = original.get("env") if isinstance(original.get("env"), dict) else {}
-    changes: list[str] = []
-    for key in ("ANTHROPIC_BASE_URL", _INSTALLED_BASE_URL_KEY, "TOKENPAK_PROFILE"):
-        if key in orig_env:
-            if cur_env.get(key) != orig_env[key]:
-                cur_env[key] = orig_env[key]
-                changes.append(f"restored env.{key} from {bak.name}")
-        elif key in cur_env:
-            cur_env.pop(key, None)
-            changes.append(f"removed env.{key}")
-    if not cur_env and "env" not in original:
-        current.pop("env", None)
-
-    cur_perms = current.get("permissions")
-    orig_perms = original.get("permissions")
-    if isinstance(cur_perms, dict) and cur_perms.get("defaultMode") in _CLAUDE_TIER_DEFAULT_MODES:
-        orig_has_mode = isinstance(orig_perms, dict) and "defaultMode" in orig_perms
-        if orig_has_mode:
-            if cur_perms.get("defaultMode") != orig_perms["defaultMode"]:
-                cur_perms["defaultMode"] = orig_perms["defaultMode"]
-                changes.append(f"restored permissions.defaultMode from {bak.name}")
-        else:
-            cur_perms.pop("defaultMode", None)
-            changes.append("removed permissions.defaultMode")
-            if not cur_perms and "permissions" not in original:
-                current.pop("permissions", None)
-
-    _atomic_write_text(target, json.dumps(current, indent=2) + "\n")
-    return ApplyResult(
-        ok=True,
-        summary=f"Reverted TokenPak settings in {target} from {bak.name} (other edits preserved).",
-        changes=changes or [f"verified TokenPak keys in {target} match {bak.name}"],
-        backup_path=str(bak),
+        summary=f"Reverted TokenPak settings in {target} from {source} (other edits preserved).",
+        changes=changes or [f"verified TokenPak keys in {target} match {source}"],
+        backup_path=str(bak) if bak else None,
     )
 
 
 def _revert_integration(integration: Integration) -> ApplyResult:
-    """Revert TokenPak changes using the most recent backup without clobbering user edits."""
+    """Revert TokenPak changes using verified evidence without clobbering user edits."""
     if integration.backup_locator is None:
         return ApplyResult(
             ok=False,
             summary=f"--revert not supported for {integration.label} (no backup convention).",
             error="no_backup_locator",
         )
-    bak = integration.backup_locator()
-    if bak is None:
+    if integration.key in ("continue", "aider", "cursor"):
+        from tokenpak._offline_repair import (
+            _custom_record,
+            _revert_owned,
+            _verified,
+        )
+        from tokenpak._offline_repair import (
+            _json as _repair_json,
+        )
+        from tokenpak._offline_repair import (
+            _original_backup as _repair_original_backup,
+        )
+        from tokenpak._offline_repair import (
+            _paths as _repair_paths,
+        )
+        from tokenpak._offline_repair import (
+            _plain as _repair_plain,
+        )
+        from tokenpak._offline_repair import (
+            _read as _repair_read,
+        )
+
+        cursor_target: Optional[Path] = None
+        cursor_receipt_bak: Optional[Path] = None
+        if integration.key == "cursor":
+            try:
+                cursor_target = _cursor_settings_path()
+            except (OSError, ValueError):
+                return ApplyResult(
+                    ok=False,
+                    summary="Partial revert. Inspect the client with tokenpak-repair before continuing.",
+                    error="manual_review",
+                )
+            if cursor_target is None:
+                return ApplyResult(
+                    ok=True,
+                    summary="Nothing to revert — Cursor settings directory not found.",
+                )
+            # Validate paths and receipt evidence BEFORE any legacy backup discovery.
+            try:
+                _, cursor_receipt = _repair_paths("cursor", target=cursor_target)
+                target_exists = _repair_plain(cursor_target)
+                receipt_exists = _repair_plain(cursor_receipt)
+            except (OSError, ValueError):
+                return ApplyResult(
+                    ok=False,
+                    summary="Partial revert. Inspect the client with tokenpak-repair before continuing.",
+                    error="manual_review",
+                )
+            if receipt_exists:
+                try:
+                    rec_bytes = _repair_read(cursor_receipt)
+                    rec_obj = json.loads(rec_bytes)
+                    if (
+                        isinstance(rec_obj, dict)
+                        and _repair_json(rec_obj) == rec_bytes
+                        and rec_obj.get("state") in ("installed", "partial", "repairing", "custom")
+                    ):
+                        cursor_receipt_bak, _ = _repair_original_backup(cursor_target, rec_obj)
+                except (OSError, ValueError, RecursionError):
+                    cursor_receipt_bak = None
+            if not target_exists:
+                if receipt_exists:
+                    try:
+                        rec_bytes = _repair_read(cursor_receipt)
+                        rec = json.loads(rec_bytes)
+                        if not isinstance(rec, dict) or _repair_json(rec) != rec_bytes:
+                            raise ValueError("unverified receipt")
+                        state = rec.get("state")
+                        if state == "installed":
+                            _verified("cursor", rec, target=cursor_target)
+                        elif state == "custom":
+                            if _custom_record("cursor", rec_bytes) is None:
+                                raise ValueError("unverified custom receipt")
+                        elif state == "restored":
+                            current_hash = rec.get("current")
+                            if (
+                                set(rec) != {"client", "state", "current"}
+                                or rec.get("client") != "cursor"
+                                or not isinstance(current_hash, str)
+                                or not re.fullmatch(r"[a-f0-9]{64}", current_hash)
+                            ):
+                                raise ValueError("unverified restored receipt")
+                        else:
+                            raise ValueError("unverified receipt state")
+                    except (OSError, ValueError, RecursionError):
+                        return ApplyResult(
+                            ok=False,
+                            summary="Partial revert. Inspect the client with tokenpak-repair before continuing.",
+                            error="manual_review",
+                        )
+                    return ApplyResult(
+                        ok=True,
+                        summary="Kept the user's removed Cursor settings file.",
+                        backup_path=str(cursor_receipt_bak) if cursor_receipt_bak else None,
+                    )
+                existing_bak = _latest_file_backup(cursor_target)
+                if existing_bak is not None:
+                    return ApplyResult(
+                        ok=False,
+                        summary="Partial revert. Inspect the client with tokenpak-repair before continuing.",
+                        error="manual_review",
+                        backup_path=str(existing_bak),
+                    )
+                return ApplyResult(
+                    ok=True,
+                    summary="Nothing to revert — no backup found for Cursor.",
+                )
+
+        try:
+            restored = _revert_owned(integration.key, target=cursor_target)
+        except (OSError, ValueError, RecursionError):
+            # Refused path validation or unreadable state: fail closed immediately
+            # without calling legacy backup discovery.
+            return ApplyResult(
+                ok=False,
+                summary="Partial revert. Inspect the client with tokenpak-repair before continuing.",
+                error="manual_review",
+                backup_path=str(cursor_receipt_bak) if cursor_receipt_bak else None,
+            )
+        if restored is True:
+            return ApplyResult(
+                ok=True,
+                summary=f"Reverted owned {integration.label} settings.",
+                backup_path=str(cursor_receipt_bak) if cursor_receipt_bak else None,
+            )
+        if restored is False:
+            # Invalid/partial receipt or unreceipted managed route keys remain:
+            # fail closed immediately without legacy backup discovery.
+            return ApplyResult(
+                ok=False,
+                summary="Partial revert. Inspect the client with tokenpak-repair before continuing.",
+                error="manual_review",
+                backup_path=str(cursor_receipt_bak) if cursor_receipt_bak else None,
+            )
+        # restored is None: no receipt and no managed route keys in the target.
+        # Only now check for an orphan legacy backup.
+        existing_bak = (
+            _latest_file_backup(cursor_target)
+            if integration.key == "cursor" and cursor_target is not None
+            else integration.backup_locator()
+        )
+        if existing_bak is not None:
+            return ApplyResult(
+                ok=False,
+                summary="Partial revert. Inspect the client with tokenpak-repair before continuing.",
+                error="manual_review",
+                backup_path=str(existing_bak),
+            )
         return ApplyResult(
             ok=True,
             summary=f"Nothing to revert — no backup found for {integration.label}.",
         )
-    from tokenpak.cli.commands.install import _atomic_replacement
+    bak = integration.backup_locator()
+    if bak is None:
+        if integration.key == "claude-code":
+            from tokenpak.cli.commands.install import _settings_path
+
+            target = _settings_path()
+            try:
+                if target.is_file():
+                    result = _surgical_revert_claude_code(target, None)
+                    if result is not None:
+                        return result
+            except (OSError, ValueError) as exc:
+                return ApplyResult(ok=False, summary="Claude Code revert failed.", error=str(exc))
+        return ApplyResult(
+            ok=True,
+            summary=f"Nothing to revert — no backup found for {integration.label}.",
+        )
+    from tokenpak.cli.commands.install import (
+        _atomic_replacement,
+        _claude_settings_lock,
+        _legacy_unverified_mode_record,
+        _load_settings_snapshot,
+        _mode_record,
+        _SettingsChangedError,
+    )
 
     target = _target_from_backup(bak)
     try:
-        if target.is_file():
-            if integration.key == "cursor":
-                return _surgical_revert_cursor(target, bak)
-            if integration.key == "continue":
-                return _surgical_revert_continue(target, bak)
-            if integration.key == "aider":
-                return _surgical_revert_aider(target, bak)
-            if integration.key == "claude-code":
-                surgical = _surgical_revert_claude_code(target, bak)
+        if integration.key == "claude-code":
+            with _claude_settings_lock(target):
+                if not target.exists():
+                    return ApplyResult(
+                        ok=True, summary="Kept the user's removed Claude Code settings file."
+                    )
+                current, expected_bytes = _load_settings_snapshot(target)
+                if expected_bytes is None:
+                    return ApplyResult(
+                        ok=True, summary="Kept the user's removed Claude Code settings file."
+                    )
+                validated_backup: list[tuple[bytes, dict[str, Any]]] = []
+                surgical = _surgical_revert_claude_code(
+                    target,
+                    bak,
+                    _locked_snapshot=(current, expected_bytes),
+                    _validated_backup_out=validated_backup,
+                )
                 if surgical is not None:
                     return surgical
-        with _atomic_replacement(target) as tmp:
-            shutil.copy2(bak, tmp)
+
+                # Carry the exact validated backup bytes from surgical
+                # classification (never re-reading bak from disk as a new baseline).
+                if not validated_backup:
+                    return ApplyResult(
+                        ok=False,
+                        summary=(
+                            "Partial revert. Review Claude Code permissions and settings "
+                            "manually before restoring the backup."
+                        ),
+                        error="manual_review",
+                        backup_path=str(bak),
+                    )
+                bak_bytes, bak_obj = validated_backup[0]
+                has_mode_or_perms = (
+                    "permissions" in current
+                    or _mode_record(current) is not None
+                    or _legacy_unverified_mode_record(current) is not None
+                    or not isinstance(bak_obj, dict)
+                    or "permissions" in bak_obj
+                    or _mode_record(bak_obj) is not None
+                    or _legacy_unverified_mode_record(bak_obj) is not None
+                )
+                if has_mode_or_perms:
+                    return ApplyResult(
+                        ok=False,
+                        summary=(
+                            "Partial revert. Review Claude Code permissions and settings "
+                            "manually before restoring the backup."
+                        ),
+                        error="manual_review",
+                        backup_path=str(bak),
+                    )
+
+                def _check_unchanged() -> None:
+                    live = target.read_bytes() if target.exists() else None
+                    if live != expected_bytes:
+                        raise _SettingsChangedError(
+                            "Claude Code settings.json changed during revert; no changes were written."
+                        )
+                    if bak.is_symlink() or not bak.is_file() or bak.read_bytes() != bak_bytes:
+                        raise _SettingsChangedError(
+                            "Claude Code backup changed during revert; no changes were written."
+                        )
+
+                with _atomic_replacement(target, before_replace=_check_unchanged) as tmp:
+                    with tmp.open("wb") as staged:
+                        staged.write(bak_bytes)
+                        staged.flush()
+                        os.fsync(staged.fileno())
+        else:
+            with _atomic_replacement(target) as tmp:
+                shutil.copy2(bak, tmp)
         return ApplyResult(
             ok=True,
             summary=f"Reverted {target} from {bak.name}.",
@@ -1433,7 +2278,7 @@ def _run_guided_form(integration: Integration, proxy_url: str) -> int:
         print()
         print(f"  ⚠  {integration.label} needs a manual step (auto-apply not available).")
         print()
-        for ln in integration.instructions(proxy_url).splitlines():
+        for ln in integration.instructions(_url_or_placeholder(proxy_url)).splitlines():
             print("  " + ln)
         print()
         print("  Tip: run  tokenpak status  after following the steps above.")
@@ -1468,7 +2313,7 @@ def _run_guided_form(integration: Integration, proxy_url: str) -> int:
     else:
         print("  Verify     run  tokenpak status  to confirm proxy traffic is flowing")
 
-    if result.backup_path:
+    if result.backup_path and integration.key not in ("aider", "continue"):
         print()
         print(f"  To revert:  tokenpak integrate {integration.key} --revert")
 
@@ -1489,29 +2334,28 @@ def _run_guided_form(integration: Integration, proxy_url: str) -> int:
 # ---------------------------------------------------------------------------
 
 _TIER_CLIENTS: frozenset[str] = frozenset({"claude-code", "codex"})
+_KEEP_TIER = ""
 
 
 def _prompt_tier() -> Optional[str]:
     """Interactive tier picker (TTY path). Returns None on cancel."""
     from tokenpak.cli.commands.permissions import (
         ALL_TIERS,
-        DEFAULT_TIER,
         TIER_DESCRIPTIONS,
     )
 
     print()
     print("  Permission tier:")
     for i, t in enumerate(ALL_TIERS, 1):
-        marker = " (default)" if t == DEFAULT_TIER else ""
-        print(f"    {i}. {t:<8}{marker} — {TIER_DESCRIPTIONS[t]}")
-    sys.stdout.write(f"  Choose [1-{len(ALL_TIERS)}] (Enter = {DEFAULT_TIER}): ")
+        print(f"    {i}. {t:<8} — {TIER_DESCRIPTIONS[t]}")
+    sys.stdout.write(f"  Choose [1-{len(ALL_TIERS)}] (Enter keeps your current permissions): ")
     sys.stdout.flush()
     try:
         line = sys.stdin.readline().strip().lower()
     except (EOFError, KeyboardInterrupt):
         return None
     if not line:
-        return DEFAULT_TIER
+        return _KEEP_TIER
     if line in ALL_TIERS:
         return line
     if line.isdigit() and 1 <= int(line) <= len(ALL_TIERS):
@@ -1523,8 +2367,8 @@ def _prompt_tier() -> Optional[str]:
 def _resolve_apply_tier(args: argparse.Namespace, client_key: str) -> Optional[str]:
     """Resolve the tier for an --apply run. Returns None when aborted.
 
-    Flag wins; otherwise prompt on a TTY; otherwise silently default to
-    ``standard``. The tier ``auto`` and the legacy ``fleet`` alias always
+    Flag wins, otherwise prompt on a TTY. No choice keeps existing permissions.
+    The tier ``auto`` and the legacy ``fleet`` alias always
     require explicit confirmation (TTY prompt or --yes) and print a warning
     first.
     """
@@ -1542,7 +2386,7 @@ def _resolve_apply_tier(args: argparse.Namespace, client_key: str) -> Optional[s
             if tier is None:
                 return None
         else:
-            tier = "standard"
+            return _KEEP_TIER
     if tier == "fleet":
         from tokenpak.cli.commands.permissions import (
             _FLEET_WARNING,
@@ -1596,23 +2440,20 @@ def _render_tier_result(client_key: str, title: str, result: Any) -> str:
     return "\n".join(lines)
 
 
-def _apply_tier_and_render(client_key: str, tier: str, backup: bool) -> int:
+def _apply_tier_and_render(client_key: str, tier: str, backup_path: Optional[str] = None) -> int:
     """Apply a tier, or the legacy full-bypass launcher alias, and print outcome."""
     from tokenpak.cli.commands import permissions as _perms
 
+    def apply(selected: str) -> Any:
+        if client_key == "claude-code":
+            # Pin the exact pre-route snapshot. A new settings file had no predecessor.
+            stamp = Path(backup_path).suffix[1:] if backup_path else "0"
+            return _perms._apply_claude_tier(selected, backup=False, integration_stamp=stamp)
+        return _perms.apply_tier(client_key, selected, backup=True)
+
     if tier == "fleet":
-        # Fleet never persists into client config. It is a compatibility alias
-        # for full-bypass on both launchers. The persistent tier is
-        # left exactly as-is when one is already applied; on a fresh config
-        # the default tier is applied so the client has a defined baseline.
-        applied = _perms.applied_tier(client_key)
-        if applied is None:
-            result = _perms.apply_tier(client_key, _perms.DEFAULT_TIER, backup=backup)
-            print(_render_tier_result(client_key, f"persistent: {_perms.DEFAULT_TIER}", result))
-            if not result.ok:
-                return 1
-        else:
-            print(f"\n  Persistent tier unchanged ({applied}) — fleet never persists.")
+        # This explicit launcher choice does not select a persistent client tier.
+        print("\n  Persistent tier unchanged — fleet never persists.")
         _perms.set_fleet_mode(True, f"tokenpak integrate {client_key} --apply --tier fleet")
         print("  ✅ Legacy fleet mode: enabled (full-bypass for both launchers).")
         print(
@@ -1621,7 +2462,7 @@ def _apply_tier_and_render(client_key: str, tier: str, backup: bool) -> int:
         )
         return 0
 
-    result = _perms.apply_tier(client_key, tier, backup=backup)
+    result = apply(tier)
     print(_render_tier_result(client_key, f"tier: {tier}", result))
     return 0 if result.ok else 1
 
@@ -1737,7 +2578,7 @@ def _render_listing(proxy_url: str) -> str:
     lines: list[str] = [""]
     lines.append("  TOKENPAK integrate")
     lines.append("  " + "─" * 40)
-    lines.append(f"  Proxy URL  {proxy_url}")
+    lines.append(f"  Proxy URL  {_shown(proxy_url)}")
     lines.append("")
 
     clients = [i for i in INTEGRATIONS if i.kind == "client"]
@@ -1811,7 +2652,7 @@ def _render_one(integration: Integration, proxy_url: str) -> str:
     else:
         lines.append("  Detected   (not installed on this host — instructions below still apply)")
     lines.append("")
-    for ln in integration.instructions(proxy_url).splitlines():
+    for ln in integration.instructions(_url_or_placeholder(proxy_url)).splitlines():
         lines.append("  " + ln)
     lines.append("")
     lines.append("  After setup, verify with:  tokenpak status")
@@ -1819,13 +2660,17 @@ def _render_one(integration: Integration, proxy_url: str) -> str:
     return "\n".join(lines)
 
 
-def _render_apply(integration: Integration, result: ApplyResult) -> str:
+def _render_apply(
+    integration: Integration, result: ApplyResult, *, tier: Optional[str] = None
+) -> str:
     """Format an ApplyResult for human display."""
     lines: list[str] = [""]
     lines.append(f"  TOKENPAK integrate — {integration.label}  (--apply)")
     lines.append("  " + "─" * 40)
     badge = "✅ Applied" if result.ok else "✖ Failed"
     lines.append(f"  {badge}: {result.summary}")
+    if result.permission_warning and (not tier or tier == "fleet"):
+        lines.append(f"  {result.permission_warning}")
     if result.changes:
         lines.append("")
         lines.append("  Changes:")
@@ -2259,6 +3104,12 @@ def run_integrate(args: argparse.Namespace) -> int:
             print(f"integrate: unknown client '{client}'. Known clients: {known}")
             return 2
         result = _revert_integration(integration)
+        if integration.key in ("aider", "continue", "cursor"):
+            # The receipt check already verified the restoration. The apply
+            # verifier checks for an active proxy, which is the opposite goal.
+            print(f"  TOKENPAK integrate — {integration.label}  (--revert)")
+            print(f"  {result.summary}")
+            return 0 if result.ok else 1
         print(_render_apply(integration, result))
         if result.ok and integration.verify_fn:
             ok, msg = integration.verify_fn(proxy_url)
@@ -2324,10 +3175,10 @@ def run_integrate(args: argparse.Namespace) -> int:
                 return 1
 
         if integration.applier is None:
-            if tier_engaged and tier is not None:
+            if tier:
                 # No base-config applier (codex): apply the tier, then print
                 # the manual base-URL instructions.
-                rc = _apply_tier_and_render(integration.key, tier, backup=True)
+                rc = _apply_tier_and_render(integration.key, tier)
                 print(_render_one(integration, proxy_url))
                 return rc
             # Graceful fallback — print instructions + a note that auto-apply
@@ -2339,25 +3190,30 @@ def run_integrate(args: argparse.Namespace) -> int:
                 else "Auto-apply not supported for this client yet — paste the "
                 "instructions above manually."
             )
+            if integration.key == "codex":
+                kind_note = "Kept current permissions. Follow the manual routing steps above."
             print(f"  (--apply: {kind_note})")
             print()
             return 0
         try:
-            result = integration.applier(proxy_url)
+            if integration.key == "claude-code" and tier and tier != "fleet":
+                result = _apply_claude_code(proxy_url, tier=tier)
+            else:
+                result = integration.applier(proxy_url)
         except Exception as exc:  # pragma: no cover — applier should never raise
             result = ApplyResult(
                 ok=False,
                 summary="applier raised unexpectedly",
                 error=str(exc),
             )
-        print(_render_apply(integration, result))
+        print(_render_apply(integration, result, tier=tier))
         if not result.ok:
             return 1
-        if tier_engaged and tier is not None:
-            # Claude Code backups use unique numeric timestamp suffixes.
-            # Skip a post-apply backup for the tier write so --revert still
-            # selects the original pre-apply snapshot.
-            return _apply_tier_and_render(integration.key, tier, backup=False)
+        if tier:
+            if integration.key == "claude-code" and result.tier_result is not None:
+                print(_render_tier_result(integration.key, f"tier: {tier}", result.tier_result))
+                return 0 if result.tier_result.ok else 1
+            return _apply_tier_and_render(integration.key, tier, result.backup_path)
         return 0
 
     # Default path — no flags.

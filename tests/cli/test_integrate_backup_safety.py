@@ -134,17 +134,29 @@ def test_cursor_malformed_or_non_dict_fails_without_writing_backup(
 
 
 def test_cursor_revert_preserves_intervening_user_edits(cursor_settings: Path) -> None:
-    cursor_settings.write_text(
-        json.dumps(
-            {
-                "editor.fontSize": 14,
-                "cursor.general.openaiBaseUrl": "https://custom-gateway.example/v1",
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
+    from tokenpak import _offline_repair as repair
+
+    prior = json.dumps(
+        {
+            "editor.fontSize": 14,
+            "cursor.general.openaiBaseUrl": "https://custom-gateway.example/v1",
+        },
+        indent=2,
+    ).encode("utf-8")
+    cursor_settings.write_bytes(prior)
+    # TRU-02: new installs refuse overwriting an unowned Cursor gateway.
+    assert _apply_cursor(PROXY_1).ok is False
+    assert cursor_settings.read_bytes() == prior
+
+    # Legacy recovery fixture: pre-TRU-02 backup + applied state still reverts cleanly.
+    bak = cursor_settings.with_name("settings.json.bak.1000")
+    bak.write_bytes(prior)
+    applied = repair.installed("cursor", prior, PROXY_1)
+    cursor_settings.write_bytes(applied)
+    receipt = cursor_settings.with_name(cursor_settings.name + ".tpk-repair.json")
+    receipt.write_bytes(
+        repair._json(repair._entry("cursor", bak, PROXY_1, applied, target=cursor_settings))
     )
-    assert _apply_cursor(PROXY_1).ok is True
 
     # User edits Cursor settings after --apply.
     cur = json.loads(cursor_settings.read_text(encoding="utf-8"))
@@ -180,7 +192,7 @@ def test_cursor_revert_refuses_corrupt_target_without_clobbering(cursor_settings
     assert cursor_settings.read_bytes() == jsonc
 
 
-def test_cursor_revert_restores_deleted_target(cursor_settings: Path) -> None:
+def test_cursor_revert_preserves_deleted_target(cursor_settings: Path) -> None:
     original = '{"editor.fontSize": 14}\n'
     cursor_settings.write_text(original, encoding="utf-8")
     assert _apply_cursor(PROXY_1).ok is True
@@ -190,7 +202,7 @@ def test_cursor_revert_restores_deleted_target(cursor_settings: Path) -> None:
     assert integ is not None
     rev = _revert_integration(integ)
     assert rev.ok is True
-    assert cursor_settings.read_text(encoding="utf-8") == original
+    assert not cursor_settings.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -229,11 +241,22 @@ def test_aider_timestamped_backups_and_noop(
 
 
 def test_aider_revert_preserves_intervening_edits_and_crlf(tmp_home: Path) -> None:
+    from tokenpak import _offline_repair as repair
+
     conf = tmp_home / ".aider.conf.yml"
-    conf.write_bytes(
-        b"# keep me\r\nmodel: gpt-4o\r\nopenai-api-base: https://custom.example/v1\r\n"
-    )
-    assert _apply_aider(PROXY_1).ok is True
+    prior = b"# keep me\r\nmodel: gpt-4o\r\nopenai-api-base: https://custom.example/v1\r\n"
+    conf.write_bytes(prior)
+    # TRU-02: new installs refuse overwriting an unowned Aider gateway.
+    assert _apply_aider(PROXY_1).ok is False
+    assert conf.read_bytes() == prior
+
+    # Legacy recovery fixture: pre-TRU-02 backup + receipt still reverts cleanly.
+    bak = conf.with_name(conf.name + ".bak.1000")
+    bak.write_bytes(prior)
+    applied = repair.installed("aider", prior, PROXY_1)
+    conf.write_bytes(applied)
+    _, receipt = repair._paths("aider")
+    receipt.write_bytes(repair._json(repair._entry("aider", bak, PROXY_1, applied)))
 
     # User edits Aider config after --apply (preserving CRLF).
     text = conf.read_bytes().decode("utf-8")
@@ -307,27 +330,37 @@ def test_continue_timestamped_backups_and_parse_failure(
 
 
 def test_continue_revert_preserves_intervening_user_models_and_settings(tmp_home: Path) -> None:
+    from tokenpak import _offline_repair as repair
+
     cfg = tmp_home / ".continue" / "config.json"
     cfg.parent.mkdir(parents=True)
-    cfg.write_text(
-        json.dumps(
-            {
-                "allowAnonymousTelemetry": False,
-                "models": [
-                    {"title": "my-local", "provider": "ollama", "model": "llama3"},
-                    {
-                        "title": "tokenpak-gpt4o",
-                        "provider": "openai",
-                        "model": "gpt-4o-mini",
-                        "apiBase": "https://old.example/v1",
-                    },
-                ],
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    assert _apply_continue(PROXY_1).ok is True
+    prior = json.dumps(
+        {
+            "allowAnonymousTelemetry": False,
+            "models": [
+                {"title": "my-local", "provider": "ollama", "model": "llama3"},
+                {
+                    "title": "tokenpak-gpt4o",
+                    "provider": "openai",
+                    "model": "gpt-4o-mini",
+                    "apiBase": "https://old.example/v1",
+                },
+            ],
+        },
+        indent=2,
+    ).encode("utf-8")
+    cfg.write_bytes(prior)
+    # TRU-02: new installs refuse overwriting an unowned tokenpak-* Continue entry.
+    assert _apply_continue(PROXY_1).ok is False
+    assert cfg.read_bytes() == prior
+
+    # Legacy recovery fixture: pre-TRU-02 backup + receipt still reverts cleanly.
+    bak = cfg.with_name(cfg.name + ".bak.1000")
+    bak.write_bytes(prior)
+    applied = repair.installed("continue", prior, PROXY_1)
+    cfg.write_bytes(applied)
+    _, receipt = repair._paths("continue")
+    receipt.write_bytes(repair._json(repair._entry("continue", bak, PROXY_1, applied)))
 
     # User adds a model and edits top-level config after --apply.
     cur = json.loads(cfg.read_text(encoding="utf-8"))
@@ -380,4 +413,4 @@ def test_claude_code_revert_preserves_intervening_user_edits(tmp_home: Path) -> 
     assert after["theme"] == "light"
     assert after["model"] == "claude-opus-4-7"
     assert after["env"] == {"KEEP_ME": "1", "USER_ADDED": "hello"}
-    assert after["permissions"] == {"allow": ["Bash(git status)"]}
+    assert after["permissions"] == cur["permissions"]

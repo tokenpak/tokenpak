@@ -5,34 +5,40 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from typing import TypeVar
 from urllib.parse import urlparse
 
 from ._pricing import PricingContext, RateBand, parse_pricing_timestamp
 from ._registry import ModelInfo, ModelRegistry, get_registry
 
+_Result = TypeVar("_Result")
+_NATIVE_SELECTORS = (ModelInfo.rate_band_for, ModelInfo.for_prompt)
 
-def _rate_band_for_quote(info: object, context: PricingContext, as_of: datetime) -> RateBand | None:
-    """Resolve a rate band while supporting legacy 1-arg ``rate_band_for(context)`` stubs."""
-    if isinstance(info, ModelInfo):
-        return info.rate_band_for(context, as_of=as_of)
-    rate_band_for = info.rate_band_for  # type: ignore[attr-defined]
-    try:
-        params = inspect.signature(rate_band_for).parameters.values()
-    except (TypeError, ValueError):
-        return rate_band_for(context)
-    accepts_as_of = any(
-        p.kind is inspect.Parameter.VAR_KEYWORD
-        or (
-            p.name == "as_of"
-            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        )
-        for p in params
-    )
-    if accepts_as_of:
-        return rate_band_for(context, as_of=as_of)
-    return rate_band_for(context)
+
+def _call_with_as_of(
+    selector: Callable[..., _Result], argument: object, as_of: str | datetime | None
+) -> _Result:
+    """Pass the time to capable selectors, including overrides accepting **kwargs.
+
+    A legacy one-argument selector still decides for itself. It cannot select
+    a historical band on the caller's behalf. Never retry errors from its body.
+    """
+    if getattr(selector, "__func__", None) not in _NATIVE_SELECTORS:
+        try:
+            inspect.signature(selector).bind(argument, as_of=as_of)
+        except (TypeError, ValueError):
+            # Preserve the old call for one-argument or uninspectable selectors.
+            return selector(argument)
+    return selector(argument, as_of=as_of)
+
+
+def _rate_band_for_quote(
+    info: ModelInfo, context: PricingContext | None, as_of: str | datetime | None
+) -> RateBand | None:
+    return _call_with_as_of(info.rate_band_for, context, as_of)
 
 
 class PricingQuoteUnavailable(ValueError):
@@ -150,10 +156,10 @@ def quote_workload(
             valid_until = min(valid_until, parse_pricing_timestamp(band.expires_at))
         if as_of >= valid_until:
             raise ValueError("price verification is stale or expired")
+        as_of = as_of.astimezone(timezone.utc)
+        valid_until = valid_until.astimezone(timezone.utc)
     except (ValueError, OverflowError) as exc:
         raise PricingQuoteUnavailable(str(exc)) from exc
-    as_of = as_of.astimezone(timezone.utc)
-    valid_until = valid_until.astimezone(timezone.utc)
     payload = {
         "provider": provider,
         "model": model,

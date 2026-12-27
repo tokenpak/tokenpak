@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import pytest
 
+from tokenpak.protocol.telemetry_contract import SavingsSource
 from tokenpak.telemetry.savings import (
     SourceSummary,
     aggregate_attributions,
@@ -21,7 +22,6 @@ from tokenpak.telemetry.savings import (
     parse_openai_usage,
 )
 from tokenpak.telemetry.storage import TelemetryDB
-from tokenpak.tip.telemetry_contract import SavingsSource
 from tokenpak.tip.trace_contract import SavingsAttribution
 
 # ---------------------------------------------------------------------------

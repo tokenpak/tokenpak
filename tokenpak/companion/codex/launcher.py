@@ -168,23 +168,84 @@ def _fleet_banner(env: dict[str, str] | None = None, fleet: bool = False) -> str
 
 
 def _has_option(args: list[str], long_name: str, short_name: str) -> bool:
-    """Return true when argv contains either spelling of an option."""
-    return any(
-        arg in {long_name, short_name}
-        or arg.startswith(f"{long_name}=")
-        or arg.startswith(f"{short_name}=")
-        for arg in args
-    )
+    """Return true when argv contains either spelling of an option before ``--``."""
+    for arg in args:
+        if arg == "--":
+            break
+        if (
+            arg in {long_name, short_name}
+            or arg.startswith(f"{long_name}=")
+            or arg.startswith(f"{short_name}=")
+            or (len(short_name) == 2 and arg.startswith(short_name) and len(arg) > 2)
+        ):
+            return True
+    return False
+
+
+def _parse_codex_cli_overrides(args: list[str]) -> tuple[list[str], list[str], bool]:
+    """Extract ``-c/--config`` and ``-p/--profile`` args before ``--``.
+
+    Handles separate values (``-p work``, ``-c key=val``), ``=`` values
+    (``--profile=work``, ``-c=key=val``), and clap-style attached short options
+    (``-pwork``, ``-cmodel_provider=corp``). Returns ``(configs, profiles, ambiguous)``.
+    """
+    configs: list[str] = []
+    profiles: list[str] = []
+    ambiguous = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            break
+        if arg in {"-p", "--profile"}:
+            if index + 1 >= len(args):
+                ambiguous = True
+                break
+            val = args[index + 1].strip()
+            if not val or val.startswith("-"):
+                ambiguous = True
+            else:
+                profiles.append(val)
+            index += 2
+            continue
+        if arg.startswith(("-p=", "--profile=")):
+            val = arg.split("=", 1)[1].strip()
+            if not val:
+                ambiguous = True
+            else:
+                profiles.append(val)
+            index += 1
+            continue
+        if arg.startswith("-p") and len(arg) > 2:
+            val = arg[2:].strip()
+            if not val:
+                ambiguous = True
+            else:
+                profiles.append(val)
+            index += 1
+            continue
+        if arg in {"-c", "--config"}:
+            if index + 1 >= len(args):
+                ambiguous = True
+                break
+            configs.append(args[index + 1])
+            index += 2
+            continue
+        if arg.startswith(("-c=", "--config=")):
+            configs.append(arg.split("=", 1)[1])
+            index += 1
+            continue
+        if arg.startswith("-c") and len(arg) > 2:
+            configs.append(arg[2:])
+            index += 1
+            continue
+        index += 1
+    return configs, profiles, ambiguous
 
 
 def _has_terminal_title_override(args: list[str]) -> bool:
     """Return True when argv explicitly sets ``tui.terminal_title``."""
-    values: list[str] = []
-    for index, arg in enumerate(args):
-        if arg in {"-c", "--config"} and index + 1 < len(args):
-            values.append(args[index + 1])
-        elif arg.startswith(("-c=", "--config=")):
-            values.append(arg.split("=", 1)[1])
+    values, _, _ = _parse_codex_cli_overrides(args)
     for value in values:
         key = value.partition("=")[0].strip().strip("\"'")
         if key == "tui.terminal_title":
@@ -192,20 +253,54 @@ def _has_terminal_title_override(args: list[str]) -> bool:
     return False
 
 
+_MODEL_ROUTE_OVERRIDE_HEADS = frozenset(
+    {"profile", "profiles", "model_provider", "model_providers", "openai_base_url"}
+)
+
+
 def _has_model_route_override(args: list[str]) -> bool:
-    """Return true when argv explicitly owns the Codex model route."""
-    values: list[str] = []
-    for index, arg in enumerate(args):
-        if arg in {"-c", "--config"} and index + 1 < len(args):
-            values.append(args[index + 1])
-        elif arg.startswith(("-c=", "--config=")):
-            values.append(arg.split("=", 1)[1])
-    route_keys = {"openai_base_url", "model_provider"}
+    """Return true when argv explicitly owns or overrides the Codex model route/profile."""
+    values, _, _ = _parse_codex_cli_overrides(args)
     for value in values:
         key = value.partition("=")[0].strip().strip("\"'")
-        if key in route_keys or key.startswith("model_providers."):
+        head = key.split(".", 1)[0].strip().strip("\"'")
+        if head in _MODEL_ROUTE_OVERRIDE_HEADS:
             return True
     return False
+
+
+def _extract_cli_profile(args: list[str]) -> tuple[str | None, bool]:
+    """Return ``(profile_name, ambiguous)`` from CLI ``-p/--profile`` or ``-c profile=...``.
+
+    Recognizes attached short flags (``-pwork``, ``-cprofile=work``) before ``--``
+    and fails closed (``ambiguous=True``) on conflicting or malformed profile
+    selectors across ``-p/--profile`` and ``-c/--config``.
+    """
+    configs, explicit_profiles, ambiguous = _parse_codex_cli_overrides(args)
+    if ambiguous:
+        return None, True
+    config_profiles: list[str] = []
+    for raw_cfg in configs:
+        key, sep, val = raw_cfg.partition("=")
+        if sep and key.strip().strip("\"'") == "profile":
+            cleaned = val.strip()
+            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+                cleaned = cleaned[1:-1]
+            cleaned = cleaned.strip()
+            if not cleaned:
+                return None, True
+            config_profiles.append(cleaned)
+    unique_explicit = set(explicit_profiles)
+    unique_config = set(config_profiles)
+    if len(unique_explicit) > 1 or len(unique_config) > 1:
+        return None, True
+    if unique_explicit and unique_config and unique_explicit != unique_config:
+        return None, True
+    if explicit_profiles:
+        return explicit_profiles[0], False
+    if config_profiles:
+        return config_profiles[0], False
+    return None, False
 
 
 def _tokenpak_openai_base_url() -> str:
@@ -213,7 +308,11 @@ def _tokenpak_openai_base_url() -> str:
     return _endpoint.proxy_base_url() + "/v1"
 
 
-def _local_proxy_is_healthy(timeout_seconds: float | None = None) -> bool:
+def _local_proxy_is_healthy(
+    timeout_seconds: float | None = None,
+    *,
+    proxy_base_url: str | None = None,
+) -> bool:
     """Check the local TokenPak health endpoint without requiring credentials.
 
     The probe is bounded in wall-clock time, not only per network operation.
@@ -225,7 +324,8 @@ def _local_proxy_is_healthy(timeout_seconds: float | None = None) -> bool:
         if timeout_seconds is None
         else timeout_seconds
     )
-    health_url = _endpoint.proxy_base_url() + "/health"
+    base = proxy_base_url.rstrip("/") if proxy_base_url else _endpoint.proxy_base_url()
+    health_url = base + "/health"
 
     def answered() -> bool:
         with urlopen(health_url, timeout=timeout) as response:  # noqa: S310
@@ -266,17 +366,182 @@ def _audit_guard_bypassed_proxy_unhealthy(session_id: str | None) -> None:
         _log.debug("tokenpak: spend-guard bypass audit write failed: %s", exc)
 
 
+def _same_codex_endpoint(left: object, right: str) -> bool:
+    """Compare two HTTP(S) URLs by scheme, host, port and path without DNS."""
+    from urllib.parse import urlsplit
+
+    if not isinstance(left, str) or not left.strip():
+        return False
+    if left == right:
+        return True
+    try:
+        a, b = urlsplit(left.strip()), urlsplit(right.strip())
+        pa, pb = a.port, b.port
+    except ValueError:
+        return False
+    if not a.scheme or not a.hostname or not b.scheme or not b.hostname:
+        return False
+    defaults = {"http": 80, "https": 443}
+    aliases = {"localhost": "127.0.0.1"}
+    ka = (
+        a.scheme.lower(),
+        a.username,
+        a.password,
+        aliases.get(a.hostname.lower(), a.hostname.lower()),
+        pa if pa is not None else defaults.get(a.scheme.lower()),
+        a.path.rstrip("/"),
+        a.query,
+        a.fragment,
+    )
+    kb = (
+        b.scheme.lower(),
+        b.username,
+        b.password,
+        aliases.get(b.hostname.lower(), b.hostname.lower()),
+        pb if pb is not None else defaults.get(b.scheme.lower()),
+        b.path.rstrip("/"),
+        b.query,
+        b.fragment,
+    )
+    return ka == kb
+
+
+def _existing_codex_gateway(
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    config_path: Path | None = None,
+    proxy_base_url: str | None = None,
+) -> str | None:
+    """Return where an unowned Codex gateway is configured, or None.
+
+    Checks CLI overrides (including ``-p/--profile``), process env
+    ``OPENAI_BASE_URL``, and effective ``config.toml`` profile/provider
+    configuration without touching any files or making network/DNS requests.
+    Fails closed whenever effective configuration cannot be established
+    confidently. Never returns the raw gateway address or credentials.
+    """
+    if _has_model_route_override(args):
+        return "command-line arguments"
+    cli_profile, ambiguous_profile = _extract_cli_profile(args)
+    if ambiguous_profile:
+        return "command-line arguments"
+    src_env = os.environ if env is None else env
+    target = (
+        proxy_base_url.rstrip("/") if proxy_base_url else _endpoint.proxy_base_url(src_env)
+    ) + "/v1"
+    inherited = (src_env.get("OPENAI_BASE_URL") or "").strip()
+    if inherited and not _same_codex_endpoint(inherited, target):
+        return "the current environment"
+
+    cfg_path = config_path
+    if cfg_path is None:
+        codex_home = (src_env.get("CODEX_HOME") or "").strip()
+        cfg_path = (
+            Path(codex_home).expanduser() / "config.toml"
+            if codex_home
+            else Path.home() / ".codex" / "config.toml"
+        )
+    if cfg_path is None or not cfg_path.exists():
+        # A requested CLI profile cannot be verified without a readable config.toml.
+        if cli_profile is not None:
+            return "command-line arguments"
+        return None
+    try:
+        try:
+            import tomllib  # py311+
+        except ModuleNotFoundError:  # pragma: no cover
+            import tomli as tomllib  # type: ignore[no-redef]
+
+        cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return "Codex config.toml"
+    if not isinstance(cfg, dict):
+        return "Codex config.toml"
+
+    # Resolve effective profile (CLI -p/--profile overrides top-level profile).
+    effective_profile: str | None = cli_profile
+    if effective_profile is None and "profile" in cfg:
+        raw_profile = cfg.get("profile")
+        if raw_profile is not None:
+            if not isinstance(raw_profile, str):
+                return "Codex config.toml"
+            effective_profile = raw_profile.strip() or None
+
+    profile_cfg: dict[str, object] = {}
+    if effective_profile is not None:
+        profiles = cfg.get("profiles")
+        if (
+            not isinstance(profiles, dict)
+            or effective_profile not in profiles
+            or not isinstance(profiles[effective_profile], dict)
+        ):
+            return "Codex config.toml"
+        profile_cfg = _cast(dict[str, object], profiles[effective_profile])
+
+    for container in (profile_cfg, cfg):
+        openai_base = container.get("openai_base_url")
+        if openai_base not in (None, "") and not _same_codex_endpoint(openai_base, target):
+            return "Codex config.toml"
+
+    effective_provider = (
+        profile_cfg["model_provider"]
+        if "model_provider" in profile_cfg
+        else cfg.get("model_provider")
+    )
+    if effective_provider is not None:
+        if not isinstance(effective_provider, str) or (
+            effective_provider.strip()
+            and effective_provider.strip() not in ("openai", "tokenpak", "tokenpak_local")
+        ):
+            return "Codex config.toml"
+
+    active = (
+        effective_provider.strip()
+        if isinstance(effective_provider, str) and effective_provider.strip()
+        else "openai"
+    )
+    for container in (profile_cfg, cfg):
+        if "model_providers" not in container:
+            continue
+        providers = container.get("model_providers")
+        if not isinstance(providers, dict):
+            return "Codex config.toml"
+        if active in providers:
+            entry = providers[active]
+            if not isinstance(entry, dict):
+                return "Codex config.toml"
+            base_url = entry.get("base_url")
+            if base_url not in (None, "") and not _same_codex_endpoint(base_url, target):
+                return "Codex config.toml"
+    return None
+
+
 def _with_tokenpak_proxy_route(
-    args: list[str], *, session_id: str | None = None
+    args: list[str],
+    *,
+    session_id: str | None = None,
+    env: dict[str, str] | None = None,
+    config_path: Path | None = None,
+    proxy_base_url: str | None = None,
 ) -> tuple[list[str], bool]:
     """Route native Codex through a healthy local proxy unless user-overridden."""
-    if _has_model_route_override(args):
+    resolved_base_url = proxy_base_url.rstrip("/") if proxy_base_url else _endpoint.proxy_base_url()
+    if (
+        _existing_codex_gateway(
+            args,
+            env=env,
+            config_path=config_path,
+            proxy_base_url=resolved_base_url,
+        )
+        is not None
+    ):
         return list(args), False
-    if not _local_proxy_is_healthy():
+    if not _local_proxy_is_healthy(proxy_base_url=resolved_base_url):
         _audit_guard_bypassed_proxy_unhealthy(session_id)
         return list(args), False
     provider = _TOKENPAK_MODEL_PROVIDER
-    base_url = _tokenpak_openai_base_url()
+    base_url = resolved_base_url + "/v1"
     return [
         "-c",
         f'model_provider="{provider}"',
@@ -296,17 +561,7 @@ def _with_tokenpak_proxy_route(
 
 def _config_permission_overrides(args: list[str]) -> tuple[bool, bool]:
     """Return approval/sandbox axes explicitly set through ``-c/--config``."""
-    values: list[str] = []
-    for index, arg in enumerate(args):
-        if arg in {"-c", "--config"}:
-            if index + 1 < len(args):
-                values.append(args[index + 1])
-            continue
-        for prefix in ("-c=", "--config="):
-            if arg.startswith(prefix):
-                values.append(arg[len(prefix) :])
-                break
-
+    values, _, _ = _parse_codex_cli_overrides(args)
     approval = False
     sandbox = False
     for value in values:
@@ -898,10 +1153,17 @@ def main(
             assert receipt_out is not None and run_id is not None
             receipt_setup = _receipt_only_setup_metadata()
             receipt_setup.update({"session_mode": paths.mode, "codex_home": str(paths.home)})
+            intended_proxy_base = _endpoint.proxy_base_url()
             env = paths.environment(_vanilla_receipt_env())
             env["TOKENPAK_CODEX_RECEIPT_OUT"] = receipt_out
             env["TOKENPAK_CODEX_RUN_ID"] = run_id
-            routed_args, proxy_routed = _with_tokenpak_proxy_route(args, session_id=run_id)
+            routed_args, proxy_routed = _with_tokenpak_proxy_route(
+                args,
+                session_id=run_id,
+                env=env,
+                config_path=paths.config,
+                proxy_base_url=intended_proxy_base,
+            )
             receipt_setup["traffic_routing"] = (
                 "tokenpak_local_proxy" if proxy_routed else "client_default"
             )
@@ -1087,11 +1349,16 @@ def main(
             mode,
             env,
         )
+        intended_proxy_base = _endpoint.proxy_base_url(env)
         forwarded, proxy_routed = _with_tokenpak_proxy_route(
-            forwarded, session_id=run_id or session_dir.name
+            forwarded,
+            session_id=run_id or session_dir.name,
+            env=env,
+            config_path=paths.config,
+            proxy_base_url=intended_proxy_base,
         )
         setup["traffic_routing"] = "tokenpak_local_proxy" if proxy_routed else "client_default"
-        env["TOKENPAK_FORECAST_PROXY"] = _tokenpak_openai_base_url()
+        env["TOKENPAK_FORECAST_PROXY"] = intended_proxy_base + "/v1"
         env["TOKENPAK_FORECAST_ROUTING"] = "proxy" if proxy_routed else "unknown"
         if native and not mcp_registered:
             print(
@@ -1104,7 +1371,16 @@ def main(
             forwarded = [*_native_footer.options(), *forwarded]
             # The footer shows how Codex pays. A route of the user can pay otherwise.
             connection = _native_footer.CONNECTION
-            if not env.get(connection, "").strip() and not _has_model_route_override(args):
+            if (
+                not env.get(connection, "").strip()
+                and _existing_codex_gateway(
+                    args,
+                    env=env,
+                    config_path=paths.config,
+                    proxy_base_url=intended_proxy_base,
+                )
+                is None
+            ):
                 if way := _native_footer.sign_in(binary="codex", home=paths.home, environ=env):
                     env[connection] = way
         if mcp_registered:

@@ -171,7 +171,7 @@ A TokenPak companion is active in this session. You have these MCP tools:
 - **check_budget** — Report the remaining TokenPak cost budget for this session and today.
 - **load_pak** — Batch prior-session Paks and optional journals; omit IDs to list available. Legacy alias: load_capsule.
 - **prune_context** — Compress verbose tool output with TokenPak to reduce token count.
-- **journal_read** — Read TokenPak session-journal entries (omit session_id to list sessions).
+- **journal_read** — Read a named session journal. An omitted or empty session_id reads the current session, or lists recent sessions if unbound.
 - **journal_write** — Save an important decision, milestone, or note to the TokenPak journal for future sessions.
 - **session_info** — Get TokenPak companion status and configuration.
 
@@ -319,16 +319,24 @@ def _resolve_proxy(*, inherited_base_url: str | None) -> tuple[str, str | None]:
     """
     url = _default_proxy_url()
     probe_timeout = _env_seconds(_PROBE_TIMEOUT_ENV, _DEFAULT_PROBE_TIMEOUT_S, allow_zero=False)
-    if inherited_base_url or _direct_start_allowed():
-        # The caller already routes Claude, or explicitly allowed a direct
-        # start: probe once and do not hold the launch.
+    if inherited_base_url:
+        # Preserve an inherited gateway unless TOKENPAK_PROXY_URL was
+        # explicitly set by the caller.
+        if not os.environ.get("TOKENPAK_PROXY_URL", "").strip():
+            return "", None
+        return (url if _proxy_healthy(url, probe_timeout) else ""), None
+    if _direct_start_allowed():
+        # The caller explicitly allowed a direct start: probe once and do not
+        # hold the launch.
         return (url if _proxy_healthy(url, probe_timeout) else ""), None
     wait_s = _env_seconds(_PROXY_WAIT_ENV, _DEFAULT_PROXY_WAIT_S)
     interval = _env_seconds(_PROBE_INTERVAL_ENV, _DEFAULT_PROBE_INTERVAL_S)
     if _wait_for_proxy(url, wait_s=wait_s, probe_timeout_s=probe_timeout, interval_s=interval):
         return url, None
+    from .gemini._redact import redact_url
+
     return "", (
-        f"✗ tokenpak claude — TokenPak proxy not reachable at {url} after "
+        f"✗ tokenpak claude — TokenPak proxy not reachable at {redact_url(url)} after "
         f"{wait_s:g}s; run `tokenpak start`, or set {_DIRECT_START_ENV}=1 to start "
         "Claude without it."
     )
@@ -438,8 +446,10 @@ def main(args: list[str] | None = None) -> int:
         env["TOKENPAK_PROXY_OFFLINE"] = "1"
         env["TOKENPAK_FORECAST_ROUTING"] = "direct"
 
-    # Print styled startup banner
+    # Print styled startup banner. A URL can hold a credential.
     from tokenpak.cli.commands.status import MEME_LINES, _get_version
+
+    from .gemini._redact import redact_url
 
     meme = random.choice(MEME_LINES)
     version = _get_version()  # dynamic, e.g. "v1.8.0" (single source: tokenpak.__version__)
@@ -453,13 +463,13 @@ def main(args: list[str] | None = None) -> int:
         file=sys.stderr,
     )
     if proxy_url:
-        print(f"     {_DIM}Proxy active \u2192 {proxy_url}{_RESET}", file=sys.stderr)
+        print(f"     {_DIM}Proxy active \u2192 {redact_url(proxy_url)}{_RESET}", file=sys.stderr)
     elif inherited_base_url:
         # TokenPak selected nothing, but the child is still routed. Saying
         # nothing here reads as a direct connection.
         print(
             f"     {_DIM}Routed by inherited ANTHROPIC_BASE_URL \u2192 "
-            f"{inherited_base_url} (not selected by TokenPak){_RESET}",
+            f"{redact_url(inherited_base_url)} (not selected by TokenPak){_RESET}",
             file=sys.stderr,
         )
     elif direct_start:

@@ -353,11 +353,11 @@ def test_idempotent_second_run(claude_settings, monkeypatch, entrypoint):
 
     monkeypatch.setattr("tokenpak.cli.commands.install.time.time_ns", lambda: 123456789)
 
-    def run():
+    def run(url: str = "http://localhost:8766"):
         if entrypoint == "install":
-            run_install_cmd(_fake_args())
+            run_install_cmd(_fake_args(proxy_url=url))
         else:
-            assert _apply_claude_code("http://localhost:8766").ok
+            assert _apply_claude_code(url).ok
 
     legacy = claude_settings.with_suffix(".json.bak")
     legacy.write_bytes(b'{"theme": "dark"}\n')
@@ -367,7 +367,14 @@ def test_idempotent_second_run(claude_settings, monkeypatch, entrypoint):
     original = claude_settings.read_bytes()
     run()
     first_run = claude_settings.read_bytes()
+    # Identical reapply is a true no-op: no duplicate backup and no rewrite.
     run()
+    assert [p.name for p in claude_settings.parent.glob("settings.json.bak.*")] == [
+        "settings.json.bak.123456789"
+    ]
+    assert claude_settings.read_bytes() == first_run
+    # A subsequent route change still allocates a monotonic timestamped backup.
+    run("http://localhost:8767")
 
     backups = sorted(claude_settings.parent.glob("settings.json.bak.*"))
     assert [backup.name for backup in backups] == [
@@ -375,12 +382,11 @@ def test_idempotent_second_run(claude_settings, monkeypatch, entrypoint):
         "settings.json.bak.123456790",
     ]
     assert [backup.read_bytes() for backup in backups] == [original, first_run]
-    assert claude_settings.read_bytes() == first_run
     claude_settings.write_bytes(b"{}")
     restored = _revert_integration(integration)
     assert restored.ok
-    assert restored.backup_path == str(backups[-1])
-    assert claude_settings.read_bytes() == first_run
+    # Neither install nor integrate reinstalls a routing-only intermediate backup into `{}`.
+    assert claude_settings.read_bytes() == b"{}"
     assert legacy.read_bytes() == b'{"theme": "dark"}\n'
 
 
@@ -674,6 +680,7 @@ def test_run_install_cmd_still_creates_missing_settings(tmp_home, no_openclaw, m
             "ANTHROPIC_BASE_URL": PROXY_URL,
             "TOKENPAK_INSTALLED_BASE_URL": PROXY_URL,
             "TOKENPAK_PROFILE": "balanced",
+            "TOKENPAK_INSTALLED_CLAUDE_MODE": "route:0",
         }
     }
     no_openclaw.assert_not_called()
