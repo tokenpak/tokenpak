@@ -153,7 +153,7 @@ def test_cursor_revert_preserves_intervening_user_edits(cursor_settings: Path) -
     bak.write_bytes(prior)
     applied = repair.installed("cursor", prior, PROXY_1)
     cursor_settings.write_bytes(applied)
-    receipt = cursor_settings.with_name(cursor_settings.name + ".tokenpak-repair.json")
+    receipt = cursor_settings.with_name(cursor_settings.name + ".tpk-repair.json")
     receipt.write_bytes(
         repair._json(repair._entry("cursor", bak, PROXY_1, applied, target=cursor_settings))
     )
