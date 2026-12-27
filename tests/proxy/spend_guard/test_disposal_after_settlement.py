@@ -23,6 +23,7 @@ from tokenpak.proxy.tokenpak_guard.pending import PendingStore, reset_schema_cac
 from tokenpak.proxy.tokenpak_guard.request_accounting import RequestAccounting
 
 HISTORY = Path(__file__).resolve().parents[2] / "fixtures/guard_history_v1380.sql"
+LONGEST = 12  # Seconds that the steps of one test share. The limit of a test is 30.
 UNSETTLED = {"incomplete", "multiple_attempts", "lost_notification", "unfinished"}
 
 
@@ -113,7 +114,7 @@ def test_records_of_the_previous_version_wait_for_their_settlement(history, caps
     ["finish_first", "commit_first", "incomplete", "multiple_attempts", "lost_notification"],
 )
 def test_a_new_request_protects_the_old_prompt_until_it_is_settled(
-    history, recording_proxy, monkeypatch, capsys, case
+    history, recording_proxy, monkeypatch, capsys, tmp_path, case
 ):
     proxy = recording_proxy
     monkeypatch.setenv("TOKENPAK_HOME", str(history.parent))
@@ -121,6 +122,10 @@ def test_a_new_request_protects_the_old_prompt_until_it_is_settled(
     monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
     stale = _historical.preview(history)
     reached, go_on = threading.Event(), threading.Event()
+    deadline = time.monotonic() + LONGEST
+
+    def left():
+        return max(0.0, deadline - time.monotonic())
 
     def answer(request):
         if case == "multiple_attempts" and len(proxy.received) == 1:
@@ -135,7 +140,7 @@ def test_a_new_request_protects_the_old_prompt_until_it_is_settled(
         def paused(*args):
             if before(*args):
                 reached.set()
-                assert go_on.wait(20)
+                assert go_on.wait(left())
             return original(*args)
 
         return paused
@@ -144,7 +149,8 @@ def test_a_new_request_protects_the_old_prompt_until_it_is_settled(
         monkeypatch.setattr(monitor, "_write_row", pause(lambda *_: True, monitor._write_row))
     elif case == "commit_first":  # The ledger row comes before the end of the request.
         sent = pause(
-            lambda self: self.attempts and proxy.monitor.flush(timeout=10), RequestAccounting.finish
+            lambda self: self.attempts and proxy.monitor.flush(timeout=left()),
+            RequestAccounting.finish,
         )
         monkeypatch.setattr(RequestAccounting, "finish", sent)
     elif case == "lost_notification":
@@ -162,9 +168,8 @@ def test_a_new_request_protects_the_old_prompt_until_it_is_settled(
                 "finish_first": ("active", "awaiting_usage", 1, 1),
                 "commit_first": ("settled", "recorded", 1, 0),
             }[case]
-            assert reached.wait(10)
-            deadline = time.monotonic() + 10
-            while last_request(history) != open_state and time.monotonic() < deadline:
+            assert reached.wait(left())
+            while last_request(history) != open_state and left():
                 time.sleep(0.02)
             assert last_request(history) == open_state
             assert offered(history, capsys) == {"other"}
@@ -172,12 +177,12 @@ def test_a_new_request_protects_the_old_prompt_until_it_is_settled(
                 _historical.dispose(history, stale, confirmed=True)
             assert with_prompt(history) == {"settled", "other"} | UNSETTLED
         go_on.set()
-        assert response.result(timeout=20).status == 200
+        assert response.result(timeout=left()).status == 200
     finally:
         go_on.set()
         client.shutdown()
         proxy.stop()
-        assert monitor._stop_db_write_queue(timeout=10)
+        assert monitor._stop_db_write_queue(timeout=3)
 
     settled = case in ("finish_first", "commit_first")
     assert last_request(history) == {
@@ -185,6 +190,11 @@ def test_a_new_request_protects_the_old_prompt_until_it_is_settled(
         "multiple_attempts": ("settled", "awaiting_usage", 2, 1),
         "lost_notification": ("active", "awaiting_usage", 1, 1),
     }.get(case, ("settled", "recorded", 1, 1))
+    if case == "lost_notification":  # The ledger has the row, and only the Guard does not know.
+        ledger = "SELECT guard_reservation_id, guard_ledger_key, input_tokens, output_tokens "
+        newest = "SELECT reservation_id, ledger_key FROM budget_reservations ORDER BY rowid DESC"
+        (reservation,) = rows(history, newest + " LIMIT 1")
+        assert rows(tmp_path / "monitor.db", ledger + "FROM requests") == [(*reservation, 10, 2)]
     if not settled:
         with pytest.raises(ValueError, match="Preview"):
             _historical.dispose(history, stale, confirmed=True)

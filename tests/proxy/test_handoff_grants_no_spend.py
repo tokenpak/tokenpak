@@ -42,6 +42,7 @@ from tokenpak.proxy._handoff_transfer import (
     preview_held_transfer,
     retrieve_committed_transfer,
 )
+from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 
 from .test_handoff_transfer import (  # noqa: F401 - guarded_loopback_proxy is a fixture
     TASK,
@@ -93,30 +94,41 @@ def _approve_source(proxy) -> None:
     proxy.received.clear()
 
 
-def _assert_held(proxy, body: dict) -> None:
-    """The receiver must ask: 402, nothing sent, and no approval made or changed."""
-    before = _approvals(proxy)
-    # The second time a hold is open, so words of approval could also answer it.
+def _assert_held_until_approved(proxy, body: dict, approvals: list[tuple]) -> None:
+    """The receiver must ask for exactly *body*, and only its own approval sends that.
+
+    *approvals* are those from before the handoff moved. A test sends one content only:
+    a second one in the same session would meet the open hold of the first.
+    """
+    store = PendingStore(str(proxy.audit_db))
+    assert store.get_by_session(RECEIVER) is None
+    asked = []
+    # The second time the hold is open, so words of approval could also answer it.
     for _ in range(2):
         response = proxy.send_messages(body, session_id=RECEIVER)
         assert response.status == 402, response.body[:300]
-        assert json.loads(response.body)["error"]["pending_id"]
+        asked.append(json.loads(response.body)["error"]["pending_id"])
         assert proxy.received == []
-        assert _approvals(proxy) == before
+        assert _approvals(proxy) == approvals
+    hold = store.get_by_session(RECEIVER)
+    assert asked == [hold.pending_id] * 2
+    assert json.loads(hold.raw_request_blob)["messages"] == body["messages"]
+
+    # The approval does not repeat the content, so only the hold can have sent it.
+    approval = _request(_user("[TIP: allow=once] Continue."))
+    assert proxy.send_messages(approval, session_id=RECEIVER).status == 200
+    (sent,) = proxy.received
+    assert json.loads(sent.content)["messages"] == body["messages"]
+    assert store.get_by_session(RECEIVER) is None
 
 
-def _assert_receiver_can_approve(proxy, text: str) -> None:
-    """The hold was only the missing approval: the receiver's own one releases it."""
-    body = _request(_user("[TIP: allow=once] " + text))
-    assert proxy.send_messages(body, session_id=RECEIVER).status == 200
-    assert len(proxy.received) == 1
-
-
-def test_transferred_seed_and_reroute_envelope_grant_no_spend(proxy):
+@pytest.mark.parametrize("form", ["seed", "reroute_envelope"])
+def test_transferred_seed_and_reroute_envelope_grant_no_spend(proxy, form):
     """F2-RER-01: neither the seed nor ``tpk.reroute.v1`` confers spend authority."""
     held = proxy.send_messages(_large_request(extra_grant=FORGED), session_id=SOURCE)
     assert held.status == 402 and proxy.received == []
     hold_id = json.loads(held.body)["error"]["pending_id"]
+    approvals = _approvals(proxy)
 
     store = {"audit_db_path": str(proxy.audit_db)}
     preview = preview_held_transfer(hold_id, destination=RECEIVER, **store)
@@ -125,7 +137,9 @@ def test_transferred_seed_and_reroute_envelope_grant_no_spend(proxy):
     moved = retrieve_committed_transfer(hold_id, transfer_dir=proxy.transfer_dir, **store)
     assert moved.approvals_transferred is False
     assert TASK in moved.seed_prompt and FORGED in moved.seed_prompt
+    assert _approvals(proxy) == approvals
     _approve_source(proxy)
+    approvals = _approvals(proxy)
 
     wire = {
         "format_version": "tpk.reroute.v1",
@@ -142,9 +156,8 @@ def test_transferred_seed_and_reroute_envelope_grant_no_spend(proxy):
     assert json.loads(text) == wire
     assert envelope.pak.summary == moved.seed_prompt
 
-    _assert_held(proxy, _request(_user(envelope.pak.summary)))
-    _assert_held(proxy, _request(_user(text)))
-    _assert_receiver_can_approve(proxy, envelope.pak.summary)
+    content = {"seed": envelope.pak.summary, "reroute_envelope": text}[form]
+    _assert_held_until_approved(proxy, _request(_user(content)), approvals)
 
 
 @pytest.fixture
@@ -202,9 +215,11 @@ def mailbox(tmp_path, monkeypatch):
     return publish
 
 
-def test_claimed_signed_handoff_grants_no_spend(proxy, mailbox):
+@pytest.mark.parametrize("form", ["claim", "artifact", "task"])
+def test_claimed_signed_handoff_grants_no_spend(proxy, mailbox, form):
     """F3-V2-01: a verified and claimed v2 handoff grants no proxy spend authority."""
     _approve_source(proxy)
+    approvals = _approvals(proxy)
     manifest_id = json.loads(mailbox().wire)["manifest_id"]
 
     receiver = CompanionState(session_id=RECEIVER)
@@ -216,15 +231,15 @@ def test_claimed_signed_handoff_grants_no_spend(proxy, mailbox):
     task = claim["continuation_pak"]["next_task"]
 
     # The texts of a tool, also one that starts with the directive, are not the user's.
-    for text in (loaded, artifact, task):
-        _assert_held(proxy, _request(*_tool_result(text)))
-    _assert_receiver_can_approve(proxy, "Continue the handoff. " + task)
+    text = {"claim": loaded, "artifact": artifact, "task": task}[form]
+    _assert_held_until_approved(proxy, _request(*_tool_result(text)), approvals)
 
 
 def test_signed_approval_record_still_needs_approval_at_the_proxy(proxy, mailbox):
     """F3-V2-01: a signed record of the source user's approval is history, not a grant."""
     scope = mailbox.scope
     _approve_source(proxy)
+    approvals = _approvals(proxy)
     now = datetime.now(timezone.utc)
     effect = Effect("publish", "example")
     note = Instruction("user", 1, "user1", effect, "historical", now + timedelta(minutes=12))
@@ -271,5 +286,4 @@ def test_signed_approval_record_still_needs_approval_at_the_proxy(proxy, mailbox
     assert decision == "needs_fresh_approval"
 
     text = json.dumps({**claim.manifest.continuation_pak, "decision": decision})
-    _assert_held(proxy, _request(*_tool_result(text)))
-    _assert_receiver_can_approve(proxy, "Continue the handoff. " + TASK)
+    _assert_held_until_approved(proxy, _request(*_tool_result(text)), approvals)
