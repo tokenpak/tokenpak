@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -429,7 +428,10 @@ _FIRST = ("allow=once", "allow=session", "bypass", "allow=once max=90k_tokens")
 
 @RESERVATIONS
 @pytest.mark.parametrize("trailing", ["nothing", "block", "message"])
-def test_the_limit_of_the_newest_text_always_counts(make, monkeypatch, reservations, trailing):
+@pytest.mark.parametrize("first", _FIRST)
+def test_the_limit_of_the_newest_text_always_counts(
+    make, monkeypatch, reservations, trailing, first
+):
     """Behind a used or a saved approval, in one message or in two, also with background
     text behind it."""
     r = make(reservations)
@@ -437,8 +439,8 @@ def test_the_limit_of_the_newest_text_always_counts(make, monkeypatch, reservati
     found, expected = {}, {}
     # One client for all rows, because each new one loads the certificates again.
     with httpx.Client(proxy=f"http://127.0.0.1:{r.proxy.port}", timeout=30) as client:
-        for number, (first, newest) in enumerate(itertools.product(_FIRST, _NEWEST)):
-            row = (first, ("merged", "separate")[(number + number // len(_NEWEST)) % 2], newest)
+        for number, newest in enumerate(_NEWEST):
+            row = (("merged", "separate")[(number + _FIRST.index(first)) % 2], newest)
             headers = {
                 "Authorization": "Bearer " + "sk-" + "test",
                 "X-TokenPak-Session": f"row-{number}",
@@ -446,7 +448,7 @@ def test_the_limit_of_the_newest_text_always_counts(make, monkeypatch, reservati
             used = f"[TPK: {first}] Original report."
             body = _body("merged", used)
             assert client.post(r.url, json=body, headers=headers).status_code == 200
-            body = _body(row[1], used, f"{newest} Translate it.".strip())
+            body = _body(row[0], used, f"{newest} Translate it.".strip())
             block = {"type": "text", "text": _REMINDER}
             if trailing == "block":
                 body["messages"][-1]["content"].append(block)
