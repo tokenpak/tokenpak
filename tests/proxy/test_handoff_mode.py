@@ -469,6 +469,53 @@ def test_the_enforced_pause_of_a_held_request_offers_no_transfer(proxy):
     assert _hold_row(proxy.audit_db, error["pending_id"])["status"] == "pending"
 
 
+@pytest.mark.parametrize("receiver", ["source", "new-session"])
+def test_a_handoff_moves_no_answer_between_agent_threads(proxy, capsys, receiver):
+    """The offer names the hold of its own thread, and a transfer ends only that one."""
+    proxy.configure(handoff_mode="advise")
+
+    def send(thread, text="", session="source"):
+        body = _large_request()
+        if text:
+            body["messages"] = [{"role": "user", "content": text}]
+        named = {"thread-id": thread} if thread else {}
+        return proxy.send_messages(body, session_id=session, headers=named)
+
+    def hold(thread, session="source"):
+        error = json.loads(send(thread, session=session).body)["error"]
+        assert error["pending_id"] in error["actions"][2]["preview_command"]
+        return error["pending_id"]
+
+    def status(hold_id):
+        return _hold_row(proxy.audit_db, hold_id)["status"]
+
+    moved, other = hold("agent-a"), hold("agent-b")
+    waiting = hold("agent-c", receiver)
+    look = ("reroute transfer --hold-id", moved, "--destination new-session --db")
+    line = f"tokenpak {' '.join(look)} '{proxy.audit_db}' --transfer-dir '{proxy.transfer_dir}'"
+    shown = run_command(line + " --json", capsys)
+    assert "agent-a" not in shown.out
+    digest = json.loads(shown.out)["binding"]["confirmation_digest"]
+    done = run_command(f"{line} --confirmation-digest {digest} --confirm", capsys)
+    assert done.code == 0 and TASK in done.out and "agent-a" not in done.out
+    assert (status(moved), status(other), status(waiting)) == ("transferred", "pending", "pending")
+
+    # No answer of the thread that gave its request away, or of an unnamed one, ends another hold.
+    assert send("agent-a", "yes").status == 200
+    assert send("agent-a", "yes", receiver).status == 200
+    refused = json.loads(send("", "yes").body)["error"]
+    assert refused["reason"] == "reply_target_uncertain"
+    assert not set(NEW) & set(refused) and "pending_id" not in refused
+    assert (status(other), status(waiting)) == ("pending", "pending")
+    assert all(TASK.encode() not in request.content for request in proxy.received)
+    # Each other thread still answers its own.
+    assert send("agent-b", "yes").status == 200
+    assert (status(other), status(waiting)) == ("consumed", "pending")
+    assert send("agent-c", "yes", receiver).status == 200
+    assert status(waiting) == "consumed" and status(moved) == "transferred"
+    assert sum(TASK.encode() in request.content for request in proxy.received) == 2
+
+
 @pytest.mark.parametrize("value", [None, "confirm"])
 def test_the_enforced_pause_of_a_new_request_stays(proxy, value):
     error, _raw = proxy.hold(mode="enforce", handoff_mode=value)
