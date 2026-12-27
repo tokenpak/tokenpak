@@ -423,7 +423,7 @@ def inspect(path: Path) -> InspectionReport:
             ]
         )
         sql = (
-            f"SELECT {', '.join(select_exprs)} FROM pending_requests "
+            f"SELECT {', '.join(select_exprs)} FROM pending_requests "  # nosec B608 - fixed columns
             "WHERE length(raw_request_blob) > 0"
         )
         eligible: dict[str, str] = {}
