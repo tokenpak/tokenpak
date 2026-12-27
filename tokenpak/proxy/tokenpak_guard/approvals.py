@@ -54,6 +54,12 @@ def _named_scope(held_route: str) -> str | None:
     return stored[0] if len(stored) == 1 and stored[0] and scope(stored[0]) == stored[0] else None
 
 
+def _on_held_route(held_route: str) -> bool:
+    """Whether this request goes through the named route of a hold, or both through none."""
+    held_for = _named_scope(held_route)
+    return held_for is not None and held_for == _named_scope(HELD_ROUTE.get())
+
+
 def _grant_key(key: str) -> str:
     """*key* for a saved approval: one of a named endpoint counts only there.
 
@@ -657,8 +663,7 @@ class ContextApprovals:
                 return False  # A damaged question digest cannot authorize a reply.
             # The client sends an expired request again itself, so no route check
             # of a replay runs. Its approval still counts for one named route only.
-            held_for = _named_scope(decoded.held_route)
-            if held_for is None or held_for != _named_scope(HELD_ROUTE.get()):
+            if not _on_held_route(decoded.held_route):
                 return False
             now = time.time()
             if not _close_hold(conn, pending_id, "consumed", expired_by=now):
