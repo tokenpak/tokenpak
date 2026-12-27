@@ -1057,12 +1057,12 @@ def _resolve_inbound(
             approvals, session_id, subagent, approval_key, session_scope_key, body, reply.reply_at
         )
         # Also in front of a tool result it can be for the hold of a named thread, but not
-        # when it came before: then the tool loop of an accepted request goes on.
+        # when it was used before: then the tool loop of an accepted request goes on.
         if (
             (tip_directive.allow_scope or tip_directive.bypass)
             and not tip_directive.estimate_only
+            and not used
             and _unnamed_reply(store, session_id, headers)
-            and not approvals.reply_used(session_scope_key, f"{directive_turn}:seen")
         ):
             return refuse(hold)
         if added or (not persistent and used):

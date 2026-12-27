@@ -543,6 +543,27 @@ def test_an_accepted_unnamed_tool_loop_goes_on_beside_a_named_hold(client, text,
     assert c.status() == {held: "consumed"}
 
 
+@pytest.mark.parametrize("ended", ["", "cancelled", "late"])
+@pytest.mark.parametrize("words", ["allow=session", "allow=15m", "allow=once", "bypass"])
+def test_a_refused_directive_starts_no_unnamed_tool_loop(client, words, ended):
+    """The guard saw it, but its request was held. The same text without a thread is refused."""
+    c = client("codex_responses")
+    body = c.body(f"[TPK: {words} max=10k_tokens] go")
+    body["input"] += TOOL
+    body["max_output_tokens"] = 12000
+    own = _error(c.post(body, c.named(A)))["pending_id"]
+    if ended == "cancelled":
+        assert c.ask(A, "no").status_code == 200
+        own = c.hold(B)
+    elif ended == "late":
+        c.expire()
+    before = _rows(c)
+    body["max_output_tokens"] = 16
+    assert _error(c.post(body, c.named()))["reason"] == "reply_target_uncertain"
+    assert (c.sent, _rows(c)) == ([], before)
+    assert c.status()[own] in ("pending", "expired")
+
+
 @pytest.mark.parametrize("tool", [[], TOOL], ids=["text", "tool_result"])
 @pytest.mark.parametrize(
     "text",
