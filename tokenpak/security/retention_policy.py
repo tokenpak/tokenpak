@@ -22,6 +22,7 @@ __all__: list[str] = []
 import os
 from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
@@ -49,6 +50,8 @@ _EXTERNAL_SCOPES = frozenset(
     {"external_export", "external_recipient", "unauthorized_workspace", "backup_export"}
 )
 _ARTIFACT_SCOPES = frozenset({"export", "external_export", "backup", "backup_export", "handoff"})
+#: Fields of an exported row that hold a free name. ``agent_id`` is such a name, not a key.
+_EXPORT_NAME_FIELDS = frozenset({"provider", "model", "agent", "agent_id", "status"})
 _VALID_RECIPIENT_SCOPES = (
     frozenset({"external_provider", "local_workspace", "workspace", "team_shared"})
     | _EXTERNAL_SCOPES
@@ -592,6 +595,29 @@ def managed_stores(
             "Not transmitted externally while vault injection remains disabled.",
             "Delete the vault index directory or `registry.db`.",
         ),
+        StoreRetentionRule(
+            store_id="task_message_store",
+            name="Task message store (companion pilot)",
+            purpose=(
+                "Direct messages between tasks, and references to client messages. Off: only a "
+                "trusted host can create it."
+            ),
+            location="No default place. The host chooses the path.",
+            exists=None,
+            legacy_location=None,
+            legacy_exists=False,
+            stores_prompt_content="direct_messages_only_references_hold_no_text_title_or_path",
+            retention=(
+                "References end after 30 days or with the source permission, whichever is first, "
+                "and are cleared at the next use. Direct messages stay until the host deletes them."
+            ),
+            redaction="None for direct messages, which are plain text. References hold no text.",
+            removal=(
+                "The host clears the references with `remove(path)`, or deletes the database and "
+                "its side files."
+            ),
+            exists_error="the host chooses the path",
+        ),
     )
 
 
@@ -636,6 +662,11 @@ def build_retention_redaction_policy(
                 "modes, destination allowlists, privacy_class/recipient_scope boundaries, and "
                 "secret scanning/redaction for programmatic transfer/export callers."
             ),
+            "command_exports": (
+                "`telemetry export` and the CSV export of `cost` replace a high-confidence secret "
+                "in the provider, model, agent and status fields, in every scanner mode. `pak "
+                "create` and `pak export` copy the user's files without a check."
+            ),
             "handoffs": "Fail-closed credential check omits any handoff with secrets or scan errors.",
             "workspaces": (
                 f"TOKENPAK_HOME sandboxes writes; legacy ~/{_paths.LEGACY_DIRNAME} homes are inventoried "
@@ -643,6 +674,31 @@ def build_retention_redaction_policy(
             ),
         },
         "outside_managed_storage": [asdict(item) for item in OUTSIDE_MANAGED_STORAGE_DISCLOSURES],
+    }
+
+
+def _high_confidence_scanner() -> DLPScanner:
+    """A scanner of the high-confidence rules alone, also when provider scanning is off.
+
+    ``check_transfer_allowed`` acts on all rules, so a telephone number stops it too.
+    """
+    scanner = DLPScanner(mode="redact", pii_email=False)
+    scanner._rules = [r for r in scanner._rules if r.severity in HIGH_CONFIDENCE_SEVERITIES]
+    return scanner
+
+
+@lru_cache(maxsize=256)  # An export repeats a few names in very many rows.
+def _redact_export_text(text: str) -> str:
+    return _high_confidence_scanner().redact(text)
+
+
+def _redact_export_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """*row* without a secret in its names. IDs, times and numbers stay as they are."""
+    return {
+        key: _redact_export_text(value)
+        if key in _EXPORT_NAME_FIELDS and isinstance(value, str)
+        else value
+        for key, value in row.items()
     }
 
 

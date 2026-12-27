@@ -176,6 +176,8 @@ def _export_cell(value: Any) -> Any:
 
 
 def _csv(rows: Iterator[dict[str, Any]], columns: tuple[str, ...] = COLUMNS) -> None:
+    from tokenpak.proxy._retention_policy import _redact_export_row
+
     # Use UTF-8 on redirected legacy Windows streams without changing console settings.
     stream = io.StringIO()
     writer = csv.writer(stream, lineterminator="\r\n")
@@ -190,7 +192,7 @@ def _csv(rows: Iterator[dict[str, Any]], columns: tuple[str, ...] = COLUMNS) -> 
         stream.seek(0)
         stream.truncate()
 
-    for row in rows:
+    for row in map(_redact_export_row, rows):
         writer.writerow(_export_cell(row[key]) for key in columns)
         if stream.tell() >= 65536:
             flush()

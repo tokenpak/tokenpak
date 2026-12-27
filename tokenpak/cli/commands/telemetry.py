@@ -199,11 +199,14 @@ def cmd_telemetry_export(args: argparse.Namespace) -> None:
             print(buf.getvalue(), end="")
         return
 
+    from tokenpak.proxy._retention_policy import _redact_export_row
+
     rows = _query_events(conn, since_ts=since_ts, until_ts=until_ts, provider=provider)
     conn.close()
+    rows = [_redact_export_row(row) for row in rows]
 
     summary = _compute_summary(rows)
-    filters = {"since": since_str, "until": until_str, "provider": provider}
+    filters = _redact_export_row({"since": since_str, "until": until_str, "provider": provider})
 
     if fmt == "json":
         print(_format_json(rows, summary, filters))
