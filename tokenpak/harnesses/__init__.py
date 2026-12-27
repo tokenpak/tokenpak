@@ -40,6 +40,7 @@ from tokenpak.core.harness import (
     RoutingSurface,
     VerifyResult,
     apply_edit_plan,
+    list_applied_harness_adapters,
     materialize_launch_plan,
     revert_adapter_state,
     revert_edit_plan,
@@ -53,10 +54,12 @@ _DEFAULT_REGISTRY: HarnessRegistry | None = None
 
 
 def get_default_registry() -> HarnessRegistry:
-    """Return the lazily initialized default :class:`HarnessRegistry`."""
+    """Return the lazily initialized default :class:`HarnessRegistry` with built-ins registered."""
     global _DEFAULT_REGISTRY
     if _DEFAULT_REGISTRY is None:
-        _DEFAULT_REGISTRY = HarnessRegistry()
+        from tokenpak.harnesses.builtins import register_builtin_harnesses
+
+        _DEFAULT_REGISTRY = register_builtin_harnesses(HarnessRegistry())
     return _DEFAULT_REGISTRY
 
 
@@ -88,6 +91,7 @@ __all__ = [
     "VerifyResult",
     "apply_edit_plan",
     "get_default_registry",
+    "list_applied_harness_adapters",
     "materialize_launch_plan",
     "revert_adapter_state",
     "revert_edit_plan",

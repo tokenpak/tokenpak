@@ -125,3 +125,80 @@ def test_run_exception_in_check_is_fail(monkeypatch, capsys):
     assert rc == 1
     assert "[FAIL]" in out
     assert "kaboom" in out
+
+
+def test_per_launch_shared_install_passes_codex_doctor_cleanly(monkeypatch, tmp_path, capsys):
+    """Clean default per-launch shared install passes `tokenpak codex doctor` without global files."""
+    import json
+    from types import SimpleNamespace
+
+    from tokenpak.companion.codex import session_home as sh
+
+    home = tmp_path / "home"
+    home.mkdir()
+    codex_home = home / ".codex"
+    tpk_home = tmp_path / "tpk"
+    tpk_home.mkdir()
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("TOKENPAK_HOME", str(tpk_home))
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tpk_home / "companion"))
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    monkeypatch.setattr(si, "_BUNDLED_SKILLS", _fake_bundled(tmp_path))
+    monkeypatch.setattr(si, "_LEGACY_TARGET", codex_home / "skills")
+    monkeypatch.setattr(doctor, "rates_count", lambda: 42)
+    monkeypatch.setattr(
+        doctor,
+        "_retention_report",
+        lambda: SimpleNamespace(
+            homes=(),
+            active=(),
+            orphaned=(),
+            unsafe=(),
+            quarantines=(),
+            inventory_complete=True,
+            root=tpk_home / "companion" / "codex" / "sessions",
+            total_bytes=0,
+            over_size=False,
+            over_count=False,
+            over_age=False,
+        ),
+    )
+
+    def fake_run(cmd, **kwargs):
+        if "--version" in cmd:
+            return SimpleNamespace(returncode=0, stdout="codex-cli 0.179.0\n", stderr="")
+        if "features" in cmd:
+            return SimpleNamespace(
+                returncode=0, stdout="hooks under development false\n", stderr=""
+            )
+        if "mcp" in cmd and "get" in cmd:
+            return SimpleNamespace(returncode=1, stdout="", stderr="not found")
+        if any("tokenpak.companion.mcp.server" in str(arg) for arg in cmd):
+            if kwargs.get("text"):
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            reply = (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"serverInfo": {"name": "tokenpak-companion"}},
+                    }
+                ).encode("utf-8")
+                + b"\n"
+            )
+            return SimpleNamespace(returncode=0, stdout=reply, stderr=b"")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+
+    paths = sh.select_paths("shared", workspace_dir=tmp_path, selected_home=codex_home)
+    rc = doctor._run_selected(paths=paths)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "[FAIL]" not in out
+    assert not codex_home.exists()
+    assert not (home / ".agents").exists()
