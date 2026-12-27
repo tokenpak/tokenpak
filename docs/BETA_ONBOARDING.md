@@ -304,7 +304,8 @@ tokenpak features
 The `features` table shows every gated feature with its required
 tier and current state (active / locked / etc.).
 
-Compression, automatic failover and the semantic cache are free. They need no license.
+Compression and the semantic cache are free. They need no license. Automatic failover to
+another provider is not active in this version.
 
 To activate a paid license, give the license file that you received:
 

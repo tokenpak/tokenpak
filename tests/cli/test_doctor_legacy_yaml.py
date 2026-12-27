@@ -7,6 +7,7 @@ import pytest
 from tokenpak.cli.commands.doctor import run_doctor
 from tokenpak.cli.commands.home_cmd import cmd_home_migrate
 from tokenpak.core.config_loader import config_read_path, load_config
+from tokenpak.proxy.startup import run_startup_checks
 
 
 @pytest.mark.parametrize(
@@ -54,3 +55,19 @@ def test_doctor_legacy_yaml(
         assert "manually" in row["detail"]
         assert "--apply" not in row["detail"]
     assert effective.as_posix() in row["detail"].replace("\\", "/")
+
+
+@pytest.mark.parametrize("chain", ["", "  chain:\n    - provider: openai\n"], ids=["none", "one"])
+def test_an_enabled_failover_setting_is_shown_as_not_active(tmp_path, monkeypatch, capsys, chain):
+    """No request path reads it, so neither the doctor nor the proxy start may promise it."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(f"failover:\n  enabled: true\n{chain}", encoding="utf-8")
+    run_doctor(output_json=True)
+    out = capsys.readouterr().out
+    rows = json.loads(out[out.index("{") :])["checks"]
+    (row,) = [row for row in rows if row["check"] == "failover_config"]
+    assert row["status"] == "warn" and "not active in this version" in row["message"]
+    _, warnings = run_startup_checks(port=0)
+    (warning,) = [text for text in warnings if "failover" in text.lower()]
+    assert "not active in this version" in warning

@@ -271,8 +271,9 @@ DEFAULT_YAML_TEMPLATE = """\
 # Edit this file to configure failover and other settings.
 
 failover:
+  # Not active in this version. A failed request goes to no other provider.
   enabled: false
-  # Provider chain — tried in order when primary fails.
+  # Provider chain.
   # credential_env must be an ENVIRONMENT VARIABLE NAME (never a raw key).
   chain:
     - provider: anthropic
