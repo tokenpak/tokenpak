@@ -658,14 +658,35 @@ def test_what_redaction_leaves_alone_does_not_stop_an_approval(proxy, monkeypatc
     assert json.loads(proxy.received[0].content) == held
 
 
-def test_the_credential_of_an_approval_is_resolved_once(proxy, monkeypatch):
+def test_a_request_that_was_redacted_before_the_hold_can_be_approved(proxy, monkeypatch):
+    """Redaction leaves its own marks alone, so the held request does not change again."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
+    secrets = ("AKIA" + "IOSFODNN7" + "ABCDEFG", "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
+    text = f"key {secrets[0]} token={secrets[1]} mail jane.doe@example.org password=hunter2x "
+    _hold(proxy, _OPENAI, _chat(text + _LONG), _OPENAI_KEY)
+    assert _send(proxy, _OPENAI, _chat("yes"), _OPENAI_KEY)[0] == 200
+    (sent,) = proxy.received
+    assert b"[REDACTED:" in sent.content
+    assert not any(secret.encode() in sent.content for secret in secrets)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("client", ["bearer", "google", "google-only"])
+def test_the_credential_of_an_approval_is_resolved_once(proxy, monkeypatch, client, wrapped):
     """A provider that fails at the second lookup must not leave the unused token in place."""
-    key = Credential("mine", "openai", KIND_API_KEY, "test", "user-config")
+    if wrapped:
+        evaluate = tokenpak_guard.evaluate
+        monkeypatch.setattr(tokenpak_guard, "evaluate", lambda *a, **k: evaluate(*a, **k))
+    key = Credential(
+        "mine", "openai", KIND_API_KEY, "test", "user-config", scope_hosts=("api.openai.com",)
+    )
     monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "1")
     monkeypatch.setattr("tokenpak.creds.router.discover_all", lambda: [key])
     monkeypatch.setattr("tokenpak.creds.router.load_rules", list)
     monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: "configured")
-    headers = {"Authorization": "Bearer unused", "X-Tokenpak-Credential": "mine"}
+    headers = {"Authorization": "Bearer unused"} if client == "bearer" else dict(_GOOGLE_KEY)
+    if client != "google-only":
+        headers["X-Tokenpak-Credential"] = "mine"
     _hold(proxy, _OPENAI, _chat(_LONG), headers)
     answers = iter(["configured"])
     monkeypatch.setattr("tokenpak.creds.providers.resolve_secret", lambda _: next(answers, None))
