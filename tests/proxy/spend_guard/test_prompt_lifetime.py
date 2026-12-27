@@ -127,7 +127,7 @@ def test_failed_claim_keeps_live_bytes_until_one_consumer_commits(store):
 
 
 @pytest.mark.parametrize("status", ["consumed", "discarded", "retired", "expired", "pending"])
-def test_reopening_expires_pending_holds_only_and_preserves_history(store, status):
+def test_the_start_expires_pending_holds_only_and_preserves_history(store, status):
     dead = hold(store)
     live = hold(store, session="other")
     reset_schema_cache_for_testing()
@@ -136,6 +136,10 @@ def test_reopening_expires_pending_holds_only_and_preserves_history(store, statu
             "UPDATE pending_requests SET status=?, expires_at=0 WHERE pending_id=?",
             (status, dead.pending_id),
         )
+    # To open the store changes nothing: a preview or an estimate can be the first.
+    assert store.get_by_id(dead.pending_id).raw_request_blob == question()
+    assert store.get_by_id(dead.pending_id).status == status
+    assert store.expire_old() == (status == "pending")
     if status == "pending":
         check_removed(store, dead.pending_id)
     else:
@@ -1008,13 +1012,13 @@ def test_startup_deferred_wal_truncate_retries_on_subsequent_empty_sweep(tmp_pat
         # Ensure the row is committed and flushed, then simulate a process restart.
         reset_schema_cache_for_testing()
 
-        # Hold an active read snapshot across startup open so _ensure_schema's WAL truncate defers.
+        # Hold an active read snapshot across the start, so its WAL truncate defers.
         with closing(sqlite3.connect(db_path)) as reader:
             reader.execute("BEGIN")
             reader.execute("SELECT count(*) FROM pending_requests").fetchall()
 
             restarted = PendingStore(str(db_path))
-            assert restarted.get_by_session("s-restart") is None  # Expired on startup open
+            assert restarted.expire_old() == 1  # the start of the proxy calls it
             handle = _sqlite._handle(_sqlite._key(db_path))
             assert handle.scrub_pending is True
             assert MARKER.encode() in b"".join(p.read_bytes() for p in tmp_path.glob("guard.db*"))
