@@ -74,6 +74,7 @@ def pytest_addoption(parser):
 import atexit as _atexit
 import os as _os
 import shutil as _shutil
+import socketserver as _socketserver
 import sys as _sys
 import tempfile as _tempfile
 from json import dumps as _dumps
@@ -222,6 +223,15 @@ def _refuse_live_proxy(port):
 
 
 _refuse_live_proxy(_DEFAULT_PROXY_PORT)
+
+
+# ---------------------------------------------------------------------------
+# ``shutdown()`` of a loopback server waits for the next poll of its loop. The
+# default of 0.5 seconds was most of the time of many tests, because each starts
+# and stops a proxy and an upstream. The poll only looks for that stop: a request
+# wakes the loop at once. A test that names an interval keeps it.
+# ---------------------------------------------------------------------------
+_socketserver.BaseServer.serve_forever.__defaults__ = (0.02,)
 
 
 @pytest.fixture(scope="session", autouse=True)
