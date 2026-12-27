@@ -2705,6 +2705,19 @@ def _detect_legacy_leftovers(
                                     canonical_event is not None
                                     and not is_windows
                                     and is_tokenpak_bash_hook_command(cmd, windows=False)
+                                    # A launch names this interpreter, and runs the hook once.
+                                    and assess_hook_startability(
+                                        cmd,
+                                        windows=False,
+                                        env={
+                                            **(os.environ if env is None else env),
+                                            "TOKENPAK_COMPANION_PYTHON": sys.executable,
+                                        },
+                                        cwd=cwd,
+                                        require_current_python=True,
+                                        expected_event=canonical_event,
+                                    )[0]
+                                    != "verified"
                                 ):
                                     posix_bash_wrappers.append((event, cmd))
                             elif is_ambiguous_tokenpak_hook_command(
