@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -462,7 +463,107 @@ def test_an_answer_to_an_expired_hold_still_counts(cfg, monkeypatch, reply, kind
     question = "[TIP: max=1k_tokens] Q"
     assert run(wire(BIG, ANSWER, user(question)), cfg).kind == "block"
     later(monkeypatch, 700)
-    assert run(wire(BIG, ANSWER, user(question, reply)), cfg).kind == kind
+    outcome = run(wire(BIG, ANSWER, user(question, reply)), cfg)
+    assert outcome.kind == kind
+    if kind != "cancel":
+        assert outcome.body is not None and b"[TIP:" not in outcome.body
+
+
+@pytest.mark.parametrize("field", ["messages", "input"])
+@pytest.mark.parametrize("elapsed", [0, 700], ids=["active", "expired"])
+def test_no_records_one_cancel_for_the_original_hold(cfg, monkeypatch, elapsed, field):
+    question = wire(BIG, ANSWER, user("question"), field=field)
+    hold = run(question, cfg)
+    assert hold.kind == "block" and hold.pending_id
+    if elapsed:
+        later(monkeypatch, elapsed)
+    reply = run(wire(user("no"), field=field), cfg)
+    assert (reply.kind, reply.http_status, reply.pending_id) == ("cancel", 200, hold.pending_id)
+    audit.flush_audit_queue()
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+        [(status, projected)] = db.execute(
+            "SELECT status, projected_tokens FROM pending_requests WHERE pending_id = ?",
+            (hold.pending_id,),
+        ).fetchall()
+        assert status == "discarded" and projected > 0
+        rows = db.execute(
+            "SELECT session_id, decision, reason, pending_id, projected_tokens "
+            "FROM spend_guard_audit WHERE event_type = 'cancel'"
+        ).fetchall()
+    assert rows == [("s", "cancel", "pending_intent_resolved:negative", hold.pending_id, projected)]
+
+
+@pytest.mark.parametrize("field", ["messages", "input"])
+@pytest.mark.parametrize("merged", [False, True], ids=["standalone", "merged-behind-question"])
+def test_expired_hold_conflicting_allow_and_no_never_replays(cfg, monkeypatch, field, merged):
+    """An expired hold receiving conflicting allow + negative cancels and never replays."""
+    question = wire(BIG, ANSWER, user("question"), field=field)
+    hold = run(question, cfg)
+    assert hold.kind == "block" and hold.pending_id
+    later(monkeypatch, 700)
+    reply_body = (
+        wire(BIG, ANSWER, user("question\n", "[TPK: allow=once] go\n", "no"), field=field)
+        if merged
+        else wire(user("[TPK: allow=once] no"), field=field)
+    )
+    reply = run(reply_body, cfg)
+    assert (reply.kind, reply.http_status, reply.pending_id) == ("cancel", 200, hold.pending_id)
+    assert reply.body is None
+    audit.flush_audit_queue()
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+        [(status, projected)] = db.execute(
+            "SELECT status, projected_tokens FROM pending_requests WHERE pending_id = ?",
+            (hold.pending_id,),
+        ).fetchall()
+        assert status == "discarded" and projected > 0
+        rows = db.execute(
+            "SELECT session_id, decision, reason, pending_id, projected_tokens "
+            "FROM spend_guard_audit WHERE event_type = 'cancel'"
+        ).fetchall()
+    assert rows == [("s", "cancel", "pending_intent_resolved:negative", hold.pending_id, projected)]
+
+
+def test_no_after_expiry_revokes_session_approval(cfg, monkeypatch):
+    """A negative reply cancelling an expired hold also revokes an active session grant."""
+    from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+    from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
+
+    question = wire(BIG, ANSWER, user("question"))
+    hold = run(question, cfg)
+    assert hold.kind == "block" and hold.pending_id
+    approvals = ContextApprovals(cfg.audit_db_path)
+    approvals.create(
+        scope_key("s", MODEL, {}),
+        TIPDirective(allow_scope="session"),
+        RiskEstimate(
+            model=MODEL,
+            current_context_tokens=0,
+            request_tokens=0,
+            projected_input_tokens=100,
+            projected_output_tokens=0,
+            projected_cost_usd=0.01,
+            cache_hit_ratio=0.0,
+            rates={},
+        ),
+        "grant-turn",
+        session_scope_key=scope_key("s", "", {}),
+    )
+    assert approvals.active(scope_key("s", MODEL, {}))
+    later(monkeypatch, 700)
+    reply = run(wire(user("no")), cfg)
+    assert (reply.kind, reply.http_status, reply.pending_id) == ("cancel", 200, hold.pending_id)
+    assert not approvals.active(scope_key("s", MODEL, {}))
+
+
+def test_expired_hold_standalone_allow_then_no_never_replays_expired_bytes(cfg, monkeypatch):
+    """A new standalone message with allow+no after expiry never replays the expired hold."""
+    question = wire(BIG, ANSWER, user("question"))
+    hold = run(question, cfg)
+    assert hold.kind == "block" and hold.pending_id
+    later(monkeypatch, 700)
+    reply = run(wire(user("[TPK: allow=once] go", "no")), cfg)
+    assert reply.kind == "forward_modified"
+    assert reply.body != question
 
 
 def test_a_directive_with_a_limit_approves_no_text_after_its_hold_has_expired(cfg, monkeypatch):

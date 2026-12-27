@@ -343,7 +343,10 @@ def _ineligible_reason(row: sqlite3.Row, protected: set[str]) -> str | None:
         # A hold has the digest of its question since it was stored. An earlier version
         # can settle it and leave both. Any other value is not of a known writer.
         digest = row["expired_question"] if "expired_question" in keys else None
-        if digest is not None and digest != pending._question_digest(body):
+        if digest is not None and digest not in (
+            pending._settled_record(pending._question_record(body, pending._asked(digest))),
+            pending._question_record(body, pending._asked(digest)),
+        ):
             return "already_processed"
         return None
     except (ValueError, RecursionError, zlib.error):

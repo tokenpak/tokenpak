@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import suppress
-from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from tokenpak.proxy.circuit_breaker import provider_from_url
@@ -23,9 +22,6 @@ from tokenpak.proxy.url_credentials import (
     credential_kinds,
     without_credentials,
 )
-
-if TYPE_CHECKING:
-    from tokenpak.proxy.tokenpak_guard.orchestrator import InboundGuardContext
 
 
 def describe(sent_url: str, target_url: str, headers: Mapping[str, str]) -> str:
@@ -63,7 +59,7 @@ def _forget_spent_skip() -> None:
     """Drop just the provisional skip when the final model finds a used approval."""
     from tokenpak.proxy.tokenpak_guard.pending import HELD_ROUTE
 
-    route = json.loads(HELD_ROUTE.get())
+    route = json.loads(HELD_ROUTE.get() or "[]")
     if route[3:] == ["reroute=skip"]:
         HELD_ROUTE.set(json.dumps(route[:3]))
 
@@ -110,12 +106,18 @@ def _replay_pause(
         ):
             return None
         # Importing MONITOR_DB resolves a path on disk. Only the forecast
-        # needs it, and an unavailable advisory forecast must stay optional.
-        from tokenpak.proxy.config import MONITOR_DB
+        # needs it; if the path cannot be resolved, fall back to a
+        # history-free forecast (db_path=None) so enforce still gives the
+        # normal pause with its way out and advise stays optional.
+        db_path: str | None = None
+        with suppress(Exception):
+            from tokenpak.proxy.config import MONITOR_DB
+
+            db_path = MONITOR_DB
 
         return evaluate_reroute(
             {**payload, "model": held.model},
-            db_path=MONITOR_DB,
+            db_path=db_path,
             session_id=held.session_id,
             config=cfg,
             include_handoff=False,
@@ -131,7 +133,29 @@ def _replay_pause(
                 advice.update({**decision.response_headers(), "X-TokenPak-Reroute-Mode": "advise"})
         return None
 
-    decision = forecast()
+    try:
+        decision = forecast()
+    except Exception:
+        advice.update({"X-TokenPak-Reroute-Mode": "enforce"})
+        error = {
+            "type": "tokenpak_reroute_unavailable",
+            "reason": "reroute_forecast_unavailable",
+            "message": (
+                "Session Reroute could not forecast the held request in enforce mode. "
+                "TokenPakGuard still holds the original request. Nothing was sent. "
+                "Reply '[TPK: allow=once reroute=skip] continue' to continue here once, "
+                "or 'no' to cancel."
+            ),
+            "pending_id": held.pending_id,
+            "bypass_directive": "[TPK: allow=once reroute=skip]",
+            "retryable": True,
+        }
+        return GuardOutcome(
+            kind="block",
+            response_body=json.dumps({"error": error}).encode(),
+            http_status=402,
+            pending_id=held.pending_id,
+        )
     if decision is None or decision.action != "reroute":
         return None
     # The forecast skipped handoff creation. Check the held conversation
@@ -139,6 +163,7 @@ def _replay_pause(
     decision = checked_decision(
         decision, shared_json.read(body, "replace"), build=False, live_request=True
     )
+    advice.update({**decision.response_headers(), "X-TokenPak-Reroute-Mode": "enforce"})
     # A held request needs both choices. The ordinary reroute message suggests
     # either directive alone, which cannot resolve both gates here.
     response = json.loads(build_reroute_block_response(decision))
@@ -164,14 +189,6 @@ def _place(destination: str) -> str:
     host = urlsplit(destination).hostname or "an unknown host"
     provider = provider_from_url(destination)
     return host if provider in (host, "unknown") else f"{provider} ({host})"
-
-
-def _refuse_replay_route(context: InboundGuardContext, route: str) -> GuardOutcome | None:
-    """:func:`refuse_other_route` for a replay. An estimate goes nowhere and drops no hold."""
-    held, tip = context.scope_replay, context.tip_directive
-    if held is None or (tip is not None and tip.estimate_only):
-        return None
-    return refuse_other_route(held, route, context.cfg.audit_db_path)
 
 
 def refuse_other_route(held: PendingRequest, route: str, audit_db_path: str) -> GuardOutcome | None:

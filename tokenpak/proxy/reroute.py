@@ -495,7 +495,7 @@ def _message_text(msg: Any) -> str:
     return str(content) if content else ""
 
 
-def _turn_directives(body: Mapping[str, Any]) -> list[Any]:
+def _turn_directives(body: Mapping[str, Any], *, start: int = 0) -> list[Any]:
     """The directives at the start of the latest user turn, as TokenPakGuard reads them."""
     from tokenpak.proxy.tokenpak_guard.directive import parse_directive
     from tokenpak.proxy.tokenpak_guard.intent import human_block
@@ -504,32 +504,38 @@ def _turn_directives(body: Mapping[str, Any]) -> list[Any]:
         if isinstance(msg, Mapping) and msg.get("role") == "user":
             content = msg.get("content")
             if isinstance(content, list):
-                blocks = human_block(content), human_block(content, 1)
-                texts = [str(block["text"]) for block in blocks if block]
+                if start > 0:
+                    block = human_block(content, start)
+                    texts = [str(block["text"])] if block else []
+                else:
+                    blocks = human_block(content), human_block(content, 1)
+                    texts = [str(block["text"]) for block in blocks if block]
             else:
                 texts = [_message_text(msg)]
             return [found for text in texts if (found := parse_directive(text)[0])]
     return []
 
 
-def has_reroute_skip_directive(body: Mapping[str, Any]) -> bool:
+def has_reroute_skip_directive(body: Mapping[str, Any], *, start: int = 0) -> bool:
     """Return True if the latest user turn starts with ``[TIP: reroute=skip]`` / ``allow=once``.
 
     Reads Messages and Chat ``messages`` and Responses ``input`` (a string or a list of
     items), the same turns the TokenPakGuard TIP header parser strips the directive from.
-    The last text block counts too, because Claude Code merges the next message of the
-    user into the one that was paused.
+    When ``start > 0``, inspects only the raw reply slice starting at ``start``.
     """
-    return any(d.reroute_skip or d.allow_scope or d.bypass for d in _turn_directives(body))
+    return any(
+        d.reroute_skip or d.allow_scope or d.bypass for d in _turn_directives(body, start=start)
+    )
 
 
-def _approved_once(body: Mapping[str, Any]) -> bool:
+def _approved_once(body: Mapping[str, Any], *, start: int = 0) -> bool:
     """Whether the latest user turn starts with an approval for one request.
 
     As in TokenPakGuard, ``bypass`` is one, unless a lasting ``allow`` is beside it.
     """
     return any(
-        d.allow_scope == "once" or (d.bypass and not d.allow_scope) for d in _turn_directives(body)
+        d.allow_scope == "once" or (d.bypass and not d.allow_scope)
+        for d in _turn_directives(body, start=start)
     )
 
 
@@ -1172,6 +1178,7 @@ def evaluate_reroute(
     include_handoff: bool = True,
     live_request: bool = False,
     request_text: Optional[str] = None,
+    reply_start: int = 0,
 ) -> RerouteDecision:
     """Compute continue-vs-cold-start economics, topic drift, and reroute recommendation.
 
@@ -1199,7 +1206,7 @@ def evaluate_reroute(
     total_in = sys_tok + hist_tok + cur_tok
 
     # Check bypass directive ([TIP: reroute=skip] / [TIP: allow=once] / [TIP: bypass=on])
-    bypassed = has_reroute_skip_directive(body)
+    bypassed = has_reroute_skip_directive(body, start=reply_start)
 
     # Read monitor.db cache warmth & calibrated output estimate
     requested = _requested_lifetime(body, markers)

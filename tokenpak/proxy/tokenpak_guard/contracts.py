@@ -88,6 +88,7 @@ class PendingRequest:
     projected_input_tokens: Optional[int] = None
     block_response: Optional[bytes] = None
     held_route: str = ""  # empty if an earlier version stored it
+    question: str = ""  # see pending._asked; empty if an earlier version stored it
     _expired_question: Optional[_Question] = field(default=None, init=False, repr=False)
 
 

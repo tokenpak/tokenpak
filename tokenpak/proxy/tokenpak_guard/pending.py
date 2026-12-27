@@ -29,6 +29,7 @@ import secrets
 import sqlite3
 import time
 import zlib
+from collections.abc import Iterable
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
@@ -113,6 +114,13 @@ _SENSITIVE_HEADERS = frozenset(
 # it. The default is for a direct caller: an empty column means that an earlier
 # version stored the hold.
 HELD_ROUTE: ContextVar[str] = ContextVar("tokenpak_guard_held_route", default='["", "", {}]')
+
+#: ``v1:<key>:<before>`` of the user turn that the guard asked about, whatever its
+#: model. ``key`` is the last one of ``_transition.Turn.keys`` and ``before`` is
+#: ``Turn.before``. A request that names a conversation has ``:<Turn.conversation>``
+#: behind it. A change of its meaning needs a new version.
+_QUESTION_VERSION = "v1:"
+_ASKED_RE = re.compile(rf"({_QUESTION_VERSION}[0-9a-f]{{64}}(:[0-9a-f]{{64}}){{1,2}})?")
 
 
 def redact_headers(headers: dict[str, Any]) -> dict[str, Any]:
@@ -242,12 +250,46 @@ def _transfer_recorded(conn: sqlite3.Connection, pending_id: str) -> bool:
     )
 
 
-def _question_digest(body: bytes) -> str | None:
-    """The digest that recognizes a late reply, or None when the body has none."""
+def _question_record(body: bytes, asked: str = "") -> str | None:
+    """The one record of the question of a hold, or None when the body has none.
+
+    It is ``[asked, turn, field, count, digest]`` in ``expired_question``, and has no
+    text of the prompt. ``asked`` identifies the user turn for each later reply, see
+    :data:`_QUESTION_VERSION`. The rest is a ``_Question``, which finds a late reply
+    after the body is gone. A settled hold keeps ``[asked]`` only.
+    """
     try:
-        return _Question.from_body(body).encode() if body else None
+        return _Question.from_body(body).encode(asked) if body else None
     except Exception:
         return None
+
+
+def _asked(record: str | None, status: str = "") -> str:
+    """The identity in a question record, or "" for a hold of an earlier version.
+
+    Raises ValueError for a damaged record and for one of an unknown writer, so that
+    a reply is refused. A hold with an open ``status`` has the whole record.
+    """
+    if record is None:
+        return ""
+    try:
+        asked, *rest = json.loads(record)
+        if rest or status in ("pending", "expired"):
+            _Question.decode(record)
+        if _ASKED_RE.fullmatch(asked):
+            return asked
+    except (TypeError, ValueError, RecursionError):
+        pass
+    raise ValueError("Invalid question record")
+
+
+def _settled_record(record: str | None) -> str | None:
+    """What a settled hold keeps of its question. An unknown record stays as it is."""
+    try:
+        asked = _asked(record)
+    except ValueError:
+        return record
+    return json.dumps([asked]) if asked else None
 
 
 def _is_request_of_hash(payload: bytes, model: str, request_hash: str) -> bool:
@@ -267,8 +309,9 @@ def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
     """Remove replay data at disposition or confirmed historical cleanup.
 
     Retain the two scope headers for principal fencing and grant revocation.
-    Only expired questions need a digest to identify a later merged reply. A hold
-    has it since it was stored, whatever its size, and only an older row needs its body.
+    The question record stays: whole on an expired hold, to find a late reply, and
+    else only the identity of the question. A hold has it since it was stored,
+    whatever its size, and only an older row needs its body.
     Older readers can decode the empty blob and still see the terminal status.
     Headers that cannot name their principal become an empty string, which is
     never valid: ``{}`` would turn an unknown principal into the unscoped one.
@@ -277,8 +320,7 @@ def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
     from .approvals import _named_scope, _parse_strict_headers
 
     status, raw_headers, question, payload, request_hash, model, held_route = conn.execute(
-        "SELECT status, CAST(raw_request_headers AS BLOB), "
-        "CASE WHEN status='expired' THEN expired_question END, "
+        "SELECT status, CAST(raw_request_headers AS BLOB), expired_question, "
         "CASE WHEN status='expired' THEN raw_request_blob END, request_hash, model, held_route "
         "FROM pending_requests WHERE pending_id=?",
         (pending_id,),
@@ -303,7 +345,7 @@ def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
             if not _is_request_of_hash(payload, model, request_hash):
                 question = None
             elif question is None:
-                question = _question_digest(_decompress_bounded(payload, _MAX_EXPIRED_BODY_BYTES))
+                question = _question_record(_decompress_bounded(payload, _MAX_EXPIRED_BODY_BYTES))
         except Exception:
             question = None
     mark = _named_scope(held_route) if status == "expired" else ""
@@ -312,6 +354,8 @@ def _forget(conn: sqlite3.Connection, pending_id: str) -> None:
         # must never stall the expiry sweep; retire the hold so it cannot authorize a
         # late reply.
         status = "retired"
+    if status != "expired":
+        question = _settled_record(question)
     route = json.dumps([mark]) if mark and status == "expired" else ""
     conn.execute(
         "UPDATE pending_requests SET status=?, raw_request_blob=X'', "
@@ -339,7 +383,7 @@ def _close_hold(
         return False
     if (
         conn.execute(
-            "UPDATE pending_requests SET status=?, expired_question=NULL WHERE pending_id=?",
+            "UPDATE pending_requests SET status=? WHERE pending_id=?",
             (status, pending_id),
         ).rowcount
         != 1
@@ -444,6 +488,8 @@ class PendingStore:
         block_response_builder: Optional[Any] = None,
         question_scope_key: str = "",
         question_hash_builder: Optional[Any] = None,
+        question: str = "",
+        open_hold: Optional[list[PendingRequest]] = None,
     ) -> PendingRequest:
         """Insert a new pending request and return it.
 
@@ -452,6 +498,10 @@ class PendingStore:
         record in ``expired_approval_uses`` commit in ONE ``BEGIN IMMEDIATE``
         transaction so transient lock retries cannot leave partial state or
         duplicate holds.
+
+        ``question`` identifies the user turn, see :data:`_QUESTION_VERSION`. With
+        ``open_hold`` a hold that another request opened in this scope meanwhile goes
+        into that list and is returned, and nothing is stored.
         """
         if not session_id:
             raise ValueError("pending requests require a non-empty session id")
@@ -462,7 +512,7 @@ class PendingStore:
         expires_at = now + ttl_seconds
         request_hash = hash_request(body, model)
         blob = gzip.compress(body, compresslevel=3)
-        question = _question_digest(body)  # used only after the hold has expired
+        record = _question_record(body, question)
         # Credential headers never touch disk — replay re-applies live auth.
         safe_headers = redact_headers(headers)
         headers_json = _json_output.dumps(safe_headers, default=str)
@@ -483,6 +533,7 @@ class PendingStore:
             status="pending",
             projected_input_tokens=projected_input_tokens,
             held_route=HELD_ROUTE.get(),
+            question=question,
         )
         block_resp: Optional[bytes] = (
             block_response_builder(pending) if block_response_builder is not None else None
@@ -500,6 +551,9 @@ class PendingStore:
             _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
 
         with self._write() as conn:
+            if open_hold is not None and (found := self._open_hold(conn, pending)) is not None:
+                open_hold.append(found)
+                return found
             # NB: expired rows are filtered out at SELECT time
             # (``expires_at > now`` predicate). Explicit cleanup is via
             # :meth:`expire_old` — keep store() free of side effects so
@@ -528,7 +582,7 @@ class PendingStore:
                     projected_input_tokens,
                     block_resp,
                     pending.held_route,
-                    question,
+                    record,
                 ),
             )
             if q_hash is not None:
@@ -538,6 +592,33 @@ class PendingStore:
                 )
 
         return pending
+
+    @staticmethod
+    def _open_hold(conn: sqlite3.Connection, new: PendingRequest) -> Optional[PendingRequest]:
+        """The newest hold in the scope of ``new``, when it still waits for its reply.
+
+        A damaged one can get no reply, so it does not count.
+        """
+        from .approvals import _parse_strict_headers, scope_key
+
+        key = scope_key(new.session_id, new.model, new.raw_request_headers)
+        for row in conn.execute(
+            "SELECT * FROM pending_requests WHERE session_id = ? AND model = ? "
+            "ORDER BY created_at DESC, rowid DESC",
+            (new.session_id, new.model),
+        ):
+            headers = _parse_strict_headers(row["raw_request_headers"])
+            if headers is None:
+                return None
+            if scope_key(new.session_id, new.model, headers) == key:  # type: ignore[arg-type]
+                if row["status"] != "pending":
+                    return None
+                try:
+                    found = _row_to_pending(row)
+                except HoldDataError:
+                    return None
+                return found if found.expires_at > time.time() else None
+        return None
 
     def remember_block_response(self, pending_id: str, response: bytes) -> None:
         with self._write() as conn:
@@ -571,55 +652,48 @@ class PendingStore:
         principal_key = (
             scope_key(session_id, "", headers) if model is None and headers is not None else None
         )
-        rows = self._query(
-            "SELECT * FROM pending_requests WHERE session_id = ? "
-            "ORDER BY created_at DESC, rowid DESC",
-            (session_id,),
-        )
-        fenced_models: set[str] = set()
-        for row in rows:
-            row_headers = _parse_strict_headers(row["raw_request_headers"])
-            if row_headers is None:
-                # A newer row in this session has unreadable headers: fence the scope
-                # (stop scanning) so an older hold can never be mistakenly replayed.
-                return None
-            if key is not None:
-                if scope_key(session_id, row["model"], row_headers) != key:  # type: ignore[arg-type]
-                    continue
-                # A settled row fences older holds in this exact scope.
-                if row["status"] not in ("pending", "expired"):
+        # Read the small columns first. The held body belongs to one row only, and
+        # that row is read again when another request settled it in between.
+        while True:
+            rows = self._query(
+                "SELECT rowid, created_at, model, status, raw_request_headers "
+                "FROM pending_requests WHERE session_id = ?",
+                (session_id,),
+            )
+            rows.sort(key=lambda row: (row["created_at"], row["rowid"]), reverse=True)
+            fenced_models: set[str] = set()
+            found = None
+            for row in rows:
+                row_headers = _parse_strict_headers(row["raw_request_headers"])
+                if row_headers is None:
+                    # A newer row in this session has unreadable headers: fence the scope
+                    # (stop scanning) so an older hold can never be mistakenly replayed.
                     return None
+                is_open = row["status"] in ("pending", "expired")
+                if key is not None:
+                    if scope_key(session_id, row["model"], row_headers) != key:  # type: ignore[arg-type]
+                        continue
+                elif principal_key is not None:
+                    if scope_key(session_id, "", row_headers) != principal_key:  # type: ignore[arg-type]
+                        continue
+                    if row["model"] in fenced_models:
+                        continue
+                    if not is_open:
+                        fenced_models.add(row["model"])
+                        continue
+                # A settled row fences older holds in this exact scope.
+                found = row if is_open else None
+                break
+            if found is None:
+                return None
+            full = self._query("SELECT * FROM pending_requests WHERE rowid = ?", (found["rowid"],))
+            if full and full[0]["status"] in ("pending", "expired"):
                 try:
-                    decoded = _row_to_pending(row)
+                    decoded = _row_to_pending(full[0])
                 except HoldDataError:
                     # Scope is established: a corrupt newer hold fences older holds!
                     return None
                 return decoded if decoded.status in ("pending", "expired") else None
-            if principal_key is not None:
-                if scope_key(session_id, "", row_headers) != principal_key:  # type: ignore[arg-type]
-                    continue
-                row_model = row["model"]
-                if row_model in fenced_models:
-                    continue
-                if row["status"] not in ("pending", "expired"):
-                    fenced_models.add(row_model)
-                    continue
-                try:
-                    decoded = _row_to_pending(row)
-                except HoldDataError:
-                    return None
-                if decoded.status not in ("pending", "expired"):
-                    fenced_models.add(row_model)
-                    continue
-                return decoded
-            if row["status"] not in ("pending", "expired"):
-                return None
-            try:
-                decoded = _row_to_pending(row)
-            except HoldDataError:
-                return None
-            return decoded if decoded.status in ("pending", "expired") else None
-        return None
 
     def earlier_hold(self, session_id: str, headers: dict[str, str]) -> Optional[PendingRequest]:
         """The latest open hold of an earlier version for this principal, whatever its model."""
@@ -713,6 +787,19 @@ class PendingStore:
             (pending_id,),
         )
         return _row_to_pending(row) if row else None
+
+    def _states(self, pending_ids: Iterable[str]) -> set[str]:
+        """The states of these holds. A live one is ``pending``, and one past its time is not."""
+        found = set()
+        for pending_id in pending_ids:
+            row = self._query_one(
+                "SELECT CASE WHEN status = 'pending' AND expires_at <= ? THEN 'expired' "
+                "ELSE status END FROM pending_requests WHERE pending_id = ?",
+                (time.time(), pending_id),
+            )
+            if row is not None:
+                found.add(str(row[0]))
+        return found
 
     def _get_with_generation(self, pending_id: str) -> Optional[tuple[PendingRequest, int]]:
         """Read-only lookup returning ``(PendingRequest, generation)`` bound to SQLite ``rowid``.
@@ -1004,6 +1091,7 @@ class PendingStore:
         revoke_session_approvals: bool = False,
         require_open_transition: bool = False,
         reply_revoke_scope: Optional[tuple[str, str]] = None,
+        seen_at: Optional[float] = None,
     ) -> tuple[bool, str, int]:
         """Atomically end a hold and revoke session approvals in one SQLite transaction.
 
@@ -1021,6 +1109,7 @@ class PendingStore:
           ``raw_request_headers`` without treating them as ``{}``. When target or
           sibling session hold headers are corrupted, still discards the hold,
           omits the ``revoked:v1`` marker, and returns ``(False, reason, gen)``.
+        - A grant made after ``seen_at``, when the cancel arrived, stays.
         """
         from .approvals import _ensure_schema as _ensure_approvals_schema
         from .approvals import _parse_strict_headers, _revoke_session_in_tx, scope_key
@@ -1089,7 +1178,7 @@ class PendingStore:
                         sess_key,
                         model_key,
                         session_id=session_id,
-                        cancelled_pending_id="",
+                        seen_at=seen_at,
                     )
                     if reply_revoke_scope is not None:
                         reply_sess_key, reply_model_key = reply_revoke_scope
@@ -1099,7 +1188,7 @@ class PendingStore:
                                 reply_sess_key,
                                 reply_model_key,
                                 session_id=session_id,
-                                cancelled_pending_id="",
+                                seen_at=seen_at,
                             )
                     if corrupted_other > 0:
                         return False, "corrupted_session_hold_headers", gen
@@ -1156,6 +1245,10 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
     can_approve = not forgotten and (row["held_route"] or past_due)
     if can_approve and row["request_hash"] != hash_request(body, row["model"]):
         raise HoldDataError("hash_mismatch", "Persisted request does not match its hash")
+    try:
+        question = _asked(row["expired_question"], row["status"])
+    except ValueError:
+        question = ""  # ContextApprovals.last_question refuses each reply then.
     pending = PendingRequest(
         pending_id=row["pending_id"],
         session_id=row["session_id"],
@@ -1173,6 +1266,7 @@ def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
         projected_input_tokens=row["projected_input_tokens"],
         block_response=row["block_response"],
         held_route=row["held_route"],
+        question=question,
     )
     if pending.status == "expired" and row["expired_question"] is not None:
         try:
