@@ -10,7 +10,9 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import socket
 import sqlite3
+import time
 from contextlib import closing
 from typing import Any
 
@@ -20,6 +22,7 @@ import pytest
 from tokenpak.proxy import _model_gateway, _named_routes, config, server
 from tokenpak.proxy.custom_providers import CustomProvider
 from tokenpak.proxy.router import ProviderRouter
+from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 
 _OPENAI_KEY = "sk-" + "proj-" + "synthetic" * 4
 _CLAUDE_KEY = "sk-" + "ant-api03-" + "synthetic"
@@ -101,7 +104,7 @@ def _visible(proxy, headers=None) -> list[str]:
 
 
 def _rows(tmp_path, query: str) -> list[Any]:
-    with closing(sqlite3.connect(tmp_path / "guard.db")) as connection:
+    with closing(sqlite3.connect(tmp_path / "guard.db")) as connection, connection:
         return [row[0] for row in connection.execute(query)]
 
 
@@ -276,6 +279,56 @@ def test_a_body_that_cannot_be_decoded_goes_nowhere(proxy, coding):
     )
 
 
+def test_a_body_that_is_too_large_after_decompression_goes_nowhere(proxy, monkeypatch):
+    raw = json.dumps(_chat("openai/gpt-4o", "a" * 5_000)).encode()
+    packed = gzip.compress(raw)
+    headers = {**_OPENAI, "Content-Encoding": "gzip"}
+    monkeypatch.setenv("TOKENPAK_MAX_DECOMPRESSED_REQUEST_BYTES", str(len(raw) - 1))
+    assert len(packed) < len(raw) - 1
+    assert _refused(proxy, _CHAT, packed, headers) == (413, "request_too_large")
+    monkeypatch.setenv("TOKENPAK_MAX_DECOMPRESSED_REQUEST_BYTES", str(len(raw)))
+    assert _send(proxy, _CHAT, packed, headers)[0] == 200
+
+
+class _Endless(httpx.SyncByteStream):
+    """An answer that goes on until the proxy closes it, or for 20 seconds."""
+
+    closed = False
+
+    def __iter__(self):
+        for number in range(2_000):
+            if self.closed:
+                return
+            yield f'data: {{"choices": [], "n": {number}}}\n\n'.encode()
+            time.sleep(0.01)
+        raise AssertionError("the proxy did not close the answer")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_a_client_that_leaves_ends_the_streamed_answer(proxy):
+    answer = _Endless()
+    proxy.answer = lambda request: httpx.Response(
+        200, stream=answer, headers={"Content-Type": "text/event-stream"}
+    )
+    body = json.dumps({**_chat("west/meta/llama-3"), "stream": True}).encode()
+    head = f"POST {_CHAT} HTTP/1.1\r\nHost: 127.0.0.1:{proxy.port}\r\n"
+    head += f"Content-Length: {len(body)}\r\n\r\n"
+    with closing(socket.create_connection(("127.0.0.1", proxy.port), timeout=10)) as client:
+        client.sendall(head.encode() + body)
+        received = b""
+        while b'"n": 3' not in received:
+            piece = client.recv(4096)
+            assert piece, received
+            received += piece
+    # An HTTP/1.0 answer, so no client uses this connection again.
+    assert received.startswith(b"HTTP/1.0 200")
+    assert proxy.shutdown.wait_for_drain(10)
+    assert answer.closed
+    assert json.loads(proxy.received[0].content)["model"] == "meta/llama-3"
+
+
 @pytest.mark.parametrize(
     ("method", "path", "status"),
     [
@@ -412,7 +465,7 @@ def test_only_the_same_route_releases_a_hold(proxy, tmp_path, held, other, reply
 
 
 @pytest.mark.parametrize("other", ["named", "other-model"])
-def test_a_saved_approval_counts_for_one_provider_on_the_gateway(proxy, tmp_path, other):
+def test_another_route_does_not_use_a_saved_approval_of_the_gateway(proxy, tmp_path, other):
     _configure(proxy, ["west/gpt-4o", "local/gpt-4o"])
     path, model = _ROUTES["gateway"]
     _hold(proxy, path, model)
@@ -426,6 +479,51 @@ def test_a_saved_approval_counts_for_one_provider_on_the_gateway(proxy, tmp_path
     assert _send(proxy, other_path, _chat(other_model, "[TPK: cancel]"), _OPAQUE)[0] == 200
     assert _rows(tmp_path, left) == []
     assert len(proxy.received) == 1
+
+
+def test_a_saved_approval_counts_for_one_endpoint_on_the_gateway(proxy, tmp_path):
+    _configure(proxy, ["west/gpt-4o"])
+    _hold(proxy, _CHAT, "west/gpt-4o")
+    approval = _chat("west/gpt-4o", "[TPK: allow=session max=$5] go")
+    assert _send(proxy, _CHAT, approval, _OPAQUE)[0] == 200
+    assert _send(proxy, _CHAT, _chat("west/gpt-4o", "more " + _LONG), _OPAQUE)[0] == 200
+    left = "SELECT remaining_cost FROM context_approvals"
+    before = _rows(tmp_path, left)
+    assert len(before) == 1
+    other = {"model": "west/gpt-4o", "input": "more " + _LONG}
+    assert _send(proxy, _RESPONSES, other, _OPAQUE)[0] == 402
+    assert (len(proxy.received), _rows(tmp_path, left)) == (2, before)
+
+
+@pytest.mark.parametrize("swept", [False, True], ids=["due", "swept"])
+@pytest.mark.parametrize(
+    ("path", "model"),
+    [("/v1/chat/completions", "gpt-4o"), _ROUTES["named"], _ROUTES["other-model"]],
+    ids=["ordinary", "named", "other-provider"],
+)
+def test_a_late_reply_approves_only_the_same_gateway_endpoint(proxy, tmp_path, path, model, swept):
+    _configure(proxy, ["west/gpt-4o", "local/gpt-4o"])
+
+    def late(name: str) -> dict[str, Any]:
+        body = _chat(name, _LONG)
+        body["messages"] += [
+            {"role": "assistant", "content": "The request is held. Proceed?"},
+            {"role": "user", "content": "yes"},
+        ]
+        return body
+
+    _hold(proxy, _CHAT, "west/gpt-4o")
+    _rows(tmp_path, f"UPDATE pending_requests SET expires_at = {time.time() - 5}")
+    if swept:
+        assert PendingStore(str(tmp_path / "guard.db")).expire_old() == 1
+        [stored] = _rows(tmp_path, "SELECT held_route FROM pending_requests")
+        # The mark says that the gateway was used. It has no provider and no address.
+        assert json.loads(stored)[0].startswith("/gateway/p/#")
+        assert "west" not in stored and "completions" not in stored
+    assert _send(proxy, path, late(model), _OPAQUE)[0] == 402
+    assert proxy.received == []
+    assert _send(proxy, _CHAT, late("west/gpt-4o"), _OPAQUE)[0] == 200
+    assert [str(request.url) for request in proxy.received] == [_WEST]
 
 
 def test_a_refused_request_uses_no_directive(proxy):
