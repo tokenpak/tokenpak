@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import _sqlite
 from .contracts import RiskEstimate, TIPDirective
-from .pending import _close_hold, _forget
+from .pending import HELD_ROUTE, _close_hold, _forget
 
 __all__: list[str] = []
 
@@ -28,6 +28,23 @@ def scope_key(session: str, model: str, headers: dict[str, str]) -> str:
             ]
         ).encode()
     ).hexdigest()
+
+
+def _named_provider(held_route: str) -> str:
+    """The provider that the client named in the path of a request, or ``""``."""
+    from tokenpak.proxy._named_routes import scope
+
+    return scope(json.loads(held_route)[0])
+
+
+def _grant_key(key: str) -> str:
+    """*key* for a saved approval: one of a named provider route counts only there.
+
+    Holds, used replies and used directives keep *key*, so another URL never
+    hides a decision that is open or an approval that is spent.
+    """
+    name = _named_provider(HELD_ROUTE.get())
+    return hashlib.sha256(json.dumps([key, name]).encode()).hexdigest() if name else key
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -160,7 +177,7 @@ class ContextApprovals:
                 self.path,
                 "SELECT 1 FROM context_approvals WHERE scope_key = ? "
                 "AND (expires_at IS NULL OR expires_at > ?)",
-                (key, time.time()),
+                (_grant_key(key), time.time()),
                 (_ensure_schema,),
             )
             is not None
@@ -193,14 +210,15 @@ class ContextApprovals:
             != 1
         ):
             return
+        grant = _grant_key(key)
         conn.execute(
             "INSERT OR REPLACE INTO context_approvals VALUES (?, ?, ?, ?)",
-            (key, expires, tip.max_tokens, remaining),
+            (grant, expires, tip.max_tokens, remaining),
         )
         if session_scope_key:
             conn.execute(
                 "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
-                (session_scope_key, f"grant:{key}", now),
+                (session_scope_key, f"grant:{grant}", now),
             )
 
     def create(
@@ -226,6 +244,7 @@ class ContextApprovals:
             self._insert_grant_in_tx(conn, key, tip, risk, turn, session_scope_key, time.time())
 
     def revoke(self, key: str) -> None:
+        key = _grant_key(key)
         with self._connect() as conn:
             conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (key,))
 
@@ -264,6 +283,7 @@ class ContextApprovals:
 
     def redeem(self, key: str, risk: RiskEstimate, keep: bool = False) -> bool:
         """Use the grant for a request. One above its ``max`` ends it, except with ``keep``."""
+        key = _grant_key(key)
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT expires_at, max_tokens, remaining_cost FROM context_approvals WHERE scope_key = ?",
@@ -491,6 +511,11 @@ class ContextApprovals:
                 return False
             if decoded.status not in ("pending", "expired"):
                 return False  # A damaged question digest cannot authorize a reply.
+            # The client sends an expired request again itself, so no route check
+            # of a replay runs. Its approval still counts for one named route only.
+            held_for = _named_provider(decoded.held_route or '[""]')
+            if held_for != _named_provider(HELD_ROUTE.get()):
+                return False
             now = time.time()
             if not _close_hold(conn, pending_id, "consumed", expired_by=now):
                 return False

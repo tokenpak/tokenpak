@@ -227,9 +227,23 @@ Refactor the auth flow.
 <long prompt>
 ```
 
+### Another URL for the same session
+
+A hold and its approval belong to the route of the request. This includes a
+[named provider route](REST_API.md#named-provider-routes) such as `/p/anthropic/v1/messages`:
+
+- A `yes` through another route sends nothing, and the held request still waits.
+- An `allow=15m` or `allow=session` approval counts for one provider name, or for the URLs without
+  a name. The other ones ask again.
+- A directive that is used is used for every URL.
+- `no` and `[TPK: cancel]` work through every URL.
+
 ---
 
 ## For headless cycles / agents
+
+**Headless callers are held like all others.** The guard has no way to verify that no person waits for
+an answer. A URL, a header or a client name is not a proof, so none of them turns a hold into an advisory.
 
 Background agents (cron jobs, scheduled cycles, automated pipelines) have no human at the prompt. They MUST follow the spend-guard agent contract:
 
