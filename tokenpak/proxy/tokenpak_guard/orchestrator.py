@@ -1073,12 +1073,15 @@ def _resolve_inbound(
     if not _tip_acts(tip_directive) and (
         reply.resent
         or hold.request_hash == request_hash
+        or (reply.question_key and hold.question == reply.question_key)
         or _held_turn(hold) == approval_turn(forward_body)
     ):
         # The held request itself, resent after the anti-loop window or
         # after a transform (e.g. DLP redact) altered the held blob, or a
         # later request of the same user turn, is never a reply to the
         # hold: a held "continue" turn never approves itself (TPK-015).
+        # A transform can change the held text, so the question of the client
+        # decides. Only a hold of an earlier version does not have that one.
         if not expired:
             return waiting
         approving = False
