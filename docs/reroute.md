@@ -69,10 +69,11 @@ Environment variable overrides:
 | `auto` | Not available in this version. It works as `confirm` and says so. |
 
 - `reroute.mode: off` wins over each value: the `402` then adds nothing. `tokenpak reroute transfer` still works when you type it.
-- `tokenpak setup` and `tokenpak init` write `confirm` only if there is no configuration file yet. An existing file keeps its value, or has none.
+- Each command that makes the first configuration file writes `confirm`: `tokenpak setup`, `init`, `config init`, `home init`, `config set` and `doctor --fix`. An existing file does not get it, also when one of these commands replaces the file. `setup` and `init` then keep the value that it has.
 - A value that is not known is an error in `tokenpak config validate`. The proxy then uses `advise`.
 - `tokenpak reroute status` shows which preference applies and why.
-- TokenPak starts no client and sends nothing by itself. The commands name the database and the handoff folder of the proxy, so they work in each terminal. The one confirmation is the command that you run, see [Move a held request into a new session](#move-a-held-request-into-a-new-session).
+- The `402` offers nothing for a request without a thread name while a request of a named agent thread of the same session is held. The guard refuses a reply to it until the named one is answered.
+- TokenPak starts no client and sends nothing by itself. The commands name the database and the handoff folder of the proxy, so they do not depend on the folder or the variables of your terminal. On Windows they are for PowerShell: Git Bash and `cmd` read some paths in another way. The one confirmation is the command that you run, see [Move a held request into a new session](#move-a-held-request-into-a-new-session).
 
 The `402` never repeats text of your request. For a held request above 2 MB it has only the preview command, because TokenPak then makes no forecast. The limit covers the forecast only: the hold and the preview still read the whole request. When `reroute.mode: enforce` pauses a request, the answer keeps its own two choices and offers no transfer. If the forecast fails, or if the credential check refuses the handoff, the answer stays as it is without a preference. If your request had `[TPK: reroute=skip]`, TokenPak does not recommend a new session for it.
 
