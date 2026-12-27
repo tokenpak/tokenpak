@@ -13,6 +13,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -29,6 +30,9 @@ pytestmark = pytest.mark.needs_proxy
 LEAD, A, B = "lead", "agent-a", "agent-b"
 SMALL = "Write a haiku about autumn leaves."
 CLIENTS = ["codex_responses", "codex_chat", "claude"]
+#: What TokenPak 1.38.0 stored. The header of the file names the sessions.
+PUBLISHED = Path(__file__).resolve().parents[2] / "fixtures/guard_threads_v1380.sql"
+ALLOW, MAX = "[TPK: allow=once] go", "[TPK: max=30k_tokens] go"
 
 
 @pytest.fixture(params=["0", "1"], ids=["reservations_off", "reservations_on"])
@@ -42,6 +46,7 @@ class _Client:
 
     def __init__(self, rig: _Rig, kind: str) -> None:
         self.rig, self.kind = rig, kind
+        self.session = LEAD  # The thread of a lead has the id of its session.
 
     def body(self, text: str, large: str = "") -> dict[str, Any]:
         """A request with this newest text, and with ``large`` one that is held."""
@@ -64,7 +69,12 @@ class _Client:
         if self.kind == "claude":
             own = [] if agent == LEAD else [("X-Claude-Code-Agent-Id", agent)]
             return [("X-Claude-Code-Session-Id", LEAD), *own]
-        return [("session-id", LEAD), ("thread-id", agent)]
+        return self.named(agent)
+
+    def named(self, *agents: str) -> list[tuple[str, str]]:
+        """The headers with the thread of each of these agents. None is an unnamed request."""
+        threads = [self.session if agent == LEAD else agent for agent in agents]
+        return [("session-id", self.session), *(("thread-id", name) for name in threads)]
 
     def post(self, body: dict[str, Any], headers: list[tuple[str, str]]) -> httpx.Response:
         paths = {"codex_responses": "/v1/responses", "claude": "/v1/messages"}
@@ -88,10 +98,6 @@ class _Client:
         said = "ok" if isinstance(old, str) else [{**old[0], "text": "ok"}]
         body[key] += [{**body[key][1], "content": said}, self.body(text)[key][0]]
         return self.post(body, self.headers(agent) if headers is None else headers)
-
-    def as_published(self) -> None:
-        """Give the records of used words the scope that a published version writes."""
-        self.sql("UPDATE OR IGNORE expired_approval_uses SET scope_key = substr(scope_key, 1, 64)")
 
     def hold(self, agent: str) -> str:
         """Let the guard hold a request of this agent. The result is the id of the hold."""
@@ -127,9 +133,22 @@ def client(tmp_path, monkeypatch: pytest.MonkeyPatch, reservations: str):
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
     made: list[_Rig] = []
 
-    def make(kind: str) -> _Client:
+    def make(kind: str, published: str = "") -> _Client:
+        """With ``published``, the agents go on in this session of TokenPak 1.38.0."""
+        if published:
+            with closing(sqlite3.connect(tmp_path / "guard.db")) as conn:
+                conn.executescript(PUBLISHED.read_text(encoding="utf-8"))
+                conn.execute("PRAGMA user_version = 2")
+                # As in an upgrade within the lifetime of the hold that still waits.
+                conn.execute(
+                    "UPDATE pending_requests SET expires_at = ? WHERE status = 'pending'",
+                    (time.time() + 600,),
+                )
+                conn.commit()
         made.append(_Rig(tmp_path))
-        return _Client(made[-1], kind)
+        c = _Client(made[-1], kind)
+        c.session = published or LEAD
+        return c
 
     yield make
     for rig in made:
@@ -168,13 +187,22 @@ def test_each_open_hold_gets_only_the_answer_of_its_own_thread(client, kind):
 
 
 @pytest.mark.parametrize("kind", CLIENTS[:2])
-def test_agents_with_the_same_question_and_the_same_answer(client, kind):
+@pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
+@pytest.mark.parametrize("questions", ["same", "different"])
+def test_agents_with_the_same_answer(client, kind, questions, late):
     """Neither the repeat check nor the record of a used answer mixes the agents."""
     c = client(kind)
-    held = {agent: _error(c.ask(agent, "Go.", large="one"))["pending_id"] for agent in (LEAD, A, B)}
+
+    def ask(agent: str) -> str:
+        words = ("Go.", "one") if questions == "same" else (f"Question of {agent}", agent)
+        return _error(c.ask(agent, words[0], large=words[1]))["pending_id"]
+
+    held = {agent: ask(agent) for agent in (LEAD, A, B)}
     assert len(set(held.values())) == 3
     for agent in (A, LEAD, B):
-        assert _error(c.ask(agent, "Go.", large="one"))["pending_id"] == held[agent]
+        assert ask(agent) == held[agent]
+    if late:
+        c.expire()
     for count, agent in enumerate((A, B, LEAD), 1):
         assert c.ask(agent, "yes").status_code == 200
         assert (len(c.sent), c.status()[held[agent]]) == (count, "consumed")
@@ -257,18 +285,6 @@ def test_a_stored_thread_that_is_no_text_is_damage(client, stored):
     assert (c.sent, c.status()) == ([], {held: "pending"})
 
 
-def test_a_hold_of_an_earlier_version_that_forgot_its_thread(client):
-    """Only the lead can still answer it, as before."""
-    c = client("codex_chat")
-    held = c.hold(LEAD)
-    c.sql("UPDATE pending_requests SET raw_request_headers = '{}'")
-    for text in ("yes", "no"):
-        assert c.ask(A, text).status_code == 200
-    assert (len(c.sent), c.status()) == (2, {held: "pending"})
-    assert c.ask(LEAD, "yes").status_code == 200
-    assert (len(c.sent), c.status()) == (3, {held: "consumed"})
-
-
 def test_a_damaged_hold_stops_only_its_own_thread(client):
     c = client("codex_responses")
     c.hold(LEAD)
@@ -326,31 +342,133 @@ def test_a_grant_and_a_used_directive_are_for_the_whole_session(client):
     assert c.ask(B, "more", large="three").status_code == 200
 
 
-@pytest.mark.parametrize("ids", [[A], [A, A], [LEAD, LEAD], [""]])
-@pytest.mark.parametrize("words", ["[TPK: allow=once] go", "[TPK: max=30k_tokens] go"])
-def test_a_used_directive_stays_used_after_an_upgrade_or_with_another_id(client, ids, words):
-    c = client("codex_responses")
+@pytest.mark.parametrize("ids", [[A], [B], [A, A], [LEAD, LEAD], [""], []])
+@pytest.mark.parametrize("words", [ALLOW, MAX], ids=["allow", "max"])
+@pytest.mark.parametrize("upgraded", [False, True])
+def test_a_used_directive_stays_used_after_an_upgrade_or_with_another_id(
+    client, ids, words, upgraded
+):
     first = LEAD if LEAD in ids else A
-    assert c.ask(first, words, large="one").status_code == 200
-    c.as_published()
-    headers = [("session-id", LEAD), *(("thread-id", name) for name in ids)]
-    assert c.post(c.body(words, large="one"), headers).status_code == 402
-    assert len(c.sent) == 1
+    session = f"{'lead' if first == LEAD else 'agent'}-{'allow' if words == ALLOW else 'max'}"
+    c = client("codex_responses", session if upgraded else "")
+    if not upgraded:
+        assert c.ask(first, words, large="one").status_code == 200
+    before = len(c.sent)
+    assert c.post(c.body(words, large="one"), c.named(*ids)).status_code == 402
+    assert len(c.sent) == before
 
 
-@pytest.mark.parametrize("late", [False, True])
-def test_a_reply_used_before_an_upgrade_releases_no_other_hold(client, late):
+@pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
+@pytest.mark.parametrize("upgraded", [False, True])
+def test_a_used_reply_releases_no_other_hold(client, late, upgraded):
     """A client can send the request with the old "yes" again after its next question."""
-    c = client("codex_responses")
-    c.hold(A)
-    if late:
-        c.expire()
-    assert c.answer(A, "yes").status_code == 200
-    c.as_published()
+    c = client("codex_responses", f"answered-{'late' if late else 'live'}" if upgraded else "")
+    if not upgraded:
+        c.hold(A)
+        if late:
+            c.expire()
+        assert c.answer(A, "yes").status_code == 200
     other = _error(c.ask(A, "Another question", large="other"))["pending_id"]
     before = len(c.sent)
     assert c.answer(A, "yes").status_code == 402
     assert (len(c.sent), c.status()[other]) == (before, "pending")
+    assert c.ask(A, "go ahead").status_code == 200
+    assert (len(c.sent), c.status()[other]) == (before + 1, "consumed")
+
+
+#: Which thread can answer a hold, by the thread of the hold.
+OWNERS = {"named": A, "session": LEAD, "none": None, "published": A}
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+@pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
+@pytest.mark.parametrize("text", ["yes", "no", "[TPK: cancel]", ALLOW])
+def test_which_thread_can_answer_a_hold(client, owner, late, text):
+    """The thread of the hold against the thread of the reply."""
+    published = ("ended" if late else "open") if owner == "published" else ""
+    c = client("codex_responses", published)
+
+    def names(agent: Any) -> list[tuple[str, str]]:
+        return c.named(*([agent] if agent else []))
+
+    def reply(agent: Any, words: str) -> httpx.Response:
+        return c.post(c.body(words), names(agent))
+
+    if published:
+        stored = c.rig.rows("pending_requests", "session_id || ' ' || pending_id")
+        held = dict(row.split() for row in stored)[published]
+        url = f"http://127.0.0.1:{c.rig.upstream.server_address[1]}/v1/responses"
+        c.sql(  # The provider had another port.
+            "UPDATE pending_requests SET target_url = ?, "
+            "held_route = replace(held_route, target_url, ?)",
+            (url, url),
+        )
+    else:
+        held = _error(c.post(c.body("Question", large="x"), names(OWNERS[owner])))["pending_id"]
+        _expire(c, "swept" if late else "live")
+
+    for asking in (None, B, A, LEAD):
+        if asking == OWNERS[owner]:
+            continue
+        before, sent = _rows(c), len(c.sent)
+        # A directive counts once in the session, so each agent has its own words.
+        response = reply(asking, f"{text} {asking}" if text == ALLOW else text)
+        if asking is None:  # It can be from the thread of the hold.
+            assert _error(response)["reason"] == "reply_target_uncertain"
+            assert (len(c.sent), _rows(c)) == (sent, before)
+            continue
+        # Another agent said it. It is no answer, and goes on as a message.
+        assert response.status_code == 200, (asking, response.text)
+        assert (len(c.sent), "question" in "".join(c.sent).lower()) == (
+            sent + (text != "[TPK: cancel]"),
+            False,
+        )
+        assert c.status()[held] == ("expired" if late else "pending")
+    # The hold still waits for its own thread.
+    sent, approved = len(c.sent), text not in ("no", "[TPK: cancel]")
+    response = reply(OWNERS[owner], text)
+    assert response.status_code == 200, response.text
+    assert (len(c.sent) - sent, c.status()[held]) == (
+        approved,
+        "consumed" if approved else "discarded",
+    )
+    assert late or not approved or "question" in c.sent[-1].lower()
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
+@pytest.mark.parametrize("text", ["yes", "no", ALLOW])
+def test_the_lead_answers_its_own_hold_and_not_a_newer_unnamed_one(client, text, late):
+    c = client("codex_responses")
+    own = c.hold(LEAD)
+    unnamed = _error(c.post(c.body("Unnamed question", large="x"), c.named()))["pending_id"]
+    if late:
+        c.expire()
+    assert c.ask(LEAD, text).status_code == 200
+    ends = "discarded" if text == "no" else "consumed"
+    assert c.status()[own] == ends and _waits(c, unnamed)
+    assert "Unnamed question" not in "".join(c.sent)
+    before = len(c.sent)
+    assert c.post(c.body("yes"), c.named()).status_code == 200
+    assert (len(c.sent), c.status()) == (before + 1, {own: ends, unnamed: "consumed"})
+
+
+@pytest.mark.parametrize("large", ["", "big"], ids=["small", "large"])
+@pytest.mark.parametrize(
+    "text",
+    ["[TPK: allow=session]", "[TPK: allow=15m] go", "[TPK: bypass]", "[TPK: allow=once] Do this"],
+)
+def test_an_unnamed_approval_waits_until_the_named_hold_has_its_answer(client, text, large):
+    """It can be for the named hold, so it opens no grant and sends nothing."""
+    c = client("codex_responses")
+    held = c.hold(LEAD)
+    before = _rows(c)
+    error = _error(c.post(c.body(text, large=large), c.named()))
+    assert error["reason"] == "reply_target_uncertain"
+    assert "answer yes or no in the thread" in error["message"]
+    assert (c.sent, _rows(c)) == ([], before)
+    assert c.answer(LEAD, "no").status_code == 200
+    assert c.post(c.body(text, large=large), c.named()).status_code == 200
+    assert (len(c.sent), c.status()) == (1, {held: "discarded"})
 
 
 def test_an_estimate_of_a_sub_agent_changes_no_hold(client):

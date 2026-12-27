@@ -56,6 +56,7 @@ from .approvals import (
     ContextApprovals,
     ReplyClaimLost,
     UnreadableHistory,
+    _in_thread,
     _on_held_route,
     scope_key,
     thread_of,
@@ -205,9 +206,10 @@ def _uncertain_response(hold: Optional[PendingRequest], *, unnamed: bool = False
     }
     if unnamed:
         error["message"] = (
-            "TokenPakGuard cannot tell which agent thread of this session sent this reply, and "
+            "TokenPakGuard cannot tell which agent thread of this session sent this message, and "
             "a request of a named one is held. Nothing was sent, and nothing was approved or "
-            "cancelled. Reply in the thread where the request was held."
+            "cancelled. First answer yes or no in the thread where the request was held. Then "
+            "send this message again."
         )
     if hold is not None:
         error |= {"pending_id": hold.pending_id, "expires_at": hold.expires_at}
@@ -565,7 +567,7 @@ def _inbound_hold(
     elif hold is None and approves and intent == Intent.POSITIVE and not subagent:
         # It can be the reply to an open hold that is damaged, which nobody can read.
         uncertain = store._has_corrupt_open_hold(session_id, headers)
-    if cancels or (approves and (hold is not None or intent == Intent.POSITIVE)):
+    if cancels or approves:
         uncertain = uncertain or _unnamed_reply(store, session_id, headers)
     if hold is not None and hold.created_at > seen_at and (approves or cancels):
         uncertain = True  # Another request opened it after this reply arrived.
@@ -985,7 +987,7 @@ def _resolve_inbound(
             hold is not None
             and hold.expires_at > time.time()
             and reply.approves
-            and approvals.answered_another(approval_key, _reply_to(hold, body, reply.reply_at))
+            and _answered_another(approvals, approval_key, hold, body, reply.reply_at)
         ):
             # It is known: this reply approved its own question before.
             return InboundGuardResult(outcome=_held_response(hold))
@@ -1145,12 +1147,15 @@ def _resolve_inbound(
         if not expired:
             return waiting
         approving = False
-    reply_hash = directive_turn or approval_fingerprint(forward_body)
+    # A directive is used for the whole session, a bare answer only in its thread.
+    words = approval_fingerprint(forward_body)
+    reply_hash = directive_turn or _in_thread(hold.raw_request_headers, words)
     # The text behind a used directive ("go") is used too.
     if approving and (
         spent
         or approvals.reply_used(approval_key, reply_hash)
-        or approvals.answered_another(approval_key, _reply_to(hold, body, reply.reply_at))
+        or approvals.reply_used(approval_key, words)  # An earlier version stored no thread.
+        or _answered_another(approvals, approval_key, hold, body, reply.reply_at)
     ):
         if not expired:
             return waiting
@@ -2323,10 +2328,22 @@ def _held_turn(pending: PendingRequest) -> str:
     return approval_turn(pending.raw_request_blob)
 
 
-def _reply_to(pending: PendingRequest, body: bytes, reply_at: int) -> tuple[str, str]:
+def _reply_to(
+    pending: PendingRequest, body: bytes, reply_at: int, *, named: bool = True
+) -> tuple[str, str]:
     """The keys of a reply, and of that reply together with the question of a hold."""
-    reply = f"reply:{approval_turn(body, reply_at)}"
+    turn = approval_turn(body, reply_at)
+    reply = f"reply:{_in_thread(pending.raw_request_headers, turn) if named else turn}"
     return reply, f"{reply}:{_held_turn(pending)}"
+
+
+def _answered_another(
+    approvals: ContextApprovals, key: str, hold: PendingRequest, body: bytes, reply_at: int
+) -> bool:
+    """Whether this reply was for another question of its thread, or of an unknown one."""
+    # An earlier version stored the answer without its thread.
+    answers = {_reply_to(hold, body, reply_at, named=named) for named in (True, False)}
+    return any(approvals.answered_another(key, answer) for answer in answers)
 
 
 def _question(pending: PendingRequest, body: bytes) -> str:
