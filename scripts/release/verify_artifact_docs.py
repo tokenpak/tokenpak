@@ -512,7 +512,11 @@ def verify(args):
     minor = published.rsplit(".", 1)[0]
     supported = re.findall(r"(?m)^\|\s*([\d.]+x)\b[^|]*\|\s*✅", security)
     unsupported_rows = re.findall(r"(?m)^\|\s*<\s*([\d.]+)\b[^|]*\|\s*❌", security)
-    if supported != [line] or (unsupported_rows and unsupported_rows != [minor]):
+    # The commit of a minor release already names its own line, before it is public.
+    if not any(
+        supported == [f"{own}.x"] and unsupported_rows in ([], [own])
+        for own in (minor, version.rsplit(".", 1)[0])
+    ):
         errors.append(f"SECURITY.md expected only {line} per supplied public wheel")
     roadmap = read("docs/roadmap.md")
     roadmap_versions = re.findall(rf"(?m)^##\s+Latest published release:\s+v({VERSION})\b", roadmap)
@@ -604,6 +608,7 @@ def main(argv=None):
         with args.output.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, sort_keys=True, indent=2)
             stream.write("\n")
+        print(*report["errors"], sep="\n", file=sys.stderr)
         return 1 if report["errors"] else 0
     except (
         ValueError,

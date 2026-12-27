@@ -1,6 +1,6 @@
 {
   "version": "1.1",
-  "generated_at": "2026-09-01T14:21:53Z",
+  "generated_at": "2026-12-27T23:29:10Z",
   "guarded_globs": [
     "release*.yml",
     "release-rehearsal.yml"
@@ -23,6 +23,12 @@
       "job": "build-artifacts",
       "id": "",
       "name": "Build sdist + wheel"
+    },
+    {
+      "workflow": "release-rehearsal.yml",
+      "job": "build-artifacts",
+      "id": "",
+      "name": "Check the archives against their guides and the last public wheel"
     },
     {
       "workflow": "release-rehearsal.yml",
@@ -59,6 +65,12 @@
       "job": "build-artifacts",
       "id": "",
       "name": "Upload artifacts (rehearsal \u2014 never published)"
+    },
+    {
+      "workflow": "release-rehearsal.yml",
+      "job": "build-artifacts",
+      "id": "",
+      "name": "Upload documentation manifest"
     },
     {
       "workflow": "release-rehearsal.yml",
@@ -302,6 +314,36 @@
     },
     {
       "workflow": "release.yml",
+      "job": "docs-gate",
+      "id": "",
+      "name": ""
+    },
+    {
+      "workflow": "release.yml",
+      "job": "docs-gate",
+      "id": "",
+      "name": ""
+    },
+    {
+      "workflow": "release.yml",
+      "job": "docs-gate",
+      "id": "",
+      "name": "Check the archives against their guides and the last public wheel"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "docs-gate",
+      "id": "",
+      "name": "Download dist artifact"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "docs-gate",
+      "id": "",
+      "name": "Upload documentation manifest"
+    },
+    {
+      "workflow": "release.yml",
       "job": "leak-scan",
       "id": "",
       "name": ""
@@ -474,6 +516,11 @@
       "workflow": "release.yml",
       "job": "build",
       "if": "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "docs-gate",
+      "if": "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, 'rc') && !contains(github.ref, 'alpha') && !contains(github.ref, 'beta') }}"
     },
     {
       "workflow": "release.yml",

@@ -246,6 +246,24 @@ def test_stale_or_missing_claims_leave_a_failing_review_receipt(tmp_path, monkey
     assert json.loads(out.read_bytes())["errors"]
 
 
+@pytest.mark.parametrize(("line", "code"), [("1.36", 0), ("1.37", 0), ("1.35", 1), ("1.38", 1)])
+def test_a_minor_release_can_name_its_own_line_before_it_is_public(
+    tmp_path, monkeypatch, capsys, line, code
+):
+    argv, files, _ = _fixture(tmp_path, monkeypatch)
+    public = tmp_path / "tokenpak-1.36.0-py3-none-any.whl"
+    with zipfile.ZipFile(public, "w") as archive:
+        archive.writestr("tokenpak-1.36.0.dist-info/METADATA", META.replace(b"1.37.1", b"1.36.0"))
+    argv[argv.index("--published-wheel") + 1] = str(public)
+    argv[argv.index("--published-wheel-sha256") + 1] = hashlib.sha256(
+        public.read_bytes()
+    ).hexdigest()
+    files["docs/roadmap.md"] = "## Latest published release: v1.36.0\n"
+    files["SECURITY.md"] = f"| {line}.x (latest minor) | ✅ yes |\n| < {line} | ❌ no |\n"
+    assert gate.main(argv) == code
+    assert ("SECURITY.md expected" in capsys.readouterr().err) is bool(code)
+
+
 def test_missing_guide_cannot_pass(tmp_path, monkeypatch):
     argv, files, out = _fixture(tmp_path, monkeypatch)
     del files["docs/faq.md"]
