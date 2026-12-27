@@ -27,7 +27,7 @@ from tokenpak.proxy import server as proxy_server
 from tokenpak.proxy import tokenpak_guard
 from tokenpak.proxy.server import ProxyServer
 from tokenpak.proxy.tokenpak_guard import GuardOutcome, orchestrator, rolling_caps
-from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+from tokenpak.proxy.tokenpak_guard.pending import PendingStore, hash_request
 from tokenpak.proxy.tokenpak_guard.request_accounting import RequestAccounting
 from tokenpak.security.dlp import DLPScanner
 
@@ -693,7 +693,11 @@ def test_a_replay_takes_the_model_from_the_held_body(monkeypatch, bodies, proxy,
     held = _hold(monkeypatch, proxy, model="gpt-4o-mini")
     connection = sqlite3.connect(tmp_path / "guard.db")
     with connection:
-        connection.execute("UPDATE pending_requests SET model = 'gpt-4o'")
+        # The hash of a hold has the name, and another one means a damaged hold.
+        connection.execute(
+            "UPDATE pending_requests SET model = 'gpt-4o', request_hash = ?",
+            (hash_request(held, "gpt-4o"),),
+        )
     connection.close()
     models: list[str] = []
     original = RequestAccounting.admit
