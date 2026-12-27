@@ -583,7 +583,9 @@ def _empty_previews(scripts, home):
         return
     before = set(home.rglob("*"))
     client = json.loads(_call(scripts["tokenpak-repair"]))
-    history = json.loads(_call(scripts["tokenpak-history"], "--store", "canonical"))
+    history = {"status": "preview", "eligible": {}, "removed": 0}
+    if "tokenpak-history" in scripts:
+        history = json.loads(_call(scripts["tokenpak-history"], "--store", "canonical"))
     _check(
         client["proxy"] == client["retention"] == "untouched"
         and client["routes"]

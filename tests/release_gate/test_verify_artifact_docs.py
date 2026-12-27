@@ -918,16 +918,45 @@ def test_offline_smoke_does_not_start_clients_or_contact_services(event):
         worker._offline(event, ())
 
 
-def test_offline_commands_require_both_source_modules_and_exact_names():
-    assert gate._expected_scripts({}) == gate.SCRIPTS
-    for path in gate.OFFLINE_MODULES:
-        with pytest.raises(ValueError, match="incomplete"):
-            gate._expected_scripts([path])
-    assert gate._expected_scripts(gate.OFFLINE_MODULES) == {
-        **gate.SCRIPTS,
-        "tokenpak-repair": "tokenpak._offline_repair:main",
-        "tokenpak-history": "tokenpak._offline_history:main",
+def test_each_offline_command_is_expected_with_its_module():
+    modules = {
+        "tokenpak/_offline_repair.py": {"tokenpak-repair": "tokenpak._offline_repair:main"},
+        "tokenpak/_offline_history.py": {"tokenpak-history": "tokenpak._offline_history:main"},
     }
+    assert gate._expected_scripts({}) == gate.SCRIPTS
+    for path, script in modules.items():
+        assert gate._expected_scripts([path]) == {**gate.SCRIPTS, **script}
+    assert gate._expected_scripts(modules) == {**gate.SCRIPTS, **gate.OFFLINE_SCRIPTS}
+
+
+def test_the_offline_guide_and_commands_of_this_tree_fit_the_gate():
+    root = Path(gate.__file__).resolve().parents[2]
+    project = gate.tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    modules = {path.relative_to(root).as_posix() for path in root.glob("tokenpak/_offline_*.py")}
+    scripts = gate._expected_scripts(modules)
+    assert scripts == project["scripts"]
+    guide = (root / "docs/offline-repair.md").read_text(encoding="utf-8")
+    commands, issues = gate._offline_guide(guide, scripts)
+    assert issues == []
+    assert {args[1] for _, _, args in commands if args} == {"aider", "continue", "cursor"}
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        ("In-repo (not yet published to PyPI; path: `tokenpak.sdk`)", 0),
+        ("Inactive / Archived (use core `tokenpak`)", 0),
+        ("Published on PyPI", 2),
+    ],
+)
+def test_every_listed_adapter_is_source_only(tmp_path, monkeypatch, status, code):
+    argv, files, out = _fixture(tmp_path, monkeypatch)
+    files["packages/README.md"] = (
+        f"| **[old](./old/)** | x | Inactive / Archived |\n| **[new](./new/)** | x | {status} |\n"
+    )
+    assert gate.main(argv) == code
+    if code == 0:
+        assert json.loads(out.read_bytes())["source_only"]["python"] == ["new", "old"]
 
 
 def test_offline_guide_requires_client_and_record_previews():
@@ -937,13 +966,15 @@ def test_offline_guide_requires_client_and_record_previews():
             "tokenpak-repair --client continue",
             "tokenpak-repair --client aider --confirm PREVIEW_ID",
             "tokenpak-repair --client continue --confirm PREVIEW_ID",
+            "tokenpak-repair --client cursor",
+            "tokenpak-repair --client cursor --confirm PREVIEW_ID",
             "tokenpak-history --store canonical",
             "tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID",
         ]
     )
     commands, issues = gate._offline_guide(guide)
     assert issues == []
-    assert len(commands) == 6
+    assert len(commands) == 8
     assert gate._offline_guide(guide.replace("--record PENDING_ID", "--all"))[1]
     assert gate._offline_guide(guide.replace("tokenpak-repair --client aider\n", ""))[1]
     assert gate._offline_guide(guide + "\nRun " + chr(96) + "tokenpak-repair --force" + chr(96))[1]
@@ -969,6 +1000,8 @@ def test_offline_recovery_options_verified_against_installed_parser(drop):
             "tokenpak-repair --client continue",
             "tokenpak-repair --client aider --confirm PREVIEW_ID",
             "tokenpak-repair --client continue --confirm PREVIEW_ID",
+            "tokenpak-repair --client cursor",
+            "tokenpak-repair --client cursor --confirm PREVIEW_ID",
             "tokenpak-history --store canonical",
             "tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID",
         ]
@@ -979,7 +1012,7 @@ def test_offline_recovery_options_verified_against_installed_parser(drop):
     def repair_main(argv=None):
         p = argparse.ArgumentParser()
         if drop != "repair_client":
-            choices = ("aider",) if drop == "repair_continue" else ("aider", "continue")
+            choices = ("aider",) if drop == "repair_continue" else ("aider", "continue", "cursor")
             p.add_argument("--client", choices=choices)
         if drop != "repair_confirm":
             p.add_argument("--confirm", metavar="PREVIEW_ID")
@@ -1044,6 +1077,8 @@ def test_gate_fails_when_offline_recovery_parser_drops_documented_option(tmp_pat
             "tokenpak-repair --client continue",
             "tokenpak-repair --client aider --confirm PREVIEW_ID",
             "tokenpak-repair --client continue --confirm PREVIEW_ID",
+            "tokenpak-repair --client cursor",
+            "tokenpak-repair --client cursor --confirm PREVIEW_ID",
             "tokenpak-history --store canonical",
             "tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID",
         ]
@@ -1051,7 +1086,7 @@ def test_gate_fails_when_offline_recovery_parser_drops_documented_option(tmp_pat
 
     def repair_main():
         p = argparse.ArgumentParser()
-        p.add_argument("--client", choices=("aider", "continue"))
+        p.add_argument("--client", choices=("aider", "continue", "cursor"))
         p.add_argument("--confirm")
         p.parse_args()
 
@@ -1090,7 +1125,7 @@ def test_gate_fails_when_offline_recovery_parser_drops_documented_option(tmp_pat
     assert "sdist failed installed checks or documentation examples" in report["errors"]
     for role in ("wheel", "sdist"):
         assert report["installed"][role]["unsupported_examples"] == [
-            "docs/offline-repair.md:6 tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID"
+            "docs/offline-repair.md:8 tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID"
         ]
 
 
@@ -1118,6 +1153,7 @@ def test_offline_entry_points_cannot_modify_an_empty_home(tmp_path, monkeypatch,
     scripts = {"tokenpak-repair": "repair", "tokenpak-history": "history"}
     if broken == "ok":
         worker._empty_previews(scripts, tmp_path)
+        worker._empty_previews({"tokenpak-repair": "repair"}, tmp_path)
     else:
         with pytest.raises(ValueError, match="offline previews"):
             worker._empty_previews(scripts, tmp_path)

@@ -49,16 +49,18 @@ OFFLINE_SCRIPTS = {
     "tokenpak-repair": "tokenpak._offline_repair:main",
     "tokenpak-history": "tokenpak._offline_history:main",
 }
-OFFLINE_MODULES = {"tokenpak/_offline_repair.py", "tokenpak/_offline_history.py"}
 
 
 def _expected_scripts(paths):
-    found = OFFLINE_MODULES.intersection(paths)
-    _require(not found or found == OFFLINE_MODULES, "incomplete offline recovery modules")
-    return {**SCRIPTS, **OFFLINE_SCRIPTS} if found else SCRIPTS.copy()
+    """The two main commands, and each offline command whose module is in ``paths``."""
+    found = dict(SCRIPTS)
+    for name, target in OFFLINE_SCRIPTS.items():
+        if target.split(":")[0].replace(".", "/") + ".py" in paths:
+            found[name] = target
+    return found
 
 
-def _offline_guide(text):
+def _offline_guide(text, tools=OFFLINE_SCRIPTS):
     """Check only fixed shapes and return parsed commands for installed parser verification."""
     allowed = {
         ("tokenpak-repair",),
@@ -66,6 +68,8 @@ def _offline_guide(text):
         ("tokenpak-repair", "--client", "continue"),
         ("tokenpak-repair", "--client", "aider", "--confirm", "PREVIEW_ID"),
         ("tokenpak-repair", "--client", "continue", "--confirm", "PREVIEW_ID"),
+        ("tokenpak-repair", "--client", "cursor"),
+        ("tokenpak-repair", "--client", "cursor", "--confirm", "PREVIEW_ID"),
         ("tokenpak-history", "--store", "canonical"),
         (
             "tokenpak-history",
@@ -77,6 +81,7 @@ def _offline_guide(text):
             "PREVIEW_ID",
         ),
     }
+    allowed = {command for command in allowed if command[0] in tools}
     found = set()
     commands = []
     issues = []
@@ -491,13 +496,13 @@ def verify(args):
         and re.search(r"(?m)^\s*shape:\s*\[slim, dev, full\]\s*$", workflow),
         "review test matrix",
     )
-    adapters = sorted(
-        re.findall(
-            r"(?m)^\| \*\*\[([\w-]+)\].*In-repo \(not yet published to PyPI\)",
-            read("packages/README.md"),
-        )
+    rows = re.findall(r"(?m)^\| \*\*\[([\w-]+)\](.*)$", read("packages/README.md"))
+    adapters = sorted({name for name, _ in rows})
+    source_only = r"In-repo \(not yet published to PyPI|Inactive / Archived"
+    _require(
+        rows and all(re.search(source_only, status) for _, status in rows),
+        "review source-only adapters",
     )
-    _require(len(set(adapters)) == 5, "review source-only adapters")
     npm = {}
     for location in ("sdk", "packages/tokenpak-js"):
         package = json.loads(read(location + "/package.json"))
@@ -522,7 +527,9 @@ def verify(args):
         errors.extend(issues)
     offline_commands = []
     if _expected_scripts(payload) != SCRIPTS:
-        offline_commands, offline_issues = _offline_guide(read("docs/offline-repair.md"))
+        offline_commands, offline_issues = _offline_guide(
+            read("docs/offline-repair.md"), _expected_scripts(payload)
+        )
         errors.extend(offline_issues)
     all_examples = [(loc, "tokenpak", argv) for loc, argv in examples] + list(offline_commands)
     installations = {}
