@@ -495,6 +495,11 @@ jobs:
         with:
           name: dist
           path: dist/
+      - name: Download checksums artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: checksums
+          path: .
       - name: Check the archives against their guides and the last public wheel
         run: bash scripts/release/check_dist_docs.sh artifact-docs-manifest.json
       - name: Upload documentation manifest

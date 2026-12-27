@@ -49,6 +49,31 @@ OFFLINE_SCRIPTS = {
     "tokenpak-repair": "tokenpak._offline_repair:main",
     "tokenpak-history": "tokenpak._offline_history:main",
 }
+# Named here, not read from the table, so that a changed table cannot hide one.
+SOURCE_ONLY_ADAPTERS = ("langchain-tokenpak",)
+ARCHIVED_ADAPTERS = (
+    "autogen-tokenpak",
+    "crewai-tokenpak",
+    "langfuse-tokenpak",
+    "llamaindex-tokenpak",
+    "tokenpak-agents",
+)
+
+
+def _adapter_table(text):
+    """Require one row in the known form, with the known status, for each adapter."""
+    known = {
+        **dict.fromkeys(SOURCE_ONLY_ADAPTERS, "In-repo (not yet published to PyPI"),
+        **dict.fromkeys(ARCHIVED_ADAPTERS, "Inactive / Archived"),
+    }
+    rows = [line for line in text.splitlines() if line.lstrip().startswith("|")][2:]
+    for name, status in known.items():
+        form = rf"\| \*\*\[{name}\]\(\./{name}/\)\*\* \|[^|]+\| {re.escape(status)}[^|]*\|"
+        _require(
+            sum(bool(re.fullmatch(form, row)) for row in rows) == 1,
+            f"packages/README.md needs one row for {name}: {status}",
+        )
+    _require(len(rows) == len(known), "packages/README.md has an unknown or duplicate row")
 
 
 def _expected_scripts(paths):
@@ -367,7 +392,7 @@ def _examples(path, text, adapters):
                 if "install" in args:
                     packages = {"tokenpak"} if tool == "npm" else set(adapters)
                     if any(re.split(r"[@=<>\[]", arg)[0] in packages for arg in args):
-                        errors.append(f"{location} installation claims a source-only package")
+                        errors.append(f"{location} installation claims an unpublished package")
         if not cleaned and re.search(r"\bsystemctl\s+stop\s+tokenpak\b", direct):
             errors.append(f"{location} undo routing before stopping the proxy")
     if pending:
@@ -496,13 +521,8 @@ def verify(args):
         and re.search(r"(?m)^\s*shape:\s*\[slim, dev, full\]\s*$", workflow),
         "review test matrix",
     )
-    rows = re.findall(r"(?m)^\| \*\*\[([\w-]+)\](.*)$", read("packages/README.md"))
-    adapters = sorted({name for name, _ in rows})
-    source_only = r"In-repo \(not yet published to PyPI|Inactive / Archived"
-    _require(
-        rows and all(re.search(source_only, status) for _, status in rows),
-        "review source-only adapters",
-    )
+    _adapter_table(read("packages/README.md"))
+    adapters = SOURCE_ONLY_ADAPTERS + ARCHIVED_ADAPTERS
     npm = {}
     for location in ("sdk", "packages/tokenpak-js"):
         package = json.loads(read(location + "/package.json"))
@@ -572,18 +592,15 @@ def verify(args):
         "installed": installations,
         "distribution": "tokenpak",
         "scripts": _expected_scripts(payload),
-        "source_only": {"python": adapters, "npm": npm},
+        "source_only": {"python": list(SOURCE_ONLY_ADAPTERS), "npm": npm},
+        "archived": {"python": list(ARCHIVED_ADAPTERS)},
         "general_home_precedence": ["TOKENPAK_HOME", "populated ~/.tpk", "populated ~/.tokenpak"],
         "general_read_fallback": ["existing ~/.tpk", "existing ~/.tokenpak", "~/.tpk"],
         "synthetic_cases": [
             "home precedence",
             "migration preview and apply",
             "Claude routing preview and soft removal",
-            *(
-                ["offline repair and history previews"]
-                if _expected_scripts(payload) != SCRIPTS
-                else []
-            ),
+            *(f"{name} preview" for name in OFFLINE_SCRIPTS if name in _expected_scripts(payload)),
         ],
         "new_install": "~/.tpk",
         "docs_revision": docs,

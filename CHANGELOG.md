@@ -6,6 +6,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `tokenpak doctor` warns about a saved `failover.enabled` setting and exits with 1, because automatic failover is not active in this version. It showed a pass before if the setting had providers.
+
 ## [1.38.0] — 2026-12-24
 
 ### Added

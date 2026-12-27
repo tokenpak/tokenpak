@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -18,6 +19,7 @@ import pytest
 
 from scripts.release import _installed_claims as worker
 from scripts.release import verify_artifact_docs as gate
+from tests.ci._bash import workflow_bash
 
 REVISION = "1" * 40
 DOCS = "v1.18.5-docs@" + "2" * 40
@@ -28,7 +30,15 @@ SCRIPTS = b"[console_scripts]\ntokenpak=tokenpak.cli:main\ntokenpak-main=tokenpa
 GUIDE = "tokenpak doctor\n"
 REMOVE = "tokenpak uninstall --soft\npython -m pip uninstall tokenpak\n"
 BAD = [None, [], {}, "", "unknown", True, -1, 0.5, 10**400, float("nan"), float("inf"), "\ud800"]
-
+BASH = workflow_bash()
+ADAPTERS = "| Package | Framework | Status |\n|---|---|---|\n" + "".join(
+    f"| **[{name}](./{name}/)** | x | {status} |\n"
+    for names, status in (
+        (gate.SOURCE_ONLY_ADAPTERS, "In-repo (not yet published to PyPI)"),
+        (gate.ARCHIVED_ADAPTERS, "Inactive / Archived"),
+    )
+    for name in names
+)
 
 PYPROJECT = (
     b'[project]\nname = "tokenpak"\nrequires-python = ">=3.10"\n\n'
@@ -91,9 +101,7 @@ def _fixture(
         "pyproject.toml": pyproject_bytes.decode(),
         "version.json": json.dumps(RELEASE),
         ".github/workflows/release.yml": ' shape: [slim, dev, full]\n python-version: ["3.10", "3.11", "3.12", "3.13"]',
-        "packages/README.md": "".join(
-            f"| **[adapter{i}] | In-repo (not yet published to PyPI) |\n" for i in range(5)
-        ),
+        "packages/README.md": ADAPTERS,
         "sdk/package.json": npm,
         "packages/tokenpak-js/package.json": npm,
         "SECURITY.md": "| 1.37.x (latest minor) | ✅ Security fixes |\n",
@@ -139,7 +147,9 @@ def test_local_pair_and_scoped_claims(tmp_path, monkeypatch):
     assert report["version"] == "1.37.1" and report["supported_minor"] == "1.37.x"
     assert report["scripts"] == gate.SCRIPTS
     assert report["source_only"]["npm"]["sdk"] == "tokenpak"
-    assert len(report["source_only"]["python"]) == 5
+    assert report["source_only"]["python"] == ["langchain-tokenpak"]
+    assert report["archived"]["python"] == list(gate.ARCHIVED_ADAPTERS)
+    assert not any("tokenpak-" in case for case in report["synthetic_cases"])
     assert set(report["installed"]) == {"wheel", "sdist"}
     assert set(gate.GUIDES) <= set(report["source_sha256"])
     assert report["examples_checked_per_install"] == len(gate.GUIDES)
@@ -232,7 +242,7 @@ def test_source_receipt_needs_exact_text_fields(tmp_path, monkeypatch, field, ba
         ("docs/DEPLOYMENT.md", "tokenpak uninstall --soft\n\x60\x60\x60\npip uninstall tokenpak"),
         ("docs/DEPLOYMENT.md", GUIDE),
         ("README.md", GUIDE + "npm install tokenpak"),
-        ("docs/quickstart.md", GUIDE + "pip install adapter1>=0.1"),
+        ("docs/quickstart.md", GUIDE + "pip install langchain-tokenpak>=0.1"),
         ("docs/faq.md", ""),
         ("docs/faq.md", GUIDE + "tokenpak trace --last || true"),
         ("docs/faq.md", GUIDE + "tokenpak trace --last; exit 0"),
@@ -959,22 +969,123 @@ def test_the_offline_guide_and_commands_of_this_tree_fit_the_gate():
     assert {args[1] for _, _, args in commands if args} == {"aider", "continue", "cursor"}
 
 
+ROW = ADAPTERS.splitlines(keepends=True)[2]
+
+
 @pytest.mark.parametrize(
-    ("status", "code"),
+    "change",
     [
-        ("In-repo (not yet published to PyPI; path: `tokenpak.sdk`)", 0),
-        ("Inactive / Archived (use core `tokenpak`)", 0),
-        ("Published on PyPI", 2),
+        ("**[langchain-tokenpak](./langchain-tokenpak/)**", "[langchain-tokenpak](./x/)"),
+        ("**[langchain-tokenpak](./langchain-tokenpak/)**", "langchain-tokenpak"),
+        ("[crewai-tokenpak](./crewai-tokenpak/)", "[crewai2-tokenpak](./crewai2-tokenpak/)"),
+        ("(./crewai-tokenpak/)", "(./other/)"),
+        (ROW, ""),
+        (ROW, ROW + ROW),
+        (ROW, ROW + ROW.replace("**", "")),
+        (ROW, ROW + "| **[new-tokenpak](./new-tokenpak/)** | x | Inactive / Archived |\n"),
+        (ROW, "  " + ROW),
+        ("In-repo (not yet published to PyPI)", "Published on PyPI"),
+        ("In-repo (not yet published to PyPI)", "Inactive / Archived"),
+        ("Inactive / Archived", "In-repo (not yet published to PyPI)"),
     ],
 )
-def test_every_listed_adapter_is_source_only(tmp_path, monkeypatch, status, code):
+def test_a_changed_adapter_table_cannot_hide_a_package(tmp_path, monkeypatch, change):
     argv, files, out = _fixture(tmp_path, monkeypatch)
-    files["packages/README.md"] = (
-        f"| **[old](./old/)** | x | Inactive / Archived |\n| **[new](./new/)** | x | {status} |\n"
+    assert change[0] in ADAPTERS
+    files["packages/README.md"] = ADAPTERS.replace(*change)
+    assert gate.main(argv) == 2 and not out.exists()
+
+
+def test_the_adapter_names_fit_the_packages_of_this_tree():
+    packages = Path(gate.__file__).resolve().parents[2] / "packages"
+    gate._adapter_table((packages / "README.md").read_text(encoding="utf-8"))
+    archived = {
+        path.parent.name
+        for path in packages.glob("*/pyproject.toml")
+        if "7 - Inactive" in path.read_text(encoding="utf-8")
+    }
+    assert archived == set(gate.ARCHIVED_ADAPTERS)
+    for name in gate.SOURCE_ONLY_ADAPTERS + gate.ARCHIVED_ADAPTERS:
+        readme = (packages / name / "README.md").read_text(encoding="utf-8")
+        assert f"pypi.org/project/{name}" not in readme
+
+
+@pytest.mark.parametrize("name", gate.SOURCE_ONLY_ADAPTERS + gate.ARCHIVED_ADAPTERS)
+def test_a_guide_cannot_install_an_unpublished_adapter(tmp_path, monkeypatch, name):
+    argv, files, out = _fixture(tmp_path, monkeypatch)
+    files["docs/quickstart.md"] = GUIDE + f"pip install {name}>=0.1"
+    assert gate.main(argv) == 1
+    assert "unpublished package" in "".join(json.loads(out.read_bytes())["errors"])
+
+
+# Stands in for every Python call of the script. The first new environment also changes the
+# wheel and its list, as an installed package could do.
+FAKE_PYTHON = """#!/bin/sh
+echo "$@" >> "$CALLS"
+case "$1 $2" in
+  "-m pip") [ "$3" != download ] || : > "$9/public.whl" ;;
+  "-m venv")
+    mkdir -p "$3/bin"
+    cp "$0" "$3/bin/python"
+    echo changed > dist/tokenpak-1.0-py3-none-any.whl
+    echo changed > SHA256SUMS ;;
+esac
+"""
+
+
+@pytest.mark.skipif(not BASH, reason="requires Bash")
+@pytest.mark.parametrize(
+    "case", ["ok", "repacked", "missing", "extra", "hidden", "renamed", "listed_twice", "no_list"]
+)
+def test_only_the_files_of_the_build_are_installed(tmp_path, case):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    wheel, sdist = dist / "tokenpak-1.0-py3-none-any.whl", dist / "tokenpak-1.0.tar.gz"
+
+    def pack(year):
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr(zipfile.ZipInfo("tokenpak/a.py", (year, 1, 1, 0, 0, 0)), b"same\n")
+        return hashlib.sha256(wheel.read_bytes()).hexdigest()
+
+    sdist.write_bytes(b"sdist")
+    pins = [pack(2020), hashlib.sha256(b"sdist").hexdigest()]
+    lines = [f"{pin}  {path.name}\n" for pin, path in zip(pins, (wheel, sdist))]
+    if case == "repacked":
+        assert pack(2021) != pins[0]
+    elif case == "missing":
+        sdist.unlink()
+    elif case == "extra":
+        (dist / "tokenpak-1.1-py3-none-any.whl").write_bytes(b"")
+    elif case == "hidden":
+        (dist / ".extra").write_bytes(b"")
+    elif case == "renamed":
+        sdist.rename(dist / "tokenpak-1.1.tar.gz")
+    elif case == "listed_twice":
+        lines.append(lines[0])
+    if case != "no_list":
+        (tmp_path / "SHA256SUMS").write_bytes("".join(lines).encode())
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    (fake / "python").write_bytes(FAKE_PYTHON.encode())
+    (fake / "python").chmod(0o755)
+    calls = tmp_path / "calls"
+    script = Path(gate.__file__).resolve().with_name("check_dist_docs.sh")
+    result = subprocess.run(
+        [BASH, "-c", 'PATH="$PWD/fake:$PATH"; . "$0" manifest.json', script.as_posix()],
+        cwd=tmp_path,
+        env={**os.environ, "CALLS": calls.as_posix()},
+        capture_output=True,
+        text=True,
     )
-    assert gate.main(argv) == code
-    if code == 0:
-        assert json.loads(out.read_bytes())["source_only"]["python"] == ["new", "old"]
+    if case != "ok":
+        assert result.returncode != 0
+        assert not calls.exists()
+        return
+    assert result.returncode == 0, result.stderr
+    last = calls.read_text(encoding="utf-8").splitlines()[-1]
+    assert "verify_artifact_docs.py" in last
+    for role, pin in zip(("wheel", "sdist"), pins):
+        assert f"--{role}-sha256 {pin} " in last
 
 
 def test_offline_guide_requires_client_and_record_previews():
@@ -1141,6 +1252,7 @@ def test_gate_fails_when_offline_recovery_parser_drops_documented_option(tmp_pat
     report = json.loads(out.read_bytes())
     assert "wheel failed installed checks or documentation examples" in report["errors"]
     assert "sdist failed installed checks or documentation examples" in report["errors"]
+    assert report["synthetic_cases"][-2:] == ["tokenpak-repair preview", "tokenpak-history preview"]
     for role in ("wheel", "sdist"):
         assert report["installed"][role]["unsupported_examples"] == [
             "docs/offline-repair.md:8 tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID"

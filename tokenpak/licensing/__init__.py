@@ -61,7 +61,7 @@ TIER_PRO = "pro"
 _GATES: dict[str, str] = {
     # Compression. Code, logs, JSON and YAML are free.
     "C12_query_rewriting": TIER_PRO,
-    # Proxy. Automatic failover is free.
+    # Proxy. Automatic failover is not active in this version.
     "R4_smart_routing": TIER_PRO,
     "R8_intent_policy_routing": TIER_PRO,
     "R13_oauth_auth_handling": TIER_PRO,

@@ -4,7 +4,6 @@
 
 **TokenPak integration for Langfuse** — Visualize context packs in your traces so developers see structured blocks instead of raw prompts.
 
-[![PyPI version](https://img.shields.io/pypi/v/langfuse-tokenpak)](https://pypi.org/project/langfuse-tokenpak/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 ---
@@ -205,4 +204,3 @@ If Langfuse is not installed or unavailable, all tracing operations silently no-
 - [TokenPak Docs](https://tokenpak.dev)
 - [Langfuse Docs](https://langfuse.com/docs)
 - [Integration Guide](https://tokenpak.dev/integrations/langfuse)
-- [PyPI](https://pypi.org/project/langfuse-tokenpak/)

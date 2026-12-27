@@ -583,16 +583,17 @@ def _empty_previews(scripts, home):
         return
     before = set(home.rglob("*"))
     client = json.loads(_call(scripts["tokenpak-repair"]))
-    history = {"status": "preview", "eligible": {}, "removed": 0}
+    history = None
     if "tokenpak-history" in scripts:
         history = json.loads(_call(scripts["tokenpak-history"], "--store", "canonical"))
     _check(
         client["proxy"] == client["retention"] == "untouched"
         and client["routes"]
         == [{"client": name, "status": "absent"} for name in ("aider", "continue")]
-        and history["status"] == "preview"
-        and history["eligible"] == {}
-        and history["removed"] == 0
+        and (
+            "tokenpak-history" not in scripts
+            or (history["status"], history["eligible"], history["removed"]) == ("preview", {}, 0)
+        )
         and set(home.rglob("*")) == before,
         "offline previews changed state or returned unsupported output",
     )

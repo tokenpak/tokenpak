@@ -236,6 +236,8 @@ jobs:
             exit 1
           fi
           echo "✅  sdist + wheel purity: no _internal/ paths"
+      - name: Generate checksums (outside dist/)
+        run: ( cd dist && sha256sum -- *.whl *.tar.gz ) > SHA256SUMS
       - name: Check the archives against their guides and the last public wheel
         # The gate wants the tag of this version on this commit. It exists in
         # this checkout only and is never pushed.

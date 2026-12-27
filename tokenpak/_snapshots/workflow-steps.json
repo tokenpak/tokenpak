@@ -1,6 +1,6 @@
 {
   "version": "1.1",
-  "generated_at": "2026-12-27T23:29:10Z",
+  "generated_at": "2026-12-27T23:54:27Z",
   "guarded_globs": [
     "release*.yml",
     "release-rehearsal.yml"
@@ -35,6 +35,12 @@
       "job": "build-artifacts",
       "id": "",
       "name": "Compute reproducible build timestamp"
+    },
+    {
+      "workflow": "release-rehearsal.yml",
+      "job": "build-artifacts",
+      "id": "",
+      "name": "Generate checksums (outside dist/)"
     },
     {
       "workflow": "release-rehearsal.yml",
@@ -329,6 +335,12 @@
       "job": "docs-gate",
       "id": "",
       "name": "Check the archives against their guides and the last public wheel"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "docs-gate",
+      "id": "",
+      "name": "Download checksums artifact"
     },
     {
       "workflow": "release.yml",
