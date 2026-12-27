@@ -1792,8 +1792,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         The model in the body names the provider. After this the request is the same as
         one to ``/p/<provider>/``. Any other request keeps its path and its body, which
-        is not read here. False after an answer.
+        is not read here. A named route is resolved already, and its provider may have
+        a ``/gateway`` path of its own. False after an answer.
         """
+        if self._named_route is not None:
+            return True
         if not isinstance(self.path, str) or not _model_gateway.is_gateway(self.path):
             return True
         gateway = self._ps.model_gateway

@@ -686,7 +686,8 @@ curl http://localhost:8766/gateway/v1/chat/completions -H "content-type: applica
 - **Credentials.** A key that you send goes to the provider that you name in the model. A key that is
   recognizably one of OpenAI, Anthropic or Google goes only to that company. Other keys do not show their
   owner, so send them only with a model of their provider. Without a key, TokenPak uses the key in
-  `api_key_env` of that provider. It uses no ChatGPT sign-in, and a web page gets no configured key.
+  `api_key_env` of a custom provider. OpenAI itself always needs a key from you. It uses no ChatGPT
+  sign-in, and a web page gets no configured key.
 - **Who sees the list.** Every client that the proxy accepts, but only the models that the same request
   could use. The list comes from the configuration. TokenPak does not ask the providers.
 - **Spending approvals.** See [Another URL for the same session](tokenpak-guard.md#another-url-for-the-same-session).
