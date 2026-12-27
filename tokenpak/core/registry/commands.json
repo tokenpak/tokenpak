@@ -154,10 +154,10 @@
       "command": "doctor",
       "tier": "oss",
       "category": "Visibility",
-      "description": "Run diagnostics and health checks",
+      "description": "Run diagnostics, harness checks, and safe in-place repairs",
       "aliases": [],
-      "usage": "/tokenpak doctor",
-      "detail": "Checks proxy connectivity, config validity, dependency versions, and common issues.",
+      "usage": "/tokenpak doctor [--fix] [--json] [--verbose] [--lifecycle]",
+      "detail": "Checks proxy connectivity, config validity, client harness state, stale hooks, and common issues. Use --fix to repair supported issues safely in place.",
       "related": [
         "status",
         "logs"
@@ -812,10 +812,10 @@
       "command": "integrate",
       "tier": "oss",
       "category": "Configuration",
-      "description": "Show setup instructions for LLM clients (Claude Code, Cursor, Cline, Continue, Aider, SDKs)",
+      "description": "Show setup instructions or manage --default on|off|status for LLM clients",
       "aliases": [],
-      "usage": "/tokenpak integrate [client]",
-      "detail": "Client-specific routing instructions for Claude Code, Cursor, Cline, Continue, Aider and the SDKs.",
+      "usage": "/tokenpak integrate [client] [--default on|off|status] [--allow-shared-writes] [--json] [--apply|--revert] [--proxy-url URL]",
+      "detail": "Client-specific routing instructions and HarnessAdapter default-mode controls (--default on|off|status) for Claude Code, Codex, Cursor, Cline, Continue, Aider, Antigravity, Gemini CLI, and SDKs.",
       "related": []
     },
     {

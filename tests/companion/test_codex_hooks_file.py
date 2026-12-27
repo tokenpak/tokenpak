@@ -43,7 +43,8 @@ def windows(monkeypatch):
         for event, group in hooks._TOKENPAK_HOOK_EVENTS.items()
     }
     for group in table.values():
-        command = group["hooks"][0]["command"].replace(sys.executable, f'"{sys.executable}"')
+        escaped = sys.executable.replace("'", "''")
+        command = group["hooks"][0]["command"].replace(sys.executable, f"& '{escaped}'")
         group["hooks"][0]["command"] = command
     monkeypatch.setattr(hooks, "_TOKENPAK_HOOK_EVENTS", table)
     monkeypatch.setattr(hooks, "os", _Windows())
@@ -83,13 +84,17 @@ def commands(document, event):
 
 def test_the_hooks_that_windows_cannot_start(windows, tmp_path):
     other = shutil.which("cmd") or shutil.which("sh")
-    assert hooks._hook_fault(f'"{sys.executable}" -X utf8 -P {MODULE} Stop') is None
+    escaped_py = sys.executable.replace("'", "''")
+    assert hooks._hook_fault(f"& '{escaped_py}' -X utf8 -P {MODULE} Stop") is None
+    assert hooks._hook_fault(f'& "{sys.executable}" -X utf8 -P {MODULE} Stop') is None
     assert hooks._hook_fault(f"{other} {MODULE} Stop") is None
     for command, reason in (
         (STALE.format("stop"), "WSL"),
         ("BASH.exe C:/x/tokenpak/companion/codex/hooks_stop.sh", "WSL"),
+        (f'"{sys.executable}" -X utf8 -P {MODULE} Stop', "PowerShell"),
+        (f"'{escaped_py}' -X utf8 -P {MODULE} Stop", "PowerShell"),
         (f"{tmp_path.as_posix()}/venv/python.exe {MODULE} Stop", "there is no program"),
-        (f'"{tmp_path}/my venv/python.exe" {MODULE} Stop', "my venv/python.exe"),
+        (f"& '{tmp_path}/my venv/python.exe' {MODULE} Stop", "my venv/python.exe"),
         (f'{other} "{tmp_path}/tokenpak/companion/codex/hooks_stop.sh"', "there is no file"),
     ):
         assert reason in (hooks._hook_fault(command) or ""), command
@@ -97,14 +102,15 @@ def test_the_hooks_that_windows_cannot_start(windows, tmp_path):
     changed = ("set X=1&& python", "call python", "%VENV%\\python.exe", "@python", "py -3")
     for start in (*changed, f"{tmp_path.as_posix()}/%USERNAME%/python.exe"):
         assert hooks._hook_fault(f"{start} {MODULE} Stop") is None, start
-    # Quotes can be around a part of a path.
-    folder, name = os.path.split(sys.executable)
-    assert hooks._hook_fault(f'"{folder}"{os.sep}{name} {MODULE} Stop') is None
+    # Quoted executable with PowerShell `&` call operator works.
+    assert hooks._hook_fault(f"& '{escaped_py}' {MODULE} Stop") is None
 
 
 def test_the_windows_command_of_a_hook(windows, home):
     """Codex uses ``commandWindows`` there."""
-    both = {**entry(STALE.format("stop")), "commandWindows": f"py -3 {MODULE} Stop"}
+    escaped_py = sys.executable.replace("'", "''")
+    works = f"& '{escaped_py}' -u {MODULE} Stop"
+    both = {**entry(STALE.format("stop")), "commandWindows": works}
     path = put(home, {"Stop": [{"hooks": [both]}]})
     assert not hooks._needs_windows_hook_refresh(path)
     broken = {**entry(f"python3 {MODULE} Stop"), "commandWindows": STALE.format("stop")}
@@ -267,26 +273,31 @@ def test_the_uninstall_leaves_a_file_that_nobody_can_read(home):
 
 
 def test_a_hook_that_works_stays(windows, home):
-    other = f"{shutil.which('cmd') or shutil.which('sh')} {MODULE} Stop"
+    escaped_py = sys.executable.replace("'", "''")
+    other_stop = f"& '{escaped_py}' -u {MODULE} Stop"
+    other_pre = f"& '{escaped_py}' -u {MODULE} PreToolUse"
     path = put(
         home,
         {
-            "Stop": [group(other)],
-            "PreToolUse": [group(STALE.format("pre_tool_use"), other)],
-            "PostToolUse": [group(STALE.format("post_tool_use")), group(STALE.format("again"))],
+            "Stop": [group(other_stop)],
+            "PreToolUse": [group(STALE.format("pre_tool_use"), other_pre)],
+            "PostToolUse": [group(STALE.format("post_tool_use")), group(STALE.format("stop"))],
         },
     )
     hooks._install_hooks(codex_home=home, only_broken=True)
     after = json.loads(path.read_text(encoding="utf-8"))
-    assert after["hooks"]["Stop"] == [group(other)]
-    assert commands(after, "PreToolUse") == [[other]]
+    assert after["hooks"]["Stop"] == [group(other_stop)]
+    # R32-B3: Stale Windows Bash slot at 0:0 becomes a disabled placeholder rather than
+    # shifting the surviving approved handler at 0:1 (`other_pre` keeps index 1!).
+    assert commands(after, "PreToolUse") == [["", other_pre]]
+    assert after["hooks"]["PreToolUse"][0]["hooks"][0]["commandWindows"] == " "
     assert len(commands(after, "PostToolUse")) == 1
     # ``tokenpak codex --install-only`` writes the hooks of this installation.
     hooks._install_hooks(codex_home=home)
     after = json.loads(path.read_text(encoding="utf-8"))
     for event in EVENTS:
-        ((command,),) = commands(after, event)
-        assert command == hooks._TOKENPAK_HOOK_EVENTS[event]["hooks"][0]["command"]
+        active = [cmd for grp in commands(after, event) for cmd in grp if cmd]
+        assert active == [hooks._TOKENPAK_HOOK_EVENTS[event]["hooks"][0]["command"]]
 
 
 def test_a_hook_of_the_user_with_tokenpak_in_its_path_stays(home):
@@ -526,7 +537,7 @@ def test_the_doctor_finds_hooks_that_cannot_start(windows, home):
     ok, text = doctor.check_hooks_json()
     assert ok is True and all(event in text for event in EVENTS)
     for event in EVENTS:
-        broken = {"hooks": {**good["hooks"], event: [group(STALE.format("x"))]}}
+        broken = {"hooks": {**good["hooks"], event: [group(STALE.format("stop"))]}}
         path.write_text(json.dumps(broken), encoding="utf-8")
         ok, text = doctor.check_hooks_json()
         assert ok is False

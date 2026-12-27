@@ -22,6 +22,9 @@ from tokenpak.status.binding import ENV as _SESSION_DIR
 
 from .mcp_config import SERVER_NAME
 
+_SESSION_DIR_ALIAS = "TOKENPAK_SESSION_DIR"
+_SESSION_DIR_KEYS = (_SESSION_DIR, _SESSION_DIR_ALIAS)
+
 # What the footer reads. The user sets these, or the launcher knows them.
 _FOOTER = (
     "TOKENPAK_FOOTER_ITEMS",
@@ -56,7 +59,7 @@ def options(
     for name, value in _values(environ, session_dir, journal_dir, profile, budget):
         key = f"{table}.{name}"
         # A whole table of the user cannot name the session folder, which is new each time.
-        whole = name != _SESSION_DIR and any(key.startswith(f"{own}.") for own in chosen)
+        whole = name not in _SESSION_DIR_KEYS and any(key.startswith(f"{own}.") for own in chosen)
         if key in chosen or whole or not _is_utf8(value):
             continue
         # TOML does not know the escapes of JSON for an emoji, so the text stays as it is.
@@ -80,7 +83,9 @@ def _values(
     profile: str,
     budget: float | str,
 ) -> Iterator[tuple[str, str]]:
-    yield _SESSION_DIR, _absolute(str(session_dir))
+    session_abs = _absolute(str(session_dir))
+    yield _SESSION_DIR, session_abs
+    yield _SESSION_DIR_ALIAS, session_abs
     # These three are always there: a stored one would count again after the user removed it.
     # Without a folder, the server finds the usual ones itself, also those of old versions.
     yield "TOKENPAK_COMPANION_JOURNAL_DIR", _absolute(journal_dir) if journal_dir else ""

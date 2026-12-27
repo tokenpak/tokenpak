@@ -249,7 +249,7 @@ class OfflineProviderServer:
                             [
                                 'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_p0","status":"in_progress"}}\n\n',
                                 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"P0_OK"}\n\n',
-                                'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_p0","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"P0_OK"}]}],"usage":{"input_tokens":10,"output_tokens":2}}}\n\n',
+                                'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_p0","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"P0_OK"}]}],"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}\n\n',
                             ]
                         )
                         return
@@ -266,7 +266,7 @@ class OfflineProviderServer:
                                     "content": [{"type": "output_text", "text": "P0_OK"}],
                                 }
                             ],
-                            "usage": {"input_tokens": 10, "output_tokens": 2},
+                            "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
                         },
                     )
                     return

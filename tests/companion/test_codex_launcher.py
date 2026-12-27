@@ -57,6 +57,7 @@ def _stub_session_env(monkeypatch, tmp_path: Path) -> None:
     (source_home / "auth.json").write_text('{"test": true}\n')
     (source_home / "auth.json").chmod(0o600)
     monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("USERPROFILE", str(user_home))
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "tokenpak-home"))
     monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "isolated")
     monkeypatch.delenv("CODEX_HOME", raising=False)
@@ -510,17 +511,13 @@ def test_shared_install_preserves_existing_config_and_skips_skill_refs(monkeypat
     assert config.read_bytes() == original
 
 
-def test_shared_install_reconciles_released_legacy_skills(monkeypatch, tmp_path):
+def test_shared_install_does_not_mutate_client_home_skills(monkeypatch, tmp_path):
+    """Per-launch opt-in (D2b / §B): shared --install-only never writes ~/.agents/skills or deletes ~/.codex/skills."""
     from tokenpak.companion.codex import skills_installer
 
-    real_install = skills_installer.install_skills
     _stub_setup(monkeypatch, tmp_path)
     monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
-    monkeypatch.setattr(skills_installer, "install_skills", real_install)
     name = "tokenpak-large-refactor-mode"
-    bundled = tmp_path / "bundled"
-    shutil.copytree(skills_installer._BUNDLED_SKILLS / name, bundled / name)
-    monkeypatch.setattr(skills_installer, "_BUNDLED_SKILLS", bundled)
     legacy = Path.home() / ".codex" / "skills" / name
     legacy.mkdir(parents=True)
     released = (
@@ -529,13 +526,74 @@ def test_shared_install_reconciles_released_legacy_skills(monkeypatch, tmp_path)
         / "codex"
         / "tokenpak-large-refactor-mode-v1.5.1.md"
     )
-    # Restore the released LF bytes after a Git checkout that uses CRLF.
-    (legacy / "SKILL.md").write_bytes(released.read_bytes().replace(b"\r\n", b"\n"))
+    legacy_bytes = released.read_bytes().replace(b"\r\n", b"\n")
+    (legacy / "SKILL.md").write_bytes(legacy_bytes)
+    monkeypatch.setattr(
+        skills_installer,
+        "install_skills",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("shared --install-only must not write into ~/.agents/skills")
+        ),
+    )
 
     assert launcher.main(["--install-only"]) == 0
     canonical = Path.home() / ".agents" / "skills" / name
-    assert (canonical / "SKILL.md").read_bytes() == (bundled / name / "SKILL.md").read_bytes()
-    assert not legacy.exists()
+    assert not canonical.exists()
+    assert (legacy / "SKILL.md").read_bytes() == legacy_bytes
+
+
+def test_shared_per_launch_writes_nothing_to_codex_home_and_uses_oauth_safe_route(
+    monkeypatch, tmp_path
+):
+    """Normal shared launch uses D2b -c overrides with zero writes to CODEX_HOME or ~/.agents."""
+    from tokenpak.companion.statusline import launch as display
+
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda *a, **kw: True)
+    monkeypatch.setattr(display, "interactive", lambda *a: True)
+    launcher.CompanionConfig.from_env().hooks_enabled = True
+
+    codex_home = tmp_path / "user" / ".codex"
+    before = {
+        str(p.relative_to(codex_home)): p.read_bytes()
+        for p in sorted(codex_home.rglob("*"))
+        if p.is_file()
+    }
+    captured = {}
+
+    def _fake_run(argv, env, *, on_start=None):
+        captured["argv"] = list(argv)
+        captured["env"] = dict(env)
+        return 0, launcher.empty_usage()
+
+    monkeypatch.setattr(launcher, "_run_codex_process", _fake_run)
+    assert launcher.main(["--status-surface=off", "--model", "gpt-5"]) == 0
+
+    after = {
+        str(p.relative_to(codex_home)): p.read_bytes()
+        for p in sorted(codex_home.rglob("*"))
+        if p.is_file()
+    }
+    assert after == before
+    assert not (codex_home / "codex.pid").exists()
+    assert not (codex_home / "hooks.state").exists()
+    assert not (codex_home / "hooks.json").exists()
+    assert not (codex_home / "AGENTS.md").exists()
+    assert not (tmp_path / "user" / ".agents").exists()
+
+    joined = " ".join(captured["argv"])
+    assert "--no-daemon" in captured["argv"]
+    assert 'model_provider="tokenpak"' in joined
+    assert "model_providers.tokenpak.requires_openai_auth=true" in joined
+    assert "model_providers.tokenpak.supports_websockets=false" in joined
+    assert 'env_key="OPENAI_API_KEY"' not in joined
+    assert "features.codex_hooks=true" in joined
+    for ev in ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"):
+        assert f"hooks.{ev}=" in joined
+    assert "developer_instructions" not in joined
+    assert captured["env"]["TOKENPAK_CODEX_RULES_VIA_HOOK"] == "1"
+    assert captured["env"]["TOKENPAK_CODEX_LAUNCH_MODE"] == "per_launch"
 
 
 def test_main_supervises_when_preflight_clear(monkeypatch, tmp_path, capsys):
@@ -600,8 +658,13 @@ def test_retention_sweep_precedes_selected_home_creation_for_every_mode(
     monkeypatch.setattr(sh, "cleanup_isolated_homes", cleanup)
     monkeypatch.setattr(sh.SessionLease, "acquire", staticmethod(refuse))
 
-    assert launcher.main(["--install-only"]) == 1
-    assert events == ["cleanup", "acquire"]
+    if mode == "shared":
+        # Shared mode never writes a PID lease inside ~/.codex, while still running retention.
+        assert launcher.main(["--install-only"]) == 0
+        assert events == ["cleanup"]
+    else:
+        assert launcher.main(["--install-only"]) == 1
+        assert events == ["cleanup", "acquire"]
 
 
 @pytest.mark.parametrize("mode", ["shared", "workspace"])
@@ -945,6 +1008,7 @@ def test_every_launch_gives_the_server_the_settings_of_today(monkeypatch, tmp_pa
     settings, rest = _mcp_settings(argv)
     assert settings == {
         "TOKENPAK_COMPANION_SESSION_DIR": env["TOKENPAK_COMPANION_SESSION_DIR"],
+        "TOKENPAK_SESSION_DIR": env["TOKENPAK_COMPANION_SESSION_DIR"],
         "TOKENPAK_COMPANION_JOURNAL_DIR": "",
         "TOKENPAK_COMPANION_PROFILE": "balanced",
         "TOKENPAK_COMPANION_BUDGET": "0",
@@ -1074,6 +1138,18 @@ def test_codex_accounting_flags_are_stripped_from_forwarded_args():
     assert forwarded == ["exec", "--model", "gpt-5.5", "prompt body"]
 
 
+def test_codex_a_prompt_behind_the_separator_is_no_flag_of_tokenpak():
+    prompts = ["--run-id=private", "--receipt-out=file", "--receipt-only", "--budget=5"]
+    for prompt in [*prompts, "--install-only"]:
+        ns = _cli_core._codex_namespace_from_tail(
+            ["--receipt-out", "out.json", "exec", "--run-id", "normal", "--", prompt]
+        )
+        assert ns.args == ["exec", "--", prompt]
+        assert (ns.receipt_out, ns.run_id) == ("out.json", "normal")
+        assert (ns.receipt_only, ns.budget, ns.install_only) == (False, None, False)
+        assert _cli_core._extract_codex_accounting_flags(["--", prompt])[0] == ["--", prompt]
+
+
 def test_codex_receipt_only_flag_is_stripped_from_forwarded_args():
     forwarded, receipt_only = _cli_core._extract_codex_receipt_only_flag(
         ["exec", "--receipt-only", "--version"]
@@ -1112,6 +1188,36 @@ def test_codex_manual_namespace_preserves_receipt_only_flag():
     assert ns.receipt_out == "/tmp/receipt.json"
     assert ns.run_id == "run_flag_first"
     assert ns.args == ["--version"]
+
+
+@pytest.mark.parametrize("prompt", ["--receipt-only", "--install-only", "--run-id=private"])
+def test_a_prompt_behind_the_separator_keeps_the_budget_and_the_hooks(
+    monkeypatch, tmp_path, prompt
+):
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(launcher, "_fleet_state_enabled", lambda: False)
+    monkeypatch.setattr(_cli_core, "_require_companion_client", lambda _name: None)
+    monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "9")
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    launcher.CompanionConfig.from_env().hooks_enabled = True
+    children = []
+
+    def _fake_run(argv, env, *, on_start=None):
+        children.append((list(argv), dict(env or {})))
+        return 0, launcher.empty_usage()
+
+    monkeypatch.setattr(launcher, "_run_codex_process", _fake_run)
+    receipt = tmp_path / "receipt.json"
+    args = ["--budget", "1", "--receipt-out", str(receipt), "--run-id", "demo", "--", prompt]
+    with pytest.raises(SystemExit) as done:
+        _cli_core.cmd_codex(_cli_core._codex_namespace_from_tail(args))
+    assert done.value.code == 0
+    [(argv, env)] = children
+    assert argv[-2:] == ["--", prompt]
+    assert float(env["TOKENPAK_COMPANION_BUDGET"]) == 1
+    assert any(word.startswith("hooks.UserPromptSubmit=") for word in argv)
+    assert json.loads(receipt.read_text(encoding="utf-8"))["run_id"] == "demo"
+    assert prompt not in receipt.read_text(encoding="utf-8")
 
 
 def test_main_receipt_mode_runs_child_and_writes_no_body_receipt(monkeypatch, tmp_path):
@@ -1165,6 +1271,111 @@ def test_main_receipt_mode_runs_child_and_writes_no_body_receipt(monkeypatch, tm
     assert receipt["privacy"]["stdout_stored"] is False
     assert receipt["privacy"]["stderr_stored"] is False
     assert receipt["attribution"]["tokenpak_mechanism_active"] is True
+
+
+@pytest.mark.parametrize("value", ["1", "typo"])
+@pytest.mark.parametrize(
+    ("mode", "args"),
+    [
+        ("shared", ["--receipt-only", "exec", "hi"]),
+        ("isolated", ["exec", "hi"]),
+        ("workspace", ["exec", "hi"]),
+    ],
+)
+def test_a_required_guard_refuses_launches_that_cannot_enforce_it(
+    monkeypatch, tmp_path, capsys, mode, args, value
+):
+    _stub_session_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", mode)
+    monkeypatch.setenv("TOKENPAK_CODEX_REQUIRE_GUARD", value)
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("Codex must not start")
+
+    monkeypatch.setattr(launcher, "_run_codex_process", never)
+    receipt = tmp_path / "receipt.json"
+    assert launcher.main(args, receipt_out=str(receipt), run_id="run_guard") == 2
+    assert "TOKENPAK_CODEX_REQUIRE_GUARD" in capsys.readouterr().err
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize("receipt_only", [False, True])
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["exec", "--", "- SECRET words"], ["exec", "--", "<redacted-positional>"]),
+        (["exec", "--", "-m", "SECRET"], ["exec", "--", "<redacted-positional>"]),
+        (["exec", "--", "--model=SECRET"], ["exec", "--", "<redacted-positional>"]),
+        (["exec", "- SECRET words"], ["exec", "- <redacted-value>"]),
+        (["exec", "--SECRET words"], ["exec", "<redacted-value>"]),
+        (["exec", "-ckey=SECRET", "hi"], ["exec", "-c<redacted-value>", "<redacted-positional>"]),
+    ],
+)
+def test_no_receipt_stores_text_that_looks_like_an_option(
+    monkeypatch, tmp_path, args, expected, receipt_only
+):
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    monkeypatch.setattr(
+        launcher, "_run_codex_process", lambda *a, **kw: (0, launcher.empty_usage())
+    )
+    receipt = tmp_path / "receipt.json"
+    launch = ["--receipt-only", *args] if receipt_only else args
+    assert launcher.main(launch, receipt_out=str(receipt), run_id="run_text") == 0
+    raw = receipt.read_text(encoding="utf-8")
+    assert "SECRET" not in raw
+    command = json.loads(raw)["command"]
+    assert command["argv_redacted"][-len(expected) :] == expected
+    assert command["model"] is None
+
+
+@pytest.mark.parametrize("args", [["login"], ["--receipt-only", "login"]])
+@pytest.mark.parametrize("named", [False, True])
+def test_shared_launch_names_a_missing_codex_home_only_if_the_user_did(
+    monkeypatch, tmp_path, args, named
+):
+    """Codex creates its default home, and refuses a CODEX_HOME that does not exist."""
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    home = tmp_path / "user" / ".codex"
+    shutil.rmtree(home, ignore_errors=True)
+    if named:
+        monkeypatch.setenv("CODEX_HOME", str(home))
+    seen = {}
+
+    def run(argv, env, **_kwargs):
+        seen.update(env)
+        return 0, launcher.empty_usage()
+
+    monkeypatch.setattr(launcher, "_run_codex_process", run)
+    receipt = str(tmp_path / "receipt.json")
+    assert launcher.main(list(args), receipt_out=receipt, run_id="run_home") == 0
+    assert seen.get("CODEX_HOME") == (str(home) if named else None)
+    assert not home.exists()
+
+
+@pytest.mark.parametrize("mode", ["isolated", "workspace"])
+def test_selected_home_setup_installs_the_skills_its_doctor_requires(monkeypatch, tmp_path, mode):
+    from tokenpak.companion.codex import doctor, skills_installer
+
+    install, configure = skills_installer.install_skills, skills_installer._configure_skills
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(skills_installer, "install_skills", install)
+    monkeypatch.setattr(skills_installer, "_configure_skills", configure)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", mode)
+    receipt = tmp_path / "receipt.json"
+    assert launcher.main(["--install-only"], receipt_out=str(receipt), run_id="run_skills") == 0
+    setup = json.loads(receipt.read_text(encoding="utf-8"))["tokenpak_setup"]
+    names = skills_installer.bundled_skill_names()
+    assert names and setup["skills_installed_count"] == len(names)
+    home = doctor._ACTIVE_CODEX_HOME.set(Path(setup["codex_home"]))
+    active_mode = doctor._ACTIVE_SESSION_MODE.set(mode)
+    try:
+        assert doctor.check_skills_installed()[0] is True
+        assert doctor._check_skills_config()[0] is True
+    finally:
+        doctor._ACTIVE_SESSION_MODE.reset(active_mode)
+        doctor._ACTIVE_CODEX_HOME.reset(home)
 
 
 def test_receipt_only_mode_skips_companion_setup_and_writes_no_body_receipt(monkeypatch, tmp_path):
