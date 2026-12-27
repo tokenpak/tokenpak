@@ -208,6 +208,21 @@ describe('TIP Control-Plane TypeScript SDK', () => {
     });
     expect(hard).toBeInstanceOf(SpendGuardBlockedError);
     expect((hard as SpendGuardBlockedError).isHardStop).toBe(true);
+
+    // An earlier proxy did not send `retryable` for a rolling cap.
+    for (const more of [{ retryable: false }, {}]) {
+      const cap = parseControlPlaneError(402, {
+        error: {
+          type: 'tokenpak_spend_guard_rolling_cap_blocked',
+          message: 'Rolling cap exceeded',
+          cap_dimension: 'per_agent_cost_usd',
+          ...more,
+        },
+      });
+      expect(cap).toBeInstanceOf(SpendGuardBlockedError);
+      expect((cap as SpendGuardBlockedError).retryable).toBe(false);
+      expect((cap as SpendGuardBlockedError).isHardStop).toBe(true);
+    }
   });
 
   test('parseRerouteHeaders & tipDirective helpers work cleanly', () => {

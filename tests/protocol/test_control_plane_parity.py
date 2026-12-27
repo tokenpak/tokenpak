@@ -45,6 +45,7 @@ from tokenpak.proxy.tokenpak_guard.contracts import (
     PreflightDecision,
     RiskEstimate,
 )
+from tokenpak.proxy.tokenpak_guard.rolling_caps import CapBreach
 from tokenpak.sdk import (
     SessionRerouteError,
     SpendGuardBlockedError,
@@ -205,6 +206,22 @@ def test_guard_block_payload_parity_with_live_block_response_emitters():
         )
         assert sdk_err.reason == parsed.reason
         assert sdk_err.pending_id == parsed.pending_id
+
+
+def test_a_rolling_cap_is_a_hard_stop_for_each_reader():
+    breach = CapBreach("per_agent_cost_usd", "coder", 3600, 9.0, 10.0, 2.0, 60)
+    live = json.loads(block_response.build_rolling_cap_block(breach))
+    assert live["error"]["type"] == ERR_TOKENPAK_GUARD_ROLLING_CAP_BLOCKED
+    assert live["error"]["retryable"] is False
+    earlier = {"error": {k: v for k, v in live["error"].items() if k != "retryable"}}
+    for body in (live, earlier):  # An earlier proxy did not send the field.
+        assert TokenPakGuardBlockPayload.from_dict(body).retryable is False
+        found = parse_control_plane_error(402, body)
+        assert isinstance(found, SpendGuardBlockedError)
+        assert found.error_type == ERR_TOKENPAK_GUARD_ROLLING_CAP_BLOCKED
+        assert found.is_hard_stop and not found.retryable
+        assert found.pending_id is None and found.approval_prompt is None
+        assert str(found) == live["error"]["message"] and found.raw == body
 
 
 def test_session_reroute_payload_parity_with_live_reroute_emitter():

@@ -38,6 +38,8 @@ ERR_TOKENPAK_GUARD_CANCELLED: str = "tokenpak_spend_guard_cancelled"
 ERR_TOKENPAK_GUARD_REPROMPT: str = "tokenpak_spend_guard_reprompt"
 ERR_TOKENPAK_GUARD_ROLLING_CAP_BLOCKED: str = "tokenpak_spend_guard_rolling_cap_blocked"
 INFO_TOKENPAK_GUARD_ESTIMATE: str = "tokenpak_spend_guard_estimate"
+#: Refusals that no answer releases, also when an earlier proxy sends no ``retryable``.
+_HARD_STOPS = (ERR_TOKENPAK_GUARD_HARD_BLOCKED, ERR_TOKENPAK_GUARD_ROLLING_CAP_BLOCKED)
 
 # Backwards-compatible aliases for legacy imports.
 ERR_SPEND_GUARD_BLOCKED: str = ERR_TOKENPAK_GUARD_BLOCKED
@@ -159,7 +161,7 @@ class TokenPakGuardBlockPayload:
             requires_approval=err.get("requires_approval"),
             approval_prompt=err.get("approval_prompt"),
             approval_prompt_available=err.get("approval_prompt_available"),
-            retryable=bool(err.get("retryable", err_type != ERR_TOKENPAK_GUARD_HARD_BLOCKED)),
+            retryable=bool(err.get("retryable", err_type not in _HARD_STOPS)),
             recovery_status=err.get("recovery_status"),
         )
 

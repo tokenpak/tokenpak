@@ -244,10 +244,11 @@ export function parseControlPlaneError(
     });
   }
 
-  if (
-    errType === 'tokenpak_spend_guard_blocked' ||
-    errType === 'tokenpak_spend_guard_hard_blocked'
-  ) {
+  // No answer releases these, also when an earlier proxy sends no `retryable`.
+  const hardStop =
+    errType === 'tokenpak_spend_guard_hard_blocked' ||
+    errType === 'tokenpak_spend_guard_rolling_cap_blocked';
+  if (errType === 'tokenpak_spend_guard_blocked' || hardStop) {
     return new SpendGuardBlockedError(message, {
       errorType: errType,
       reason: String(err.reason ?? ''),
@@ -265,9 +266,7 @@ export function parseControlPlaneError(
       pendingId: typeof err.pending_id === 'string' ? err.pending_id : null,
       approvalPrompt:
         typeof err.approval_prompt === 'string' ? err.approval_prompt : null,
-      retryable: Boolean(
-        err.retryable ?? errType !== 'tokenpak_spend_guard_hard_blocked'
-      ),
+      retryable: Boolean(err.retryable ?? !hardStop),
       raw: body,
     });
   }

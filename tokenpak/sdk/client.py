@@ -136,9 +136,12 @@ _KNOWN_CONTROL_PLANE_ERROR_TYPES: frozenset[str] = frozenset(
         "tokenpak_reroute_recommended",
         "tokenpak_spend_guard_blocked",
         "tokenpak_spend_guard_hard_blocked",
+        "tokenpak_spend_guard_rolling_cap_blocked",
         "tokenpak_spend_guard_unavailable",
     }
 )
+#: Refusals that no answer releases, also when an earlier proxy sends no ``retryable``.
+_HARD_STOPS = ("tokenpak_spend_guard_hard_blocked", "tokenpak_spend_guard_rolling_cap_blocked")
 
 
 def _safe_text(value: Any, *, default: str = "", max_len: int | None = None) -> str:
@@ -367,7 +370,7 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
         projected_cost_usd=projected_cost_usd,
         pending_id=_safe_optional_text(err.get("pending_id")),
         approval_prompt=_safe_optional_text(err.get("approval_prompt")),
-        retryable=bool(err.get("retryable", err_type != "tokenpak_spend_guard_hard_blocked")),
+        retryable=bool(err.get("retryable", err_type not in _HARD_STOPS)),
         raw=body,
     )
     result._retained_actions = retained_actions  # type: ignore[attr-defined]
