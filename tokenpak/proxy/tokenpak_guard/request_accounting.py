@@ -85,8 +85,10 @@ class RequestAccounting:
             "x-claude-code-session-id",
             "x-tokenpak-session",
             "session-id",
-            "thread-id",
         }
+        # Codex names the lead in ``session-id``, and in ``thread-id`` the agent that asks.
+        if not any(name.lower() == "session-id" for name in headers):
+            session_headers.add("thread-id")
         if any(
             name.lower() in session_headers and value != self.session_id
             for name, value in headers.items()

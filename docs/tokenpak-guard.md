@@ -200,7 +200,7 @@ Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the firs
 | `bypass` | `on` (default if bare) / `off` | Skip the context-percent approval prompt; all caps still apply. |
 | `max` | `$N` (cost USD) / `Nk_tokens` / `Nm_tokens` | Additional approval ceiling; it cannot raise a configured cap. |
 | `estimate` | `on` (default if bare) | Return RiskEstimate JSON, no provider call. |
-| `cancel` | `on` (default if bare) | Discard any pending request for this session. |
+| `cancel` | `on` (default if bare) | Discard any pending request of this agent thread, and end the persistent grants of the session. |
 | `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. |
 | `reason` | `"text"` | Annotation written to the audit log. |
 
@@ -339,6 +339,15 @@ If zero rows: confirm `tokenpak_guard.enabled=true` (`TOKENPAK_GUARD_ENABLED=0` 
 
 **"How do I know what session_id the proxy assigned me?"**
 The proxy resolves session via the `X-Claude-Code-Session-Id` header (Claude Code), `X-TokenPak-Session` (configured clients), or falls back to the model name. To force a specific session id: send `X-TokenPak-Session: my-explicit-id` on every request.
+
+**"Which agent of a session can answer a held request?"**
+Only the thread that caused the hold. A thread is the conversation of one agent in the session. The others go on, and each of their requests is checked on its own. Limits and the `15m` and `session` grants still count for the whole session, and a one-time directive that was used is used for the whole session.
+
+- **Codex:** `session-id` names the session and `thread-id` the thread. A sub-agent with its own `thread-id` has its own holds. A `yes`, `no` or `[TPK: cancel]` with no `thread-id`, or with a malformed one, gets HTTP 402 and changes nothing while a hold of a named thread is open. Known gap: a `yes` that a lead agent sends to its sub-agent counts as an answer in the thread of that sub-agent, so it can approve a hold there that the user did not see.
+- **Claude Code:** a request with `X-Claude-Code-Agent-Id` is from a sub-agent. It is never held for an answer and cannot answer the hold of the main agent.
+- **Other clients:** without one of these headers, all requests with the same session ID are one thread. To separate two agents, give each its own `X-TokenPak-Session`. Their session limits are then separate too.
+
+The `conversation` field of a Responses request is a second, separate check. A reply in the right thread also gets HTTP 402 and changes nothing if it names another `conversation` than the held request.
 
 **"My request is blocked because of session-cumulative — but my session has been quiet."**
 The session window reads the proxy's wire-side cost log (every completed request). To find the monitor database it reads, use Python from the TokenPak installation with the same environment and working directory as the proxy:

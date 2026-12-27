@@ -3224,7 +3224,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         beta = "anthropic-beta"
         headers = {k: v for k, v in dict(self.headers).items() if k.lower() != beta}
         merged = _merge_repeated_header_items(self.headers)
-        return {**headers, **{k: v for k, v in merged if k.lower() == beta}}
+        headers.update((k, v) for k, v in merged if k.lower() == beta)
+        threads = [v for k, v in self.headers.items() if k.lower() == "thread-id"]
+        if len(threads) > 1:  # They name no thread, so no hold may match them.
+            headers["thread-id"] = ",".join(threads)
+        return headers
 
     def _apply_guard_replay_headers(self, held: PendingRequest) -> None:
         """Give ``self.headers`` the headers of the held request, with the live credentials."""
