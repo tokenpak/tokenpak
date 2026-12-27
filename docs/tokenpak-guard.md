@@ -174,6 +174,13 @@ If [Session Reroute](reroute.md#approving-a-held-request-in-enforce-mode) also
 pauses that request, reply `[TPK: allow=once reroute=skip] continue` to proceed
 once or `no` to cancel. Mandatory limits still apply.
 
+### Continue in a new session
+
+If the held request is too large to be worth its price, move its task instead of sending it. `tokenpak reroute transfer`
+lists the open holds, shows a preview and prints the command that confirms it. The confirm closes the hold and prints
+a short handoff for a new session. No approval moves with it, and the recorded cost stays with the old session.
+See [Move a held request into a new session](reroute.md#move-a-held-request-into-a-new-session).
+
 ### Interactive (Yes / No)
 
 After receiving a block response, send a request whose last user-message content is **exactly** one of:

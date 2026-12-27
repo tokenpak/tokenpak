@@ -88,6 +88,38 @@ tokenpak reroute pack --request-json request.json --out handoff.pak.json
 
 ---
 
+## Move a held request into a new session
+
+When TokenPakGuard holds a request, you can continue its task in a new session instead of sending the large request. The hold must still be open (10 minutes by default).
+
+```bash
+# 1. List the open holds. The 402 answer also names the hold in `pending_id`
+tokenpak reroute transfer
+
+# 2. Preview the handoff. This sends nothing and changes nothing
+tokenpak reroute transfer --hold-id tpg_0123456789abcdef --destination new-session
+
+# 3. Run the command that the preview prints. It ends with --confirmation-digest ... --confirm
+
+# 4. Show the confirmed handoff again
+tokenpak reroute transfer --hold-id tpg_0123456789abcdef --retrieve
+```
+
+The confirm closes the hold, so the old request can no longer be sent, and prints the handoff. Paste it into a **new session**, or ask the agent there to call `load_pak` with the hold ID. A new conversation in the old session is not enough, because an `allow=15m` or `allow=session` approval counts for the whole session. `--destination` is a name that you choose. TokenPak refuses the ID of the held session, but it cannot check where you paste the text.
+
+- **The digest binds the preview.** It covers the hold, its expiry, the handoff text and the destination. If one of them differs, the confirm is refused and the hold stays as it was.
+- **Decline or cancel.** Without a confirm the hold stays open, and `yes` still sends the request. `--cancel` ends the hold and the approvals of its session.
+- **No task.** If the handoff shows neither a task nor candidates for one, the confirm is refused and the hold stays open.
+- **A failed delivery.** If the file of `--out` cannot be written, the hold is closed, but the handoff is saved. The command prints it, and `--retrieve` shows it again. For a handoff that needs a check of the reader, for example because it leaves out private instructions, `--json` and `--out` need `--reader-capabilities` and `--authorization-record`. The plain output does not.
+- **Approvals.** None move to the new session.
+- **Spending.** The preview shows the recorded cost of the held session. This total stays with the old session. A session limit (`session_block_cost_usd`) starts again in the new session. Rolling limits continue.
+- **The same request again.** If the old session sends the full request again after a transfer, it gets a new hold and a new question. A `yes` to it can repeat work that has moved.
+- **An older version.** It does not send a transferred request either.
+
+A confirmed handoff stays in `transfers` in the folder of the checked handoffs until you delete it. If a confirm stops before it closes the hold, the hold stays open and a file with the handoff text can stay. A later confirm removes that file when its hold has ended.
+
+---
+
 ## Cache lifetimes
 
 A cached prefix expires a certain time after its last use. Reroute takes the lifetime from the cache markers of the request, or else from the last cache write that the provider reported in this session. `tokenpak reroute status` has no request, so it uses only the report.

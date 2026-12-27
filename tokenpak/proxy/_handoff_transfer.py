@@ -49,9 +49,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+from tokenpak.core._guard_path import resolve_configured_guard_db_path
 from tokenpak.proxy._handoff_check import (
     HandoffOmitted,
     check_json,
+    remove_stale_files,
     saved_bytes,
     write_private_text,
 )
@@ -86,6 +88,9 @@ _VALID_DELIVERY_STATUSES = frozenset(
     {"none", "pending_delivery", "committed_local", "delivered", "delivery_failed"}
 )
 _TERMINAL_NON_TRANSFERRED_STATUSES = frozenset({"consumed", "discarded", "retired", "expired"})
+_ENDED_REASONS = frozenset(
+    {"hold_already_consumed", "hold_cancelled", "hold_retired", "hold_expired"}
+)
 
 
 class TransferRejectedError(ValueError):
@@ -155,6 +160,11 @@ class TransferPreview:
     seed_prompt: str
     tokens_shed: int
     approvals_transferred: Literal[False] = False
+
+    @property
+    def has_task(self) -> bool:
+        """Whether the seed has a task or candidates for one. Without, no confirm is possible."""
+        return _has_task(self.pak)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -251,6 +261,36 @@ def _validate_destination(destination: object) -> str:
             "destination must be a non-empty, trimmed, printable non-wildcard identifier",
         )
     return clean
+
+
+def _has_task(pak: Mapping[str, Any]) -> bool:
+    meta = pak.get("reroute_metadata") or {}
+    return meta.get("objective_status") == "selected" or any(meta.get("candidates") or ())
+
+
+def _is_held_session(destination: str, session_id: str) -> bool:
+    """The approvals of a session count for all of it, so a transfer needs another one."""
+    name, held = destination.casefold(), session_id.casefold()
+    return name in (held, f"session:{held}")
+
+
+def hold_store_path(db: Optional[str] = None) -> str:
+    """The database of the holds: *db*, or the one that the proxy of this home uses."""
+    return os.path.expanduser(db) if db else str(resolve_configured_guard_db_path()[0])
+
+
+def open_holds(db_path: str) -> list[dict[str, Any]]:
+    """The holds that still wait for an answer, the oldest first. Reads no request."""
+    now = time.time()
+    rows = PendingStore(db_path)._query(
+        "SELECT pending_id AS hold_id, session_id, model, expires_at FROM pending_requests "
+        "WHERE status = 'pending' ORDER BY created_at, rowid"
+    )
+    return [
+        dict(row)
+        for row in rows
+        if _is_finite_timestamp(row["expires_at"]) and row["expires_at"] > now
+    ]
 
 
 def compute_seed_digest(
@@ -369,6 +409,42 @@ def _cleanup_abandoned_stages(
             candidate.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def remove_ended_stages(
+    audit_db_path: Optional[str] = None,
+    transfer_dir: Optional[str | Path] = None,
+    *,
+    now: Optional[float] = None,
+) -> None:
+    """Remove what stopped transfers of this store left, when their hold ended without one.
+
+    Such a file has the text of a task. The file of an open or an unknown hold, of another
+    store and of a committed transfer stays.
+    """
+    folder = _resolve_transfer_dir(transfer_dir)
+    if not folder.is_dir():
+        return
+    remove_stale_files(folder)
+    check_now = time.time() if now is None else now
+    store = PendingStore(audit_db_path)
+    fingerprint = _store_fingerprint(store.path)
+    for path in folder.glob("staging_*.json"):
+        try:
+            hold_id = json.loads(saved_bytes(path) or b"{}").get("hold_id")
+            if not isinstance(hold_id, str) or _hold_file_key(hold_id) not in path.name:
+                continue
+            if not _stage_belongs_to_store(path, hold_id=hold_id, store_fingerprint=fingerprint):
+                continue
+            found = store._get_with_generation(hold_id)
+            if (
+                found is not None
+                and _hold_rejection_reason(found[0], check_now) in _ENDED_REASONS
+                and store._get_transfer_commit_record(hold_id)[0] == "absent"
+            ):
+                path.unlink(missing_ok=True)
+        except Exception:
+            continue  # Not certain, so the file stays.
 
 
 def _requires_authorization_export(pak: Mapping[str, Any]) -> bool:
@@ -520,6 +596,10 @@ def preview_held_transfer(
     reason = _hold_rejection_reason(pending, check_now)
     if reason is not None:
         raise TransferRejectedError(reason, f"Held request cannot be previewed ({reason})")
+    if _is_held_session(dest, pending.session_id):
+        raise TransferRejectedError(
+            "destination_is_held_session", "The destination must be a new session"
+        )
 
     pak_dict, seed_prompt, tokens_shed = _build_checked_seed_for_hold(pending)
     seed_digest = compute_seed_digest(
@@ -1010,6 +1090,7 @@ def confirm_held_transfer(
         clock_fn = time.time
 
     check_now = clock_fn()
+    remove_ended_stages(audit_db_path, transfer_dir, now=check_now)
     if not _is_finite_timestamp(binding.expires_at) or check_now >= binding.expires_at:
         return TransferResult(
             status="rejected",
@@ -1101,6 +1182,24 @@ def confirm_held_transfer(
         return TransferResult(
             status="rejected",
             reason="confirmation_digest_mismatch",
+            hold_id=binding.hold_id,
+            destination=dest,
+            seed_digest=actual_digest,
+            generation=current_generation,
+        )
+
+    # A commit removes the held request, so a seed has to replace it.
+    refusal = (
+        "destination_is_held_session"
+        if _is_held_session(dest, pending.session_id)
+        else "no_task"
+        if not _has_task(pak_dict)
+        else ""
+    )
+    if refusal:
+        return TransferResult(
+            status="rejected",
+            reason=refusal,
             hold_id=binding.hold_id,
             destination=dest,
             seed_digest=actual_digest,

@@ -165,7 +165,7 @@ place in the file, so you do not have to trust them again.
 | `session_info` | Companion status, session stats, and configuration. |
 | `journal_write` | Add a note to the session journal (decisions, milestones). |
 | `journal_read` | Read journal entries for this or a past session. |
-| `load_pak` | Load a Pak (compressed context bundle) from a prior session; omit the session id to list what is available. |
+| `load_pak` | Load a Pak (compressed context bundle) from a prior session, or the handoff of a confirmed `tokenpak reroute transfer` by its hold ID (`tpg_...`); omit the session id to list what is available. |
 | `load_capsule` | Deprecated legacy alias of `load_pak` (capsule is the pre-rebrand name for a Pak). |
 | `prune_context` | Compress verbose tool output / logs to cut token usage. |
 | `vault_search` | BM25 search over your indexed vault, top-K with scores. |
