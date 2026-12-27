@@ -102,6 +102,7 @@ class ConfigValidator:
         "monitoring",
         "security",
         "rate_limiting",
+        "gateway",
     }
 
     KNOWN_SERVER_KEYS = {

@@ -235,6 +235,7 @@ A hold and its approval belong to the route of the request. This includes a
 - A `yes` through another route sends nothing, and the held request still waits.
 - An `allow=15m` or `allow=session` approval counts for one endpoint of one provider name, with
   the same parameters in the URL, or for the URLs without a name. The other ones ask again, and so does a name that gets another address.
+- The [model gateway](REST_API.md#model-gateway) is a route of its own for each provider and endpoint.
 - A directive that is used is used for every URL.
 - `no` and `[TPK: cancel]` work through every URL.
 
