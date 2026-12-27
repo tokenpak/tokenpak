@@ -23,6 +23,7 @@ __all__: list[str] = []
 
 TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 FALSY_ENV_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+REQUIRE_GUARD_ENV = "TOKENPAK_CODEX_REQUIRE_GUARD"
 
 # Exact historical TokenPak bash hook scripts shipped under tokenpak/companion/codex/
 # mapped to the canonical lifecycle event each script dispatches.
@@ -199,7 +200,7 @@ def env_flag_enabled(env: Mapping[str, str], key: str, *, default: bool = True) 
 
 def require_guard_env_state(
     env: Mapping[str, str],
-    key: str = "TOKENPAK_CODEX_REQUIRE_GUARD",
+    key: str = REQUIRE_GUARD_ENV,
 ) -> tuple[bool, str | None]:
     """Fail-closed parser for security-enforcement flags such as ``TOKENPAK_CODEX_REQUIRE_GUARD``.
 

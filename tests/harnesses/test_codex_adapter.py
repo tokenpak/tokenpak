@@ -49,6 +49,25 @@ else:
     import tomli as tomllib
 
 
+def _use_windows_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Make ``sys.executable`` an interpreter path as Windows has it, and return the path.
+
+    A Windows command with the interpreter of a Linux or macOS computer (``/home/...``) is no
+    command that Windows can start, and the product says so. Such a computer gets a file with
+    the name ``C:\\...\\python.exe`` in a new current folder, so that the path also exists.
+    Read the real ``sys.executable`` for the POSIX commands before this call.
+    """
+    if os.name == "nt":
+        return sys.executable
+    executable = r"C:\Python\Scripts\python.exe"
+    folder = tmp_path / "windows_python"
+    folder.mkdir()
+    (folder / executable).write_text("stub", encoding="utf-8")
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr(sys, "executable", executable)
+    return executable
+
+
 def _snapshot(root: Path) -> dict[str, bytes]:
     if not root.exists():
         return {}
@@ -2949,6 +2968,7 @@ def test_dr2_r3_claude_b2_windows_apostrophe_ownership_and_single_quoted_fault(
     )
     from tokenpak.harnesses.codex import repair_stale_codex_hooks
 
+    _use_windows_python(tmp_path, monkeypatch)
     # (a) Mid-word apostrophe on Windows:
     # - Unquoted `C:\Users\O'Neil\...`: owned (so uninstall/dedupe recognize it), no cmd.exe
     #   fault, and startability is 'indeterminate' (not 'verified' because live Codex 0.180.0
@@ -4274,6 +4294,7 @@ def test_dr2_r5_b2_windows_powershell_quoting_spaces_apostrophes_and_dollars(
     )
     from tokenpak.harnesses import codex as codex_mod
 
+    _use_windows_python(tmp_path, monkeypatch)
     # Generate version-appropriate flags for the active Python interpreter (so this test
     # passes on BOTH Python 3.10 and Python 3.11+!) AND explicitly test BOTH the Python 3.10
     # inline `-c` form and the Python 3.11+ `-P -m` form across spaces, ASCII/Unicode
@@ -6758,6 +6779,9 @@ def test_dr2_r11_b1_b3_n1_companion_merge_index_posix_optout_and_distinct_matche
         def __getattr__(self, attr):
             return getattr(os, attr)
 
+    posix_cmds = {ev: codex_hook_command(ev, windows=False) for ev in _HOOK_SPECS}
+    posix_ptu_cmd = posix_cmds["PreToolUse"]
+    _use_windows_python(tmp_path, monkeypatch)
     valid_ptu_win = codex_hook_command("PreToolUse", windows=True)
     broken_ptu_win = r"bash C:\old\venv\tokenpak\companion\codex\hooks_pre_tool_use.sh"
     new_win_doc: Any = {
@@ -6846,7 +6870,6 @@ def test_dr2_r11_b1_b3_n1_companion_merge_index_posix_optout_and_distinct_matche
         assert after_n1[1]["hooks"][0]["command"] == valid_ptu_win
 
     # --- R11-B3: POSIX merge preserves explicit Windows disablement (`commandWindows` / `command_windows`) ---
-    posix_ptu_cmd = codex_hook_command("PreToolUse", windows=False)
     new_posix_doc: Any = {
         "hooks": {
             ev: [
@@ -6854,7 +6877,7 @@ def test_dr2_r11_b1_b3_n1_companion_merge_index_posix_optout_and_distinct_matche
                     "hooks": [
                         {
                             "type": "command",
-                            "command": codex_hook_command(ev, windows=False),
+                            "command": posix_cmds[ev],
                             "timeout": 5,
                         }
                     ]
@@ -7180,9 +7203,11 @@ def test_dr2_r12_b2_n1_n2_other_platform_preservation_async_restricted_and_docto
         def __getattr__(self, attr):
             return getattr(os, attr)
 
+    posix_cmds = {ev: codex_hook_command(ev, windows=False) for ev in _HOOK_SPECS}
+    valid_ptu_posix = posix_cmds["PreToolUse"]
+    _use_windows_python(tmp_path, monkeypatch)
     valid_ptu_win = codex_hook_command("PreToolUse", windows=True)
     broken_ptu_win = r"bash C:\old\venv\tokenpak\companion\codex\hooks_pre_tool_use.sh"
-    valid_ptu_posix = codex_hook_command("PreToolUse", windows=False)
     new_win_doc: Any = {
         "hooks": {
             ev: [
@@ -7206,7 +7231,7 @@ def test_dr2_r12_b2_n1_n2_other_platform_preservation_async_restricted_and_docto
                     "hooks": [
                         {
                             "type": "command",
-                            "command": codex_hook_command(ev, windows=False),
+                            "command": posix_cmds[ev],
                             "timeout": 5,
                         }
                     ]
@@ -7285,27 +7310,39 @@ def test_dr2_r12_b2_n1_n2_other_platform_preservation_async_restricted_and_docto
             out_n1_pure[1]["command"] == valid_ptu_win and out_n1_pure[1].get("async") is not True
         )
 
-        # Case 2: Mixed-ownership event under full merge (only_broken=False) & only_broken=True
-        mixed_user_win = {
-            "type": "command",
-            "command": valid_ptu_posix,
-            "commandWindows": r"C:\tools\team.cmd",
-        }
-        doc_n1_mixed = {
-            "hooks": {
-                "PreToolUse": [
-                    {"matcher": "Bash", "hooks": [verified_async, broken_sync, mixed_user_win]}
-                ]
+        # Case 2: Mixed-ownership event under full merge (only_broken=False) & only_broken=True.
+        # A mixed handler that starts TokenPak on POSIX already covers POSIX, so the repaired
+        # handler is for Windows only. One whose `command` has a `C:\\` path covers nothing there.
+        for mixed_command, repaired_fields in (
+            (codex_hook_command("PreToolUse", windows=False), {"command": valid_ptu_win}),
+            (
+                "/opt/venv/bin/python -X utf8 -P -m tokenpak.companion.codex.hook_runner PreToolUse",
+                {"command": "", "commandWindows": valid_ptu_win},
+            ),
+        ):
+            mixed_user_win = {
+                "type": "command",
+                "command": mixed_command,
+                "commandWindows": r"C:\tools\team.cmd",
             }
-        }
-        for only_broken in (True, False):
-            merged_n1_m = codex_hooks._merge_hooks(
-                doc_n1_mixed, new_win_doc, only_broken=only_broken
-            )
-            out_m = merged_n1_m["hooks"]["PreToolUse"][0]["hooks"]
-            assert out_m[0] == verified_async
-            assert out_m[1]["command"] == valid_ptu_win and out_m[1].get("async") is not True
-            assert out_m[2] == mixed_user_win
+            doc_n1_mixed = {
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": "Bash", "hooks": [verified_async, broken_sync, mixed_user_win]}
+                    ]
+                }
+            }
+            for only_broken in (True, False):
+                merged_n1_m = codex_hooks._merge_hooks(
+                    doc_n1_mixed, new_win_doc, only_broken=only_broken
+                )
+                out_m = merged_n1_m["hooks"]["PreToolUse"][0]["hooks"]
+                assert out_m[0] == verified_async
+                assert {
+                    k: v for k, v in out_m[1].items() if k.startswith("command")
+                } == repaired_fields
+                assert out_m[1].get("async") is not True
+                assert out_m[2] == mixed_user_win
 
         # --- R12-N2: Post-merge R11-B1 fixture has NO refresh loop or doctor failure ---
         broken_async = {"type": "command", "command": broken_ptu_win, "async": True}
@@ -8898,6 +8935,9 @@ def test_dr2_r17_b1_b2_b3_b4_n1_n2_n3_fatal_placeholders_surgical_async_shell_un
             for ev in _HOOK_SPECS
         }
     }
+    host_py = Path(sys.executable)
+    host_posix_cmd = codex_hook_command("PreToolUse", windows=False)
+    _use_windows_python(tmp_path, monkeypatch)
     host_valid_win: dict[str, str] = {
         ev: codex_hook_command(ev, windows=True) for ev in _HOOK_SPECS
     }
@@ -8990,7 +9030,9 @@ def test_dr2_r17_b1_b2_b3_b4_n1_n2_n3_fatal_placeholders_surgical_async_shell_un
             + "\n",
             encoding="utf-8",
         )
-        repaired_txt, rep_n, rep_err = build_repaired_hooks_json(b2_hooks, windows=False)
+        with monkeypatch.context() as mp:
+            mp.setattr(sys, "executable", str(host_py))
+            repaired_txt, rep_n, rep_err = build_repaired_hooks_json(b2_hooks, windows=False)
         assert rep_err is None and rep_n == 1 and repaired_txt is not None, (
             b2_label,
             rep_n,
@@ -8999,11 +9041,13 @@ def test_dr2_r17_b1_b2_b3_b4_n1_n2_n3_fatal_placeholders_surgical_async_shell_un
         parsed_b2 = json.loads(repaired_txt)
         assert parsed_b2["description"] == "Preserve café 🚀"
         h0 = parsed_b2["hooks"]["PreToolUse"][0]["hooks"][0]
-        assert h0["command"] == codex_hook_command("PreToolUse", windows=False)
+        assert h0["command"] == host_posix_cmd
         assert h0["commandWindows"] == win_src_cmd, (b2_label, h0)
         assert parsed_b2["hooks"]["PreToolUse"][0]["hooks"][1] == user_hook
         # Apply in place and confirm 2nd run makes 0 edits (idempotent on POSIX when exe exists):
-        n_wr, _, wr_err = repair_stale_codex_hooks(b2_dir, windows=False)
+        with monkeypatch.context() as mp:
+            mp.setattr(sys, "executable", str(host_py))
+            n_wr, _, wr_err = repair_stale_codex_hooks(b2_dir, windows=False)
         assert wr_err is None and n_wr == 1
         after_wr = json.loads(b2_hooks.read_text(encoding="utf-8"))
         assert after_wr["hooks"]["PreToolUse"][0]["hooks"][0]["commandWindows"] == win_src_cmd
@@ -9122,10 +9166,10 @@ def test_dr2_r17_b1_b2_b3_b4_n1_n2_n3_fatal_placeholders_surgical_async_shell_un
         f"-m tokenpak.companion.codex.hook_runner PreToolUse"
     )
     posix_env_limit = (
-        f'{Path(sys.executable).name} -X "int_max_str_digits=$TPK_LIMIT" '
+        f'{host_py.name} -X "int_max_str_digits=$TPK_LIMIT" '
         f"-m tokenpak.companion.codex.hook_runner PreToolUse"
     )
-    posix_env_path = {"PATH": str(Path(sys.executable).parent)}
+    posix_env_path = {"PATH": str(host_py.parent)}
     assert has_fatal_python_hook_syntax_or_options(ps_env_limit, windows=True) is False
     assert has_fatal_python_hook_syntax_or_options(ps_env_limit_win_explicit, windows=True) is False
     assert has_fatal_python_hook_syntax_or_options(ps_literal_bad, windows=True) is True
@@ -9378,6 +9422,10 @@ def test_dr2_r18_b1_b2_b3_b4_n1_n2_posix_per_opt_surgical_sync_async_unmanaged_e
         ev: f"bash /opt/venv/tokenpak/companion/codex/{script}"
         for script, ev in SUPPORTED_TOKENPAK_BASH_HOOK_EVENT_MAP.items()
     }
+    host_py = Path(sys.executable)
+    py_name = host_py.name
+    py_env = {"PATH": str(host_py.parent)}
+    _use_windows_python(tmp_path, monkeypatch)
     host_valid_win: dict[str, str] = {
         ev: codex_hook_command(ev, windows=True) for ev in _HOOK_SPECS
     }
@@ -9394,8 +9442,6 @@ def test_dr2_r18_b1_b2_b3_b4_n1_n2_posix_per_opt_surgical_sync_async_unmanaged_e
         }
     }
     py_fmt = format_windows_hook_executable(sys.executable)
-    py_name = Path(sys.executable).name
-    py_env = {"PATH": str(Path(sys.executable).parent)}
     user_hook = {"type": "command", "command": "echo user-team-hook"}
 
     # --- R18-B1: POSIX quote/escape awareness + per-option fault attribution ---
@@ -9591,7 +9637,7 @@ def test_dr2_r18_b1_b2_b3_b4_n1_n2_posix_per_opt_surgical_sync_async_unmanaged_e
     }
     with monkeypatch.context() as mp:
         mp.setattr(codex_hooks, "os", _PosixOS())
-        mp.setenv("PATH", str(Path(sys.executable).parent))
+        mp.setenv("PATH", py_env["PATH"])
         for only_broken in (True, False):
             m_b3p = codex_hooks._merge_hooks(doc_async_ps, host_posix_doc, only_broken=only_broken)
             out_b3p = m_b3p["hooks"]["PreToolUse"][0]["hooks"]
@@ -11439,7 +11485,7 @@ def test_dr2_r22_b1_b2_b3_n1_surgical_win_optout_numeric_posix_ps_backtick_and_u
     cur_py = Path(sys.executable)
     py_env = {"PATH": str(cur_py.parent)}
     py_name = cur_py.name
-    ps_cur_py = f"& '{cur_py}'"
+    ps_cur_py = f"& '{_use_windows_python(tmp_path, monkeypatch)}'"
     posix_cur_py = cur_py.as_posix()
 
     posix_bash_cmds = {
@@ -11886,7 +11932,7 @@ def test_dr2_r23_b1_b2_b3_n1_n2_tpk_sibling_ownership_backtick_script_macos_opto
     cur_py = Path(sys.executable)
     py_env = {"PATH": str(cur_py.parent)}
     py_name = cur_py.name
-    ps_cur_py = f"& '{cur_py}'"
+    ps_cur_py = f"& '{_use_windows_python(tmp_path, monkeypatch)}'"
 
     posix_bash_cmds = {
         ev: f"bash /opt/tokenpak/tokenpak/companion/codex/{script}"
@@ -12194,7 +12240,20 @@ def test_dr2_r23_b1_b2_b3_n1_n2_tpk_sibling_ownership_backtick_script_macos_opto
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert st_u == "indeterminate", st_u
-    assert elapsed_ms < 500.0, f"Quadratic `u{{ regression: 65536 prefixes took {elapsed_ms:.1f} ms"
+    if elapsed_ms >= 500.0:
+        # A slow computer: compare with equally long text that has no closing brace to look for.
+        # Linear time is about 1.5 times as long, a search through the whole rest 6 times or more.
+        def _best_ms(prefix: str) -> float:
+            cmd = many_u_cmd.replace("`u{" * 65536, prefix * 131072)
+            times = []
+            for _ in range(2):
+                start = time.perf_counter()
+                assess_hook_startability(cmd, windows=True, env=py_env, expected_event="PreToolUse")
+                times.append((time.perf_counter() - start) * 1000.0)
+            return min(times)
+
+        u_ms, other_ms = _best_ms("`u{"), _best_ms("`x{")
+        assert u_ms < 3.0 * other_ms, f"Quadratic `u{{ regression: {u_ms:.1f} vs {other_ms:.1f} ms"
 
 
 def test_dr2_r24_b1_b2_b3_n1_attached_c_utf8_fatal_macos_pre_preserve_and_script_opts(
@@ -12235,7 +12294,7 @@ def test_dr2_r24_b1_b2_b3_n1_attached_c_utf8_fatal_macos_pre_preserve_and_script
     cur_py = Path(sys.executable)
     py_env = {"PATH": str(cur_py.parent)}
     py_name = cur_py.name
-    ps_cur_py = f"& '{cur_py}'"
+    ps_cur_py = f"& '{_use_windows_python(tmp_path, monkeypatch)}'"
     valid_win_sib = codex_hook_command("PreToolUse", windows=True)
 
     # --- R24-B1: Attached `-c...` user hook with `hook_runner.py` comment is NOT TokenPak-owned ---
@@ -13347,7 +13406,7 @@ def test_dr2_r26_b1_b2_b3_b4_n1_n2_uv_users_bin_exact_event_py_mismatch_isolated
 
     cur_py = Path(sys.executable)
     py_env = {"PATH": str(cur_py.parent)}
-    ps_cur_py = f"& '{cur_py}'"
+    ps_cur_py = f"& '{_use_windows_python(tmp_path, monkeypatch)}'"
     valid_win_cmd = codex_hook_command("PreToolUse", windows=True)
     fake_macos_rep = "/Users/alex/.venv/bin/python3 -X utf8 -P -m tokenpak.companion.codex.hook_runner PreToolUse"
 
@@ -14716,6 +14775,7 @@ def test_dr2_r29_b1_b2_b3_n1_n2_order_independent_active_blocking_metadata_hash_
 
     cur_py = Path(sys.executable)
     py_env = {"PATH": str(cur_py.parent)}
+    _use_windows_python(tmp_path, monkeypatch)
     valid_win_cmd = codex_hook_command("PreToolUse", windows=True)
     fake_macos_rep = "/Users/alex/.venv/bin/python3 -X utf8 -P -m tokenpak.companion.codex.hook_runner PreToolUse"
     uv_win_cmd = (
@@ -15202,6 +15262,7 @@ def test_dr2_r30_b1_b2_b3_n1_n2_approval_key_stability_policy_split_donor_slot_m
 
     cur_py = Path(sys.executable)
     py_env = {"PATH": str(cur_py.parent)}
+    _use_windows_python(tmp_path, monkeypatch)
     valid_win_cmd = codex_hook_command("PreToolUse", windows=True)
     fake_posix_bash = "bash /opt/tokenpak/tokenpak/companion/codex/hooks_pre_tool_use.sh"
     shared_posix_cmd = (
@@ -15662,6 +15723,7 @@ def test_dr2_r31_b1_b2_b3_n1_n2_n3_n4_cross_group_plan_pass2_keys_direct_broken_
 
     cur_py = Path(sys.executable)
     py_env = {"PATH": str(cur_py.parent)}
+    _use_windows_python(tmp_path, monkeypatch)
     valid_win_cmd = codex_hook_command("PreToolUse", windows=True)
     pos_bin = tmp_path / "r31_pos_bin"
     pos_bin.mkdir()
@@ -16241,11 +16303,12 @@ def test_dr2_r32_b1_b2_b3_n1_n2_n3_n4_precedence_approval_and_mixed_parity(
         build_repaired_hooks_json,
     )
 
-    py_fmt = format_windows_hook_executable(sys.executable)
     py_env = {"PATH": str(Path(sys.executable).parent)}
+    py_fmt = format_windows_hook_executable(_use_windows_python(tmp_path, monkeypatch))
     pos_bin = tmp_path / "posix_bin_r32"
     pos_bin.mkdir()
     (pos_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(pos_bin / "python3", 0o755)
     pos_env = {"PATH": str(pos_bin)}
 
     valid_win_cmd = f"{py_fmt} -X utf8 -m tokenpak.companion.codex.hook_runner PreToolUse"
@@ -16936,11 +16999,12 @@ def test_dr2_r33_b1_b2_b3_n1_n2_approval_donor_and_single_pass_dedup(
         build_repaired_hooks_json,
     )
 
-    py_fmt = format_windows_hook_executable(sys.executable)
     py_env = {"PATH": str(Path(sys.executable).parent)}
+    py_fmt = format_windows_hook_executable(_use_windows_python(tmp_path, monkeypatch))
     pos_bin = tmp_path / "posix_bin_r33"
     pos_bin.mkdir()
     (pos_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(pos_bin / "python3", 0o755)
     pos_env = {"PATH": str(pos_bin)}
 
     valid_win_cmd = f"{py_fmt} -X utf8 -m tokenpak.companion.codex.hook_runner PreToolUse"
@@ -17325,11 +17389,12 @@ def test_dr2_r34_b1_b2_b3_n1_n2_active_metadata_optout_mixed_and_unmanaged(
         _toml_hook_state_trust,
     )
 
-    py_fmt = format_windows_hook_executable(sys.executable)
     py_env = {"PATH": str(Path(sys.executable).parent)}
+    py_fmt = format_windows_hook_executable(_use_windows_python(tmp_path, monkeypatch))
     pos_bin = tmp_path / "posix_bin_r34"
     pos_bin.mkdir()
     (pos_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(pos_bin / "python3", 0o755)
     pos_env = {"PATH": str(pos_bin)}
 
     valid_win_cmd = f"{py_fmt} -X utf8 -m tokenpak.companion.codex.hook_runner PreToolUse"
@@ -17700,11 +17765,12 @@ def test_dr2_r35_b1_b2_b3_b4_n1_n2_two_tier_canonical_cross_matcher_async_and_un
         _toml_hook_state_trust,
     )
 
-    py_fmt = format_windows_hook_executable(sys.executable)
     py_env = {"PATH": str(Path(sys.executable).parent)}
+    py_fmt = format_windows_hook_executable(_use_windows_python(tmp_path, monkeypatch))
     pos_bin = tmp_path / "posix_bin_r35"
     pos_bin.mkdir()
     (pos_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(pos_bin / "python3", 0o755)
     pos_env = {"PATH": str(pos_bin)}
 
     valid_win_cmd = f"{py_fmt} -X utf8 -m tokenpak.companion.codex.hook_runner PreToolUse"
@@ -18119,11 +18185,12 @@ def test_dr2_r36_b1_b2_n1_n2_n3_donor_canonical_cross_matcher_and_unmanaged(
         _toml_hook_state_trust,
     )
 
-    py_fmt = format_windows_hook_executable(sys.executable)
     py_env = {"PATH": str(Path(sys.executable).parent)}
+    py_fmt = format_windows_hook_executable(_use_windows_python(tmp_path, monkeypatch))
     pos_bin = tmp_path / "posix_bin_r36"
     pos_bin.mkdir()
     (pos_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(pos_bin / "python3", 0o755)
     pos_env = {"PATH": str(pos_bin)}
 
     valid_win_cmd = f"{py_fmt} -X utf8 -m tokenpak.companion.codex.hook_runner PreToolUse"
@@ -18466,6 +18533,7 @@ def test_dr2_r37_b1_b2_n1_n2_n3_portable_fallback_unmanaged_and_equiv_matchers(
     pos_bin = tmp_path / "posix_bin_r37"
     pos_bin.mkdir()
     (pos_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(pos_bin / "python3", 0o755)
     pos_env = {"PATH": str(pos_bin)}
 
     port_cmd = "python3 -X utf8 -m tokenpak.companion.codex.hook_runner PreToolUse"
@@ -18805,11 +18873,12 @@ def test_dr2_r38_b1_b2_n1_n2_n3_sequential_install_pass2_mixed_and_unmanaged(
     )
     from tokenpak.companion.codex import hooks as codex_hooks
 
-    py_fmt = format_windows_hook_executable(sys.executable)
     py_env = {"PATH": str(Path(sys.executable).parent)}
+    py_fmt = format_windows_hook_executable(_use_windows_python(tmp_path, monkeypatch))
     pos_bin = tmp_path / "posix_bin_r38"
     pos_bin.mkdir()
     (pos_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(pos_bin / "python3", 0o755)
     pos_env = {"PATH": str(pos_bin)}
 
     port_cmd = "python3 -X utf8 -m tokenpak.companion.codex.hook_runner PreToolUse"
@@ -19233,6 +19302,7 @@ def test_dr2_r39_b1_n1_n2_n3_portable_conservation_unmanaged_anchor_and_whitespa
     pos_bin = tmp_path / "posix_bin_r39"
     pos_bin.mkdir()
     (pos_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(pos_bin / "python3", 0o755)
     pos_env = {"PATH": str(pos_bin)}
 
     port_cmd = "python3 -X utf8 -m tokenpak.companion.codex.hook_runner PreToolUse"
@@ -19526,6 +19596,7 @@ def test_dr2_r40_n1_n2_unmanaged_exact_fixed_point_planning(tmp_path: Path, monk
     pos_bin = tmp_path / "posix_bin_r40"
     pos_bin.mkdir()
     (pos_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(pos_bin / "python3", 0o755)
     pos_env = {"PATH": str(pos_bin)}
 
     port_cmd = "python3 -X utf8 -m tokenpak.companion.codex.hook_runner PreToolUse"
@@ -19760,6 +19831,7 @@ def test_dr2_r41_n1_discarded_pass2_candidate_does_not_supersede_dedicated(
     pos_bin = tmp_path / "posix_bin_r41"
     pos_bin.mkdir()
     (pos_bin / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(pos_bin / "python3", 0o755)
     pos_env = {"PATH": str(pos_bin)}
 
     a_pos = "python3 -X utf8 -m tokenpak.companion.codex.hook_runner PreToolUse"
