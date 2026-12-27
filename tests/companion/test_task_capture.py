@@ -116,7 +116,7 @@ def rows(path, sql):
 def state(path):
     return [
         rows(path, f"SELECT * FROM {name} ORDER BY 1,2")
-        for name in ("task_capture_streams", "task_capture_events")
+        for name in ("task_capture_streams", "task_capture_events", "task_capture_work_items")
     ]
 
 
@@ -131,7 +131,7 @@ def saved_ids(own):
 # Off, and unchanged until enrollment
 
 
-def test_a_database_stays_unchanged_until_enrollment_and_still_opens_after_it(host):
+def test_nothing_is_written_until_enrollment_and_the_mailbox_works_after_it(host):
     draft = Draft(TASK, ME, 1, OTHER, "retry", "local message")
     host.mailbox().send(draft)
     with closing(sqlite3.connect(host.path)) as db:
@@ -151,7 +151,7 @@ def test_a_database_stays_unchanged_until_enrollment_and_still_opens_after_it(ho
     assert host.mailbox().send(replace(draft, retry_id="later"))
 
 
-def test_no_use_before_enrollment_changes_a_new_database(host, monkeypatch):
+def test_no_use_before_enrollment_writes_to_a_new_database(host, monkeypatch):
     before = host.path.read_bytes()
     own = host.capture()
     for call in (own.cursor, own.read, lambda: own.commit(0, (), 1)):
@@ -168,6 +168,34 @@ def test_no_use_before_enrollment_changes_a_new_database(host, monkeypatch):
     assert [p.name for p in host.path.parent.iterdir()] == [host.path.name]
 
 
+def test_an_unfinished_log_of_another_program_is_kept_before_enrollment(host):
+    """SQLite can move saved data out of that log. The contents and journal mode stay."""
+    script = """
+        import os, sqlite3, sys
+        from pathlib import Path
+        from tests.companion import test_task_capture as t
+
+        host = t.Host(Path(sys.argv[1]))
+        draft = t.Draft(t.TASK, t.ME, 1, t.OTHER, "first", "local message")
+        host.mailbox().send(draft)
+        other = sqlite3.connect(host.path)  # It keeps the log when the mailbox closes.
+        other.execute("SELECT * FROM sqlite_master").fetchall()
+        host.mailbox().send(t.replace(draft, retry_id="second"))
+        os._exit(9)
+    """
+    command = [sys.executable, "-c", textwrap.dedent(script), str(host.path)]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 9, done.stderr
+    assert host.path.with_name("tasks.db-wal").stat().st_size > 0
+    with pytest.raises(PermissionError, match="not enrolled"):
+        host.capture().cursor()
+    assert remove(host.path)
+    assert rows(host.path, "PRAGMA journal_mode") == [("wal",)]
+    tables = rows(host.path, "SELECT name FROM sqlite_master WHERE name LIKE 'task_capture%'")
+    assert tables == []
+    assert [m.body for m in host.mailbox(OTHER).inbox()] == ["local message"] * 2
+
+
 def test_a_missing_database_is_not_created(tmp_path):
     own = Host(tmp_path / "none.db").capture()
     with pytest.raises(sqlite3.OperationalError):
@@ -175,7 +203,7 @@ def test_a_missing_database_is_not_created(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_a_journal_database_is_refused_and_not_changed(tmp_path):
+def test_a_journal_database_is_refused_and_nothing_is_written(tmp_path):
     path = tmp_path / "journal.db"
     with closing(_sqlite.connect(path)) as db:
         db.execute("CREATE TABLE entries (id INTEGER)")
@@ -346,7 +374,9 @@ def test_a_record_is_not_its_own_parent(capture):
 # Interruption and rotation
 
 
-@pytest.mark.parametrize("stop", ["INSERT INTO task_capture_events", "SET cursor=?", "SET checked"])
+@pytest.mark.parametrize(
+    "stop", ["INSERT INTO task_capture_events", "SET cursor=?", "INTO task_capture_work_items"]
+)
 def test_a_killed_process_leaves_both_or_neither(capture, host, stop):
     """The process ends before the event, between event and cursor, and before the commit."""
     script = f"""
@@ -542,90 +572,83 @@ def test_a_renewal_before_the_end_keeps_the_cursor(host):
     assert (own.cursor(), own.read()) == (120, ())  # A stored reference is not extended.
 
 
-def test_a_shorter_permission_shortens_stored_references(host):
-    own = host.capture()
-    own.enroll(100)
-    own.commit(100, (note(**OLD),), 120)
-    host.now = START + DAY
-    assert [item.expires_at for item in renew(host, 2, 5).read()] == [START + 5 * DAY]
-    own = renew(host, 3, 90)
-    own.enroll(0)
-    assert [item.expires_at for item in own.read()] == [START + 5 * DAY]
-    host.now = START + 7 * DAY
-    assert own.read() == ()
+# What a shorter end covers when ME on SOURCE sees it: the days on which references and
+# enrollments end. The source ends for all its users. The membership ends only enrollments.
+STREAMS = {
+    "used": (SOURCE, ME),
+    "generation": (replace(SOURCE, generation=2), ME),
+    "session": (SOURCE, SECOND),
+    "person": (SOURCE, OTHER),
+    "source": (replace(SOURCE, source_id="source-2"), ME),
+}
+ENDS = {
+    #             used     generation  session  person   source
+    "source": dict(zip(STREAMS, [(5, 5), (5, 5), (5, 5), (5, 5), (30, 90)])),
+    "membership": dict(zip(STREAMS, [(30, 5), (30, 5), (30, 90), (30, 90), (30, 5)])),
+}
 
 
-def test_a_shorter_permission_applies_to_all_records_of_the_source(host):
-    first, rotated = host.capture(), host.capture(replace(SOURCE, generation=2))
-    agent = host.capture(replace(SOURCE, conversation="sub-agent"))
-    other = host.capture(replace(SOURCE, source_id="source-2"))
+@pytest.mark.parametrize("restored", [3, 7])
+@pytest.mark.parametrize("others", [(), tuple(STREAMS)[1:]], ids=["alone", "together"])
+@pytest.mark.parametrize("first_use", ["enroll", "enroll new", "commit", "read", "cursor"])
+@pytest.mark.parametrize("shorter", ENDS)
+def test_a_shorter_end_covers_the_same_whatever_sees_it_first(
+    host, shorter, first_use, others, restored
+):
     project = Host(host.path, replace(TASK, project="project-2"))
-    names = ("native-1", "native-agent", "kept-source", "kept-project")
-    for own, name in zip((first, agent, other, project.capture()), names):
-        own.enroll(100)
-        own.commit(100, (note(name, **OLD),), 120)
-    rotated.enroll(0)
-
-    host.now = START + DAY
-    renew(host, 2, 5)
-    assert host.capture(replace(SOURCE, generation=2), version=2).cursor() == 0
-    ends = rows(host.path, "SELECT native_id,expires_at FROM task_capture_events")
-    days = {name: (end - START) // DAY for name, end in ends}
-    assert days == dict(zip(names, (5, 5, 30, 30)))
-
-    host.now = project.now = START + 6 * DAY
-    project.capture().cursor()  # Another project clears what has ended.
-    assert b"native-" not in file_bytes(host.path)
-    own = renew(host, 3, 90)
-    with pytest.raises(PermissionError, match="not enrolled"):
-        own.read()
-    assert own.enroll(120) == 120 and own.read() == ()
-    assert saved_ids(host.capture(replace(SOURCE, source_id="source-2"), version=3)) == [names[2]]
-    assert saved_ids(project.capture()) == [names[3]]
-
-
-SAME_SOURCE = dict(second=5, other=5, source_2=30)
-SAME_PERSON = dict(second=30, other=30, source_2=5)
-
-
-@pytest.mark.parametrize("name,expected", [("source", SAME_SOURCE), (ME, SAME_PERSON)])
-def test_a_shorter_end_applies_to_all_that_it_covers(host, name, expected):
-    """The end of a source is for all its users, the end of a membership for all its sources."""
-    project = Host(host.path, replace(TASK, project="project-2"))
-    owners = {
-        "used": (host, SOURCE, ME),
-        "second": (host, SOURCE, SECOND),
-        "other": (host, SOURCE, OTHER),
-        "source_2": (host, replace(SOURCE, source_id="source-2"), ME),
-        "project": (project, SOURCE, ME),
-    }
-    for native_id, (side, source, actor) in owners.items():
+    streams = {name: (host, *STREAMS[name]) for name in ("used", *others)}
+    streams["project"] = (project, SOURCE, ME)
+    ends = ENDS[shorter] | {"project": (30, 90)}
+    for name, (side, source, actor) in streams.items():
         own = side.capture(source, actor)
         own.enroll(100)
-        own.commit(100, (note(native_id, **OLD),), 120)
-    host.now = START + DAY
-    host.service.replace(host.policy(2, ends={name: 5}))
-    host.capture(version=2).cursor()
-    ends = rows(host.path, "SELECT native_id,expires_at FROM task_capture_events")
-    days = {native_id: (end - START) // DAY for native_id, end in ends}
-    assert days == dict(used=5, project=30, **expected)
+        own.commit(100, (note(f"native-{name}", **OLD),), 120)
 
-    host.now = project.now = START + 6 * DAY
-    project.capture().cursor()  # Another project clears what has ended.
-    assert (b"second" in file_bytes(host.path)) is (days["second"] == 30)
-    host.now = START + 7 * DAY
+    host.now = START + DAY
+    host.service.replace(host.policy(2, ends={"source" if shorter == "source" else ME: 5}))
+    own = host.capture(version=2)
+    new = host.capture(replace(SOURCE, conversation="new"), version=2)
+    {
+        "enroll": lambda: own.enroll(120),
+        "enroll new": lambda: new.enroll(0),
+        "commit": lambda: own.commit(120, (), 125),
+        "read": own.read,
+        "cursor": own.cursor,
+    }[first_use]()
+    saved = dict(rows(host.path, "SELECT native_id,expires_at FROM task_capture_events"))
+    days = {name: (saved[f"native-{name}"] - START) // DAY for name in streams}
+    assert days == {name: ends[name][0] for name in streams}
+
+    host.now = project.now = START + restored * DAY
     host.service.replace(host.policy(3))
-    gap = note("m-gap", 120, 130, observed_at=START + 6 * DAY, effective_at=START + 6 * DAY)
-    for native_id, (side, source, actor) in owners.items():
-        own = side.capture(source, actor, version=3 if side is host else 1)
-        if days[native_id] == 30:
-            assert saved_ids(own) == [native_id]
-            continue
-        with pytest.raises(PermissionError, match="not enrolled"):
-            own.read()
-        assert own.enroll(130) == 130 and own.read() == ()
-        with pytest.raises(ValueError, match="Conflicting"):
-            own.commit(120, (gap,), 130)
+    captures = {
+        name: side.capture(source, actor, version=3 if side is host else 1)
+        for name, (side, source, actor) in streams.items()
+    }
+    cursors = {name: 120 for name in streams} | {"used": 125 if first_use == "commit" else 120}
+    if restored == 3:  # Before the end: enroll adopts the longer permission, not for references.
+        for name, own in captures.items():
+            assert own.enroll(500) == cursors[name]
+        host.now = project.now = START + 7 * DAY
+    captures["project"].cursor()  # Another project clears what has ended.
+    content = file_bytes(host.path)
+    time = START + 6 * DAY
+    gap = note("m-gap", 125, 130, observed_at=time, effective_at=time)
+    for name, own in captures.items():
+        reference_end, enrollment_end = ends[name]
+        kept = [f"native-{name}"] if reference_end == 30 else []
+        assert (f"native-{name}".encode() in content) is bool(kept)
+        if restored == 7 and enrollment_end == 5:
+            for call in (own.read, own.cursor, lambda: own.commit(cursors[name], (gap,), 130)):
+                with pytest.raises(PermissionError, match="not enrolled"):
+                    call()
+            assert own.enroll(130) == 130
+            with pytest.raises(ValueError, match="Conflicting"):
+                own.commit(cursors[name], (gap,), 130)
+            assert saved_ids(own) == kept
+        else:
+            assert own.commit(cursors[name], (gap,), 130) == 130
+            assert saved_ids(own) == [*kept, "m-gap"]
 
 
 OLDER = {
@@ -670,16 +693,24 @@ def test_a_shorter_end_under_a_new_task_id_is_kept(host):
     assert [item.expires_at for item in host.capture(version=3).read()] == [START + 5 * DAY]
 
 
-def test_a_removed_record_gets_no_new_times(host):
-    first, rotated = host.capture(), host.capture(replace(SOURCE, generation=2))
-    first.enroll(100)
-    rotated.enroll(0)
-    remove(host.path, first.stream)
-    rotated.cursor()
-    ends = (
-        "SELECT enrolled_at,ends_at,checked_at,version FROM task_capture_streams WHERE cursor=100"
-    )
-    assert rows(host.path, ends) == [(None,) * 4]
+def test_only_a_complete_removal_clears_the_policy_version_and_clock(host):
+    own = host.capture()
+    own.enroll(100)
+    newer = Host(host.path)
+    newer.now = START + DAY
+    renew(newer, 2, 5).cursor()
+    Host(host.path, replace(TASK, project="project-2")).capture().enroll(100)
+    before = rows(host.path, "SELECT * FROM task_capture_work_items ORDER BY 1")
+    assert remove(host.path, own.stream)
+    assert rows(host.path, "SELECT * FROM task_capture_work_items ORDER BY 1") == before
+    older = Host(host.path)
+    older.now = START + DAY
+    for side in (older, host):  # An older policy, and also an older clock.
+        with pytest.raises(PermissionError, match="older than"):
+            side.capture().enroll(200)
+    assert remove(host.path)
+    assert rows(host.path, "SELECT * FROM task_capture_work_items") == []
+    assert host.capture().enroll(200) == 200
 
 
 def test_a_replaced_database_is_refused(capture, host):
@@ -716,7 +747,7 @@ def test_the_last_check_also_applies_the_retention_limit(host, monkeypatch):
     host.now = limit - 1
     expire_at_the_last_check(host, monkeypatch, limit)
     assert saved_ids(own) == ["m-later"]
-    assert rows(host.path, "SELECT checked_at FROM task_capture_streams") == [(limit,)]
+    assert rows(host.path, "SELECT checked_at FROM task_capture_work_items") == [(limit,)]
     assert b"native-" not in file_bytes(host.path)
 
 
@@ -763,9 +794,10 @@ def test_removal_keeps_only_keyed_ids_and_the_cursor(capture, host):
     host.service.replace(host.policy(2, actors=(OTHER,)))  # No permission is needed.
     assert remove(host.path, stream_id(KEY, TASK, ME, SOURCE))
 
-    streams, events = state(host.path)
+    streams, events, work_items = state(host.path)
     (stream,) = [row for row in streams if row[0] == capture.stream]
-    assert stream[5:] == (120, None, None, None, None)
+    assert stream[4:] == (120, None, None)
+    assert [row[1:] for row in work_items] == [(START + 5, "1")]
     (event,) = [row for row in events if row[0] == capture.stream]
     assert len(event[1]) == 64 and set(event[2:]) == {None}
     content = file_bytes(host.path)
