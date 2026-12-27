@@ -1287,7 +1287,24 @@ class PendingStore:
         return expired
 
 
-def _row_to_pending(row: sqlite3.Row) -> PendingRequest:
+#: What a hold of an earlier version has in the columns that came later.
+_LATER_COLUMNS = {
+    "projected_input_tokens": None,
+    "block_response": None,
+    "held_route": "",
+    "expired_question": None,
+}
+
+
+def peek_hold(path: Path | str, pending_id: str) -> Optional[tuple[PendingRequest, int]]:
+    """As ``PendingStore._get_with_generation``, but the store stays exactly as it is."""
+    sql = "SELECT rowid AS _tpk_generation, * FROM pending_requests WHERE pending_id = ?"
+    for row in _sqlite.query_unchanged(path, sql, (pending_id,)):
+        return _row_to_pending({**_LATER_COLUMNS, **row}), int(row["_tpk_generation"])
+    return None
+
+
+def _row_to_pending(row: sqlite3.Row | dict[str, Any]) -> PendingRequest:
     from .approvals import _parse_strict_headers
 
     headers = _parse_strict_headers(row["raw_request_headers"])

@@ -408,6 +408,18 @@ def query_one(
     return rows[0] if rows else None
 
 
+def query_unchanged(path: Path | str, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+    """Read an existing store and leave it as it is: no schema, checkpoint or access rights."""
+    conn = sqlite3.connect(
+        f"file:{quote(_key(path))}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        return [dict(row) for row in conn.execute(sql, params)]
+    finally:
+        _close(conn)
+
+
 def reset_for_testing() -> None:
     """Test-only: close every writer and this thread's readers.
 
