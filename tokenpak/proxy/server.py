@@ -130,7 +130,7 @@ from tokenpak.telemetry.footer import render_footer_oneline
 from tokenpak.telemetry.monitoring.request_logger import log_request
 from tokenpak.telemetry.monitoring.request_logger import new_request_id as _new_request_id
 
-from . import _compliance_route, _named_routes, _sdk_transforms
+from . import _compliance_route, _model_gateway, _named_routes, _sdk_transforms
 from . import creds_injection as _creds_injection_mod
 from ._cache_attribution import cache_markers, cache_origin, price_request, whole_prompt
 from ._dashboard_access import is_from_web_page as _is_from_web_page
@@ -187,10 +187,10 @@ from .prompt_builder import apply_stable_cache_control, is_anthropic_messages_ur
 from .provider_paths import (
     TOKEN_COUNT_SOURCE_HEADER,
     TOKEN_COUNTER_HEADER,
+    _fitting_headers,
     ambiguous_provider_path_error,
     has_explicit_vendor_signal,
     has_unsafe_short_path,
-    is_azure_api_key_target,
     is_dlp_scanned_target,
     is_model_inference_target,
     is_models_catalog_path,
@@ -1768,6 +1768,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             and self._allow_dashboard_data()
             and self._accept_body_framing()
             and self._take_named_route()
+            and self._take_gateway_request()
         )
 
     def _take_named_route(self) -> bool:
@@ -1785,6 +1786,68 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             return False
         self.path = self._named_route.path
         return True
+
+    def _take_gateway_request(self) -> bool:
+        """Answer ``/gateway/v1/models``, or make an inference request a named route.
+
+        The model in the body names the provider. After this the request is the same as
+        one to ``/p/<provider>/``. Any other request keeps its path and its body, which
+        is not read here. A named route is resolved already, and its provider may have
+        a ``/gateway`` path of its own. False after an answer.
+        """
+        if self._named_route is not None:
+            return True
+        if not isinstance(self.path, str) or not _model_gateway.is_gateway(self.path):
+            return True
+        gateway = self._ps.model_gateway
+        if not gateway.models:
+            return True  # Nobody configured one, so the path is unknown.
+        try:
+            allowed = gateway.method_of(self.path)
+            if self.command != allowed:
+                spec = match_short_resource_path(_model_gateway.path_below(self.path))
+                error, _ = method_not_allowed_error(self.command, self.path, spec)
+                self._send_json_error(405, error, extra_headers={"Allow": allowed})
+                return False
+            if allowed == "GET":
+                self._send_json(gateway.catalog(self.headers))
+                return False
+            if self._ps.shutdown.is_shutting_down:
+                self._send_503_shutdown()
+                return False
+            received = self._read_gateway_body()
+            self._named_route, body = gateway.route(self.path, self.headers, received)
+        except _named_routes._Refused as refused:
+            self._send_policy_refusal(refused.status, refused.kind, str(refused))
+            return False
+        self._declare_length(body, received)
+        del self.headers["Content-MD5"]  # It was the one of the body before the change.
+        self.rfile.close()
+        self.rfile = io.BytesIO(body)
+        self.path = self._named_route.path
+        return True
+
+    def _read_gateway_body(self) -> bytes:
+        """The body without its compression, so that the model in it can be read."""
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length)
+        if len(body) < length:
+            raise _named_routes._Refused(400, "invalid_request_body", "The request body is cut.")
+        try:
+            # Two codings together are no name of a coding, so they are refused too.
+            codings = ",".join(self.headers.get_all("Content-Encoding") or ())
+            body, decoded = decode_body(body, codings)
+        except BodyTooLarge as exc:
+            raise _named_routes._Refused(413, "request_too_large", str(exc)) from None
+        except ValueError:
+            raise _named_routes._Refused(
+                415,
+                "unsupported_request_encoding",
+                "TokenPak could not decode the request body. Send identity, gzip or zstd content.",
+            ) from None
+        if decoded:
+            del self.headers["Content-Encoding"]
+        return body
 
     def _route_short_path(self, path: str) -> Any:
         """Route *path* to the provider that the client named, else to the detected one."""
@@ -5394,22 +5457,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         auth_err = None
         if should_log and is_model_request and not (_custom_injected or _router_injected):
-            _google_key_fits = (
-                _google_gateway
-                or provider_from_url(target_url) == "google"
-                or (
-                    _custom_provider is not None
-                    and _custom_provider.format == "google-generative-ai"
-                )
-            )
-            _azure_key_fits = is_azure_api_key_target(target_url, custom_provider=_custom_provider)
             auth_err = validate_auth(
-                {
-                    name: value
-                    for name, value in self.headers.items()
-                    if (_google_key_fits or name.lower() != "x-goog-api-key")
-                    and (_azure_key_fits or name.lower() != "api-key")
-                }
+                _fitting_headers(
+                    self.headers, target_url, _custom_provider, google_gateway=_google_gateway
+                )
             )[1]
         if auth_err:
             # The request has no usable credential. A custom provider without a
@@ -8384,6 +8435,12 @@ class ProxyServer:
             if _extra_hosts:
                 self._intercept_hosts = set(INTERCEPT_HOSTS) | _extra_hosts
         self.named_routes = _named_routes.NamedRoutes(REGISTERED_CUSTOM_PROVIDERS, self.router)
+        self.model_gateway = _model_gateway.ModelGateway(
+            _model_gateway.configured_models(),
+            self.named_routes,
+            self.router,
+            REGISTERED_CUSTOM_PROVIDERS,
+        )
         self.custom_provider_configured_count = CUSTOM_PROVIDER_CONFIGURED_COUNT
         self.custom_provider_registered_count = CUSTOM_PROVIDER_REGISTERED_COUNT
         self._custom_provider_credentials = {
