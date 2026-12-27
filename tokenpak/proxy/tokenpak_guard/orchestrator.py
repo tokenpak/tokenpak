@@ -479,21 +479,20 @@ def _inbound_hold(
     if not turn.newest:
         intent = Intent.AMBIGUOUS
 
-    # The text with the directive: the first one of the last message, or the newest one.
-    own = last
-    if parts and not tip_at and not (tip and tip.cancel and parts[last].withdraws):
-        own = next(
-            (
-                n
-                for n, part in enumerate(parts)
-                if part.message == parts[-1].message and part.text is not None
-            ),
-            len(parts) - 1,
-        )
     # A directive in front of the reply can lower a limit, and it approves nothing.
     voided = False
     limits = None
     if count:
+        own = last
+        if not tip_at and not (tip is not None and tip.cancel and parts[last].withdraws):
+            own = next(
+                (
+                    n
+                    for n, part in enumerate(parts)
+                    if part.message == parts[-1].message and part.text is not None
+                ),
+                len(parts) - 1,
+            )
         if own < count and tip is not None and answered:
             # In front of the question of the open hold it is new, or it was refused.
             # When two holds have that question, it is for neither of them. A hold that
@@ -527,8 +526,9 @@ def _inbound_hold(
                 limits = with_limits(limits, limits_of(part.tip, estimate=number == last))
         tip = with_limits(tip, limits)
         stripped = strip_turn(body, turn)
-    elif own != last and (limits := limits_of(said)) is not None:
-        # The newest text limits the request, also when the approval in front of it is used.
+    elif (limits := limits_of(said, estimate=True)) is not None:
+        # The newest text always limits the request, whichever text the directive is from
+        # and also when that directive is used.
         tip = with_limits(tip, limits)
         stripped = strip_turn(body, turn)
 
