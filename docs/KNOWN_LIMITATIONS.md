@@ -19,6 +19,7 @@ An honest list of what isn't yet at production quality in the open-source releas
     - **Hard stop:** a request estimated at 100% or more of the context window gets HTTP `402` with `error.type` `tokenpak_spend_guard_hard_blocked`. No reply or directive releases it.
     - The local proxy answers a blocked request itself and does not forward it. Guard decisions are recorded in the local `spend_guard.db` audit log in your TokenPak home.
     - Limits apply only to requests sent through the TokenPak proxy, and they use pre-send estimates, not your provider's final bill.
+    - A new setup also gets a command in the `402` that moves the held task into a new session (`reroute.handoff_mode: confirm`). You run it in a terminal and paste the handoff yourself. TokenPak starts no client, `auto` is not available, and how each client shows the text is not verified yet.
     - The open-source build has no automation that acts on a block for you. Pro reroute recommendations are planned and are not part of this release.
 - **Workaround:** release or cancel held requests yourself. For a run you expect to be large, pre-declare it with `[TPK: allow=once max=$N]`. Thresholds, the `402` response shape and audit queries are in the [TokenPakGuard guide](spend-guard.md).
 - **Retirement condition:** Pro automation for held requests ships and is documented as available.

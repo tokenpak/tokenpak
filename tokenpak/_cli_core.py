@@ -877,6 +877,23 @@ def _preserved_profile_sections(existing: Path | None) -> tuple[JsonObject, Json
     return preserved_features, preserved_sdk
 
 
+def _handoff_preference(existing: Path | None) -> JsonObject:
+    """The ``reroute`` settings to write: ``confirm`` for a new setup, else what is there.
+
+    The written value is also the mark of a new setup. An existing file without one stays so.
+    """
+    from tokenpak.core.config_loader import read_file
+
+    if existing is None:
+        return {"handoff_mode": "confirm"}
+    try:
+        section = read_file(existing).get("reroute")
+    except (OSError, ValueError):
+        section = None
+    value = section.get("handoff_mode") if isinstance(section, dict) else None
+    return {} if value is None else {"handoff_mode": value}
+
+
 def _sdk_profile_features(existing: Path | None) -> JsonObject:
     """Compatibility wrapper returning the preserved ``features`` section."""
     return _preserved_profile_sections(existing)[0]
@@ -1007,6 +1024,8 @@ def cmd_init(args: CommandArgs) -> int:
     }
     if vault_path:
         config["vault_path"] = vault_path
+    if handoff := _handoff_preference(existing_config):
+        config["reroute"] = handoff
     sdk_features, sdk_section = _preserved_profile_sections(existing_config)
     if sdk_features:
         config["features"] = sdk_features
@@ -1218,8 +1237,11 @@ def cmd_setup(args: CommandArgs) -> int:
     profile = get_profile(profile_name)
 
     reroute_mode = getattr(args, "reroute_mode", None)
+    reroute = _handoff_preference(existing_config)
     if reroute_mode in ("off", "advise", "enforce"):
-        config["reroute"] = {"mode": reroute_mode}
+        reroute = {"mode": reroute_mode, **reroute}
+    if reroute:
+        config["reroute"] = reroute
     # The local proxy has no daily budget cap. Spend Guard refuses unknown
     # keys and fails closed, so writing ``daily_budget_usd`` made every
     # proxied request return 402. Record nothing and say so instead.
