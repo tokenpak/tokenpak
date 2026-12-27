@@ -62,6 +62,8 @@ class Turn:
     before: str = ""
     #: False when an answer or the result of a tool follows the last text of the user.
     newest: bool = True
+    #: Identifies the ``conversation`` that the request names, or "" without one.
+    conversation: str = ""
 
 
 def _directives(text: str) -> tuple[Optional[TIPDirective], str]:
@@ -114,6 +116,10 @@ def read_turn(body: bytes) -> Turn:
     for name in ("previous_response_id", "conversation"):
         if view.get(name) is not None:
             before.update(json.dumps([name, view[name]]).encode())
+    named = view.get("conversation")
+    if isinstance(named, dict):  # The API takes an id and an object with that id.
+        named = named.get("id")
+    conversation = hashlib.sha256(json.dumps(named).encode()).hexdigest() if named else ""
     for item in history[:start]:
         if isinstance(item, dict) and item.get("role") == "user":
             content = item.get("content")
@@ -150,7 +156,7 @@ def read_turn(body: bytes) -> Turn:
                 _add(digest, block)
             parts.append(Part(index, number, text, tip, media))
             keys.append(digest.copy().hexdigest())
-    return Turn(tuple(parts), tuple(keys), before.hexdigest(), newest)
+    return Turn(tuple(parts), tuple(keys), before.hexdigest(), newest, conversation)
 
 
 def published_turns(body: bytes, turn: Turn) -> list[str]:

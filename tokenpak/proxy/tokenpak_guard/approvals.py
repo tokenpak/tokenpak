@@ -324,7 +324,7 @@ class ContextApprovals:
             except ValueError:
                 raise UnreadableHistory(pending_id) from None
             if question:
-                _, name, before = question.split(":")
+                _, name, before = question.split(":")[:3]
                 if name in ends:
                     found.setdefault(ends[name], {})[pending_id] = before == turn.before
                 continue

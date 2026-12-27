@@ -1,0 +1,157 @@
+"""Replies at the edges of the rule that a reply acts on one certain hold only."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
+from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+from .test_reroute_limit_precedence import (
+    _error,
+    _isolated,  # noqa: F401
+    _request,
+    _Rig,
+    _wrap_evaluate,
+)
+
+pytestmark = pytest.mark.needs_proxy
+SESSION = "sess-limits"
+
+
+@pytest.fixture(params=[False, True], ids=["default", "wrapped"])
+def make(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    if request.param:
+        _wrap_evaluate(monkeypatch)
+    made: list[_Rig] = []
+
+    def start(reservations: str) -> _Rig:
+        monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+        made.append(_Rig(tmp_path))
+        return made[-1]
+
+    yield start
+    for item in made:
+        item.close()
+
+
+RESERVATIONS = pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
+SHAPES = pytest.mark.parametrize("shape", ["merged", "separate", "mixed"])
+ENDED = pytest.mark.parametrize("ended", [False, True], ids=["live", "expired"])
+
+
+def _body(shape: str, *texts: str, model: str = "gpt-4o") -> dict[str, Any]:
+    """The held question and its replies. "mixed" has the question in its own message."""
+    body = _request(model=model)
+    del body["messages"][-1]
+    groups = {
+        "merged": [texts],
+        "separate": [(text,) for text in texts],
+        "mixed": [texts[:1], texts[1:]],
+    }[shape]
+    for group in groups:
+        if group:
+            blocks = [{"type": "text", "text": text} for text in group]
+            body["messages"].append({"role": "user", "content": blocks})
+    return body
+
+
+def _responses(body: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    items = [
+        {**item, "content": [{**b, "type": "input_text"} for b in item["content"]]}
+        if isinstance(item["content"], list)
+        else item
+        for item in body["messages"]
+    ]
+    return {"model": body["model"], "max_output_tokens": 128, "input": items, **extra}
+
+
+def _state(r: _Rig) -> tuple[list[Any], ...]:
+    names = ("pending_requests", "context_approvals", "expired_approval_uses")
+    with closing(sqlite3.connect(r.dir / "guard.db")) as db:
+        return tuple(db.execute(f"SELECT * FROM {n} ORDER BY rowid").fetchall() for n in names)
+
+
+def _hold(r: _Rig, body: dict[str, Any], *, ended: bool = False, **post: Any) -> None:
+    """Hold a request, next to a saved grant that only a cancel removes."""
+    _error(r.post(body, **post))
+    risk = RiskEstimate("gpt-4.1", 0, 0, 1, 0, 0.01, 0.0, {})
+    ContextApprovals(r.dir / "guard.db").create(
+        scope_key(SESSION, "gpt-4.1", {}),
+        TIPDirective(allow_scope="session"),
+        risk,
+        session_scope_key=scope_key(SESSION, "", {}),
+    )
+    if ended:
+        with closing(sqlite3.connect(r.dir / "guard.db")) as db, db:
+            db.execute("UPDATE pending_requests SET expires_at = 1")
+        assert PendingStore(r.dir / "guard.db").expire_old() == 1
+
+
+def _refused(r: _Rig, body: dict[str, Any], reason: str = "", **post: Any) -> None:
+    before = _state(r)
+    error = _error(r.post(body, **post))
+    assert not reason or error["reason"] == reason
+    assert (_state(r), r.sent) == (before, [])
+
+
+@RESERVATIONS
+@ENDED
+@pytest.mark.parametrize("named", ["conv_B", {"id": "conv_B"}], ids=["id", "object"])
+def test_a_reply_alone_that_names_another_conversation(make, reservations, ended, named):
+    r = make(reservations)
+    path = "/v1/responses"
+    held = _responses(_body("merged", "Question A."), conversation="conv_A")
+    _hold(r, held, ended=ended, path=path)
+    for model in ("gpt-4o", "gpt-4o-mini"):
+        for answer in ("yes", "[TPK: allow=once] go", "no", "[TPK: cancel]"):
+            if model != "gpt-4o" and answer != "[TPK: cancel]":
+                continue  # Only a cancel reaches a hold of another model.
+            blocks = [{"role": "user", "content": [{"type": "input_text", "text": answer}]}]
+            for reply in (answer, blocks):
+                body = {"model": model, "conversation": named, "input": reply}
+                if model == "gpt-4o" or not ended:
+                    _refused(r, body, "reply_target_uncertain", path=path)
+
+
+@RESERVATIONS
+@pytest.mark.parametrize("answer, end", [("yes", "consumed"), ("[TPK: cancel]", "discarded")])
+@pytest.mark.parametrize(
+    "held, named",
+    [
+        ({}, {}),
+        ({}, {"conversation": "conv_B"}),
+        ({"conversation": "conv_A"}, {}),
+        ({"conversation": "conv_A"}, {"conversation": {"id": "conv_A"}}),
+        ({"previous_response_id": "resp_1"}, {"previous_response_id": "resp_2"}),
+    ],
+    ids=["none", "reply-only", "hold-only", "same", "next-response"],
+)
+def test_a_reply_alone_without_another_name_answers(make, reservations, answer, end, held, named):
+    r = make(reservations)
+    path = "/v1/responses"
+    _hold(r, _responses(_body("merged", "Question A."), **held), path=path)
+    assert r.post({"model": "gpt-4o", "input": answer, **named}, path=path).status_code == 200
+    assert (r.holds, len(r.sent)) == ([end], int(answer == "yes"))
+
+
+@RESERVATIONS
+@SHAPES
+@pytest.mark.parametrize("model", ["gpt-4o", "gpt-4o-mini"])
+@pytest.mark.parametrize("name", ["previous_response_id", "conversation"])
+def test_a_cancel_in_another_conversation(make, reservations, shape, model, name):
+    r = make(reservations)
+    path = "/v1/responses"
+    _hold(r, _responses(_body(shape, "Question A."), **{name: "two"}), path=path)
+    body = _body(shape, "Question A.", "Hm.", "[TPK: cancel]", model=model)
+    _refused(r, _responses(body, **{name: "one"}), "reply_target_uncertain", path=path)
+    assert r.post(_responses(body, **{name: "two"}), path=path).status_code == 200
+    assert (r.holds, r.rows("context_approvals", "scope_key")) == (["discarded"], [])

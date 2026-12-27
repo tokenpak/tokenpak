@@ -415,6 +415,8 @@ def _inbound_hold(
     turn = Turn() if subagent or not session_id else read_turn(body)
     parts = turn.parts
     question_key = f"{_QUESTION_VERSION}{turn.keys[-1]}:{turn.before}" if turn.keys else ""
+    if question_key and turn.conversation:
+        question_key += f":{turn.conversation}"
     asked_by: dict[str, bool] = {}
     count, readable = 0, True
     if len(parts) > 1 or hold is not None:
@@ -519,7 +521,7 @@ def _inbound_hold(
     elif not readable:
         uncertain = len(parts) > 1 or approves or cancels
     elif hold is not None and not resent and (approves or cancels or decides):
-        if count and not asked_by.get(hold.pending_id):  # Or in another conversation.
+        if _asked_elsewhere(hold, asked_by, question_key):
             uncertain = True
         elif count:
             uncertain = approves and stopped
@@ -564,6 +566,14 @@ def _approves(tip: Optional[TIPDirective], intent: Intent) -> bool:
     return intent == Intent.POSITIVE or (
         intent != Intent.NEGATIVE and bool(tip and (tip.allow_scope or tip.bypass))
     )
+
+
+def _asked_elsewhere(hold: PendingRequest, asked_by: dict[str, bool], question_key: str) -> bool:
+    """Whether a reply names another question or another conversation than that of ``hold``."""
+    if asked_by and not asked_by.get(hold.pending_id):
+        return True
+    named, held = question_key.split(":")[3:], hold.question.split(":")[3:]
+    return bool(named and held) and named != held
 
 
 def _strip_inbound(
@@ -956,7 +966,7 @@ def _resolve_inbound(
                 existing = store.latest_hold(session_id, model=model, headers={})
             if existing and (
                 existing.created_at > seen_at
-                or (reply.asked_by and existing.pending_id not in reply.asked_by)
+                or _asked_elsewhere(existing, reply.asked_by, reply.question_key)
             ):
                 return refuse(existing)
         # A hold that another request settled meanwhile was still what this stops.

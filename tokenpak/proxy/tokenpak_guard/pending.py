@@ -117,9 +117,10 @@ HELD_ROUTE: ContextVar[str] = ContextVar("tokenpak_guard_held_route", default='[
 
 #: ``v1:<key>:<before>`` of the user turn that the guard asked about, whatever its
 #: model. ``key`` is the last one of ``_transition.Turn.keys`` and ``before`` is
-#: ``Turn.before``. A change of its meaning needs a new version.
+#: ``Turn.before``. A request that names a conversation has ``:<Turn.conversation>``
+#: behind it. A change of its meaning needs a new version.
 _QUESTION_VERSION = "v1:"
-_ASKED_RE = re.compile(rf"({_QUESTION_VERSION}[0-9a-f]{{64}}:[0-9a-f]{{64}})?")
+_ASKED_RE = re.compile(rf"({_QUESTION_VERSION}[0-9a-f]{{64}}(:[0-9a-f]{{64}}){{1,2}})?")
 
 
 def redact_headers(headers: dict[str, Any]) -> dict[str, Any]:
