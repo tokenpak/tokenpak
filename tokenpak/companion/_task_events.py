@@ -176,6 +176,7 @@ def _transaction(
     create: bool = True,
     expected_store_id: str | None = None,
     observed_store_id: list[str] | None = None,
+    wal: bool = True,
 ) -> Iterator[sqlite3.Connection]:
     # Serialize duplicate detection, per-task sequence allocation and linking,
     # including simultaneous first use from separate SQLite connections.
@@ -202,7 +203,8 @@ def _transaction(
         if not resolved.is_file():
             raise MailboxUnavailableError("Established mailbox store unavailable")
         try:
-            conn = _sqlite.connect(f"{resolved.as_uri()}?mode=rw", wait_ms=1000, uri=True)
+            uri = f"{resolved.as_uri()}?mode=rw"
+            conn = _sqlite.connect(uri, wait_ms=1000, uri=True, wal=wal)
         except sqlite3.DatabaseError as error:
             if _is_busy_or_locked(error):
                 raise
