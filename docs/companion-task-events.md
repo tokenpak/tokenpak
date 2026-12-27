@@ -255,11 +255,103 @@ A rehearsal can report only whether those checks passed at that instant.
 The host must discard the result after inspection. No check can prevent
 a later change to an external authority or stand in for live qualification.
 
+## References to client messages (off)
+
+`tokenpak/companion/_task_capture.py` can store references to the messages of one
+client source. It is off: no launch, hook, setting, CLI command or MCP tool calls it.
+Only a trusted host can use the module.
+
+This contract applies, "Evidence reference contract v1":
+
+> For one enrolled project and one named client source, TokenPak may store
+> references to messages: IDs, role, type, position, fingerprint, reply link and
+> times. It never stores message text, titles or file paths. Recording needs its own
+> permission and is off by default, in Lite and Full. It starts at enrollment, never
+> earlier. References stay on this machine, for the enrolled person only, for 30 days
+> or until the source permission ends, whichever is first. Withdrawal stops reading
+> and writing at once. Removal keeps only scrambled IDs and the last position, so
+> that nothing is imported twice. Copies in backups are not covered.
+
+**Enrollment.** The host registers the source as a resource of the task and grants the
+actor the `read` and `capture` rights on it. `TaskCapture.enroll(position)` creates three
+tables in the existing task database. Before that, the module writes nothing and leaves
+the contents and the journal mode as they are. SQLite can still finish the log that
+another program left, as at each opening. Older versions ignore the tables. The position
+is the present end of the source. Records from an earlier position or time are refused.
+Times have whole seconds. The enrollment time is rounded down, so within that second only
+the position separates old from new records.
+
+**Ends.** Two end times count. The source permission has one end for all its users. The
+membership has one end for each session of a person.
+
+- A saved reference ends after 30 days or with the source permission, whichever is first.
+  The end of a membership does not shorten it.
+- An enrollment ends with the source permission or the membership, whichever is first.
+  After that, each use is refused, also under a new permission. The host must enroll
+  again at the present end of the source, so records from the gap are not saved. Saved
+  references that have not ended can then be read again by the same session.
+
+Each successful use, whichever it is, applies both ends to all that they cover in the work
+item: the source to all its users, the membership to all sources of that session. To adopt
+a longer permission, the host calls `enroll` before the old end; the cursor stays. A
+longer permission never extends a saved reference. Another session cannot read them.
+
+**Saving.** `commit(expected, references, following)` saves the references and moves
+the cursor in one transaction. The same batch again returns the same result. A changed
+field under the same ID and revision, a gap or a step back is refused. A correction is a
+new revision at a later position. An empty batch passes records that are not evidence.
+A client file that was rotated or reset needs a new `generation` and its own enrollment.
+The module does not compare generations: if a client copies old records into a new file,
+the host must start after them.
+
+**Limits of the host.** The host supplies opaque IDs. The format of an ID refuses spaces
+and slashes, but a single word passes, so the host must not use a title or a file name
+as an ID. It also supplies each type and role, because nothing is inferred.
+
+**Permission and time.** Permission and clock are checked before the write and again
+just before the commit. The policy version counts for the whole work item. After one
+successful use with a newer version, an older version or clock is refused in the whole
+work item, also under another task ID. Before that use, another process does not see the
+change. The last check also applies the time limits: what ended before it is not returned.
+
+A successful use sees only the ends of its own source and its own membership. If another
+end was shortened, or a permission was withdrawn, and it was restored without a use that
+saw it, the database has no trace of it. The enrollment then continues, and records from
+the gap can be saved. In that case the host must call `remove` and enroll again.
+
+**Key.** The host supplies a key of 32 random bytes and keeps it outside the database,
+its folder and its backups, for example in the credential store of the system. TokenPak
+does not store it. The keyed IDs of streams and records are HMAC-SHA256 values with this
+key. After an expiry or removal only they stay, and short IDs cannot be guessed from them.
+Until then the original record, parent and request IDs and the issuer are also stored as
+plain text. The fingerprint is stored as a keyed value too, because the plain hash of a
+short message can be guessed.
+`TaskCapture.matches` compares it with the SHA-256 of the original. A key check in the
+database refuses a different key. If the key is lost, saved references cannot be read
+and recording stops for this database for good, also after a removal. Removal still
+works. There is no key change.
+
+**Removal.** `remove(path)` clears all references and `remove(path, stream)` those of one
+stream. Neither needs a permission or the key. The keyed IDs, the key check and the
+cursor stay. The last policy version and clock of the work item stay too, so an older
+policy is still refused. Only a complete `remove(path)` clears them. Each conversation,
+generation and session is a stream of its own, so the removal of a source needs all its
+streams. Removed bytes are overwritten in the database, and the write-ahead log is
+emptied. Disk blocks that the log used are not overwritten. The result is false while a
+reader still holds old pages; then call it again. After a withdrawal the host must call
+`remove`.
+
+Expired references are never returned. Each successful `enroll`, `commit`, `read` or
+`cursor` clears those of all streams and empties the log. `TaskCapture.cleaned` then has
+the same meaning as the result of `remove`, and the next use tries again. The removal of
+one stream does not clear expired references of others. A host that stays idle, or whose
+enrollment ended, must call `enroll` or `remove(path)` to clear them.
+
 ## Local storage
 
 The database stores message text locally in plain text and requires SQLite
-3.15 or later (row values, partial/expression indexes and `INDEXED BY`). Treat
-it as private and treat received text as untrusted. The host must protect the
+3.24 or later (row values, partial/expression indexes, `INDEXED BY` and
+`ON CONFLICT DO UPDATE`). Treat it as private and treat received text as untrusted. The host must protect the
 file and its SQLite side files; on Windows, POSIX `0o600` mode bits are
 ignored, so file privacy relies on the directory ACLs configured by the host.
 Direct file access or a shared OS account defeats this isolation.
@@ -278,5 +370,5 @@ restarts without a retained `store_id`. Once a mailbox is established or
 reopened with `store_id`, missing, corrupt, non-SQLite or mismatched database
 files raise `MailboxUnavailableError` without creating an empty database.
 Revocation prevents future service reads and retries but cannot recall copies
-already delivered. There is no automatic pruning, evidence export,
+already delivered. There is no automatic pruning of messages, evidence export,
 cross-machine transport or client wake-up in this storage layer.
