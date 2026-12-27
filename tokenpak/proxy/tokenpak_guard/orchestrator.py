@@ -446,6 +446,9 @@ def _inbound_hold(
         if not reply_at and hold.pending_id in asked_by:
             reply_at = history
     tip, stripped, tip_at = _strip_inbound(body, hold, reply_at)
+    asks = bool(parts and parts[last].tip and parts[last].tip.estimate_only)
+    if asks and turn.newest and (count or any(part.withdraws for part in parts)):
+        tip = with_limits(parts[last].tip, limits_of(tip))  # It wins over an earlier stop.
     if tip is not None and tip.estimate_only:
         # It asks for a number, so it stops and approves nothing. Its limits still count.
         tip = replace(_without_approval(tip), cancel=False)
@@ -456,7 +459,6 @@ def _inbound_hold(
     intent = parse_intent(stripped, tip_at)
     if tip is not None and tip.estimate_only and intent == Intent.NEGATIVE:
         intent = Intent.AMBIGUOUS
-    asks = bool(parts and parts[last].tip and parts[last].tip.estimate_only)
     if active and not asks and parse_intent(stripped, 1) == Intent.NEGATIVE:
         intent = Intent.NEGATIVE
     if hold is None and not subagent and intent == Intent.NEGATIVE:
