@@ -56,6 +56,7 @@ from .approvals import (
     ContextApprovals,
     ReplyClaimLost,
     UnreadableHistory,
+    _Answer,
     _in_thread,
     _on_held_route,
     scope_key,
@@ -1055,6 +1056,15 @@ def _resolve_inbound(
         directive_turn, added, used = _directive_usage(
             approvals, session_id, subagent, approval_key, session_scope_key, body, reply.reply_at
         )
+        # Also in front of a tool result it can be for the hold of a named thread, but not
+        # when it came before: then the tool loop of an accepted request goes on.
+        if (
+            (tip_directive.allow_scope or tip_directive.bypass)
+            and not tip_directive.estimate_only
+            and _unnamed_reply(store, session_id, headers)
+            and not approvals.reply_used(session_scope_key, f"{directive_turn}:seen")
+        ):
+            return refuse(hold)
         if added or (not persistent and used):
             tip_directive = with_limits(
                 None if used else _without_approval(tip_directive), reply.limits
@@ -1154,7 +1164,7 @@ def _resolve_inbound(
     if approving and (
         spent
         or approvals.reply_used(approval_key, reply_hash)
-        or approvals.reply_used(approval_key, words)  # An earlier version stored no thread.
+        or approvals.reply_used(approval_key, directive_turn or words)  # Stored with no thread.
         or _answered_another(approvals, approval_key, hold, body, reply.reply_at)
     ):
         if not expired:
@@ -2328,13 +2338,11 @@ def _held_turn(pending: PendingRequest) -> str:
     return approval_turn(pending.raw_request_blob)
 
 
-def _reply_to(
-    pending: PendingRequest, body: bytes, reply_at: int, *, named: bool = True
-) -> tuple[str, str]:
+def _reply_to(pending: PendingRequest, body: bytes, reply_at: int) -> _Answer:
     """The keys of a reply, and of that reply together with the question of a hold."""
-    turn = approval_turn(body, reply_at)
-    reply = f"reply:{_in_thread(pending.raw_request_headers, turn) if named else turn}"
-    return reply, f"{reply}:{_held_turn(pending)}"
+    turn, held = approval_turn(body, reply_at), _held_turn(pending)
+    own = _in_thread(pending.raw_request_headers, turn)
+    return (f"reply:{own}", f"reply:{own}:{held}"), (f"reply:{turn}", f"reply:{turn}:{held}")
 
 
 def _answered_another(
@@ -2342,8 +2350,7 @@ def _answered_another(
 ) -> bool:
     """Whether this reply was for another question of its thread, or of an unknown one."""
     # An earlier version stored the answer without its thread.
-    answers = {_reply_to(hold, body, reply_at, named=named) for named in (True, False)}
-    return any(approvals.answered_another(key, answer) for answer in answers)
+    return any(approvals.answered_another(key, keys) for keys in _reply_to(hold, body, reply_at))
 
 
 def _question(pending: PendingRequest, body: bytes) -> str:
