@@ -8,6 +8,7 @@ from contextlib import closing
 
 import pytest
 
+from tokenpak.proxy import server
 from tokenpak.proxy._handoff_transfer import (
     cancel_held_transfer,
     confirm_held_transfer,
@@ -236,7 +237,7 @@ def test_interruption_after_the_commit_keeps_the_seed_only(store, monkeypatch, k
 
 
 @pytest.mark.parametrize("end", ["cancel", "withdraw", "no", "expire", "restart"])
-def test_other_endings_remove_the_prompt_and_refuse_a_transfer(store, end):
+def test_other_endings_remove_the_prompt_and_refuse_a_transfer(store, monkeypatch, end):
     entry = hold(store, ttl=-1 if end in ("expire", "restart") else 60)
     compressed = stored_blob(store, entry.pending_id)
     if end == "cancel":
@@ -248,6 +249,8 @@ def test_other_endings_remove_the_prompt_and_refuse_a_transfer(store, end):
         assert store.expire_old() == 1
     else:
         reset_schema_cache_for_testing()
+        monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", str(store.path))
+        server._erase_expired_holds()  # what the start of the proxy calls
         assert store.get_by_id(entry.pending_id).status == "expired"
     status = "expired" if end in ("expire", "restart") else "discarded"
     check_gone(store, entry.pending_id, compressed, status)

@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -126,7 +127,7 @@ def test_failed_claim_keeps_live_bytes_until_one_consumer_commits(store):
 
 
 @pytest.mark.parametrize("status", ["consumed", "discarded", "retired", "expired", "pending"])
-def test_reopening_expires_pending_holds_only_and_preserves_history(store, status):
+def test_the_start_expires_pending_holds_only_and_preserves_history(store, status):
     dead = hold(store)
     live = hold(store, session="other")
     reset_schema_cache_for_testing()
@@ -135,6 +136,10 @@ def test_reopening_expires_pending_holds_only_and_preserves_history(store, statu
             "UPDATE pending_requests SET status=?, expires_at=0 WHERE pending_id=?",
             (status, dead.pending_id),
         )
+    # To open the store changes nothing: a preview or an estimate can be the first.
+    assert store.get_by_id(dead.pending_id).raw_request_blob == question()
+    assert store.get_by_id(dead.pending_id).status == status
+    assert store.expire_old() == (status == "pending")
     if status == "pending":
         check_removed(store, dead.pending_id)
     else:
@@ -175,7 +180,7 @@ def test_expired_digest_recognizes_merged_replies_after_restart(store):
 
 
 @pytest.mark.parametrize("digest", ["stored", "older row"])
-@pytest.mark.parametrize("damage", ["hash", "body", "gzip"])
+@pytest.mark.parametrize("damage", ["hash", "body", "gzip", "large"])
 def test_expiry_retires_a_hold_that_is_not_the_request_of_its_hash(store, damage, digest):
     """Expiry erases the body, so a later reader could not see the damage any more."""
     cfg = SpendGuardConfig(audit_db_path=str(store.path), rolling_caps_enabled=False)
@@ -186,6 +191,10 @@ def test_expiry_retires_a_hold_that_is_not_the_request_of_its_hash(store, damage
         "hash": ("request_hash=?", "0" * 32),
         "body": ("raw_request_blob=?", gzip.compress(other.encode())),
         "gzip": ("raw_request_blob=?", b"no gzip member"),
+        "large": (
+            "raw_request_blob=?",
+            gzip.compress(b"A" * (pending._MAX_EXPIRED_BODY_BYTES + 65536)),
+        ),
     }[damage]
     with closing(sqlite3.connect(store.path)) as db, db:
         db.execute(f"UPDATE pending_requests SET {change[0]}", (change[1],))
@@ -196,6 +205,35 @@ def test_expiry_retires_a_hold_that_is_not_the_request_of_its_hash(store, damage
     assert store.get_by_id(entry.pending_id).status == "retired"
     check_removed(store, entry.pending_id)
     assert orchestrator.evaluate(question("yes"), MODEL, "s", HEADERS, config=cfg).kind == "block"
+
+
+@pytest.mark.parametrize("status", ["expired", "pending"])
+@pytest.mark.parametrize("damaged", [False, True])
+def test_a_hold_that_an_older_version_expired_needs_its_hash_for_a_late_reply(
+    store, monkeypatch, damaged, status
+):
+    """That version kept the body of an expired hold, and stored no route and no digest."""
+    monkeypatch.setattr(orchestrator, "_LAST_EXPIRE_SWEEP", time.time())  # none is due yet
+    cfg = SpendGuardConfig(audit_db_path=str(store.path), rolling_caps_enabled=False)
+    cfg.default_context_window_percent = 1
+    hold(store, ttl=-1)
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute(
+            "UPDATE pending_requests SET status=?, held_route='', expired_question=NULL", (status,)
+        )
+        if damaged:
+            db.execute("UPDATE pending_requests SET request_hash=?", ("0" * 32,))
+    if status == "expired":
+        reset_schema_cache_for_testing()  # The start of a proxy expires a pending one.
+    result = orchestrator.evaluate(question("yes"), MODEL, "s", HEADERS, config=cfg)
+    assert (result.kind == "block") == damaged
+
+
+def test_the_check_of_a_body_ends(monkeypatch):
+    monkeypatch.setattr(pending, "_MAX_HASHED_BODY_BYTES", 10)
+    for body, fits in ((b"A" * 10, True), (b"A" * 11, False)):
+        stored, digest = gzip.compress(body), pending.hash_request(body, MODEL)
+        assert pending._is_request_of_hash(stored, MODEL, digest) == fits
 
 
 def test_a_hold_that_lost_its_body_cannot_authorize_a_late_reply(store):
@@ -974,13 +1012,13 @@ def test_startup_deferred_wal_truncate_retries_on_subsequent_empty_sweep(tmp_pat
         # Ensure the row is committed and flushed, then simulate a process restart.
         reset_schema_cache_for_testing()
 
-        # Hold an active read snapshot across startup open so _ensure_schema's WAL truncate defers.
+        # Hold an active read snapshot across the start, so its WAL truncate defers.
         with closing(sqlite3.connect(db_path)) as reader:
             reader.execute("BEGIN")
             reader.execute("SELECT count(*) FROM pending_requests").fetchall()
 
             restarted = PendingStore(str(db_path))
-            assert restarted.get_by_session("s-restart") is None  # Expired on startup open
+            assert restarted.expire_old() == 1  # the start of the proxy calls it
             handle = _sqlite._handle(_sqlite._key(db_path))
             assert handle.scrub_pending is True
             assert MARKER.encode() in b"".join(p.read_bytes() for p in tmp_path.glob("guard.db*"))

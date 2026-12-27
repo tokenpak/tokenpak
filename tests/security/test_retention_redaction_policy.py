@@ -166,6 +166,13 @@ def test_valid_dlp_modes_normalize_case_and_whitespace(raw: str, expected: str) 
     assert DLPScanner(mode=raw).mode == expected
 
 
+def test_the_mode_has_one_place_in_the_settings():
+    """`config check` says that a flat name has no effect, and `config show` ignores it."""
+    flat = {"security.dlp_mode": "warn"}
+    assert resolve_dlp_mode(env={}, config=flat) == "block"
+    assert resolve_dlp_mode(env={}, config={"security": {"dlp_mode": "warn"}, **flat}) == "warn"
+
+
 @pytest.mark.parametrize("bad_mode", ["unknown", "off", "disabled", "", "   "])
 @pytest.mark.parametrize(
     ("method", "path", "payload"),

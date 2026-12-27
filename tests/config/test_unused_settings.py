@@ -393,6 +393,7 @@ def test_each_variable_in_the_code_is_known():
 _NOT_FOR_THE_PACKAGE = {
     "TOKENPAK_CPU_LIMIT",
     "TOKENPAK_MEMORY_LIMIT",
+    "TOKENPAK_REALCLIENT",
     "TOKENPAK_SKIP_GATE",
     "TOKENPAK_TEST_MODE",
 }
