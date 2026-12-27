@@ -359,7 +359,8 @@ def test_codex_launch_plan_refuses_remote_attachment_and_untrusted_headless_guar
     adapter = CodexHarnessAdapter(env=env, tokenpak_home=tpk_home)
 
     for bad_argv in (
-        ("--remote", "wss://example.invalid"),
+        ("--remote", "wss://example.invalid/?token=CANARY"),
+        ("--remote=wss://example.invalid/?token=CANARY",),
         ("--remote-agent",),
         ("--remote-control=1",),
         ("remote-control",),
@@ -373,6 +374,7 @@ def test_codex_launch_plan_refuses_remote_attachment_and_untrusted_headless_guar
         )
         plan = adapter.launch_plan(req)
         assert not plan.allowed
+        assert "CANARY" not in " ".join(plan.refusal_reasons)
         with pytest.raises(LaunchPlanRefusedError, match="remote attachment"):
             materialize_launch_plan(plan, request=req, tokenpak_home=tpk_home)
 
@@ -829,9 +831,11 @@ def test_windows_launcher_per_launch_hooks_zero_writes_and_refusals(
 
     # Remote attachment flag is refused before spawning Codex.
     calls.clear()
-    assert windows_launcher.main(["--remote-agent"]) == 1
-    assert calls == []
-    assert "remote attachment" in capsys.readouterr().err.lower()
+    for remote in ("--remote-agent", "--remote=wss://example.invalid/?token=CANARY"):
+        assert windows_launcher.main([remote]) == 1
+        assert calls == []
+        printed = capsys.readouterr().err
+        assert "remote attachment" in printed.lower() and "CANARY" not in printed
 
     # Headless guard-required launch refuses when hooks.state is missing.
     monkeypatch.setenv("TOKENPAK_CODEX_REQUIRE_GUARD", "1")
