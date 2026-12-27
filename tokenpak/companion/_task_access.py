@@ -41,6 +41,7 @@ class Right(Enum):
     ARTIFACT = "artifact"
     FORWARD = "forward"
     REVIEW = "review"
+    CAPTURE = "capture"
     POLICY = "policy"
     DEPLOY = "deploy"
 
@@ -264,25 +265,44 @@ class TaskSession:
 
     def _review(self, operation: Callable[[Callable[[], float]], _T]) -> _T:
         """Keep a private review transaction under one policy, including its final check."""
+        return self._checked("review", None, Right.REVIEW, lambda c: operation(lambda: c()[0]))
+
+    def _capture(
+        self, source_id: str, operation: Callable[[Callable[[], tuple[float, int]]], _T]
+    ) -> _T:
+        """Keep an evidence transaction under the permission for its exact source.
+
+        The check returns the time and when that permission ends.
+        """
+        return self._checked("capture", source_id, Right.CAPTURE, operation)
+
+    def _checked(
+        self,
+        action: str,
+        resource_id: str | None,
+        right: Right,
+        operation: Callable[[Callable[[], tuple[float, int]]], _T],
+    ) -> _T:
         service = self.__service
         binding = self.__binding
         actor = binding.assignment.actor
         active = False
 
-        def check() -> float:
+        def check() -> tuple[float, int]:
             if not active or not getattr(service._thread, "busy", False):
-                raise PermissionError("Review transaction ended")
-            root = service._resources.get(service._policy.task.task_id)
-            now = service._access_time(actor, "review", root, binding_version=binding.version)
+                raise PermissionError("Task transaction ended")
+            item = service._resources.get(resource_id or service._policy.task.task_id)
+            now = service._access_time(actor, action, item, binding_version=binding.version)
             allowed = (
                 binding.version == service._policy.version
-                and service._current(binding, now, "review", root)
-                and root is not None
-                and service._permits(actor, root, Right.READ, now)
-                and service._permits(actor, root, Right.REVIEW, now)
+                and service._current(binding, now, action, item)
+                and item is not None
+                and service._permits(actor, item, Right.READ, now)
+                and service._permits(actor, item, right, now)
             )
-            service._check(now, actor, "review", root, allowed, binding_version=binding.version)
-            return now
+            service._check(now, actor, action, item, allowed, binding_version=binding.version)
+            assert item is not None
+            return now, min(item.expires_at, binding.assignment.expires_at)
 
         with service._locked():
             active = True

@@ -255,6 +255,61 @@ A rehearsal can report only whether those checks passed at that instant.
 The host must discard the result after inspection. No check can prevent
 a later change to an external authority or stand in for live qualification.
 
+## References to client messages (off)
+
+`tokenpak/companion/_task_capture.py` can store references to the messages of one
+client source. It is off: no launch, hook, setting, CLI command or MCP tool calls it.
+Only a trusted host can use the module.
+
+This contract applies, "Evidence reference contract v1":
+
+> For one enrolled project and one named client source, TokenPak may store
+> references to messages: IDs, role, type, position, fingerprint, reply link and
+> times. It never stores message text, titles or file paths. Recording needs its own
+> permission and is off by default, in Lite and Full. It starts at enrollment, never
+> earlier. References stay on this machine, for the enrolled person only, for 30 days
+> or until the source permission ends, whichever is first. Withdrawal stops reading
+> and writing at once. Removal keeps only scrambled IDs and the last position, so
+> that nothing is imported twice. Copies in backups are not covered.
+
+**Enrollment.** The host registers the source as a resource of the task and grants the
+actor the `read` and `capture` rights on it. `TaskCapture.enroll(position)` creates two
+tables in the existing task database. Before that, the database does not change. Older
+versions ignore the tables. The position is the present end of the source. Records from
+an earlier position or time are refused.
+
+**Saving.** `commit(expected, references, following)` saves the references and moves
+the cursor in one transaction. The same batch again returns the same result. A changed
+field under the same ID and revision, a gap or a step back is refused. A correction is a
+new revision at a later position. An empty batch passes records that are not evidence.
+A client file that was rotated or reset needs a new `generation` and its own enrollment.
+The module does not compare generations: if a client copies old records into a new file,
+the host must start after them.
+
+**Limits of the host.** The host supplies opaque IDs. The format of an ID refuses spaces
+and slashes, but a single word passes, so the host must not use a title or a file name
+as an ID. It also supplies each type and role, because nothing is inferred.
+
+**Permission and time.** Permission and clock are checked before the write and again
+just before the commit. A policy change in another process is seen only after the stream
+was used there with the newer version. An older policy version or clock is then refused.
+
+**Key.** The host supplies a key of 32 random bytes and keeps it outside the database,
+its folder and its backups, for example in the credential store of the system. TokenPak
+does not store it. The IDs of streams and records are HMAC-SHA256 values with this key,
+so short IDs cannot be guessed from the database alone. The fingerprint is stored the
+same way, because the plain hash of a short message can be guessed.
+`TaskCapture.matches` compares it with the SHA-256 of the original. A key check in the
+database refuses a different key. If the key is lost, saved references cannot be read
+and recording stops for this database. Removal still works. There is no key change.
+
+**Removal.** `remove(path)` clears all references and `remove(path, stream)` those of one
+stream. Neither needs a permission or the key. The keyed IDs, the key check and the
+cursor stay. Removed bytes are overwritten. The result is false while a reader still
+holds old pages; then call it again. After a withdrawal the host must call `remove`.
+Expired references are never returned. Each use of the module clears those of all
+streams, so a host that stays idle for longer must call `cursor` or `remove`.
+
 ## Local storage
 
 The database stores message text locally in plain text and requires SQLite
@@ -278,5 +333,5 @@ restarts without a retained `store_id`. Once a mailbox is established or
 reopened with `store_id`, missing, corrupt, non-SQLite or mismatched database
 files raise `MailboxUnavailableError` without creating an empty database.
 Revocation prevents future service reads and retries but cannot recall copies
-already delivered. There is no automatic pruning, evidence export,
+already delivered. There is no automatic pruning of messages, evidence export,
 cross-machine transport or client wake-up in this storage layer.
