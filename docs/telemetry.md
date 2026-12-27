@@ -1,6 +1,7 @@
 # Telemetry: Data Privacy & Metrics
 
-TokenPak collects operational metrics locally so you can track costs and debug issues. This page explains exactly what is collected, where it's stored, and what leaves your machine (nothing, by default).
+TokenPak records usage locally so you can track costs and debug issues.
+Local command checks used TokenPak 1.37.1, CPython 3.12.11 and Windows build 10.0.26300.0.
 
 ---
 
@@ -14,20 +15,19 @@ The proxy sits between your LLM client and your provider. It reads:
 - **Sizes**: raw token count, compressed token count, cost estimate
 - **Routing**: which provider was used, whether failover occurred
 
-### What the telemetry does not store
+### What recent receipts omit
 
 - Your prompts or message content
-- Your API keys (they're in the `Authorization` header and are forwarded as-is)
+- Your API keys
 - LLM responses
 - File contents
 
-Other functions store text on your computer: requests that TokenPakGuard held, the start of requests that failed, the companion's journal and summaries, and the [vault index](cache.md#vault-registry-semantic-index-cache). [This list](guides/enterprise/compliance-mapping.md#what-tokenpak-stores) has the files.
+Other functions store text on your computer: requests that TokenPakGuard holds, the companion's journal and summaries, and the [vault index](cache.md#vault-registry-semantic-index-cache). [This list](guides/enterprise/compliance-mapping.md#what-tokenpak-stores) has the files.
 
 ### What leaves your machine
 
-**Nothing, by default.** All telemetry is stored in a local SQLite database (`~/.tokenpak/telemetry.db`). No data is sent to TokenPak servers.
-
-In the default configuration, TokenPak makes these outbound connections:
+Reading local receipts does not send a new model request. Other actions can
+use the network.
 1. Your LLM request, forwarded to your provider (Anthropic, OpenAI, Google)
 2. `tokenpak update` asks the Python package index (`pypi.org`) for the latest version. A check once per day runs only if you allowed it
 
@@ -66,9 +66,14 @@ Applications that explicitly call the [OpenTelemetry exporter](observability.md#
 
 ### Schema
 
-Telemetry is stored in SQLite at `~/.tokenpak/telemetry.db` (and an agent-level DB at `~/.tokenpak/monitor.db`).
+The proxy stores request history in `monitor.db`, normally in `~/.tpk/` for
+new installs. Existing installations may use `~/.tokenpak/`. Check `TOKENPAK_HOME`
+and any database override. `TOKENPAK_DB` takes precedence over `TOKENPAK_MONITOR_DB`
+when nonblank. The budget tracker uses a separate `budget.db`.
 
-**Core tables:**
+The following sketch illustrates separate telemetry events and usage data.
+For proxy receipts, use `tokenpak last`, which reads the `requests` table in
+`monitor.db`.
 
 ```sql
 -- One row per LLM request
@@ -113,9 +118,8 @@ tp_segments (
 
 ### Pricing catalog
 
-Cost estimates use a local pricing catalog (`tokenpak/telemetry/data/pricing_catalog.json`) that includes per-model rates for all major providers. The catalog ships with each TokenPak release and can be updated independently.
-
-For models not in the catalog, a conservative default is used (`$3.00/$15.00 per MTok input/output`).
+Cost estimates depend on the identified model, reported usage and available
+rates. A missing estimate does not mean a request was free.
 
 For context-dependent rates and explicit verified quotes, see [Workload pricing](workload-pricing.md).
 
@@ -126,7 +130,7 @@ For context-dependent rates and explicit verified quotes, see [Workload pricing]
 ### Cost reports
 
 ```bash
-tokenpak cost --today
+tokenpak cost
 tokenpak cost --week
 tokenpak cost --month
 tokenpak savings
@@ -136,42 +140,21 @@ tokenpak savings
 
 ```bash
 tokenpak status --full
-# Sessions: 847 requests
-# Tokens saved: 2,847,341 (41.3% avg)
-# Cost saved: $8.54
+tokenpak cache-audit --hours 24
 ```
 
-### Trace inspection
+### Receipt inspection
 
-Every request gets a trace ID. Inspect individual requests:
+Read the newest local receipt, then compare the five most recent requests.
 
 ```bash
-tokenpak trace --last
-tokenpak trace --id <trace_id>
+tokenpak last --verbose
+tokenpak last --limit 5 --line
 ```
 
-Output:
-
-```
-Trace: req-a1b2c3
-Model: claude-opus-4-6 (anthropic)
-Time: 2026-03-06 08:14:22 PST
-Status: ok (1,847ms)
-
-Pipeline:
- dedup: 0 removed
- segmentize: 12 blocks
- directives: applied
-
-Tokens:
- raw: 8,240
- compressed: 4,891
- saved: 3,349 (40.6%)
-
-Cost:
- estimated: $0.074
- saved: $0.050
-```
+The verbose view includes the provider, session ID and cost basis when
+available. A provider cache hit and explicit compression are separate measures.
+Check the [usage reports](guides/telemetry.md) before comparing totals.
 
 ### Export
 
@@ -181,36 +164,36 @@ tokenpak last --limit 100 --json > report.json
 
 ### Dashboard
 
-The web dashboard is served alongside the proxy at `http://localhost:8766/dashboard`. It shows:
-
-- FinOps view: cost trends, top models by spend, savings over time
-- Engineering view: latency distribution, error rates, compression efficiency
-- Audit log: per-request trace browser with filters
+With the default port, open `http://localhost:8766/dashboard`. In
+**Recent Requests**, filter by model or session to inspect usage, cost and
+latency. See the [dashboard guide](guides/telemetry.md#dashboard-views).
 
 ---
 
 ## Stats Footer
 
-Optionally append a one-line summary to every LLM response:
+To see receipts in the terminal, start a single foreground proxy.
 
 ```bash
-TOKENPAK_STATS_FOOTER=1 tokenpak serve
+tokenpak serve --stats-footer
 ```
 
-The footer is appended as a trailing comment in the response stream:
+The footer appears in the **proxy terminal**. The provider response stays
+unchanged by the display. A request with preserved turns can show zero savings.
 
 ```
-⚡ TokenPak: -3,349 tokens (40.6%) | $0.050 saved
+⚡ TokenPak: 0 tokens saved
 ```
 
-Disable by setting `TOKENPAK_STATS_FOOTER=0` or removing it from config.
+Omit `--stats-footer` and unset `TOKENPAK_STATS_FOOTER` to turn the display off.
 
 ---
 
 ## Data Retention
 
 The request ledger (`monitor.db` in the TokenPak home) keeps a row for each
-request. TokenPak deletes none by itself. `tokenpak cleanup` deletes the old ones:
+request. TokenPak deletes none by itself. Preview old records first. Before
+stopping the proxy, close clients that use it or restore their usual routing.
 
 ```bash
 tokenpak cleanup --older-than 90d            # show what can go, change nothing
@@ -230,13 +213,20 @@ databases, and marks old handoffs as expired.
 
 ## Keep No Records
 
-No setting turns the ledger off. To keep no records, use a temporary folder and
-delete it after the work:
+No setting turns the ledger off. For an isolated test, use an empty temporary
+home and clear database overrides in a subshell. This scopes the proxy ledger
+for that run. Clients and other integrations may still keep their own records.
 
 ```bash
-export TOKENPAK_HOME="$(mktemp -d)"
-tokenpak serve   # Ctrl+C when you are done
-rm -r "$TOKENPAK_HOME"
+(
+  scratch=$(mktemp -d) || exit 1
+  unset TOKENPAK_DB TOKENPAK_MONITOR_DB
+  export TOKENPAK_HOME="$scratch"
+  tokenpak serve   # Ctrl+C when you are done
+  printf 'Review the temporary files in %s\n' "$scratch"
+)
 ```
+
+After the proxy exits, remove only the temporary folder you created for this test.
 
 `TOKENPAK_DB=/dev/null` does not do this. The proxy then writes to the usual ledger.

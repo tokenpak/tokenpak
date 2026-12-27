@@ -26,6 +26,7 @@ setup again.
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -62,13 +63,14 @@ _MAX_READERS_PER_THREAD = 16
 
 
 class _Handle:
-    __slots__ = ("conn", "ident", "lock", "schemas")
+    __slots__ = ("conn", "ident", "lock", "schemas", "scrub_pending")
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.conn: Optional[sqlite3.Connection] = None
         self.ident: Optional[tuple[int, int]] = None
         self.schemas: set[SchemaFn] = set()
+        self.scrub_pending: bool = False
 
 
 _HANDLES: OrderedDict[str, _Handle] = OrderedDict()
@@ -140,6 +142,7 @@ def _open_writer(key: str) -> sqlite3.Connection:
             if _is_transient(exc):
                 raise
         conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA secure_delete=ON")
     except BaseException:
         conn.close()
         raise
@@ -218,6 +221,79 @@ def writer(path: Path | str, schemas: Sequence[SchemaFn] = ()) -> Iterator[sqlit
             raise
     finally:
         handle.lock.release()
+
+
+_SCRUB_LOG = logging.getLogger(__name__)
+
+
+def _truncate_wal(conn: sqlite3.Connection) -> str:
+    """Try a non-blocking WAL truncate and return ``scrubbed``, ``deferred_busy``, or ``failed``.
+
+    Never waits for an active reader or turns a committed claim into a retry.
+    """
+    try:
+        timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            conn.execute("PRAGMA busy_timeout=0")
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={timeout}")
+        if row is None:
+            return "scrubbed"
+        busy, log_frames, checkpointed_frames = row[0], row[1], row[2]
+        if busy or checkpointed_frames < log_frames:
+            return "deferred_busy"
+        return "scrubbed"
+    except sqlite3.Error as exc:
+        if _is_transient(exc):
+            return "deferred_busy"
+        _SCRUB_LOG.debug("spend_guard: WAL truncate failed (%s)", type(exc).__name__)
+        return "failed"
+
+
+def _truncate_wal_startup(conn: sqlite3.Connection) -> str:
+    """Run startup WAL truncation once per opened handle and preserve pending status."""
+    status = _truncate_wal(conn)
+    with _HANDLES_LOCK:
+        for handle in _HANDLES.values():
+            if handle.conn is conn:
+                handle.scrub_pending = status != "scrubbed"
+                break
+    return status
+
+
+def _purge_if_needed(path: Path | str, *, changed: bool) -> str:
+    """Truncate WAL when rows changed or a prior scrub is still pending."""
+    handle = _handle(_key(path))
+    if changed:
+        handle.scrub_pending = True
+    if not handle.scrub_pending:
+        return "skipped"
+    if handle.lock.acquire(blocking=False):
+        try:
+            if handle.conn is not None:
+                status = _truncate_wal(handle.conn)
+                if status == "scrubbed":
+                    handle.scrub_pending = False
+                return status
+        finally:
+            handle.lock.release()
+    return "deferred_busy"
+
+
+def _wal_has_frames(path: Path | str) -> bool:
+    """Whether the WAL holds bytes, for example those another process could not remove."""
+    try:
+        return os.path.getsize(f"{_key(path)}-wal") > 0
+    except OSError:
+        return False
+
+
+@contextmanager
+def _purge_after(path: Path | str) -> Iterator[None]:
+    """After a terminal transaction commits, remove obsolete WAL frames if idle."""
+    yield
+    _purge_if_needed(path, changed=True)
 
 
 def is_writable(path: Path | str) -> bool:

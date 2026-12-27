@@ -62,6 +62,9 @@ _MORE: dict[str, object] = {
     "reroute.mode": "advise",
     "reroute.pivot_handoff_tokens": 250,
     "reroute.write_handoff_pak": True,
+    "sdk.cache_markers": False,
+    "sdk.policy_version": 2,
+    "sdk.tool_ordering": False,
     "status.session_economics.enabled": True,
     "time_forecast_bands.enabled": False,
 }
@@ -104,7 +107,6 @@ UNUSED: dict[str, str] = {
     "features.shadow_reader": _HELPER,
     "features.skeleton": _LATER,
     "features.stability_scorer": "",
-    "features.stable_cache_control_auto": "",
     "features.strict_mode": "",
     "features.trace": "",
     "features.validation_gate": "",
@@ -178,6 +180,7 @@ _CHECKED_FIELDS = (
 _WORDS = {
     "mode": ("strict", "safe", "hybrid", "aggressive", "transparent"),
     "reroute.mode": ("off", "false", "advise", "enforce"),
+    "security.dlp_mode": ("block", "redact", "warn"),
     "validation.mode": ("off", "false", "warn", "strict"),
     "vault.retrieval_backend": ("json_blocks", "sqlite"),
 }
@@ -427,6 +430,15 @@ def check_variables(environ: Mapping[str, str], *, names: bool = True) -> list[P
     from tokenpak.core.config_loader import setting_variables
 
     problems = _wrong_numbers(environ)
+    if "TOKENPAK_DLP_MODE" in environ:
+        from tokenpak.security.dlp import InvalidDLPModeError, normalize_dlp_mode
+
+        try:
+            normalize_dlp_mode(environ["TOKENPAK_DLP_MODE"], source="TOKENPAK_DLP_MODE")
+        except InvalidDLPModeError:
+            problems.append(
+                Problem(True, "TOKENPAK_DLP_MODE", "must be one of: block, redact, warn.")
+            )
     settings = setting_variables() | _GUARD_VARIABLES
     try:
         known = known_settings()
@@ -460,8 +472,61 @@ def similar(name: str, known: Iterable[str]) -> str:
     return f" Similar: {', '.join(close)}." if close else ""
 
 
+def _wrong_sdk_policy_version(value: object) -> str:
+    """Validate ``features.sdk_policy_version`` / ``sdk.policy_version`` strictly aligned with runtime.
+
+    Accepts strictly positive whole integers (>= 1) or bounded ASCII decimal
+    strings (no sign prefix like ``+2``, no float/decimal like ``2.0``, no bool,
+    no ``null``, no ``0``/negative).
+    """
+    if isinstance(value, bool) or isinstance(value, float) or value is None:
+        return "must be a whole number, 1 or more."
+    if isinstance(value, int):
+        return "" if value >= 1 else "must be a whole number, 1 or more."
+    if isinstance(value, str):
+        text = value.strip()
+        if text and len(text) <= 16 and text.isascii() and text.isdecimal():
+            try:
+                if int(text) >= 1:
+                    return ""
+            except ValueError:
+                pass
+    return "must be a whole number, 1 or more."
+
+
+def _wrong_sdk_bool(value: object) -> str:
+    """Validate SDK boolean flags aligned with ``_sdk_transforms._enabled``.
+
+    Rejects raw integers/floats (e.g. ``1``/``0``) because ``_enabled()`` accepts
+    only YAML booleans and explicit boolean strings.
+    """
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, str) and value.strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return ""
+    return "must be true or false."
+
+
 def _wrong(name: str, value: object, default: object) -> str:
     """What is wrong with the type of *value*, or an empty text."""
+    if name in ("features.sdk_policy_version", "sdk.policy_version"):
+        return _wrong_sdk_policy_version(value)
+    if name in (
+        "features.sdk_tool_ordering",
+        "features.sdk_cache_markers",
+        "sdk.tool_ordering",
+        "sdk.cache_markers",
+    ):
+        return _wrong_sdk_bool(value)
     simple = isinstance(value, (bool, int, float, str))
     if isinstance(default, bool):
         words = ("1", "true", "yes", "on", "0", "false", "no", "off")
@@ -520,6 +585,15 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
             _configured_validation_gate_cap(cap)
         except ValueError:
             add(True, "budget.validation_gate_cap", "must be a whole number, 0 or more.")
+
+    # Explicit `null` on SDK policy version keys fails closed at runtime; surface as error.
+    for _sec_name, _key_name, _full_name in (
+        ("features", "sdk_policy_version", "features.sdk_policy_version"),
+        ("sdk", "policy_version", "sdk.policy_version"),
+    ):
+        _sec = data.get(_sec_name)
+        if isinstance(_sec, dict) and _key_name in _sec and _sec[_key_name] is None:
+            add(True, _full_name, "must be a whole number, 1 or more.")
 
     sections = {name.split(".")[0] for name in known if "." in name}
     for key, value in data.items():

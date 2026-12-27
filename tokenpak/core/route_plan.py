@@ -230,8 +230,15 @@ class RouteExecutionReceipt:
                 f"expected one of {sorted(_VALID_CONNECTION_CLASSES)}"
             )
 
+    def applied_transform_counts(self) -> dict[str, int]:
+        """Return counts of each applied transform by name (no payload content)."""
+        counts: dict[str, int] = {}
+        for t in self.applied_transforms:
+            counts[t.value] = counts.get(t.value, 0) + 1
+        return counts
+
     def to_dict(self) -> dict[str, Any]:
-        """Serialize receipt safely (contains zero credential values)."""
+        """Serialize receipt safely (contains zero credential values or raw payload content)."""
         return {
             "route_plan": self.route_plan.to_dict(),
             "outcome": self.outcome,

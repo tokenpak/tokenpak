@@ -2,12 +2,28 @@
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import json
 from typing import Any, Dict, Mapping, Optional
 
 from .base import FormatAdapter
 from .canonical import CanonicalRequest
+
+#: Controls whether vault injection may add an ephemeral ``cache_control``
+#: marker when the caller has supplied zero markers of their own. Bound by
+#: ``stage_vault_injection``, ``server.py``, or ``vault_bridge`` from effective
+#: route / SDK policy; ``None`` means unbound (direct adapter unit calls).
+_VAULT_ALLOW_CACHE_MARKERS: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
+    "_VAULT_ALLOW_CACHE_MARKERS", default=None
+)
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON object key")
+    return obj
 
 
 class AnthropicAdapter(FormatAdapter):
@@ -58,36 +74,55 @@ class AnthropicAdapter(FormatAdapter):
         payload.update(copy.deepcopy(canonical.raw_extra))
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-    def inject_system_context(self, body: bytes, injection_text: str) -> bytes:
+    def inject_system_context(
+        self,
+        body: bytes,
+        injection_text: str,
+        *,
+        allow_cache_markers: Optional[bool] = None,
+    ) -> bytes:
         """
-        Inject volatile content into the system prompt with correct cache boundary.
+        Inject volatile content into the system prompt with conflict-safe cache policy.
 
         Cache boundary strategy (Anthropic prompt caching):
-          - STABLE prefix (original system blocks) → gets cache_control: ephemeral
           - VOLATILE injection (retrieval/vault content) → NO cache_control
-
-        When the request already has cache_control blocks with explicit TTL values
-        (e.g., Claude Code CLI), we skip adding any new cache_control markers to
-        avoid breaking the TTL ordering that the client set up.
+          - STABLE prefix (original system blocks) → gets ``cache_control: ephemeral``
+            ONLY when cache marker injection is permitted by route policy
+            (``allow_cache_markers``) AND the caller's request contains ZERO
+            caller-supplied ``cache_control`` markers anywhere in ``system``,
+            ``messages``, or ``tools`` (whether default ephemeral or explicit TTL).
         """
+        if allow_cache_markers is None:
+            bound = _VAULT_ALLOW_CACHE_MARKERS.get()
+            can_mark = True if bound is None else bool(bound)
+        else:
+            can_mark = bool(allow_cache_markers)
+        # Reject ambiguous duplicate JSON keys before normalization/injection
+        # so an earlier duplicate `system` block carrying caller cache markers
+        # can never be silently dropped or replaced.
+        try:
+            parsed_strict = json.loads(body, object_pairs_hook=_reject_duplicate_keys)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
+            return body
+        if not isinstance(parsed_strict, dict):
+            return body
+        has_caller_markers = self._parsed_has_any_cache_control(parsed_strict)
+        add_marker = can_mark and not has_caller_markers
+
         canonical = self.normalize(body)
         # Volatile injection block — intentionally NO cache_control
         volatile_block: dict[str, Any] = {"type": "text", "text": injection_text}
 
-        # Check if the request already has cache_control with explicit TTL anywhere.
-        # If so, don't add new cache_control markers — the client manages ordering.
-        has_explicit_ttl = self._body_has_explicit_ttl(canonical)
-
         if isinstance(canonical.system, str):
             if canonical.system:
                 stable_block: dict[str, Any] = {"type": "text", "text": canonical.system}
-                if not has_explicit_ttl:
+                if add_marker:
                     stable_block["cache_control"] = {"type": "ephemeral"}
                 canonical.system = [stable_block, volatile_block]
             else:
                 canonical.system = injection_text
         elif isinstance(canonical.system, list):
-            if canonical.system and not has_explicit_ttl:
+            if canonical.system and add_marker:
                 marked = list(canonical.system)
                 for i in range(len(marked) - 1, -1, -1):
                     blk = marked[i]
@@ -104,24 +139,27 @@ class AnthropicAdapter(FormatAdapter):
         return self.denormalize(canonical)
 
     @staticmethod
-    def _body_has_explicit_ttl(canonical: CanonicalRequest) -> bool:
-        """Check if any block in the request has cache_control with an explicit ttl."""
-        for section in [canonical.system or [], canonical.messages or []]:
-            items = section if isinstance(section, list) else []
-            for item in items:
-                if isinstance(item, dict):
-                    cc = item.get("cache_control")
-                    if isinstance(cc, dict) and cc.get("ttl"):
-                        return True
-                    # Check nested content blocks in messages
-                    content = item.get("content")
-                    if isinstance(content, list):
-                        for block in content:
-                            if isinstance(block, dict):
-                                cc = block.get("cache_control")
-                                if isinstance(cc, dict) and cc.get("ttl"):
-                                    return True
+    def _parsed_has_any_cache_control(parsed: Any) -> bool:
+        stack: list[Any] = [parsed]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                if "cache_control" in cur:
+                    return True
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur)
         return False
+
+    @classmethod
+    def _body_has_any_cache_control(cls, body: bytes) -> bool:
+        """Return True if the raw JSON body contains ANY caller-supplied ``cache_control`` key
+        (in system, messages, tools, or nested blocks — default ephemeral or explicit TTL)."""
+        try:
+            parsed = json.loads(body, object_pairs_hook=_reject_duplicate_keys)
+        except Exception:
+            return True  # fail closed on unparseable or duplicate-key body: do not inject markers
+        return cls._parsed_has_any_cache_control(parsed)
 
     def get_default_upstream(self) -> str:
         return "https://api.anthropic.com"

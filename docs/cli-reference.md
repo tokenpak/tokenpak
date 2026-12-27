@@ -338,6 +338,11 @@ Shows what can go from the TokenPak home. Nothing changes without --apply. What 
 - `--yes` — Answer the question of --apply with yes
 - `--older-than` — Also delete requests from the ledger that are older, for example 90d, with the notes about them. What a budget or a spend limit still counts stays
 - `--json` — Emit a machine-readable receipt
+- `--recovery-record` — Limit cleanup to this listed failed request record. Repeat to select more.
+- `--guard-record` — Limit cleanup to this listed legacy TokenPakGuard held request record (optionally qualified with @STORE_PATH or --guard-store). Repeat to select more.
+- `--guard-store` — Limit Guard inventory, --guard-record, or --scrub-guard to this specific TokenPakGuard database path.
+- `--scrub-guard` — Retry physical WAL truncation and freelist compaction on TokenPakGuard store(s) after open readers close.
+- `--policy` — Show the validated retention and redaction policy, storage locations (including legacy homes), removal options, and external copy disclosures.
 
 ### `tokenpak dashboard`
 
@@ -398,6 +403,8 @@ TIP Session Reroute: compare continuing a warm/expired/cold cached session again
   - `--horizon` — Forecast horizon in turns
   - `--db` — Path to monitor.db
   - `--pack` — Print generated TIP Handoff Pak seed prompt
+  - `--reader-capabilities` — Optional JSON file with host-authenticated target reader capabilities for gated export
+  - `--authorization-record` — Optional JSON file with host-authenticated authorization scope and history
   - `--json` — Emit JSON output
 - `simulate`
   - `--history-tokens` — Accumulated conversation history tokens (default: 60000) (default: 60000)
@@ -414,6 +421,26 @@ TIP Session Reroute: compare continuing a warm/expired/cold cached session again
   - `--model` — Optional model ID override
   - `--out` — Optional output file path (.pak.json)
   - `--prompt-only` — Print only the paste-ready seed prompt
+  - `--reader-capabilities` — Optional JSON file with host-authenticated target reader capabilities for gated export
+  - `--authorization-record` — Optional JSON file with host-authenticated authorization scope and history
+  - `--json` — Emit JSON output
+- `transfer`
+  - `--hold-id` — Pending hold ID (tpg_...)
+  - `--destination` — Target destination identifier (default: )
+  - `--preview` — Build an ephemeral local preview (default)
+  - `--confirm` — Confirm and commit transfer bound to hold ID, generation, digest, and destination
+  - `--decline` — Decline transfer and leave the hold pending
+  - `--cancel` — Cancel the held request and end both replay and transfer
+  - `--retrieve` — Retrieve the committed seed for an already-transferred hold (plain output prints human-readable seed_prompt; --json/--out enforce export gating)
+  - `--generation` — Bound hold generation
+  - `--seed-digest` — Bound SHA-256 seed digest (default: )
+  - `--expires-at` — Bound hold expiry epoch
+  - `--confirmation-digest` — Authoritative SHA-256 binding hold ID, generation, seed digest, destination, and expiry (default: )
+  - `--db` — Path to spend_guard.db
+  - `--transfer-dir` — Directory for committed transfer seeds
+  - `--out` — Optional file destination for seed delivery
+  - `--reader-capabilities` — Optional JSON file with host-authenticated target reader capabilities for gated export
+  - `--authorization-record` — Optional JSON file with host-authenticated authorization scope and history
   - `--json` — Emit JSON output
 
 ### `tokenpak cache-audit`

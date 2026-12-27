@@ -1,0 +1,936 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unified retention and redaction policy across primary managed stores and boundaries.
+
+This module provides a single validated policy surface describing:
+  - active secret-scanning / redaction enforcement (fail-closed on unknown modes;
+    ``block`` mode blocks all active findings by default, including high-confidence
+    secrets),
+  - primary managed storage locations (including homes with the legacy name),
+    their purpose, whether they store prompt content, their retention rules, and
+    safe removal options,
+  - runtime enforcement vs programmatic transfer/export helper behavior, and
+  - explicit disclosure of copies outside TokenPak managed storage.
+
+All inspection helpers are read-only and never create directories, write files,
+or print stored prompt content.
+"""
+
+from __future__ import annotations
+
+__all__: list[str] = []
+
+import os
+from collections.abc import Collection, Mapping
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from tokenpak import _paths
+from tokenpak.core._guard_path import (
+    resolve_configured_guard_db_path as resolve_configured_guard_db_path,
+)
+from tokenpak.security.dlp import (
+    DEFAULT_DLP_MODE,
+    HIGH_CONFIDENCE_SEVERITIES,
+    VALID_DLP_MODES,
+    DLPScanner,
+    high_confidence_rule_ids,
+    resolve_dlp_mode,
+)
+
+POLICY_SCHEMA_VERSION = "retention_redaction_policy.v1"
+
+#: Allowed privacy classifications for ``check_transfer_allowed`` (fail closed on unknown).
+_VALID_PRIVACY_CLASSES = frozenset({"local_only", "workspace", "team_shared", "public"})
+
+#: Scopes where raw secrets are never permitted unredacted and local_only
+#: records must not leave without explicit destination authorization.
+_EXTERNAL_SCOPES = frozenset(
+    {"external_export", "external_recipient", "unauthorized_workspace", "backup_export"}
+)
+_ARTIFACT_SCOPES = frozenset({"export", "external_export", "backup", "backup_export", "handoff"})
+_VALID_RECIPIENT_SCOPES = (
+    frozenset({"external_provider", "local_workspace", "workspace", "team_shared"})
+    | _EXTERNAL_SCOPES
+    | _ARTIFACT_SCOPES
+)
+
+
+@dataclass(frozen=True)
+class RedactionPolicy:
+    """Validated secret-scanning and redaction configuration."""
+
+    enabled: bool
+    mode: str
+    default_mode: str
+    valid_modes: tuple[str, ...]
+    unknown_mode_behavior: str
+    high_confidence_default: str
+    default_block_scope: str
+    high_confidence_severities: tuple[str, ...]
+    high_confidence_rules: tuple[str, ...]
+    pii_email_enabled: bool
+    byte_exact_redact_behavior: str
+    handoff_credential_gate: str
+
+
+@dataclass(frozen=True)
+class StoreRetentionRule:
+    """Purpose, location, retention, redaction, and removal rule for one store."""
+
+    store_id: str
+    name: str
+    purpose: str
+    location: str
+    exists: Optional[bool]
+    legacy_location: Optional[str]
+    legacy_exists: Optional[bool]
+    stores_prompt_content: str
+    retention: str
+    redaction: str
+    removal: str
+    exists_error: Optional[str] = None
+    legacy_exists_error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class OutsideStorageDisclosure:
+    """Explicit disclosure of copies outside TokenPak managed storage."""
+
+    category: str
+    examples: tuple[str, ...]
+    managed_by_cleanup: bool
+    guidance: str
+
+
+@dataclass(frozen=True)
+class TransferDecision:
+    """Result of evaluating a transfer, export, backup, or recipient boundary."""
+
+    allowed: bool
+    action: str  # allow | redact | block | deny_destination | deny_privacy_class
+    mode: str
+    destination: str
+    recipient_scope: str
+    reason: str
+    rule_ids: tuple[str, ...] = ()
+    redacted_text: Optional[str] = None
+
+
+OUTSIDE_MANAGED_STORAGE_DISCLOSURES: tuple[OutsideStorageDisclosure, ...] = (
+    OutsideStorageDisclosure(
+        category="backups",
+        examples=(
+            "Migration backups under <canonical-home>/backups/home-migrate-*",
+            "Client settings backups (tokenpak-backup in the file name)",
+            "OS backups (Time Machine, Volume Shadow Copy, rsync, cloud sync)",
+        ),
+        managed_by_cleanup=False,
+        guidance=(
+            "tokenpak cleanup never deletes backup trees or OS snapshots. "
+            "Review and prune backups separately using your backup tooling."
+        ),
+    ),
+    OutsideStorageDisclosure(
+        category="exports",
+        examples=(
+            "Telemetry CSV/JSON files written by `tokenpak telemetry export` or `tokenpak cost --export`",
+            "User-created or exported Pak files written outside managed storage",
+            "Diagnostic reports copied or attached to issue trackers",
+        ),
+        managed_by_cleanup=False,
+        guidance=(
+            "Once exported to a user-chosen path or external tool, TokenPak no "
+            "longer tracks or removes that copy. Delete exported files directly."
+        ),
+    ),
+    OutsideStorageDisclosure(
+        category="external_copies",
+        examples=(
+            "Requests already transmitted to upstream model providers (subject to provider retention)",
+            "Git commits, shell history, IDE logs, and third-party proxy or gateway logs",
+        ),
+        managed_by_cleanup=False,
+        guidance=(
+            "Local deletion does not recall requests already sent to an upstream "
+            "provider or copies stored in external systems."
+        ),
+    ),
+    OutsideStorageDisclosure(
+        category="storage_and_snapshot_remnants",
+        examples=(
+            "Active SQLite reader snapshots held open until the reader closes",
+            "Filesystem unallocated blocks, SSD wear-leveling, and OS swap/crash dumps",
+        ),
+        managed_by_cleanup=False,
+        guidance=(
+            "TokenPak enables PRAGMA secure_delete=ON for the TokenPakGuard writer, "
+            "Guard historical disposal, and `tokenpak cleanup` database maintenance "
+            "(tidy_database), and truncates the Guard WAL when readers are idle "
+            "(reporting deferred status otherwise). Physical media erasure requires "
+            "full-disk encryption and OS-level storage controls."
+        ),
+    ),
+)
+
+
+def _resolve_pii_email(env: Mapping[str, str], mode: str) -> bool:
+    """Resolve email PII scanning deterministically from *env* and *mode*."""
+    raw_email = env.get("TOKENPAK_DLP_PII_EMAIL", "").strip().lower()
+    if raw_email in ("1", "true", "yes", "on"):
+        return True
+    if raw_email in ("0", "false", "no", "off"):
+        return False
+    return mode == "redact"
+
+
+def resolve_redaction_policy(
+    *,
+    mode: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    read_config_file: bool = True,
+) -> RedactionPolicy:
+    """Validate and return the active redaction policy (fail-closed on unknown modes)."""
+    source_env = os.environ if env is None else env
+    enabled = source_env.get("TOKENPAK_DLP_ENABLED", "1") != "0"
+    validated_mode = resolve_dlp_mode(
+        mode,
+        env=source_env,
+        config=config,
+        read_config_file=read_config_file,
+    )
+    pii_email = _resolve_pii_email(source_env, validated_mode)
+    return RedactionPolicy(
+        enabled=enabled,
+        mode=validated_mode,
+        default_mode=DEFAULT_DLP_MODE,
+        valid_modes=tuple(sorted(VALID_DLP_MODES)),
+        unknown_mode_behavior="fail_closed_reject_before_transfer",
+        high_confidence_default="block",
+        default_block_scope="all_active_rules_including_high_confidence_secrets",
+        high_confidence_severities=tuple(sorted(HIGH_CONFIDENCE_SEVERITIES)),
+        high_confidence_rules=high_confidence_rule_ids(),
+        pii_email_enabled=pii_email,
+        byte_exact_redact_behavior="block_403_without_mutation",
+        handoff_credential_gate="omit_on_any_credential_or_scan_error",
+    )
+
+
+def _probe_exists(path: Path) -> tuple[Optional[bool], Optional[str]]:
+    """Return ``(exists, error_name)`` without conflating unreadable paths with absent ones."""
+    try:
+        path.lstat()
+        return True, None
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        return None, type(exc).__name__
+
+
+def _legacy_pair(
+    active_home: Path, env: Mapping[str, str], *parts: str
+) -> tuple[Optional[Path], Optional[bool], Optional[str]]:
+    """Return a distinct legacy-home candidate path when TOKENPAK_HOME is unset."""
+    if env.get(_paths.ENV_VAR, "").strip():
+        return None, False, None
+    legacy = _paths.legacy_home()
+    if legacy == active_home:
+        return None, False, None
+    candidate = legacy.joinpath(*parts)
+    present, err = _probe_exists(candidate)
+    return candidate, present, err
+
+
+def _resolve_guard_db_path(
+    active_home: Path,
+    env: Mapping[str, str],
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    read_config_file: bool = True,
+) -> Path:
+    path, _source = resolve_configured_guard_db_path(
+        active_home=active_home,
+        env=env,
+        config=config,
+        read_config_file=read_config_file,
+    )
+    return path
+
+
+def _resolve_telemetry_db_path(active_home: Path, env: Mapping[str, str]) -> Path:
+    override = (
+        env.get("TOKENPAK_TELEMETRY_DB", "").strip() or env.get("TOKENPAK_DB_PATH", "").strip()
+    )
+    if override:
+        return Path(override).expanduser()
+    if env.get(_paths.ENV_VAR, "").strip():
+        return active_home / "telemetry.db"
+    try:
+        existing = _paths.resolve_existing("telemetry.db")
+    except OSError:
+        # Preserve unreadable candidate so _probe_exists() records exists=None + exists_error.
+        for candidate in (
+            _paths.canonical_home() / "telemetry.db",
+            _paths.legacy_home() / "telemetry.db",
+        ):
+            present, err = _probe_exists(candidate)
+            if present is True or err is not None:
+                return candidate
+        return active_home / "telemetry.db"
+    return existing if existing is not None else active_home / "telemetry.db"
+
+
+def _resolve_recovery_dir_path(active_home: Path, env: Mapping[str, str]) -> Path:
+    override = env.get("TOKENPAK_UPSTREAM_RECOVERY_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return active_home / "recovery" / "upstream"
+
+
+def _resolve_monitor_db_path(active_home: Path, env: Mapping[str, str]) -> Path:
+    override = env.get("TOKENPAK_DB", "").strip() or env.get("TOKENPAK_MONITOR_DB", "").strip()
+    if override:
+        return Path(override).expanduser()
+    for candidate in _paths._monitor_db_candidates():
+        state = _paths._probe_monitor_candidate(candidate, immutable=True)
+        if state in ("valid", "unreadable"):
+            return candidate
+    return active_home / "monitor.db"
+
+
+def _resolve_vault_index_path(env: Mapping[str, str]) -> Path:
+    override = env.get("TOKENPAK_VAULT_INDEX", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / "vault" / _paths.LEGACY_DIRNAME
+
+
+def _legacy_home_inventory(active_home: Path, env: Mapping[str, str]) -> dict[str, Any]:
+    """Inspect the metadata of the legacy home via bounded known-name stat checks only."""
+    scoped = bool(env.get(_paths.ENV_VAR, "").strip())
+    if scoped:
+        return {
+            "scoped_home_override": True,
+            "active_home": str(active_home),
+            "canonical_home": str(active_home),
+            "legacy_home": None,
+            "legacy_exists": False,
+            "legacy_active": False,
+            "split_home": False,
+            "legacy_entries": [],
+            "legacy_inspection_errors": [],
+        }
+    canonical = _paths.canonical_home()
+    legacy = _paths.legacy_home()
+    legacy_entries: list[str] = []
+    inspection_errors: list[dict[str, str]] = []
+    legacy_exists = False
+    try:
+        legacy_exists = legacy.is_dir()
+    except OSError as exc:
+        inspection_errors.append({"name": ".", "error": type(exc).__name__})
+    if legacy_exists:
+        for name in sorted(_paths.product_state_names()):
+            candidate = legacy / name
+            try:
+                candidate.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                inspection_errors.append({"name": name, "error": type(exc).__name__})
+                continue
+            legacy_entries.append(name)
+    return {
+        "scoped_home_override": False,
+        "active_home": str(active_home),
+        "canonical_home": str(canonical),
+        "legacy_home": str(legacy),
+        "legacy_exists": legacy_exists,
+        "legacy_active": active_home == legacy,
+        "split_home": _paths.is_split_home(),
+        "legacy_entries": legacy_entries,
+        "legacy_inspection_errors": inspection_errors,
+    }
+
+
+def managed_stores(
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    read_config_file: bool = True,
+) -> tuple[StoreRetentionRule, ...]:
+    """Return the primary managed storage inventory with purpose, retention, and removal."""
+    source_env = os.environ if env is None else env
+    active_home = _paths.write_home()
+    guard_db = _resolve_guard_db_path(
+        active_home, source_env, config=config, read_config_file=read_config_file
+    )
+    recovery_dir = _resolve_recovery_dir_path(active_home, source_env)
+    monitor_db = _resolve_monitor_db_path(active_home, source_env)
+    telemetry_db = _resolve_telemetry_db_path(active_home, source_env)
+    companion_dir = _paths.companion_write_dir()
+    capsules_dir = companion_dir / "capsules"
+    handoffs_dir = active_home / "handoffs"
+    paks_dir = active_home / "paks"
+    ctx_db = active_home / "ctx_store.db"
+    logs_dir = active_home / "logs"
+    creds_file = active_home / "credentials.toml"
+    debug_dir = active_home / "debug"
+    vault_dir = _resolve_vault_index_path(source_env)
+
+    def _entry(
+        store_id: str,
+        name: str,
+        purpose: str,
+        location: Path,
+        legacy_parts: tuple[str, ...],
+        stores_prompt_content: str,
+        retention: str,
+        redaction: str,
+        removal: str,
+    ) -> StoreRetentionRule:
+        leg_path, leg_exists, leg_err = (
+            _legacy_pair(active_home, source_env, *legacy_parts)
+            if legacy_parts
+            else (None, False, None)
+        )
+        present, err = _probe_exists(location)
+        return StoreRetentionRule(
+            store_id=store_id,
+            name=name,
+            purpose=purpose,
+            location=str(location),
+            exists=present,
+            legacy_location=str(leg_path) if leg_path is not None else None,
+            legacy_exists=leg_exists,
+            stores_prompt_content=stores_prompt_content,
+            retention=retention,
+            redaction=redaction,
+            removal=removal,
+            exists_error=err,
+            legacy_exists_error=leg_err,
+        )
+
+    return (
+        _entry(
+            "tokenpak_guard_db",
+            "TokenPakGuard store (spend_guard.db)",
+            "Pending approval holds, approval decisions, and rolling budget reservations.",
+            guard_db,
+            ("spend_guard.db",),
+            "temporary_while_pending_and_legacy_until_disposed",
+            (
+                "Current writes erase replay bodies atomically on approval, cancellation, "
+                "retirement, or the next expiry sweep; decision metadata, scope, one-way "
+                "hashes, and unsettled reservations stay. Legacy terminal replay bodies "
+                "(including legacy expired rows later consumed or discarded) remain until "
+                "explicit confirmed disposal; unsettled sessions stay protected."
+            ),
+            (
+                "Credential headers are stripped before persistence. The Guard writer uses "
+                "PRAGMA secure_delete=ON and opportunistic WAL truncation (retried on later "
+                "sweeps if readers are busy). Offline disposal uses secure_delete=ON, "
+                "PRAGMA temp_store=MEMORY before VACUUM, and reports scrub status explicitly."
+            ),
+            (
+                "Stop proxy and run `tokenpak cleanup --guard-record=<pending_id> --apply` "
+                "(or `<pending_id>@<store>` / `--guard-store=<path>` when multiple stores exist) "
+                "for legacy terminal holds; rerun `tokenpak cleanup --scrub-guard --apply` if "
+                "physical scrub was deferred while readers were active. Ineligible rows (such as "
+                "oversized, malformed, or hash-mismatched records) cannot be selectively disposed; "
+                "if full removal is required after settling active holds, stop the proxy and "
+                "delete spend_guard.db."
+            ),
+        ),
+        _entry(
+            "upstream_recovery",
+            "Failed upstream send recovery records (recovery/upstream/)",
+            "Metadata-only failure state, body SHA-256 digest, and byte length for interrupted sends.",
+            recovery_dir,
+            ("recovery", "upstream"),
+            "no_for_new_records_legacy_files_may_contain_bodies",
+            (
+                "New records store metadata only (no prompt previews, URLs, headers, or error text). "
+                "Pre-upgrade preview or full-body files may exist and require explicit confirmed "
+                "minimization; `tokenpak cleanup --recovery-record` covers only the configured "
+                "recovery directory, not a separate legacy home."
+            ),
+            "Raw prompt previews, query URLs, arbitrary headers, and exception text are omitted by the current writer.",
+            (
+                "Stop proxy and run `tokenpak cleanup --recovery-record=<name.json> --apply` "
+                "to minimize legacy records in the configured directory, or delete resolved files directly."
+            ),
+        ),
+        _entry(
+            "monitor_ledger",
+            "Request ledger (monitor.db)",
+            "Request timestamps, models, token counts, estimated costs, statuses, and token hashes.",
+            monitor_db,
+            ("monitor.db",),
+            "no",
+            (
+                "Retained until pruned with `--older-than=<N>d`; rows inside active monthly "
+                "or guard budget windows are automatically protected."
+            ),
+            "Prompt and response bodies are never written to the ledger.",
+            "Stop proxy and run `tokenpak cleanup --older-than=90d --apply`.",
+        ),
+        _entry(
+            "telemetry_db",
+            "Telemetry event store (telemetry.db)",
+            "Local telemetry rollup metrics, token usage counters, and cost statistics when telemetry storage is enabled.",
+            telemetry_db,
+            ("telemetry.db",),
+            "no",
+            "Retained locally until pruned or deleted by the user.",
+            "Stores aggregated metrics and metadata rather than raw prompt or response bodies.",
+            "Stop TokenPak and delete `telemetry.db` or remove the home directory via uninstall.",
+        ),
+        _entry(
+            "companion_state",
+            "Companion session state (companion/)",
+            "Companion journal entries and per-launch coordination folders.",
+            companion_dir,
+            ("companion",),
+            "session_summaries_and_metadata",
+            (
+                "Ended launch folders are reclaimed by cleanup; unleased folders stay 14 days "
+                "(90 days if created on another host)."
+            ),
+            "Credential headers are excluded from companion records.",
+            "Run `tokenpak cleanup --apply` (and stop clients before compacting journal.db).",
+        ),
+        _entry(
+            "session_capsules",
+            "Session capsules (companion/capsules/)",
+            "Persisted session capsules and compressed context snapshots created by companion capsule workflows.",
+            capsules_dir,
+            ("companion", "capsules"),
+            "yes_session_context_snapshots",
+            "Retained locally until removed by the user (not auto-pruned by `tokenpak cleanup`).",
+            "Stored locally in the TokenPak home; review contents before sharing or exporting.",
+            "Delete unneeded capsule files under `companion/capsules/` directly.",
+        ),
+        _entry(
+            "handoffs",
+            "Session Reroute handoffs (handoffs/)",
+            "Portable continuation handoffs generated on session reroute.",
+            handoffs_dir,
+            ("handoffs",),
+            "yes_conversation_summaries",
+            "Expired handoffs are marked expired by `tokenpak cleanup --apply` (not auto-deleted).",
+            (
+                "Every handoff passes the fail-closed credential check across raw, unescaped, "
+                "and parsed JSON values; any finding or scan failure omits the handoff."
+            ),
+            "Run `tokenpak cleanup --apply` to mark expired, or delete files in handoffs/.",
+        ),
+        _entry(
+            "paks",
+            "Local Pak store (paks/)",
+            "Imported and created Pak files carrying explicit retention.ttl and privacy.class metadata.",
+            paks_dir,
+            ("paks",),
+            "yes_packed_context",
+            "Governed per Pak by `retention.ttl` (default by subtype) and `privacy.class` (default local_only).",
+            "Local-only Paks carry privacy metadata inspected by transfer policy helpers.",
+            "Delete unneeded `.pak.json` files from `paks/` or uninstall with `--hard`.",
+        ),
+        _entry(
+            "context_store",
+            "Scoped lazy context store (ctx_store.db)",
+            "Recipient-scoped context chunks and grant audit chain.",
+            ctx_db,
+            ("ctx_store.db",),
+            "yes_recipient_scoped",
+            "Retained per grant scope; revoked grants remain blocked from resolution and reuse.",
+            "Enforces recipient grant claims and audit-chain integrity.",
+            "Revoke grants or delete `ctx_store.db` while TokenPak is stopped.",
+        ),
+        _entry(
+            "proxy_logs",
+            "Proxy access logs (logs/)",
+            "Per-request metadata log lines (timestamps, endpoints, status, client address).",
+            logs_dir,
+            ("logs",),
+            "no",
+            "Rotated daily and deleted after `logging.retention_days` (default 30 days).",
+            "DLP findings log rule IDs and counts only; secret text and scanner error text are never logged.",
+            "Automatic 30-day rotation or delete files under `logs/`.",
+        ),
+        _entry(
+            "credentials_store",
+            "Local provider credentials (credentials.toml)",
+            "Provider API keys explicitly added via `tokenpak creds add`.",
+            creds_file,
+            ("credentials.toml",),
+            "no_credentials_only",
+            "Retained until removed by the user.",
+            "Written owner-only (0600); excluded from diagnostic reports and telemetry exports.",
+            "Remove entries via `tokenpak creds` or delete `credentials.toml`.",
+        ),
+        _entry(
+            "diagnostic_reports",
+            "Local diagnostic reports (debug/)",
+            "Local-only sanitized troubleshooting reports (`diagnostic_report.v0`).",
+            debug_dir,
+            ("debug",),
+            "no_allowlisted_diagnostics",
+            "Local-only until removed by the user.",
+            "Hard-rejects prompt/secret keys, normalizes home paths, and applies DLP redaction.",
+            "Delete files under `debug/`.",
+        ),
+        _entry(
+            "vault_index",
+            "Local workspace vault index",
+            "Indexed text chunks of user-selected workspace files.",
+            vault_dir,
+            (),
+            "indexed_workspace_files",
+            "Retained until reindexed or deleted by the user (vault injection is off by default).",
+            "Not transmitted externally while vault injection remains disabled.",
+            "Delete the vault index directory or `registry.db`.",
+        ),
+    )
+
+
+def build_retention_redaction_policy(
+    *,
+    mode: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    read_config_file: bool = True,
+) -> dict[str, Any]:
+    """Build the validated unified retention and redaction policy document.
+
+    Raises :class:`InvalidDLPModeError` if an unknown DLP scanner mode is
+    configured (fail-closed).
+    """
+    source_env = os.environ if env is None else env
+    redaction = resolve_redaction_policy(
+        mode=mode,
+        env=source_env,
+        config=config,
+        read_config_file=read_config_file,
+    )
+    active_home = _paths.write_home()
+    stores = managed_stores(env=source_env, config=config, read_config_file=read_config_file)
+    return {
+        "schema_version": POLICY_SCHEMA_VERSION,
+        "inventory_scope": "primary_managed_stores",
+        "redaction": asdict(redaction),
+        "homes": _legacy_home_inventory(active_home, source_env),
+        "stores": [asdict(store) for store in stores],
+        "transfer_and_export_controls": {
+            "unknown_scanner_mode": "reject_fail_closed_before_transfer",
+            "default_block_scope": "all_active_rules_including_high_confidence_secrets",
+            "runtime_enforcement": (
+                "HTTP proxy, WebSocket proxy, and experimental async proxy enforce fail-closed "
+                "DLP mode validation and active outbound scanning; Session Reroute handoffs "
+                "enforce the fail-closed credential check; diagnostic reports enforce allowlisted "
+                "fields, path normalization, and DLP redaction."
+            ),
+            "programmatic_policy_helper": (
+                "tokenpak.security.retention_policy.check_transfer_allowed validates scanner "
+                "modes, destination allowlists, privacy_class/recipient_scope boundaries, and "
+                "secret scanning/redaction for programmatic transfer/export callers."
+            ),
+            "handoffs": "Fail-closed credential check omits any handoff with secrets or scan errors.",
+            "workspaces": (
+                f"TOKENPAK_HOME sandboxes writes; legacy ~/{_paths.LEGACY_DIRNAME} homes are inventoried "
+                "read-only via bounded known-name checks and never silently merged or purged."
+            ),
+        },
+        "outside_managed_storage": [asdict(item) for item in OUTSIDE_MANAGED_STORAGE_DISCLOSURES],
+    }
+
+
+def check_transfer_allowed(
+    text: str,
+    *,
+    destination: str,
+    recipient_scope: str = "external_provider",
+    mode: Optional[str] = None,
+    allowed_destinations: Optional[Collection[str]] = None,
+    privacy_class: str = "local_only",
+    may_redact: bool = False,
+    env: Optional[Mapping[str, str]] = None,
+    config: Optional[Mapping[str, Any]] = None,
+    read_config_file: bool = False,
+) -> TransferDecision:
+    """Enforce the unified policy before transferring or exporting *text*.
+
+    Always validates the scanner mode fail-closed FIRST (raising
+    :class:`InvalidDLPModeError` on unknown modes before any transfer), then
+    checks privacy classification, recipient scope, destination authorization,
+    and secret scanning/redaction rules (failing closed on unknown classes or scopes).
+    """
+    source_env = os.environ if env is None else env
+    validated_mode = resolve_dlp_mode(
+        mode,
+        env=source_env,
+        config=config,
+        read_config_file=read_config_file,
+    )
+
+    if privacy_class not in _VALID_PRIVACY_CLASSES:
+        return TransferDecision(
+            allowed=False,
+            action="deny_privacy_class",
+            mode=validated_mode,
+            destination=destination,
+            recipient_scope=recipient_scope,
+            reason=f"Unknown privacy_class {privacy_class!r} denied fail-closed.",
+        )
+
+    if recipient_scope not in _VALID_RECIPIENT_SCOPES:
+        return TransferDecision(
+            allowed=False,
+            action="deny_destination",
+            mode=validated_mode,
+            destination=destination,
+            recipient_scope=recipient_scope,
+            reason=f"Unknown recipient_scope {recipient_scope!r} denied fail-closed.",
+        )
+
+    if allowed_destinations is not None and destination not in allowed_destinations:
+        return TransferDecision(
+            allowed=False,
+            action="deny_destination",
+            mode=validated_mode,
+            destination=destination,
+            recipient_scope=recipient_scope,
+            reason=f"Destination {destination!r} is not in the authorized destination set.",
+        )
+
+    if privacy_class == "local_only" and recipient_scope in _EXTERNAL_SCOPES:
+        return TransferDecision(
+            allowed=False,
+            action="deny_privacy_class",
+            mode=validated_mode,
+            destination=destination,
+            recipient_scope=recipient_scope,
+            reason=(
+                f"Records with privacy_class={privacy_class!r} cannot be transferred "
+                f"to scope {recipient_scope!r}."
+            ),
+        )
+
+    # Exports, backups, and handoffs always enforce secret protection even if
+    # an operator disabled provider DLP or chose warn mode for provider traffic.
+    if recipient_scope in _ARTIFACT_SCOPES:
+        artifact_mode = "redact" if may_redact else "block"
+        scanner = DLPScanner(
+            mode=artifact_mode,
+            pii_email=_resolve_pii_email(source_env, artifact_mode),
+        )
+        findings = scanner.scan_request_text(text)
+        if findings:
+            rule_ids = tuple(sorted({f.rule_id for f in findings}))
+            if may_redact:
+                redacted = scanner._redact_request_text(text)
+                remaining = scanner.scan_request_text(redacted)
+                if remaining:
+                    return TransferDecision(
+                        allowed=False,
+                        action="block",
+                        mode="redact",
+                        destination=destination,
+                        recipient_scope=recipient_scope,
+                        reason="Active secret findings remained after redaction; export blocked.",
+                        rule_ids=tuple(sorted({*(rule_ids), *(f.rule_id for f in remaining)})),
+                    )
+                return TransferDecision(
+                    allowed=True,
+                    action="redact",
+                    mode="redact",
+                    destination=destination,
+                    recipient_scope=recipient_scope,
+                    reason="Secrets redacted before export.",
+                    rule_ids=rule_ids,
+                    redacted_text=redacted,
+                )
+            return TransferDecision(
+                allowed=False,
+                action="block",
+                mode="block",
+                destination=destination,
+                recipient_scope=recipient_scope,
+                reason=(
+                    f"Blocked {len(findings)} secret finding(s) "
+                    f"for {recipient_scope} to {destination!r}."
+                ),
+                rule_ids=rule_ids,
+            )
+        return TransferDecision(
+            allowed=True,
+            action="allow",
+            mode=validated_mode,
+            destination=destination,
+            recipient_scope=recipient_scope,
+            reason="Clean for transfer.",
+        )
+
+    if source_env.get("TOKENPAK_DLP_ENABLED", "1") == "0":
+        return TransferDecision(
+            allowed=True,
+            action="allow",
+            mode=validated_mode,
+            destination=destination,
+            recipient_scope=recipient_scope,
+            reason="DLP explicitly disabled by TOKENPAK_DLP_ENABLED=0.",
+        )
+
+    scanner = DLPScanner(
+        mode=validated_mode,
+        pii_email=_resolve_pii_email(source_env, validated_mode),
+    )
+    if validated_mode == "redact" and may_redact:
+        redacted = scanner._redact_request_text(text)
+        if redacted != text:
+            before_findings = scanner.scan_request_text(text)
+            remaining = scanner.scan_request_text(redacted)
+            if remaining:
+                return TransferDecision(
+                    allowed=False,
+                    action="block",
+                    mode=validated_mode,
+                    destination=destination,
+                    recipient_scope=recipient_scope,
+                    reason="Active secret findings remained after redaction; transfer blocked.",
+                    rule_ids=tuple(
+                        sorted(
+                            {*(f.rule_id for f in before_findings), *(f.rule_id for f in remaining)}
+                        )
+                    ),
+                )
+            return TransferDecision(
+                allowed=True,
+                action="redact",
+                mode=validated_mode,
+                destination=destination,
+                recipient_scope=recipient_scope,
+                reason="Secrets redacted before transfer.",
+                rule_ids=tuple(sorted({f.rule_id for f in before_findings})),
+                redacted_text=redacted,
+            )
+        # Redaction did not mutate text: still scan to ensure no unredacted secret slips through.
+        remaining = scanner.scan_request_text(text)
+        if remaining:
+            return TransferDecision(
+                allowed=False,
+                action="block",
+                mode=validated_mode,
+                destination=destination,
+                recipient_scope=recipient_scope,
+                reason="Secret findings could not be redacted; transfer blocked.",
+                rule_ids=tuple(sorted({f.rule_id for f in remaining})),
+            )
+        return TransferDecision(
+            allowed=True,
+            action="allow",
+            mode=validated_mode,
+            destination=destination,
+            recipient_scope=recipient_scope,
+            reason="Clean for transfer.",
+        )
+
+    findings = scanner.scan_request_text(text)
+    if not findings:
+        return TransferDecision(
+            allowed=True,
+            action="allow",
+            mode=validated_mode,
+            destination=destination,
+            recipient_scope=recipient_scope,
+            reason="Clean for transfer.",
+        )
+
+    rule_ids = tuple(sorted({f.rule_id for f in findings}))
+    if validated_mode == "warn":
+        return TransferDecision(
+            allowed=True,
+            action="allow",
+            mode=validated_mode,
+            destination=destination,
+            recipient_scope=recipient_scope,
+            reason="Explicit warn mode permitted transfer with findings.",
+            rule_ids=rule_ids,
+        )
+    return TransferDecision(
+        allowed=False,
+        action="block",
+        mode=validated_mode,
+        destination=destination,
+        recipient_scope=recipient_scope,
+        reason=f"Blocked {len(findings)} secret finding(s) under mode={validated_mode!r}.",
+        rule_ids=rule_ids,
+    )
+
+
+def format_retention_redaction_policy(policy: Mapping[str, Any]) -> str:
+    """Format the validated policy document for human-readable CLI output."""
+    redaction = policy["redaction"]
+    homes = policy["homes"]
+    lines = [
+        "TokenPak Retention and Redaction Policy",
+        "",
+        "Secret scanning & redaction",
+        f"  Scanner enabled : {'yes' if redaction['enabled'] else 'no (TOKENPAK_DLP_ENABLED=0)'}",
+        f"  Active mode     : {redaction['mode']} (default: {redaction['default_mode']})",
+        f"  Valid modes     : {', '.join(redaction['valid_modes'])}",
+        f"  Unknown modes   : {redaction['unknown_mode_behavior']}",
+        (
+            f"  Block scope     : all active rules (including "
+            f"{len(redaction['high_confidence_rules'])} high-confidence secret rules)"
+        ),
+        f"  Email PII scan  : {'on' if redaction['pii_email_enabled'] else 'off (opt-in outside redact)'}",
+        "",
+        "Storage homes",
+        f"  Active home     : {homes['active_home']}",
+    ]
+    if homes.get("legacy_home"):
+        legacy_state = "present" if homes["legacy_exists"] else "absent"
+        if homes.get("legacy_active"):
+            legacy_state += " (active)"
+        elif homes.get("split_home"):
+            legacy_state += " (split home)"
+        lines.append(f"  Legacy home     : {homes['legacy_home']} [{legacy_state}]")
+        if homes.get("legacy_entries"):
+            lines.append(
+                f"  Legacy entries  : {len(homes['legacy_entries'])} managed item(s): "
+                + ", ".join(homes["legacy_entries"])
+            )
+        if homes.get("legacy_inspection_errors"):
+            errs = ", ".join(
+                f"{item['name']} ({item['error']})" for item in homes["legacy_inspection_errors"]
+            )
+            lines.append(f"  Legacy warnings : could not inspect {errs}")
+    lines.extend(["", "Primary managed stores"])
+    for store in policy["stores"]:
+        if store["exists"] is True:
+            presence = "present"
+        elif store["exists"] is False:
+            presence = "not created"
+        else:
+            presence = f"unknown ({store.get('exists_error') or 'unreadable'})"
+        lines.append(f"  {store['name']} [{presence}]")
+        lines.append(f"    Location  : {store['location']}")
+        if store.get("legacy_location"):
+            if store.get("legacy_exists") is True:
+                lines.append(f"    Legacy    : {store['legacy_location']} [present]")
+            elif store.get("legacy_exists") is None:
+                leg_err = store.get("legacy_exists_error") or "unreadable"
+                lines.append(f"    Legacy    : {store['legacy_location']} [unknown ({leg_err})]")
+        lines.append(f"    Purpose   : {store['purpose']}")
+        lines.append(f"    Prompts   : {store['stores_prompt_content']}")
+        lines.append(f"    Retention : {store['retention']}")
+        lines.append(f"    Redaction : {store['redaction']}")
+        lines.append(f"    Removal   : {store['removal']}")
+    lines.extend(["", "Outside managed storage (not removed by `tokenpak cleanup`)"])
+    for item in policy["outside_managed_storage"]:
+        lines.append(f"  {item['category']}: {item['guidance']}")
+        for example in item["examples"]:
+            lines.append(f"    - {example}")
+    return "\n".join(lines)

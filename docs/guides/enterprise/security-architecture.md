@@ -21,18 +21,18 @@ Client → [Is this client allowed?] → [TokenPakGuard] → [Secret scan] → P
 
 - Your client sends its provider key with each request, and the proxy passes it on. By default, the proxy does not use `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from its own environment.
 - TokenPak can use the sign-in of Codex. With `TOKENPAK_CREDS_ROUTER_ENABLED=1` it can also use the sign-in of Claude Code and the keys in its environment, and each client that can use the proxy can then ask for them with the header `X-Tokenpak-Credential`. A provider in your configuration file can have a key in a variable.
-- The proxy does not write the key to its records. Held requests and failed requests are stored without their key. `tokenpak creds add` is different: it saves the key that you give it as normal text in `credentials.toml`.
+- The proxy does not write the key to its records. Held requests are stored without their key. `tokenpak creds add` is different: it saves the key that you give it as normal text in `credentials.toml`.
 - If the proxy checks the token of a client, it removes the token before the request goes out. It does not check clients on the same computer, so do not send the token from there: it can reach the provider.
 
 ## Content of requests
 
-- The secret scan looks for keys, tokens, US social security numbers and some forms of US phone numbers. By default it only writes a warning to the log. `TOKENPAK_DLP_MODE=redact` replaces them before the request goes out, and `block` refuses the request. The mode `redact` also replaces e-mail addresses; in the other modes this needs `TOKENPAK_DLP_PII_EMAIL=1`. The scan does not find everything, and it does not look into connections that a client opens with `CONNECT`.
+- The secret scan looks for keys, tokens, US social security numbers and some forms of US phone numbers. By default (`TOKENPAK_DLP_MODE=block`) it refuses a request with a secret. `redact` replaces secrets before the request goes out, and `warn` only writes a warning to the log. The mode `redact` also replaces e-mail addresses; in the other modes this needs `TOKENPAK_DLP_PII_EMAIL=1`. The scan does not find everything, and it does not look into connections that a client opens with `CONNECT`.
 - The scan reads each model request: messages, chat completions, responses and `generateContent`. It also reads the text that other requests send, such as embeddings, token counts, files and batches, up to 8 MiB. It decodes a JSON body in UTF-16 or UTF-32.
 - The scan does not read these bodies of other requests, and they go out as they are in each mode: a body of more than 8 MiB (the log says so), and a binary file. Binary is each body that is not UTF-8 text or has a zero byte, also a form with an image. The scan does not decode Base64, archives or PDF files.
 - `redact` does not change each request. If TokenPak must not change the request (for example, with a Claude subscription), or if another request is not one JSON object (JSONL, a form, a text file), it refuses a request with a secret, an e-mail address or a phone number. The answer names the reason. Remove the text, or set `TOKENPAK_DLP_MODE=warn`.
 - `redact` reads each JSON value alone. So it does not find a password only by the name of its field: `{"password": "..."}` goes out, unless the value has the form of a known key. Inside a text, for example in the arguments of an OpenAI tool call, it finds the name too. `block` refuses it. `redact` also keeps thinking blocks, `encrypted_content` and the sign-in of an MCP server, because the provider needs them. A secret that is split over several strings is not found.
-- TokenPakGuard runs before the secret scan. So a request that TokenPakGuard holds is stored with its secrets, also in the mode `redact`.
-- TokenPak stores the text of some requests: held ones, failed ones, and parts of the sessions that you start with `tokenpak`. [The compliance page](compliance-mapping.md) has the list.
+- In the mode `warn`, a request that TokenPakGuard holds is stored with its secrets. In the mode `redact`, the scan replaces them before the request is held, and in the mode `block` it refuses the request.
+- TokenPak stores the text of some requests: held ones until you answer or the hold ends, and parts of the sessions that you start with `tokenpak`. It keeps no text of a failed request; earlier versions did. [The compliance page](compliance-mapping.md) has the list.
 
 ## Records
 

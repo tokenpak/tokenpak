@@ -261,9 +261,9 @@ _GUARD = {
         count(CASE WHEN status='pending' AND typeof(expires_at) IN ('integer','real') AND expires_at > :now THEN 1 END),
         count(CASE WHEN length(raw_request_blob)>0 THEN 1 END),
         count(CASE WHEN length(raw_request_blob)>0 AND
-          (status IN ('expired','discarded','consumed','retired') OR
+          (status IN ('expired','discarded','consumed','retired','transferred') OR
            (status='pending' AND typeof(expires_at) IN ('integer','real') AND expires_at <= :now)) THEN 1 END),
-        count(CASE WHEN status IS NULL OR status NOT IN ('pending','expired','discarded','consumed','retired')
+        count(CASE WHEN status IS NULL OR status NOT IN ('pending','expired','discarded','consumed','retired','transferred')
             OR typeof(expires_at) NOT IN ('integer','real') OR typeof(raw_request_blob)!='blob' THEN 1 END)
         FROM pending_requests""",
     ),

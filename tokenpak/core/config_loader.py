@@ -377,7 +377,13 @@ def get(
     # Check env var first
     if env_var:
         env_val = os.environ.get(env_var)
-        if env_val is not None and (env_val.strip() or cast not in (int, float)):
+        if env_val is not None and (
+            env_val.strip() or cast not in (int, float) or key == "security.dlp_mode"
+        ):
+            if key == "security.dlp_mode":
+                from tokenpak.core._dlp_mode import normalize_dlp_mode
+
+                return normalize_dlp_mode(env_val, source=env_var)
             if cast is bool:
                 return _bool_env(env_val)
             return _converted(env_var, env_val, cast) if cast else env_val
@@ -389,11 +395,20 @@ def get(
         # port overrides continue to win when both formats are present.
         file_val = _nested_proxy_port(cfg)
     if file_val is not None:
+        if key == "security.dlp_mode":
+            from tokenpak.core._dlp_mode import normalize_dlp_mode
+
+            return normalize_dlp_mode(file_val, source=key)
         if cast is bool and isinstance(file_val, str):
             return _bool_env(file_val)
         if cast is not None and isinstance(cast, type) and not isinstance(file_val, cast):
             return _converted(key, file_val, cast)
         return file_val
+
+    if key == "security.dlp_mode" and default is not None:
+        from tokenpak.core._dlp_mode import normalize_dlp_mode
+
+        return normalize_dlp_mode(default, source=key)
 
     return default
 
@@ -720,8 +735,19 @@ def _save_settings(
     if old.suffix == ".json" and path.suffix != ".json":
         text = _dump(data) if data else ""
     comments = path.suffix != ".json" and "#" in text
+    effective_changes = list(changes)
+    if raw is None:
+        # Brand-new configuration created from scratch (e.g. `tokenpak config set
+        # profile balanced` on an empty home) initializes versioned SDK defaults
+        # (sdk_policy_version: 2) unless the caller explicitly set a policy version.
+        sets_policy_ver = any(
+            tuple(parts) in (("features", "sdk_policy_version"), ("sdk", "policy_version"))
+            for parts, _ in effective_changes
+        )
+        if not sets_policy_ver:
+            effective_changes.insert(0, (("features", "sdk_policy_version"), 2))
     lost = False
-    for parts, value in changes:
+    for parts, value in effective_changes:
         data = _with_value(data, parts, value)
         if path.suffix == ".json":
             text = _json.dumps(data, indent=2, ensure_ascii=False, default=str) + "\n"
@@ -858,6 +884,8 @@ def _all_settings(get: Callable[..., Any]) -> ConfigDict:
         ("query_rewriter", "QUERY_REWRITER", False),
         ("stability_scorer", "STABILITY_SCORER", False),
         ("stable_cache_control_auto", "STABLE_CACHE_CONTROL_AUTO", False),
+        ("sdk_tool_ordering", "SDK_TOOL_ORDERING", False),
+        ("sdk_cache_markers", "SDK_CACHE_MARKERS", False),
         ("query_expansion", "QUERY_EXPANSION_ENABLED", True),
         ("vault_injection", "VAULT_INJECTION", False),
         ("http100_keepalive", "HTTP100_KEEPALIVE", False),
@@ -950,6 +978,9 @@ def _all_settings(get: Callable[..., Any]) -> ConfigDict:
         "validation.strict", False, "TOKENPAK_VALIDATION_STRICT", bool
     )
 
+    # Security / DLP
+    result["security.dlp_mode"] = get("security.dlp_mode", "block", "TOKENPAK_DLP_MODE", str)
+
     # Plugins (merged from legacy config.json)
     result["plugins.enabled"] = get("plugins.enabled", [], None, list)
     result["plugins.registry_path"] = get("plugins.registry_path", None, None, str)
@@ -960,9 +991,8 @@ def _all_settings(get: Callable[..., Any]) -> ConfigDict:
 def generate_default_yaml() -> str:
     """Generate a default config.yaml with all settings documented.
 
-    The file changes nothing: each value is the built-in one. A setting that a
-    profile supplies, or that is off, is only in a comment. A setting that this
-    version does not use is not in the file.
+    The SDK choices are explicit so an initialized profile can be distinguished
+    from a legacy profile. Optional preset values remain comments.
     """
     return """# TokenPak Configuration
 # =====================
@@ -978,6 +1008,11 @@ port: 8766
 # mode: hybrid  # strict|safe|hybrid|aggressive|transparent
 
 features:
+  # Versioned SDK fidelity profile marker (v2: tool ordering & cache markers default off).
+  sdk_policy_version: 2
+  # SDK requests keep their tool order and cache controls unless enabled here.
+  sdk_tool_ordering: false
+  sdk_cache_markers: false
   # capsule_builder: false
   # capsule_min_chars: 400
   # capsule_hot_window: 12
