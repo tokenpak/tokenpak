@@ -130,7 +130,7 @@ from tokenpak.telemetry.footer import render_footer_oneline
 from tokenpak.telemetry.monitoring.request_logger import log_request
 from tokenpak.telemetry.monitoring.request_logger import new_request_id as _new_request_id
 
-from . import _compliance_route, _sdk_transforms
+from . import _compliance_route, _named_routes, _sdk_transforms
 from . import creds_injection as _creds_injection_mod
 from ._cache_attribution import cache_markers, cache_origin, price_request, whole_prompt
 from ._dashboard_access import is_from_web_page as _is_from_web_page
@@ -1255,7 +1255,7 @@ class _ThreadedHTTPServer(HTTPServer):
             first_line = peeked.split(b"\r\n", 1)[0]
             parts = first_line.split(b" ", 2)
             path = parts[1].decode("latin-1", "ignore") if len(parts) > 1 else ""
-            if not path.startswith("/v1/messages"):
+            if not _named_routes.is_messages(path):
                 # Only model-endpoint requests are classified from the full
                 # header block; everything else needs just the request line.
                 return peeked
@@ -1304,7 +1304,7 @@ class _ThreadedHTTPServer(HTTPServer):
             or path.startswith("/pak/v1/")
         )
         managed = False
-        if not control and path.startswith("/v1/messages"):
+        if not control and _named_routes.is_messages(path):
             from tokenpak.proxy.tokenpak_guard.classifier import MANAGED, classify
 
             headers = {}
@@ -1648,6 +1648,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         server.proxy_server  — back-reference to the ProxyServer instance
     """
 
+    #: The provider that the client named in the path of this request, if it did.
+    _named_route: _named_routes.NamedRoute | None = None
+
     @property
     def _ps(self) -> "ProxyServer":
         """Typed accessor for the back-reference to ProxyServer."""
@@ -1764,7 +1767,42 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             and self._enforce_request_target()
             and self._allow_dashboard_data()
             and self._accept_body_framing()
+            and self._take_named_route()
         )
+
+    def _take_named_route(self) -> bool:
+        """Read ``/p/<provider>/`` and leave the path below it in ``self.path``.
+
+        Any other request keeps its path. False after a refusal.
+        """
+        self._named_route = None
+        if not isinstance(self.path, str) or not _named_routes.is_named(self.path):
+            return True
+        try:
+            self._named_route = self._ps.named_routes.resolve(self.path, self.headers)
+        except _named_routes._Refused as refused:
+            self._send_policy_refusal(refused.status, refused.kind, str(refused))
+            return False
+        self.path = self._named_route.path
+        return True
+
+    def _route_short_path(self, path: str) -> Any:
+        """Route *path* to the provider that the client named, else to the detected one."""
+        router, named = self._ps.router, self._named_route
+        if named is None:
+            return router.route(path, dict(self.headers))
+        return router._route_to(named.provider, path, dict(self.headers))
+
+    def _forward_named_route(self, method: str) -> None:
+        """Forward a named route. No endpoint of the proxy itself is below a provider name."""
+        if self._ps.shutdown.is_shutting_down:
+            self._send_503_shutdown()
+        elif method != "POST":
+            self._forward_resource_path(method)
+        elif self.path.partition("?")[0] == "/v1/messages/count_tokens":
+            self._handle_count_tokens()
+        else:
+            self._forward_short_post()
 
     def _allow_dashboard_data(self) -> bool:
         refused = _dashboard_refusal(self.path, self.headers)
@@ -1982,6 +2020,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if not self._admit_request():
+            return
+        if self._named_route is not None:
+            self._forward_named_route("GET")
             return
         ps = self._ps
         path = self.path
@@ -2459,6 +2500,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._admit_request():
             return
+        if self._named_route is not None:
+            self._forward_named_route("POST")
+            return
         ps = self._ps
 
         # App-level /tpk/v1/* POST endpoints — reserved for future compress,
@@ -2596,8 +2640,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self, ps: Any, method: str, target_url: str, spec: Any, route: Any
     ) -> bool:
         """Verify shared /v1/files* requests carry a vendor signal or configured credential."""
-        if not spec.shared_provider or has_explicit_vendor_signal(
-            target_url, dict(self.headers), route.provider
+        if (
+            self._named_route is not None
+            or not spec.shared_provider
+            or has_explicit_vendor_signal(target_url, dict(self.headers), route.provider)
         ):
             return True
         try:
@@ -2628,7 +2674,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if not self.path.startswith("http"):
             _use_google_spec = False
             try:
-                _route = self._ps.router.route(self.path, dict(self.headers))
+                _route = self._route_short_path(self.path)
                 _use_google_spec = _route.provider == "google"
             except Exception as exc:
                 log_safely(
@@ -2657,7 +2703,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._send_json_error(404, unsupported_path_error("POST", self.path))
             return
         try:
-            route = ps.router.route(self.path, dict(self.headers))
+            route = self._route_short_path(self.path)
         except ValueError as exc:
             self._send_route_error(exc)
             return
@@ -2716,7 +2762,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._send_json_error(404, unsupported_path_error(method, target_url))
                 return
             try:
-                route = ps.router.route(target_url, dict(self.headers))
+                route = self._route_short_path(target_url)
             except ValueError as exc:
                 self._send_route_error(exc)
                 return
@@ -2849,6 +2895,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if self._refuse_removed_backend() or self._refuse_compliance_route():
             return
         ps = self._ps
+        if self._named_route is not None:
+            try:
+                ps.named_routes.check_address(self._named_route, target_url)
+            except _named_routes._Refused as refused:
+                self._send_policy_refusal(refused.status, refused.kind, str(refused))
+                return
         with ps.shutdown.track_request(), shared_json.shared():
             try:
                 self._run_accounted_forward(lambda: self._proxy_to_inner(target_url, method))
@@ -3179,6 +3231,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 f"Duplicate authentication header {_dup_auth!r} is not allowed.",
             )
             return
+        # The provider that the client named in the path. The address can be the one of
+        # a gateway, and the host of a gateway does not show its provider.
+        _named = self._named_route
+        _named_provider = _named.provider if _named is not None else ""
         _target_provider = ps.router._custom_provider_for_request(
             target_url, self.headers
         ) or ps.router._detect_provider_from_host(urlparse(target_url).netloc)
@@ -3231,7 +3287,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # — the supported seam for callers that need to intercept hosts the
         # global registry does not know about. Hostname matching itself
         # remains exact inside ``should_intercept``.
-        should_log = should_intercept(
+        should_log = _named is not None or should_intercept(
             target_url, ps._intercept_hosts if ps._intercept_hosts is not None else INTERCEPT_HOSTS
         )
         _is_token_count_path = method == "POST" and is_token_count_target(target_url)
@@ -3308,6 +3364,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _custom_state = _custom_name and _custom_name.replace("custom-", "custom:", 1)
         _plan_provider = (
             _address_owner
+            or _named_provider
             or _host_provider
             or _detected_provider
             or provider_from_url(target_url)
@@ -3338,8 +3395,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _pre_codex_resolved = False
         _target_is_https_early = urlparse(target_url).scheme.lower() == "https"
         _from_web_page_early = _is_from_web_page(self.headers)
+        # A name selects the provider and its own key. The credential router selects by
+        # host, so it could send a stored sign-in to the API of a named provider.
+        _router_may_select = _named is None or _named.subscription
         if not _custom_name and _target_is_https_early and not _from_web_page_early:
-            if _creds_router_inject is _creds_injection_mod.maybe_inject:
+            if _router_may_select and _creds_router_inject is _creds_injection_mod.maybe_inject:
                 _pre_resolved_router_cred = _creds_injection_mod._resolve_for_request(
                     target_url, _effective_plan_headers
                 )
@@ -3348,6 +3408,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _effective_conn_class = _pre_resolved_router_cred.connection_class
             if (
                 _effective_conn_class is None
+                and (_named is None or _named.subscription)
                 and _is_codex_credential_target(target_url)
                 and provider_from_url(target_url) == "openai"
                 and not _has_upstream_credential(
@@ -3633,7 +3694,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                 # Stored with a hold, so that its approval cannot send it elsewhere.
                 _sg_route = held_route.describe(
-                    self.path,
+                    self.path if _named is None else _named.sent,
                     target_url,
                     self.headers,
                 )
@@ -4115,7 +4176,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 route = ps.router.route(target_url, dict(self.headers), body)
                 model = route.model
                 _logged_model = model
-                _usage_parser_provider = route.provider or "unknown"
+                _usage_parser_provider = _named_provider or route.provider or "unknown"
             except Exception:
                 pass
             input_tokens = _estimate_tokens_from_body(body)
@@ -5272,7 +5333,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _custom_provider = None
         try:
             _credential_route = ps.router.route(target_url, dict(self.headers), body)
-            _usage_parser_provider = _credential_route.provider or "unknown"
+            _usage_parser_provider = _named_provider or _credential_route.provider or "unknown"
             _custom_provider = ps._custom_provider_credentials.get(_credential_route.provider)
         except Exception:
             _custom_provider = None
@@ -5295,7 +5356,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # plain-HTTP target never receives a router-selected credential.
         _target_is_https = parsed.scheme.lower() == "https"
         _router_injected = False
-        if not _is_custom_route and _target_is_https and not _from_web_page:
+        if _router_may_select and not _is_custom_route and _target_is_https and not _from_web_page:
             try:
                 _prov_kw = (
                     {"provenance_callback": self._guard_accounting.record_credential_kind}
@@ -5381,6 +5442,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _codex_injected = False
         if (
             not _is_custom_route
+            and (_named is None or _named.subscription)
             and not _router_injected
             and not _from_web_page
             and not _client_supplied_upstream_auth
@@ -7146,7 +7208,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 return
             if count_mode in ("native", "auto"):
                 try:
-                    route = ps.router.route(raw_path, dict(self.headers))
+                    route = self._route_short_path(raw_path)
                 except ValueError as exc:
                     self._send_route_error(exc)
                     return
@@ -8321,6 +8383,7 @@ class ProxyServer:
             }
             if _extra_hosts:
                 self._intercept_hosts = set(INTERCEPT_HOSTS) | _extra_hosts
+        self.named_routes = _named_routes.NamedRoutes(REGISTERED_CUSTOM_PROVIDERS, self.router)
         self.custom_provider_configured_count = CUSTOM_PROVIDER_CONFIGURED_COUNT
         self.custom_provider_registered_count = CUSTOM_PROVIDER_REGISTERED_COUNT
         self._custom_provider_credentials = {

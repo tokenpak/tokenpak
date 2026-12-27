@@ -478,6 +478,16 @@ class ProviderRouter:
         provider = self._custom_provider_for_request(path, headers) or self._detect_provider(
             path, headers, body
         )
+        return self._route_to(provider, path, headers, body)
+
+    def _route_to(
+        self,
+        provider: str,
+        path: str,
+        headers: Mapping[str, str],
+        body: Optional[bytes] = None,
+    ) -> RouteResult:
+        """The address of *path* at *provider*, which the caller has selected."""
         mismatch = credential_vendor_mismatch(headers, provider, target_url=path)
         if mismatch:
             raise ValueError(mismatch)
