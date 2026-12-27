@@ -95,6 +95,64 @@ def ask(hold_id):
     return single
 
 
+SCHEMA_1_37_1 = """
+CREATE TABLE pending_requests (
+    pending_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, created_at REAL NOT NULL,
+    expires_at REAL NOT NULL, request_hash TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '', projected_tokens INTEGER NOT NULL DEFAULT 0,
+    projected_cost_usd REAL NOT NULL DEFAULT 0.0, raw_request_blob BLOB NOT NULL,
+    raw_request_headers TEXT NOT NULL DEFAULT '{}', target_url TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending', projected_input_tokens INTEGER, block_response BLOB
+);
+CREATE INDEX idx_pending_session ON pending_requests(session_id, status);
+CREATE INDEX idx_pending_hash ON pending_requests(request_hash, status);
+PRAGMA user_version = 2;
+"""
+
+
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+def test_a_preview_leaves_a_store_of_1_37_1_as_it_is(home, cli, journal):
+    _store, held = _store_hold(home.root / "new.db")
+    row = _hold_row(home.root / "new.db", held.pending_id)
+    folder = home.root / "old"
+    folder.mkdir()
+    old = folder / "guard.db"
+    with sqlite3.connect(old) as conn:
+        conn.execute(f"PRAGMA journal_mode={journal}")
+        conn.executescript(SCHEMA_1_37_1)
+        names = [column[1] for column in conn.execute("PRAGMA table_info(pending_requests)")]
+        marks = ", ".join("?" * len(names))
+        values = [row[name] for name in names]
+        conn.execute(f"INSERT INTO pending_requests VALUES ({marks})", values)
+    conn.close()
+    os.chmod(folder, 0o755)
+    os.chmod(old, 0o644)
+    before = files_of(folder), old.stat(), folder.stat().st_mode
+    files = ("--db", str(old))
+    assert held.pending_id in cli(*files).out
+    shown = previewed(cli, held.pending_id, *files)
+    assert TASK in shown.out
+    after = files_of(folder), old.stat(), folder.stat().st_mode
+    assert after[0] == before[0] and after[2] == before[2]
+    assert (after[1].st_mode, after[1].st_mtime_ns) == (before[1].st_mode, before[1].st_mtime_ns)
+
+    assert cli(*printed(shown.out)).code == 0  # The confirm writes, and the digest is the same.
+    assert _hold_row(old, held.pending_id)["status"] == "transferred"
+
+
+@pytest.mark.parametrize("own_folder", [True, False])
+def test_no_unfinished_file_goes_from_a_folder_of_the_user(home, cli, own_folder):
+    folder = home.root / "seeds" if own_folder else home.transfers
+    folder.mkdir(parents=True)
+    file = folder / ".tpk-handoff-original.tmp"
+    file.write_text("mine")
+    os.utime(file, (1, 1))
+    _store, held = _store_hold(home.db)
+    more = ("--transfer-dir", str(folder)) if own_folder else ()
+    assert cli(*printed(previewed(cli, held.pending_id, *more).out)).code == 0
+    assert file.exists() is own_folder
+
+
 # ---------------------------------------------------------------------------
 # Preview and the printed command
 # ---------------------------------------------------------------------------
@@ -178,7 +236,7 @@ def test_the_long_form_still_works_and_a_part_of_it_does_not(home, cli):
     assert done.code == 0 and TASK in done.out
 
 
-NAMES = ["it's new $HOME `x` & more", "-dash", "@name", "plain:one"]
+NAMES = ["it's new $HOME `x` & more", "-dash", "@name", "plain:one", r"a\b"]
 NAMES += ["it\u2019s", "\u2018a\u201a; b\u201b"]
 
 

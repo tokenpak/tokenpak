@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+from tokenpak import _paths
 from tokenpak.core._guard_path import resolve_configured_guard_db_path
 from tokenpak.proxy._handoff_check import (
     HandoffOmitted,
@@ -65,8 +66,14 @@ from tokenpak.proxy.reroute import (
     load_reroute_config,
 )
 from tokenpak.proxy.token_cache import estimate_tokens
+from tokenpak.proxy.tokenpak_guard._sqlite import query_unchanged
 from tokenpak.proxy.tokenpak_guard.contracts import PendingRequest
-from tokenpak.proxy.tokenpak_guard.pending import HoldDataError, PendingStore, hash_request
+from tokenpak.proxy.tokenpak_guard.pending import (
+    HoldDataError,
+    PendingStore,
+    hash_request,
+    peek_hold,
+)
 
 TransferStatus = Literal[
     "transferred",
@@ -291,9 +298,10 @@ def open_holds(db_path: str) -> list[dict[str, Any]]:
             return ""
         return value
 
-    rows = PendingStore(db_path)._query(
+    rows = query_unchanged(
+        db_path,
         "SELECT pending_id AS hold_id, session_id, model, expires_at FROM pending_requests "
-        "WHERE status = 'pending' ORDER BY created_at, rowid"
+        "WHERE status = 'pending' ORDER BY created_at, rowid",
     )
     return [
         {**dict(row), "session_id": shown(row["session_id"]), "model": shown(row["model"])}
@@ -439,7 +447,8 @@ def remove_ended_stages(
     folder = _resolve_transfer_dir(transfer_dir)
     if not folder.is_dir():
         return
-    remove_stale_files(folder)
+    if transfer_dir is None:  # In a folder of the user, a name does not prove whose file it is.
+        remove_stale_files(folder)
     store = PendingStore(audit_db_path)
     fingerprint = _store_fingerprint(store.path)
     for path in folder.glob("staging_*.json"):
@@ -594,9 +603,10 @@ def preview_held_transfer(
     """
     dest = _validate_destination(destination)
     check_now = time.time() if now is None else float(now)
-    store = PendingStore(audit_db_path)
+    # The default of ``PendingStore``, which the confirm uses.
+    store = os.path.expanduser(audit_db_path or str(_paths.write_home() / "spend_guard.db"))
     try:
-        found = store._get_with_generation(hold_id)
+        found = peek_hold(store, hold_id) if os.path.exists(store) else None
     except HoldDataError as exc:
         raise TransferRejectedError(exc.code, exc.detail) from None
     if found is None:
