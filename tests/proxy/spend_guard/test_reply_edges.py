@@ -302,3 +302,103 @@ def test_a_larger_late_reply_keeps_the_hold(
     assert (proxy.received, _guard_state(tmp_path)) == ([], before)
     assert _send(proxy, named, late("ok"), _BEARER)[0] == 200
     assert len(proxy.received) == 1
+
+
+_USED = "[TPK: allow=once] Original report."
+
+
+def _small(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The request of these tests, of about 25,000 tokens, needs no approval of its own."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "50")
+
+
+def _send_in(r: _Rig, session: bool, *texts: str) -> httpx.Response:
+    headers = {"Authorization": "Bearer " + "sk-" + "test"}
+    if session:
+        headers["X-TokenPak-Session"] = SESSION
+    with httpx.Client(proxy=f"http://127.0.0.1:{r.proxy.port}", timeout=30) as client:
+        return client.post(r.url, json=_body("merged", *texts), headers=headers)
+
+
+@RESERVATIONS
+@pytest.mark.parametrize("session", [False, True], ids=["no-session", "session"])
+@pytest.mark.parametrize(
+    "first",
+    [_USED, "[TPK: allow=once max=90k_tokens] Original report.", "[TPK: bypass] Original report."],
+    ids=["allow", "allow-max", "bypass"],
+)
+@pytest.mark.parametrize(
+    "newest",
+    ["[TPK: max=1k_tokens] Translate it.", "[TPK: allow=once max=1k_tokens] Translate it."],
+    ids=["max", "max-allow"],
+)
+def test_a_new_limit_holds_behind_a_used_approval(
+    make, monkeypatch, reservations, session, first, newest
+):
+    """The client merges the next text behind an approval that it sent before."""
+    r = make(reservations)
+    _small(monkeypatch)
+    assert _send_in(r, session, first).status_code == 200
+    error = _error(_send_in(r, session, first, newest))
+    assert error["reason"] == "projected_exceeds_tip_ceiling"
+    # Without a session no reply can find a hold, so the guard stores none.
+    assert (len(r.sent), r.holds) == (1, ["pending"] if session else [])
+    _error(_send_in(r, session, first, newest))
+    assert len(r.sent) == 1
+
+
+@RESERVATIONS
+def test_a_new_limit_holds_when_the_used_approval_had_the_same(make, monkeypatch, reservations):
+    r = make(reservations)
+    _small(monkeypatch)
+    first = "[TPK: allow=once max=30k_tokens] Original report."
+    assert _send_in(r, True, first).status_code == 200
+    _error(_send_in(r, True, first, "[TPK: max=30k_tokens] " + "word " * 12_000))
+    assert (len(r.sent), r.holds) == (1, ["pending"])
+
+
+@RESERVATIONS
+def test_a_new_limit_holds_behind_a_saved_approval(make, monkeypatch, reservations):
+    r = make(reservations)
+    _small(monkeypatch)
+    first = "[TPK: allow=session] Original report."
+    assert _send_in(r, True, first).status_code == 200
+    _error(_send_in(r, True, first, "[TPK: max=1k_tokens] Translate it."))
+    assert (len(r.sent), r.holds) == (1, ["pending"])
+
+
+@RESERVATIONS
+@pytest.mark.parametrize("session", [False, True], ids=["no-session", "session"])
+@pytest.mark.parametrize(
+    "newest",
+    ["Translate it.", "[TPK: max=900k_tokens] Translate it."],
+    ids=["no-limit", "enough"],
+)
+def test_a_used_approval_without_a_lower_limit_changes_nothing(
+    make, monkeypatch, reservations, session, newest
+):
+    r = make(reservations)
+    _small(monkeypatch)
+    for texts in ((_USED,), (_USED,), (_USED, newest), (_USED, newest)):
+        assert _send_in(r, session, *texts).status_code == 200, texts
+    assert (len(r.sent), r.holds) == (4, [])
+    assert b"TPK" not in b"".join(r.sent)
+
+
+@RESERVATIONS
+def test_a_new_limit_behind_a_used_approval_approves_nothing(make, monkeypatch, reservations):
+    r = make(reservations)
+    _small(monkeypatch)
+    assert _send_in(r, True, _USED).status_code == 200
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    _error(_send_in(r, True, _USED, "[TPK: max=900k_tokens] Translate it."))
+    assert (len(r.sent), r.holds) == (1, ["pending"])
+
+
+@RESERVATIONS
+def test_a_new_limit_alone_holds(make, monkeypatch, reservations):
+    r = make(reservations)
+    _small(monkeypatch)
+    assert _send_in(r, True, _USED).status_code == 200
+    _error(_send_in(r, True, "Original report.", "[TPK: max=1k_tokens] Translate it."))
+    assert (len(r.sent), r.holds) == (1, ["pending"])
