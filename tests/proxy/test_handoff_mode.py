@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -155,6 +156,54 @@ def test_setup_over_a_file_of_1_38_0_adds_nothing(setup, policy):
     assert setup(before, "--reroute-mode", policy) == {"mode": policy}
     assert setup(before) is None
     assert setup("reroute: [damaged", "--reroute-mode", policy) == {"mode": policy}
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["init", "config init", "home init", "config set port 8791", "doctor --fix"],
+)
+def test_each_command_that_makes_the_first_file_writes_confirm(
+    tmp_path, monkeypatch, capsys, command
+):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic")
+    monkeypatch.setattr("click.prompt", lambda *_a, **more: more["default"])
+    path = tmp_path / "config.yaml"
+
+    def run(*words):
+        args = build_parser().parse_args(words)
+        with monkeypatch.context() as here:
+            if words == ("init",):
+                here.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+                here.setattr("sys.stdout.isatty", lambda: True)
+            with contextlib.suppress(SystemExit):
+                args.func(args)
+
+    run(*command.split())
+    assert yaml.safe_load(path.read_text("utf-8"))["reroute"] == {"handoff_mode": "confirm"}
+    capsys.readouterr()
+    run("reroute", "status", "--json", "--db", str(tmp_path / "x"))
+    state = json.loads(capsys.readouterr().out)["config"]["handoff_mode"]
+    assert state["effective"] == "confirm"
+
+    # A file that exists does not get it. Only `doctor --fix` replaces a damaged one.
+    monkeypatch.setattr("click.confirm", lambda *_a, **_more: False)
+    for before in ("mode: safe\n", "", "reroute: [damaged"):
+        path.write_text(before, encoding="utf-8")
+        run(*command.split())
+        now = path.read_text("utf-8")
+        assert "handoff_mode" not in now
+        assert now == before or command.startswith(("config set", "doctor"))
+
+
+def test_a_new_file_keeps_the_value_of_its_command(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
+    args = build_parser().parse_args(["config", "set", "reroute.handoff_mode", "advise"])
+    assert args.func(args) == 0
+    text = (tmp_path / "config.yaml").read_text("utf-8")
+    assert yaml.safe_load(text)["reroute"] == {"handoff_mode": "advise"}
 
 
 def test_setup_keeps_a_written_preference(setup):
@@ -416,6 +465,37 @@ def test_send_once_and_cancel_work_as_before(proxy, value):
     assert second["pending_id"] != error["pending_id"]
     assert proxy.say("no", "other").status == 200 and len(proxy.received) == 1
     assert _hold_row(proxy.audit_db, second["pending_id"])["status"] == "discarded"
+
+
+@pytest.mark.parametrize("value", ["advise", "confirm"])
+def test_no_offer_for_a_hold_that_no_reply_can_answer(proxy, value):
+    """A reply without a thread is refused while a hold of a named thread is open."""
+    error, _raw = proxy.hold(handoff_mode=value)
+    check_choices(error)
+    agent = {"session_id": "source", "headers": {"thread-id": "A"}}
+    named = json.loads(proxy.send_messages(_large_request(), **agent).body)["error"]
+    check_choices(named)
+
+    def ask_again():
+        answer = proxy.say("maybe later")
+        assert answer.status == 402
+        return json.loads(answer.body)["error"]
+
+    again = ask_again()
+    assert again["pending_id"] == error["pending_id"]
+    assert not set(NEW) & set(again) and "reroute transfer" not in again["message"]
+    for reply in ("yes", "no"):
+        refused = json.loads(proxy.say(reply).body)["error"]
+        assert refused["reason"] == "reply_target_uncertain" and not set(NEW) & set(refused)
+    # So also for a new request without a thread.
+    new = {**_large_request(), "system": "another conversation"}
+    assert not set(NEW) & set(proxy.hold(new)[0])
+
+    # The agent answers its own. After that a reply without a thread counts again.
+    body = {**_large_request(), "messages": [{"role": "user", "content": "no"}]}
+    assert proxy.send_messages(body, **agent).status == 200
+    assert len(ask_again()["actions"]) == 3
+    assert proxy.received == []
 
 
 def test_confirm_without_a_recommendation_offers_the_preview(proxy):

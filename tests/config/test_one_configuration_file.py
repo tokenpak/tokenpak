@@ -428,7 +428,8 @@ def test_no_command_writes_outside_of_the_selected_home(home, tmp_path, monkeypa
 def test_the_default_file(home, monkeypatch, capsys, command):
     assert _run(monkeypatch, *command) == 0
     path = home / "config.yaml"
-    assert path.read_bytes() == loader.generate_default_yaml().encode()
+    new = "reroute:\n  handoff_mode: confirm\n"
+    assert path.read_bytes() == (loader.generate_default_yaml() + new).encode()
     _put(path, "port: 19304\n")
     assert _run(monkeypatch, *command) == 0
     assert "already exists" in capsys.readouterr().out

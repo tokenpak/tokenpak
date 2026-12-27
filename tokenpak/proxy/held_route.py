@@ -237,6 +237,7 @@ def _transfer_places(cfg: RerouteConfig) -> tuple[str, str]:
 def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> bool:
     from tokenpak.proxy._handoff_transfer import preview_held_transfer, transfer_command
     from tokenpak.proxy.reroute import request_messages
+    from tokenpak.proxy.tokenpak_guard.orchestrator import _unnamed_reply
 
     # An answer that ``yes`` cannot release, such as a pause of Session Reroute, has neither.
     if not (error.get("requires_approval") or error.get("approval_prompt")):
@@ -246,6 +247,9 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
     if found is None or found[0].status != "pending" or found[0].expires_at <= time.time():
         return False
     held = found[0]
+    # The guard refuses each reply to it while a hold of a named thread is open.
+    if _unnamed_reply(PendingStore(store), held.session_id, held.raw_request_headers):
+        return False
 
     target = ("--hold-id", hold_id), ("--destination", "new-session")
     places = ("--db", store), ("--transfer-dir", folder)
