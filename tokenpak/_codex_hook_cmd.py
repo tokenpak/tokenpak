@@ -2553,6 +2553,8 @@ def assess_hook_startability(
                 "indeterminate",
                 f"launcher {program!r} selects an interpreter dynamically and cannot be verified",
             )
+        if require_current_python and inline_env:
+            return "indeterminate", "hook sets its own variables before the command"
         if require_current_python and not is_current_py:
             return (
                 "indeterminate",

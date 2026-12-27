@@ -1432,6 +1432,21 @@ def test_r2_reconciles_existing_global_tokenpak_hooks_without_duplicate_executio
     # Rules not duplicated via SessionStart hook when AGENTS.md already has TokenPak rules.
     assert "TOKENPAK_CODEX_RULES_VIA_HOOK" not in plan.env_additions
     assert "TOKENPAK_CODEX_RULES_VIA_HOOK" in plan.env_removals
+    # A hook with its own variables, such as another budget, does not replace the launch's hook.
+    for ev in _HOOK_SPECS:
+        cmd = global_hooks_doc["hooks"][ev][0]["hooks"][0]["command"]
+        for prefix, expected in (
+            ("", "verified"),
+            ("TOKENPAK_COMPANION_BUDGET=10 ", "indeterminate"),
+        ):
+            state = assess_hook_startability(
+                prefix + cmd,
+                windows=False,
+                env=env,
+                require_current_python=True,
+                expected_event=ev,
+            )
+            assert state[0] == expected
     if published:  # The same hooks with the Python of another installation prove nothing.
         other = {**env, "TOKENPAK_COMPANION_PYTHON": "/opt/other/bin/python3"}
         adapter = CodexHarnessAdapter(env=other, tokenpak_home=tpk_home, windows=False)
