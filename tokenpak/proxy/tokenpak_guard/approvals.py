@@ -88,17 +88,19 @@ def thread_of(headers: Mapping[str, object]) -> Optional[str]:
     return value
 
 
-def same_thread(session: str, held: Mapping[str, object], request: Mapping[str, object]) -> bool:
+def same_thread(held: Mapping[str, object], request: Mapping[str, object]) -> bool:
     """Whether a request can answer, or replace, a hold that was stored with ``held``.
 
-    A hold that names no thread can come from an earlier version, which forgot
-    it when the hold ended. Only the lead of the session, whose thread has the
-    id of the session, can still answer that one. A malformed id owns nothing.
+    Both name the same thread, or both name none. A malformed id owns nothing.
     """
     owner, asking = thread_of(held), thread_of(request)
-    if owner is None or asking is None:
-        return False
-    return owner == asking or (not owner and asking == session)
+    return owner is not None and owner == asking
+
+
+def _in_thread(held: Mapping[str, object], reply: str) -> str:
+    """The identity of a bare answer to a hold. The same words of two threads differ."""
+    thread = thread_of(held)
+    return hashlib.sha256(f"{thread}:{reply}".encode()).hexdigest() if thread else reply
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -398,7 +400,7 @@ class ContextApprovals:
                 continue
             if scope_key(session_id, "", headers) != session_key:  # type: ignore[arg-type]
                 continue
-            if request is not None and not same_thread(session_id, headers, request):
+            if request is not None and not same_thread(headers, request):
                 continue
             try:
                 question = _asked(record, status)
