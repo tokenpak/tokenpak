@@ -283,8 +283,9 @@ is rounded down, so within that second only the position separates old from new 
 end, each use is refused, also under a new permission. The host must enroll again at the
 present end of the source, so records from the gap are never saved. To adopt a longer
 permission, the host calls `enroll` before the old end; the cursor stays. A shorter
-permission applies from the first successful use under it, also to saved references. A
-longer one never extends a saved reference.
+permission applies from the first successful use under it, also to saved references. It
+then applies to all conversations and generations of the same source, project and person.
+A longer one never extends a saved reference.
 
 **Saving.** `commit(expected, references, following)` saves the references and moves
 the cursor in one transaction. The same batch again returns the same result. A changed
@@ -299,8 +300,10 @@ and slashes, but a single word passes, so the host must not use a title or a fil
 as an ID. It also supplies each type and role, because nothing is inferred.
 
 **Permission and time.** Permission and clock are checked before the write and again
-just before the commit. A policy change in another process is seen only after the stream
-was used there with the newer version. An older policy version or clock is then refused.
+just before the commit. A policy change in another process is seen only after the source
+was used there with the newer version. An older policy version or clock is then refused
+for all conversations and generations of the source. A change that was seen for another
+source or another person is not applied to this one until it is used.
 The last check also applies the time limits: what ended before it is not returned. A
 permission that was withdrawn or shortened and restored without a successful use between
 leaves no trace in the database. In that case the host must call `remove`.
@@ -319,7 +322,8 @@ works. There is no key change.
 
 **Removal.** `remove(path)` clears all references and `remove(path, stream)` those of one
 stream. Neither needs a permission or the key. The keyed IDs, the key check and the
-cursor stay. Removed bytes are overwritten in the database, and the write-ahead log is
+cursor stay. Each conversation and generation is a stream of its own, so the removal of a
+source needs all its streams. Removed bytes are overwritten in the database, and the write-ahead log is
 emptied. Disk blocks that the log used are not overwritten. The result is false while a
 reader still holds old pages; then call it again. After a withdrawal the host must call
 `remove`. Expired references are never returned. Each successful use of the module clears

@@ -73,7 +73,7 @@ class Host:
 
         end = START + 90 * DAY
         people = tuple(Assignment(actor, end, rights) for actor in actors)
-        items = (resource("task", end), resource("source", source_end))
+        items = (resource("task", end), resource("source", source_end), resource("source-2", end))
         return Policy(self.task, version, "owner", RIGHTS, RIGHTS, people, items)
 
     def mailbox(self, actor=ME, version=1):
@@ -155,9 +155,10 @@ def test_no_use_before_enrollment_changes_a_new_database(host, monkeypatch):
     assert remove(host.path)
     with pytest.raises(sqlite3.OperationalError, match="identity"):
         remove(host.path, store_id="0" * 64)
-    expire_at_the_last_check(host, monkeypatch, START + 90 * DAY)
+    checks = expire_at_the_last_check(host, monkeypatch, START + 90 * DAY)
     with pytest.raises(PermissionError, match="denied"):
-        host.capture().enroll(0)
+        own.enroll(0)
+    assert len(checks) == 3  # It failed after the tables were made.
     assert host.path.read_bytes() == before
     assert [p.name for p in host.path.parent.iterdir()] == [host.path.name]
 
@@ -549,6 +550,72 @@ def test_a_shorter_permission_shortens_stored_references(host):
     assert own.read() == ()
 
 
+def test_a_shorter_permission_applies_to_all_records_of_the_source(host):
+    first, rotated = host.capture(), host.capture(replace(SOURCE, generation=2))
+    agent = host.capture(replace(SOURCE, conversation="sub-agent"))
+    other = host.capture(replace(SOURCE, source_id="source-2"))
+    project = Host(host.path, replace(TASK, project="project-2"))
+    names = ("native-1", "native-agent", "kept-source", "kept-project")
+    for own, name in zip((first, agent, other, project.capture()), names):
+        own.enroll(100)
+        own.commit(100, (note(name, **OLD),), 120)
+    rotated.enroll(0)
+
+    host.now = START + DAY
+    renew(host, 2, 5)
+    assert host.capture(replace(SOURCE, generation=2), version=2).cursor() == 0
+    ends = rows(host.path, "SELECT native_id,expires_at FROM task_capture_events")
+    days = {name: (end - START) // DAY for name, end in ends}
+    assert days == dict(zip(names, (5, 5, 30, 30)))
+
+    host.now = project.now = START + 6 * DAY
+    project.capture().cursor()  # Another project clears what has ended.
+    assert b"native-" not in file_bytes(host.path)
+    own = renew(host, 3, 90)
+    with pytest.raises(PermissionError, match="not enrolled"):
+        own.read()
+    assert own.enroll(120) == 120 and own.read() == ()
+    assert saved_ids(host.capture(replace(SOURCE, source_id="source-2"), version=3)) == [names[2]]
+    assert saved_ids(project.capture()) == [names[3]]
+
+
+@pytest.mark.parametrize("generation", [1, 3])
+def test_an_older_policy_or_clock_is_refused_for_all_records_of_the_source(host, generation):
+    host.capture().enroll(100)
+    host.now += 5
+    renew(host, 2, 90)
+    host.capture(replace(SOURCE, generation=2), version=2).enroll(0)
+    source = replace(SOURCE, generation=generation)
+    old_policy, old_clock = Host(host.path), Host(host.path)
+    old_policy.now = host.now
+    renew(old_clock, 2, 90)
+    for own in (old_policy.capture(source), old_clock.capture(source, version=2)):
+        with pytest.raises(PermissionError, match="older than"):
+            own.enroll(100)
+    other = replace(SOURCE, source_id="source-2")
+    assert old_policy.capture(other).enroll(100) == 100
+
+
+def test_a_removed_record_gets_no_new_times(host):
+    first, rotated = host.capture(), host.capture(replace(SOURCE, generation=2))
+    first.enroll(100)
+    rotated.enroll(0)
+    remove(host.path, first.stream)
+    rotated.cursor()
+    ends = (
+        "SELECT enrolled_at,ends_at,checked_at,version FROM task_capture_streams WHERE cursor=100"
+    )
+    assert rows(host.path, ends) == [(None,) * 4]
+
+
+def test_a_replaced_database_is_refused(capture, host):
+    host.path.unlink()
+    TaskMailbox.provision(host.path)
+    Host(host.path).capture().enroll(100)
+    with pytest.raises(sqlite3.OperationalError, match="identity"):
+        capture.cursor()
+
+
 def expire_at_the_last_check(host, monkeypatch, moment):
     """Move the clock to *moment* when the transaction makes its last check."""
     real, calls = TaskService._access_time, []
@@ -560,6 +627,7 @@ def expire_at_the_last_check(host, monkeypatch, moment):
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(TaskService, "_access_time", slow)
+    return calls
 
 
 def test_the_last_check_also_applies_the_retention_limit(host, monkeypatch):
@@ -623,7 +691,7 @@ def test_removal_keeps_only_keyed_ids_and_the_cursor(capture, host):
 
     streams, events = state(host.path)
     (stream,) = [row for row in streams if row[0] == capture.stream]
-    assert stream[2:] == (120, None, None, None, None)
+    assert stream[3:] == (120, None, None, None, None)
     (event,) = [row for row in events if row[0] == capture.stream]
     assert len(event[1]) == 64 and set(event[2:]) == {None}
     content = file_bytes(host.path)
