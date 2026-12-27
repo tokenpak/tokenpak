@@ -5,7 +5,7 @@ This module provides a single validated policy surface describing:
   - active secret-scanning / redaction enforcement (fail-closed on unknown modes;
     ``block`` mode blocks all active findings by default, including high-confidence
     secrets),
-  - primary managed storage locations (including legacy ``~/.tokenpak`` homes),
+  - primary managed storage locations (including homes with the legacy name),
     their purpose, whether they store prompt content, their retention rules, and
     safe removal options,
   - runtime enforcement vs programmatic transfer/export helper behavior, and
@@ -122,7 +122,7 @@ OUTSIDE_MANAGED_STORAGE_DISCLOSURES: tuple[OutsideStorageDisclosure, ...] = (
         category="backups",
         examples=(
             "Migration backups under <canonical-home>/backups/home-migrate-*",
-            "Client settings backups (*.tokenpak-backup*)",
+            "Client settings backups (tokenpak-backup in the file name)",
             "OS backups (Time Machine, Volume Shadow Copy, rsync, cloud sync)",
         ),
         managed_by_cleanup=False,
@@ -303,11 +303,11 @@ def _resolve_vault_index_path(env: Mapping[str, str]) -> Path:
     override = env.get("TOKENPAK_VAULT_INDEX", "").strip()
     if override:
         return Path(override).expanduser()
-    return Path.home() / "vault" / ".tokenpak"
+    return Path.home() / "vault" / _paths.LEGACY_DIRNAME
 
 
 def _legacy_home_inventory(active_home: Path, env: Mapping[str, str]) -> dict[str, Any]:
-    """Inspect legacy ``~/.tokenpak`` metadata via bounded known-name stat checks only."""
+    """Inspect the metadata of the legacy home via bounded known-name stat checks only."""
     scoped = bool(env.get(_paths.ENV_VAR, "").strip())
     if scoped:
         return {
@@ -638,7 +638,7 @@ def build_retention_redaction_policy(
             ),
             "handoffs": "Fail-closed credential check omits any handoff with secrets or scan errors.",
             "workspaces": (
-                "TOKENPAK_HOME sandboxes writes; legacy ~/.tokenpak homes are inventoried "
+                f"TOKENPAK_HOME sandboxes writes; legacy ~/{_paths.LEGACY_DIRNAME} homes are inventoried "
                 "read-only via bounded known-name checks and never silently merged or purged."
             ),
         },
