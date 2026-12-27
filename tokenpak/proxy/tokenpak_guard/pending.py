@@ -670,7 +670,7 @@ class PendingStore:
         _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
         params = (session_id, time.time(), keep_id)
         if not self._query(
-            "SELECT 1 FROM pending_requests WHERE session_id = ? "
+            "SELECT 1 FROM pending_requests WHERE session_id = ? "  # nosec B608 - constant text
             "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ? "
             f"AND {_NO_TRANSFER_RECORD} LIMIT 1",
             params,
@@ -678,7 +678,7 @@ class PendingStore:
             return
         with _sqlite._purge_after(self.path), self._write() as conn:
             rows = conn.execute(
-                "SELECT pending_id FROM pending_requests WHERE session_id = ? "
+                "SELECT pending_id FROM pending_requests WHERE session_id = ? "  # nosec B608 - constant
                 "AND status IN ('pending', 'expired') AND expires_at <= ? AND pending_id != ? "
                 f"AND {_NO_TRANSFER_RECORD}",
                 params,
