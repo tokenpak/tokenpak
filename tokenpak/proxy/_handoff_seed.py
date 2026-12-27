@@ -356,6 +356,11 @@ class _Thread:
 
     replies: list[_Reply]
     clear: bool  # nothing before it can be the objective instead
+    # The words, files and identifiers of the first ``read`` requests.
+    terms: tuple[set[str], set[str], set[str]] = field(
+        default_factory=lambda: (set(), set(), set())
+    )
+    read: int = 0
 
 
 @dataclass
@@ -635,8 +640,15 @@ def _adds_to(reply: _Reply, thread: _Thread, statement: str) -> bool:
     if "?" in last_line and len(reply.text.split()) <= _SHORT_WORDS:
         return True
     words, files, identifiers = _extract_terms_and_files(reply.text)
-    before = "\n".join([*(r.text for r in thread.replies), statement[-4_000:]])
-    old_words, old_files, old_identifiers = _extract_terms_and_files(before)
+    # Read each request once: a long conversation has many of them.
+    for earlier in thread.replies[thread.read :]:
+        for known, new in zip(thread.terms, _extract_terms_and_files(earlier.text)):
+            known |= new
+    thread.read = len(thread.replies)
+    old_words, old_files, old_identifiers = (
+        known | new
+        for known, new in zip(thread.terms, _extract_terms_and_files(statement[-4_000:]))
+    )
     if identifiers & old_identifiers or _names_same_file(files, old_files):
         return True
     shared = len(words & old_words)
