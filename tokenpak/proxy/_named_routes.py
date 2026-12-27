@@ -12,12 +12,13 @@ from __future__ import annotations
 __all__: list[str] = []
 
 import hashlib
+import json
 import re
 from collections import Counter
 from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from urllib.parse import quote, unquote, unquote_plus, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, unquote_plus, urlsplit
 
 from tokenpak.core.provider_contracts import BUILTIN_PROVIDER_SPECS, ProviderRegistry
 from tokenpak.proxy.proxy_auth import _is_proxy_credential
@@ -101,6 +102,8 @@ def is_messages(path: str) -> bool:
 def scope(sent: str, upstream: str = "") -> str:
     """A mark for the route in :attr:`NamedRoute.sent` and its address, or ``""``.
 
+    A parameter that the client sent is no other route. One that the configured
+    address adds, such as ``?team=blue``, selects where the request goes.
     It is a digest, so that it can stay with a hold whose address is removed.
     The mark of a mark is the mark itself: no provider name starts with ``#``.
     """
@@ -108,7 +111,10 @@ def scope(sent: str, upstream: str = "") -> str:
         return ""
     if sent.startswith(_PREFIX + "#"):
         return sent
-    route = "\n".join(url.partition("?")[0] for url in (sent, upstream))
+    (path, _, query), (address, _, joined) = sent.partition("?"), upstream.partition("?")
+    client = parse_qsl(query, keep_blank_values=True)
+    fixed = [pair for pair in parse_qsl(joined, keep_blank_values=True) if pair not in client]
+    route = json.dumps([path, address, fixed])
     return f"{_PREFIX}#{hashlib.sha256(route.encode()).hexdigest()}"
 
 
