@@ -12,7 +12,7 @@ import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 from pathlib import Path
 from typing import TypeVar
 
@@ -212,6 +212,7 @@ class TaskCapture:
         load: Callable[[sqlite3.Connection], _T] | None = None,
         *,
         enroll: bool = False,
+        folders: tuple[str | None, ...] = (),
     ) -> _T:
         """Run *operation* between two checks, and *load* after the second one."""
         box, self.cleaned = self._mailbox, None
@@ -242,7 +243,7 @@ class TaskCapture:
                 box._store_id = db.execute("SELECT store_id FROM task_store_meta").fetchone()[0]
                 return result if load is None else load(db)
 
-        result = box.session._capture(self._source.source_id, checked)
+        result = box.session._capture(self._source.source_id, checked, folders)
         self.cleaned = _truncate(path)
         return result
 
@@ -299,15 +300,25 @@ class TaskCapture:
     def cursor(self) -> int:
         return self._run(lambda db, row, now, until: row["cursor"])
 
-    def commit(self, expected: int, references: tuple[Reference, ...], following: int) -> int:
+    def commit(
+        self,
+        expected: int,
+        references: tuple[Reference, ...],
+        following: int,
+        folders: tuple[str | None, ...],
+    ) -> int:
         """Save the references and move the cursor to *following*, both or neither.
 
+        *folders* has the folder ID of each reference, or None if it is not known. One
+        that is not of the project of the task refuses the batch, and none is saved.
         The same batch again returns the same cursor and writes no reference. An empty
         batch passes records that are not evidence.
         """
         _number(expected, following)
         if type(references) is not tuple or len(references) > _BATCH:
             raise ValueError("Invalid evidence batch")
+        if type(folders) is not tuple or len(folders) != len(references):
+            raise ValueError("Each reference needs its folder")
         position = expected
         for item in references:
             if type(item) is not Reference or not position <= item.start < item.end <= following:
@@ -323,7 +334,7 @@ class TaskCapture:
             for item in references:
                 event = _digest(self._key, self.stream, item.native_id, item.revision)
                 fields = list(astuple(item))
-                fields[7] = self._sealed(item.fingerprint)
+                fields[7] = self._sealed(item.fingerprint, self.stream)
                 find = f"SELECT {_FIELDS} FROM task_capture_events WHERE stream=? AND event=?"
                 saved = db.execute(find, (self.stream, event)).fetchone()
                 known = saved is not None and (saved["native_id"] is None or list(saved) == fields)
@@ -343,12 +354,25 @@ class TaskCapture:
                 db.execute(move, (following, self.stream))
             return following
 
-        return self._run(save)
+        return self._run(save, folders=folders)
 
-    def read(self, after: int = 0, limit: int = 50) -> tuple[StoredReference, ...]:
-        """Current references in source order, from position *after*."""
+    def _of(self, session: str | None) -> str:
+        """The stream of this source in another *session* of the same person and client."""
+        if session is None:
+            return self.stream
+        box = self._mailbox
+        return stream_id(self._key, box._task, replace(box._actor, session=session), self._source)
+
+    def read(
+        self, after: int = 0, limit: int = 50, *, session: str | None = None
+    ) -> tuple[StoredReference, ...]:
+        """Current references in source order, from position *after*.
+
+        An enrolled person can name an earlier *session*, but only one of their own.
+        """
         _number(after)
         _limit(limit)
+        stream = self._of(session)
 
         def load(db: sqlite3.Connection) -> tuple[StoredReference, ...]:
             rows = db.execute(
@@ -358,16 +382,19 @@ class TaskCapture:
                 "(p.parent_id IS NOT p.native_id OR e.native_id!=e.parent_id)) "
                 "FROM task_capture_events e "
                 "WHERE stream=? AND start_at>=? ORDER BY start_at LIMIT ?",
-                (self.stream, after, limit),
+                (stream, after, limit),
             ).fetchall()
             return tuple(StoredReference(Reference(*r[:-2]), r[-2], bool(r[-1])) for r in rows)
 
         return self._run(lambda *_: (), load)
 
-    def matches(self, stored: StoredReference, fingerprint: str) -> bool:
+    def matches(
+        self, stored: StoredReference, fingerprint: str, *, session: str | None = None
+    ) -> bool:
         """Whether the original that the client has now is the one that was recorded."""
         _event_id(fingerprint)
-        return hmac.compare_digest(stored.reference.fingerprint, self._sealed(fingerprint))
+        sealed = self._sealed(fingerprint, self._of(session))
+        return hmac.compare_digest(stored.reference.fingerprint, sealed)
 
-    def _sealed(self, fingerprint: str) -> str:
-        return _digest(self._key, "original", self.stream, fingerprint)
+    def _sealed(self, fingerprint: str, stream: str) -> str:
+        return _digest(self._key, "original", stream, fingerprint)

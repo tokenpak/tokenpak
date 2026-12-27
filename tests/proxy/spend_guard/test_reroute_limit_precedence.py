@@ -1994,10 +1994,10 @@ def test_reservation_that_a_failed_cleanup_left_ends_at_its_time_limit(
         def acquire(self, timeout: float = 0) -> bool:
             return False
 
-    cleanup_attempted = threading.Event()
+    cleanup_attempted = threading.Semaphore(0)
 
     def fail(*_args: Any) -> None:
-        cleanup_attempted.set()
+        cleanup_attempted.release()
         raise sqlite3.OperationalError("database is locked")
 
     r = rig()
@@ -2005,9 +2005,10 @@ def test_reservation_that_a_failed_cleanup_left_ends_at_its_time_limit(
         mp.setattr(server_module, "_get_upstream_semaphore", lambda *_a: Full())
         mp.setattr(ReservationStore, "release_unsent", fail)
         assert r.post(_request()).status_code == 503
-        # The handler can send the 503 before it calls release_unsent.
-        # Keep the simulated lock in place until that cleanup actually runs.
-        assert cleanup_attempted.wait(10), "handler did not attempt reservation cleanup"
+        # The refusal tries the cleanup, and the handler tries it again at its end, after
+        # the 503 is sent. Keep the simulated lock until both have failed.
+        for _ in range(2):
+            assert cleanup_attempted.acquire(timeout=10), "a cleanup was not attempted"
     assert r.rows("budget_reservations", "status") == ["active"]
     assert _error(r.post(_request()))["type"] == RESERVED
     with closing(sqlite3.connect(tmp_path / "guard.db")) as conn:
