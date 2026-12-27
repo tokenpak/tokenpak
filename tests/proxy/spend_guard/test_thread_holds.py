@@ -383,3 +383,70 @@ def _costs(c: _Client) -> list[float]:
     with closing(sqlite3.connect(c.rig.dir / "monitor.db")) as conn:
         query = "SELECT estimated_cost FROM requests WHERE session_id = ? AND output_tokens > 0"
         return [row[0] for row in conn.execute(query, (LEAD,))]
+
+
+def _expire(c: _Client, ended: str) -> None:
+    if ended != "live":
+        c.expire()
+    if ended == "swept":
+        from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+        PendingStore(str(c.rig.dir / "guard.db")).expire_old()
+
+
+@pytest.mark.parametrize("ended", ["live", "due", "swept"])
+@pytest.mark.parametrize("text", ["yes", "[TPK: allow=once] go", "no", "[TPK: cancel]"])
+def test_a_hold_of_a_tool_result_keeps_its_thread(client, text, ended):
+    """It has no text of the user, so its thread and its conversation find the answer."""
+    c = client("codex_responses")
+    result = {"type": "function_call_output", "call_id": "call_1", "output": "word " * 16_000}
+    asked = {**c.body(""), "conversation": "conv_1", "input": [result]}
+    held = _error(c.post(asked, c.headers(A)))["pending_id"]
+    _expire(c, ended)
+    (stored,) = c.rig.rows("pending_requests", "raw_request_headers")
+    assert json.loads(stored)["thread-id"] == A
+
+    def answer(headers: Any, name: str, words: str = text) -> httpx.Response:
+        return c.post({**c.body(words), "conversation": name}, headers)
+
+    before = _rows(c)
+    for headers, name in ((c.headers(A), "conv_2"), ([("session-id", LEAD)], "conv_1")):
+        assert _error(answer(headers, name))["reason"] == "reply_target_uncertain"
+        assert (c.sent, _rows(c)) == ([], before)
+    status = c.status()
+    assert answer(c.headers(B), "conv_1", "yes").status_code == 200
+    assert (len(c.sent), "call_1" in c.sent[0], c.status()) == (1, False, status)
+    assert answer(c.headers(A), "conv_1").status_code == 200
+    approved = text in ("yes", "[TPK: allow=once] go")
+    assert c.status() == {held: "consumed" if approved else "discarded"}
+    assert len(c.sent) == 1 + approved
+
+
+@pytest.mark.parametrize("ended", ["due", "swept"])
+def test_a_larger_late_answer_replaces_only_the_hold_of_its_thread(client, ended):
+    c = client("codex_responses")
+    held = {agent: c.hold(agent) for agent in (A, B)}
+    _expire(c, ended)
+
+    def larger(agent: str, words: str) -> str:
+        """The late answer to the question of A, too large for its approval."""
+        body = c.body(f"Question of {A}", large=A)
+        said = {**body["input"][1], "content": [{"type": "output_text", "text": "ok"}]}
+        body["input"] += [said, *c.body(words)["input"]]
+        body["instructions"] = "word " * 20_000
+        return _error(c.post(body, c.headers(agent)))["pending_id"]
+
+    waiting = c.status()
+    # A third agent sends the same words. That is a new question, and no answer.
+    other = larger("agent-c", "yes")
+    assert c.status() == {**waiting, other: "pending"}
+    new = larger(A, "ok")
+    assert c.status() == {
+        held[A]: "discarded",
+        held[B]: waiting[held[B]],
+        other: "pending",
+        new: "pending",
+    }
+    assert c.sent == []
+    assert c.answer(B, "yes").status_code == 200
+    assert (len(c.sent), c.status()[held[B]]) == (1, "consumed")
