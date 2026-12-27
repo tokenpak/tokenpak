@@ -607,3 +607,97 @@ Test which model a prompt would be routed to.
  "fallback": "claude-3-5-sonnet-20241022"
 }
 ```
+
+---
+
+## Named Provider Routes
+
+`/p/<provider>/<path>` sends a request to the provider that you name. Without a name, TokenPak
+finds the provider from the path, the headers and the model.
+
+```bash
+curl http://localhost:8766/p/anthropic/v1/messages \
+  -H "x-api-key: $ANTHROPIC_API_KEY" -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{"model": "claude-sonnet-4-6", "max_tokens": 64, "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+| Name | Provider |
+|---|---|
+| `anthropic`, `openai`, `google` (or `gemini`) | The API of that provider, or the address in `TOKENPAK_UPSTREAM_*` |
+| `openai-codex` (or `codex`) | The ChatGPT backend, with a ChatGPT sign-in |
+| A name below `providers:` in `config.yaml` | That endpoint, also as `custom-<name>` |
+
+Upper and lower case are equal in a name. The proxy reads the names when it starts.
+
+- **Credentials.** Send one credential of the provider. For a provider in `config.yaml` you can send
+  none, and TokenPak uses the key in its `api_key_env`. A client that needs some value can send
+  `tokenpak`; the proxy removes it. `openai` never uses a ChatGPT sign-in that is stored on the computer.
+  The credential router (`TOKENPAK_CREDS_ROUTER_ENABLED`) selects nothing for a name, except `openai-codex`.
+- **Paths.** The rules for paths such as `/v1/files` also apply below a name. Local endpoints, such as
+  `/health` or `/v1/messages/forecast`, have no name in front of them. A path with a percent-encoded
+  character gets a `404`.
+- **Spending approvals.** A name changes no limit. See
+  [Another URL for the same session](tokenpak-guard.md#another-url-for-the-same-session).
+
+TokenPak sends nothing in these cases:
+
+| Status | `error.type` | Reason |
+|---|---|---|
+| `404` | `unknown_provider` | No provider had this name when the proxy started. |
+| `400` | `ambiguous_provider_route` | Two providers have the name or the address, or the `Host` header names another provider. |
+| `400` | `ambiguous_credential` | The request has two credentials, or a placeholder as a key in its URL. |
+| `400` | `credential_vendor_mismatch` | The key is one of another provider. |
+
+---
+
+## Model Gateway
+
+`/gateway/v1` is one base URL with the OpenAI API for models of several providers. It is off until
+`config.yaml` has a list of models:
+
+```yaml
+gateway:
+  models:
+    - openai/gpt-4o
+    - my-provider/meta/llama-3.3-70b
+```
+
+A model has the name `<provider>/<model>`. The provider is a name from
+[Named Provider Routes](#named-provider-routes) that has the OpenAI format and an API key or no key.
+It ends at the first slash. The proxy reads the list when it starts, and its log names each entry that
+it leaves out by number.
+
+| Endpoint | Answer |
+|---|---|
+| `GET /gateway/v1/models` | The listed models that this request can use |
+| `POST /gateway/v1/chat/completions` | The answer of the provider of the model |
+| `POST /gateway/v1/responses` | The answer of the provider of the model |
+
+```bash
+curl http://localhost:8766/gateway/v1/chat/completions -H "content-type: application/json" \
+  -d '{"model": "my-provider/meta/llama-3.3-70b", "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+- **Model.** The provider gets the model without the provider name, here `meta/llama-3.3-70b`. No other
+  byte of the body changes at this step. After it, the request is the same as one to
+  `/p/my-provider/v1/chat/completions`, with the same limits, scan and records. TokenPak itself selects no
+  other model or provider. A request hook that you install still can select another model.
+- **Credentials.** A key that you send goes to the provider that you name in the model. A key that is
+  recognizably one of OpenAI, Anthropic or Google goes only to that company. Other keys do not show their
+  owner, so send them only with a model of their provider. Without a key, TokenPak uses the key in
+  `api_key_env` of a custom provider. OpenAI itself always needs a key from you. The
+  gateway uses no stored sign-in, also not with the credential router. A web page gets no configured key.
+- **Who sees the list.** Every client that the proxy accepts, but only the models that the same request
+  could use. The list comes from the configuration. TokenPak does not ask the providers.
+- **Spending approvals.** See [Another URL for the same session](tokenpak-guard.md#another-url-for-the-same-session).
+
+TokenPak sends nothing in these cases, or in those of a named provider route:
+
+| Status | `error.type` | Reason |
+|---|---|---|
+| `404` | `model_not_found` | The model is not in the list. |
+| `401` | `credential_required` | The provider needs a key, and there is none for this request. |
+| `400` | `credential_vendor_mismatch` | The key is one of another provider than the model. |
+| `400` | `invalid_request_body` | The body is not one JSON object, or it has a name twice. |
+| `400` | `unsupported_query` | An inference request has a query. |

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,8 @@ _CODEX_SUBCOMMANDS = {
     "sandbox",
 }
 
+_LONG_FLAG = re.compile(r"--[A-Za-z][A-Za-z0-9-]*")
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -51,6 +54,8 @@ def utc_now() -> str:
 def model_from_args(args: list[str]) -> str | None:
     """Return an explicit Codex model from argv when one is present."""
     for index, token in enumerate(args):
+        if token == "--":  # Codex reads the rest as text, also if it starts with a dash.
+            break
         if token in _MODEL_FLAGS and index + 1 < len(args):
             return args[index + 1]
         if token.startswith("--model="):
@@ -65,7 +70,15 @@ def redact_argv(args: list[str]) -> list[str]:
     positional_seen = False
     command_seen = False
 
-    for index, token in enumerate(args):
+    options_ended = False
+
+    for token in args:
+        if options_ended:
+            if not positional_seen:
+                redacted.append("<redacted-positional>")
+                positional_seen = True
+            continue
+
         if redact_next_for is not None:
             if redact_next_for in _MODEL_FLAGS:
                 redacted.append(token)
@@ -84,9 +97,16 @@ def redact_argv(args: list[str]) -> list[str]:
             redact_next_for = token
             continue
 
+        if token == "--":
+            redacted.append(token)
+            options_ended = True
+            continue
+
         if token.startswith("--"):
             flag, has_value, value = token.partition("=")
-            if flag in _MODEL_FLAGS and has_value:
+            if not _LONG_FLAG.fullmatch(flag):  # Text that only looks like an option.
+                redacted.append("<redacted-value>")
+            elif flag in _MODEL_FLAGS and has_value:
                 redacted.append(f"{flag}={value}")
             elif has_value:
                 redacted.append(f"{flag}=<redacted-value>")
@@ -95,7 +115,8 @@ def redact_argv(args: list[str]) -> list[str]:
             continue
 
         if token.startswith("-") and len(token) > 1:
-            redacted.append(token)
+            # The rest of a longer token is a joined value (`-ckey=value`) or text.
+            redacted.append(token if len(token) == 2 else f"{token[:2]}<redacted-value>")
             continue
 
         if not positional_seen:

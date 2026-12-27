@@ -676,27 +676,18 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
         else:
             pytest.fail("ProxyServer did not become healthy")
 
-        def _post_unshipped_named_route(
+        def _held_on_named_route(
             path: str, headers: dict[str, str], payload: dict[str, Any]
-        ) -> httpx.Response | None:
-            # The proxy rejects unshipped /p/<provider>/ routes with 404 before reading
-            # the request body; on Windows, unread in-flight bytes can trigger WinError 10053
-            # (surfaced by httpx as ReadError, WriteError, or RemoteProtocolError).
-            try:
-                resp = httpx.post(f"{base}{path}", headers=headers, json=payload, timeout=10.0)
-            except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError):
-                if sys.platform != "win32":
-                    raise
-                assert upstream_hits == []
-                assert httpx.get(f"{base}/health", timeout=2.0).status_code == 200
-                return None
-            assert resp.status_code in (402, 404)
-            assert resp.headers.get("X-TokenPak-Guard") != "advisory"
-            return resp
+        ) -> str:
+            resp = httpx.post(f"{base}{path}", headers=headers, json=payload, timeout=10.0)
+            assert resp.status_code == 402, resp.text
+            assert resp.headers.get("X-TokenPak-Guard") == "block"
+            assert upstream_hits == []
+            return resp.json()["error"]["pending_id"]
 
-        # Scenario 1: interactive caller on unshipped /p/anthropic/v1/messages fails closed locally
-        # (404/402, 0 upstream sends, never X-TokenPak-Guard: advisory).
-        _post_unshipped_named_route(
+        # Scenario 1: an interactive caller on /p/anthropic/v1/messages gets the ordinary hold
+        # (402, 0 upstream sends, never X-TokenPak-Guard: advisory).
+        _held_on_named_route(
             "/p/anthropic/v1/messages",
             {
                 "x-api-key": anth_key,
@@ -708,8 +699,8 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
         )
         assert upstream_hits == []
 
-        # Scenario 2: unknown caller on /p/openai/v1/responses fails closed locally.
-        _post_unshipped_named_route(
+        # Scenario 2: unknown caller on /p/openai/v1/responses gets the ordinary hold.
+        _held_on_named_route(
             "/p/openai/v1/responses",
             {
                 "Authorization": "Bearer " + oai_key,
@@ -720,7 +711,7 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
         assert upstream_hits == []
 
         # Scenario 3: active hold on ordinary /v1/messages; switching to /p/anthropic/v1/messages
-        # fails closed (0 sends) and preserves the original hold untouched in PendingStore.
+        # shows the same open hold (0 sends) and preserves the original hold untouched in PendingStore.
         shared_session = "sess-f4cp08-route-switch"
         r_hold = httpx.post(
             f"{base}/v1/messages",
@@ -736,7 +727,7 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
         hold_id = r_hold.json()["error"].get("pending_id")
         assert hold_id
 
-        _post_unshipped_named_route(
+        named_hold_id = _held_on_named_route(
             "/p/anthropic/v1/messages",
             {
                 "x-api-key": anth_key,
@@ -745,7 +736,7 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
             },
             anth_payload,
         )
-        assert upstream_hits == []
+        assert named_hold_id == hold_id
 
         store = PendingStore(str(audit_db))
         still_pending = store.get_by_session(shared_session)
@@ -754,9 +745,9 @@ def test_f4_cp_08_named_route_headless_fence_and_fail_closed_exclusion(
         assert still_pending.status == "pending"
 
         # Scenario 4 (fail-closed exclusion): no trusted headless issuer ships on main, so
-        # self-asserted headless headers on /p/anthropic/v1/messages (404) AND on ordinary
-        # /v1/messages (402) MUST fail closed with 0 upstream sends and no advisory header.
-        _post_unshipped_named_route(
+        # self-asserted headless headers on /p/anthropic/v1/messages AND on ordinary
+        # /v1/messages MUST be held (402) with 0 upstream sends and no advisory header.
+        _held_on_named_route(
             "/p/anthropic/v1/messages",
             {
                 "x-api-key": anth_key,

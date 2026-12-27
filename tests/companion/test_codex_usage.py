@@ -1019,8 +1019,10 @@ def test_an_old_store_gets_the_new_column_and_keeps_its_rows(tmp_path, journal):
     "executable, shown",
     [
         (r"C:\tools\python.exe", r"C:\tools\python.exe"),
-        (r"C:\Program Files\py\python.exe", r'"C:\Program Files\py\python.exe"'),
-        (r"C:\a&b\python.exe", r'"C:\a&b\python.exe"'),
+        (r"C:\Program Files\py\python.exe", r"& 'C:\Program Files\py\python.exe'"),
+        (r"C:\a&b\python.exe", r"& 'C:\a&b\python.exe'"),
+        (r"C:\Users\O'Neil\py\python.exe", r"& 'C:\Users\O''Neil\py\python.exe'"),
+        (r"C:\dir $foo\py\python.exe", r"& 'C:\dir $foo\py\python.exe'"),
     ],
 )
 def test_the_windows_command_names_the_module(monkeypatch, executable, shown):

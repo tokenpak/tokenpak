@@ -13,7 +13,7 @@ from typing import Optional
 from . import _sqlite
 from ._transition import Turn, published_turns
 from .contracts import RiskEstimate, TIPDirective
-from .pending import _asked, _close_hold, _forget
+from .pending import HELD_ROUTE, _asked, _close_hold, _forget
 
 __all__: list[str] = []
 
@@ -30,6 +30,36 @@ def scope_key(session: str, model: str, headers: dict[str, str]) -> str:
             ]
         ).encode()
     ).hexdigest()
+
+
+def _named_scope(held_route: str) -> str | None:
+    """The mark of the named route in *held_route*, ``""`` without one, None if damaged."""
+    from tokenpak.proxy._named_routes import scope
+
+    if not held_route:
+        return ""
+    try:
+        stored = json.loads(held_route)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(stored, list) or not all(isinstance(url, str) for url in stored[:2]):
+        return None
+    if len(stored) > 2 and isinstance(
+        stored[2], dict
+    ):  # The two addresses and the credentials of a whole route.
+        return scope(stored[0], stored[1])
+    # Only the mark stays with an expired hold.
+    return stored[0] if len(stored) == 1 and stored[0] and scope(stored[0]) == stored[0] else None
+
+
+def _grant_key(key: str) -> str:
+    """*key* for a saved approval: one of a named endpoint counts only there.
+
+    Holds, used replies and used directives keep *key*, so another URL never
+    hides a decision that is open or an approval that is spent.
+    """
+    name = _named_scope(HELD_ROUTE.get())
+    return key if name == "" else hashlib.sha256(json.dumps([key, name]).encode()).hexdigest()
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -177,7 +207,7 @@ class ContextApprovals:
                 self.path,
                 "SELECT 1 FROM context_approvals WHERE scope_key = ? "
                 "AND (expires_at IS NULL OR expires_at > ?)",
-                (key, time.time()),
+                (_grant_key(key), time.time()),
                 (_ensure_schema,),
             )
             is not None
@@ -210,15 +240,16 @@ class ContextApprovals:
             != 1
         ):
             return
+        grant = _grant_key(key)
         conn.execute(
             "INSERT OR REPLACE INTO context_approvals VALUES (?, ?, ?, ?)",
-            (key, expires, tip.max_tokens, remaining),
+            (grant, expires, tip.max_tokens, remaining),
         )
         if session_scope_key:
             # The time tells a later grant from the one that a stale cancel saw.
             conn.execute(
                 "INSERT OR REPLACE INTO expired_approval_uses VALUES (?, ?, ?)",
-                (session_scope_key, f"grant:{key}", now),
+                (session_scope_key, f"grant:{grant}", now),
             )
 
     def create(
@@ -244,6 +275,7 @@ class ContextApprovals:
             self._insert_grant_in_tx(conn, key, tip, risk, turn, session_scope_key, time.time())
 
     def revoke(self, key: str) -> None:
+        key = _grant_key(key)
         with self._connect() as conn:
             conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (key,))
 
@@ -352,6 +384,7 @@ class ContextApprovals:
 
     def redeem(self, key: str, risk: RiskEstimate, keep: bool = False) -> bool:
         """Use the grant for a request. One above its ``max`` ends it, except with ``keep``."""
+        key = _grant_key(key)
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT expires_at, max_tokens, remaining_cost FROM context_approvals WHERE scope_key = ?",
@@ -579,6 +612,11 @@ class ContextApprovals:
                 return False
             if decoded.status not in ("pending", "expired"):
                 return False  # A damaged question digest cannot authorize a reply.
+            # The client sends an expired request again itself, so no route check
+            # of a replay runs. Its approval still counts for one named route only.
+            held_for = _named_scope(decoded.held_route)
+            if held_for is None or held_for != _named_scope(HELD_ROUTE.get()):
+                return False
             now = time.time()
             if not _close_hold(conn, pending_id, "consumed", expired_by=now):
                 return False

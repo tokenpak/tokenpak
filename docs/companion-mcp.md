@@ -226,9 +226,10 @@ location) and passes it to Claude Code via `--mcp-config`:
 
 ### Codex
 
-`tokenpak codex` registers the server with `codex mcp add`, which stores it in
-the selected Codex home's `config.toml` (`~/.codex/config.toml` in the default
-`shared` mode):
+In the default `shared` mode, `tokenpak codex` passes the server to Codex as
+`-c` options of that launch and does not change `~/.codex/config.toml`. In the
+`isolated` and `workspace` modes it registers the server with `codex mcp add`,
+which stores it in the `config.toml` of that Codex home:
 
 ```toml
 [mcp_servers.tokenpak-companion]
@@ -236,7 +237,7 @@ command = "/path/to/python"
 args = ["-P", "-m", "tokenpak.companion.mcp.server"]
 ```
 
-On Python 3.11+ the registration includes `-P` (safe-path mode — the same
+On Python 3.11+ the server arguments include `-P` (safe-path mode — the same
 cwd-shadowing guard the Claude Code config uses, described above). On Python
 3.10, where the flag does not exist, it is omitted and the args are
 `["-m", "tokenpak.companion.mcp.server"]`.
@@ -245,8 +246,8 @@ Non-default companion settings — a daily budget, a non-default profile, or an
 overridden journal directory — are forwarded as `env` entries on that same
 table so the server subprocess sees them.
 
-Registration is idempotent: when `codex mcp get tokenpak-companion` already
-succeeds, the launcher leaves the existing entry untouched. To regenerate it
+Registration in a Codex home is idempotent: when
+`codex mcp get tokenpak-companion` already succeeds, the launcher leaves the existing entry untouched. To regenerate it
 (for example after moving your Python environment), run
 `codex mcp remove tokenpak-companion` and launch `tokenpak codex` again.
 

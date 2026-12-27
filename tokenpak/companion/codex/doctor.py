@@ -74,6 +74,9 @@ _ACTIVE_CODEX_HOME: contextvars.ContextVar[Path | None] = contextvars.ContextVar
 _ACTIVE_SESSION_MODE: contextvars.ContextVar[str] = contextvars.ContextVar(
     "tokenpak_codex_doctor_mode", default="shared"
 )
+_ACTIVE_PER_LAUNCH_SHARED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "tokenpak_codex_doctor_per_launch_shared", default=False
+)
 _ACTIVE_RETENTION_REPORT: contextvars.ContextVar[_RetentionReport | None] = contextvars.ContextVar(
     "tokenpak_codex_doctor_retention", default=None
 )
@@ -138,7 +141,16 @@ def check_hooks_feature() -> "tuple[bool, str]":
         parts = line.split()
         if parts and parts[0] == "hooks":
             state = parts[-1].lower()
-            return state == "true", f"hooks={state}"
+            if state == "true":
+                return True, f"hooks={state}"
+            if _ACTIVE_PER_LAUNCH_SHARED.get():
+                return (
+                    True,
+                    "per-launch via -c features.codex_hooks=true (global flag not required)",
+                )
+            return False, f"hooks={state}"
+    if _ACTIVE_PER_LAUNCH_SHARED.get():
+        return True, "per-launch via -c features.codex_hooks=true (global flag not required)"
     return False, "hooks feature not found in `codex features list`"
 
 
@@ -154,41 +166,96 @@ def check_mcp_registered() -> "tuple[bool, str]":
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"codex mcp get failed: {exc}"
     if result.returncode != 0:
+        if _ACTIVE_PER_LAUNCH_SHARED.get():
+            return (
+                True,
+                f"{SERVER_NAME} injected per launch via -c overrides (global registration not required)",
+            )
         return False, f"{SERVER_NAME} not registered"
     return True, f"{SERVER_NAME} registered"
 
 
 def check_hooks_json() -> "tuple[bool, str]":
     path = _selected_codex_home() / "hooks.json"
+    per_launch = _ACTIVE_PER_LAUNCH_SHARED.get()
     if not path.exists():
+        if per_launch:
+            return True, "per-launch hooks via -c overrides (no global hooks.json required)"
         return False, f"{path} missing"
-    repair = "run `tokenpak codex --install-only`"
+    schema_repair = (
+        "inspect or fix the JSON file manually"
+        if per_launch
+        else "run `tokenpak codex --install-only`"
+    )
+    hook_repair = (
+        "run `tokenpak doctor --fix`" if per_launch else "run `tokenpak codex --install-only`"
+    )
     try:
         data = _hooks._load_document(path)
     except (OSError, ValueError) as exc:
-        return False, f"Codex cannot read {path}: {exc} ({repair})"
+        return False, f"Codex cannot read {path}: {exc} ({schema_repair})"
 
     commands = list(_hooks._own_commands(data))
+    if not commands and per_launch:
+        return True, f"{path} has external hooks only; TokenPak hooks injected per launch"
     events = list(_hooks.generate_hooks_json()["hooks"])
     missing = [event for event in events if event not in {name for name, _ in commands}]
-    if missing:
-        return False, f"no tokenpak hook for {', '.join(missing)} ({repair})"
-    for event, command in commands:
-        fault = _hooks._hook_fault(command)
-        if fault:
-            return False, f"the {event} hook cannot start: {fault} ({repair})"
+    hooks_map = data.get("hooks")
+    first_rep_fault: tuple[str, str] | None = None
+    if isinstance(hooks_map, dict):
+        is_win = _hooks.os.name == "nt"
+        for event, groups in hooks_map.items():
+            rep_fault, blk_fault = _hooks._event_fault_diagnostics(event, groups, is_windows=is_win)
+            # R18-B4: Surface manual-only blocking failures BEFORE missing-hook
+            # `--install-only` or auto-repair advice so users are never directed to an
+            # automated path ahead of a blocking unmanaged or retained failure.
+            if blk_fault:
+                return (
+                    False,
+                    f"the {event} hook has a blocking synchronous failure (onFailure='block') "
+                    f"that cannot start: {blk_fault} (edit {path} manually to remove or fix "
+                    "this handler; automatic repair cannot safely modify unmanaged event "
+                    "handlers or retained slots without shifting neighboring user hook indices "
+                    "or duplicating coverage)",
+                )
+            if rep_fault and first_rep_fault is None:
+                first_rep_fault = (event, rep_fault)
+    if missing and not per_launch:
+        return False, f"no tokenpak hook for {', '.join(missing)} ({hook_repair})"
+    if first_rep_fault is not None:
+        event, rep_fault = first_rep_fault
+        return False, f"the {event} hook cannot start: {rep_fault} ({hook_repair})"
+    if missing and per_launch:
+        return (
+            True,
+            f"{len(events) - len(missing)} global hook(s) valid; remaining injected per launch",
+        )
     return True, f"{len(events)} hooks wired: {', '.join(events)}"
 
 
 def check_agents_md() -> "tuple[bool, str]":
     path = _selected_codex_home() / "AGENTS.md"
+    per_launch = _ACTIVE_PER_LAUNCH_SHARED.get()
     if not path.exists():
+        if per_launch:
+            return (
+                True,
+                "per-launch rules via SessionStart hook (optional global: `tokenpak integrate codex --default on`)",
+            )
         return False, f"{path} missing"
     content = _files.read_text(path)
     lines = content.split("\n")
-    if not _agents_md._has_section(lines):
+    has_managed = "<!-- tokenpak-companion:begin" in content
+    if not _agents_md._has_section(lines) and not has_managed:
+        if per_launch:
+            return (
+                True,
+                f"{path} left untouched; rules delivered per launch via SessionStart hook",
+            )
         problem = _agents_md._problem(path)
         return False, "TokenPak section missing from AGENTS.md" + (problem and f": {problem}")
+    if has_managed and not _agents_md._has_section(lines):
+        return True, f"{path} ({len(content)} bytes; managed --default on section)"
     note = "" if _agents_md._blocks(lines) else "; its section has changes, so it gets no updates"
     return True, f"{path} ({len(content)} bytes{note})"
 
@@ -197,11 +264,22 @@ def check_skills_installed() -> "tuple[bool, str]":
     # Canonical user-scope skill-discovery path Codex actually scans:
     # ``$HOME/.agents/skills`` — not the pre-L3 ``~/.codex/skills`` location.
     target = _default_skills_root()
+    per_launch = _ACTIVE_PER_LAUNCH_SHARED.get()
     if not target.exists():
+        if per_launch:
+            return (
+                True,
+                f"per-launch mode leaves {target} untouched (CLI skills not supported per launch)",
+            )
         return False, f"{target} missing"
     bundled = bundled_skill_names()
     missing = [name for name in bundled if not (target / name).exists()]
     if missing:
+        if per_launch:
+            return (
+                True,
+                f"per-launch mode leaves {target} untouched (CLI skills not supported per launch)",
+            )
         return False, f"missing skills at {target}: {missing}"
     return True, f"{len(bundled)} skills present at {target}"
 
@@ -243,8 +321,7 @@ def _check_skills_legacy_orphans() -> "tuple[bool | str, str]":
     if not orphans:
         return True, "no legacy ~/.codex/skills orphans"
     return _WARN, (
-        f"legacy skills at ~/.codex/skills: {orphans} — remove them or run "
-        "`tokenpak codex --install-only` then delete the old copies"
+        f"legacy skills at ~/.codex/skills: {orphans} — remove the old copies when ready"
     )
 
 
@@ -297,7 +374,12 @@ def check_databases() -> "tuple[bool, str]":
     budget = config.journal_dir / "budget.db"
     missing = [p.name for p in (journal, budget) if not p.exists()]
     if missing:
-        return False, f"missing dbs: {missing} (run `tokenpak codex --install-only`)"
+        if _ACTIVE_PER_LAUNCH_SHARED.get():
+            return (
+                True,
+                f"ready in {config.journal_dir} ({', '.join(missing)} created on first `tokenpak codex` run)",
+            )
+        return False, f"missing dbs: {missing} (run `tokenpak codex` to initialize)"
     return True, f"journal.db + budget.db in {config.journal_dir}"
 
 
@@ -431,6 +513,7 @@ def _run_selected(
     results: list["tuple[str, str, str]"] = []
     active = _ACTIVE_CODEX_HOME.set(paths.home)
     active_mode = _ACTIVE_SESSION_MODE.set(paths.mode)
+    active_per_launch = _ACTIVE_PER_LAUNCH_SHARED.set(paths.mode == "shared")
     retention = _ACTIVE_RETENTION_REPORT.set(None)
     try:
         for name, fn in CHECKS:
@@ -440,6 +523,7 @@ def _run_selected(
                 raw, detail = False, f"check raised: {exc.__class__.__name__}: {exc}"
             results.append((name, _status_of(raw), detail))
     finally:
+        _ACTIVE_PER_LAUNCH_SHARED.reset(active_per_launch)
         _ACTIVE_SESSION_MODE.reset(active_mode)
         _ACTIVE_CODEX_HOME.reset(active)
         _ACTIVE_RETENTION_REPORT.reset(retention)

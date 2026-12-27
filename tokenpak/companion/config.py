@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Optional
 
 from tokenpak import _paths
+from tokenpak._codex_hook_cmd import TRUTHY_ENV_VALUES
 
 from . import _style
 
@@ -135,9 +136,9 @@ class CompanionConfig:
 
 def _bool(key: str, default: bool) -> bool:
     val = os.environ.get(key)
-    if val is None:
+    if val is None or not val.strip():
         return default
-    return val.lower() in ("1", "true", "yes")
+    return val.strip().lower() in TRUTHY_ENV_VALUES
 
 
 def _float(key: str, default: float) -> float:

@@ -168,6 +168,15 @@ def _matrix_requests() -> list[dict[str, Any]]:
                 "headers": headers,
             }
         )
+        named = {"alpha": "mod14_openai", "beta": "mod14_anthropic"}[name]
+        reqs.append(
+            {
+                "label": f"named_{name}",
+                "path": f"/p/{named}{path}",
+                "body": body,
+                "headers": extra,
+            }
+        )
     reqs.extend(
         [
             {
@@ -183,6 +192,10 @@ def _matrix_requests() -> list[dict[str, Any]]:
                 "headers": {"x-api-key": ANTHROPIC_CRED, **ANTHROPIC_VERSION},
             },
         ]
+    )
+    reqs.extend(
+        {**req, "label": f"named_{provider}", "path": f"/p/{provider}{req['path']}"}
+        for req, provider in zip(reqs[-2:], ("openai", "anthropic"))
     )
     return reqs
 
@@ -274,7 +287,10 @@ def test_two_independent_providers_alone_together_and_removed(
         if which in active:
             _assert_custom_agreement(by_label[f"rel_{which}"], which)
             _assert_custom_agreement(by_label[f"abs_{which}"], which)
+            _assert_custom_agreement(by_label[f"named_{which}"], which)
         else:
+            named = by_label[f"named_{which}"]
+            assert (named["status"], named["sent"]) == (404, [])
             assert (by_label[f"rel_{which}"]["status"], by_label[f"rel_{which}"]["sent"]) == (
                 401,
                 [],
@@ -285,6 +301,42 @@ def test_two_independent_providers_alone_together_and_removed(
             )
     _assert_builtin_agreement(by_label["builtin_openai"], "openai")
     _assert_builtin_agreement(by_label["builtin_anthropic"], "anthropic")
+    _assert_builtin_agreement(by_label["named_openai"], "openai")
+    _assert_builtin_agreement(by_label["named_anthropic"], "anthropic")
+
+
+@pytest.mark.parametrize("active", [("alpha", "beta"), ("beta",)], ids=["listed", "removed"])
+def test_the_model_gateway_agrees_with_the_named_provider(
+    tmp_path: Path, active: tuple[str, ...]
+) -> None:
+    """The list comes from ``config.yaml``. A removed provider leaves it at the next start."""
+    listed = ("mod14_openai/mod14-chat-model", "mod14_anthropic/any", "openai/mod14-chat-model")
+    config = _yaml(*active) + "gateway:\n  models:\n" + "".join(f"    - {m}\n" for m in listed)
+    path = "/gateway/v1/chat/completions"
+    openai = {"Authorization": "Bearer " + OPENAI_CRED}
+    catalog = {"label": "catalog", "method": "GET", "path": "/gateway/v1/models"}
+    alpha, beta, builtin, models = _run_proxy(
+        tmp_path,
+        config,
+        [
+            {"label": "a", "path": path, "body": {**CHAT_BODY, "model": listed[0]}, "headers": {}},
+            {"label": "b", "path": path, "body": {**CHAT_BODY, "model": listed[1]}, "headers": {}},
+            {"label": "c", "path": path, "body": {**CHAT_BODY, "model": listed[2]}}
+            | {"headers": openai},
+            {**catalog, "body": {}, "headers": {}},
+        ],
+    )
+    visible = [model["id"] for model in json.loads(models["response"])["data"]]
+    if "alpha" in active:
+        _assert_custom_agreement(alpha, "alpha")
+        assert json.loads(alpha["sent"][0]["body"])["model"] == CHAT_BODY["model"]
+        assert alpha["row"]["model"] == CHAT_BODY["model"]
+        assert visible == [listed[0]]
+    else:
+        assert (alpha["status"], alpha["sent"], visible) == (404, [], [])
+    # The Anthropic format is not the one of the gateway.
+    assert (beta["status"], beta["sent"]) == (404, [])
+    _assert_builtin_agreement(builtin, "openai")
 
 
 def test_removed_then_restored_has_zero_stale_breaker_limit_or_routing_leak(
@@ -655,17 +707,21 @@ def test_duplicate_endpoint_and_unsupported_format_fallback(
 # ── 4. Mid-request config mutation (pinned per-request selection) ────────────
 
 
-def test_mid_request_config_mutation_pins_in_flight_and_running_proxy(tmp_path: Path) -> None:
+@pytest.mark.parametrize("named", [False, True], ids=["host", "named"])
+def test_mid_request_config_mutation_pins_in_flight_and_running_proxy(
+    tmp_path: Path, named: bool
+) -> None:
     to_alpha = {
-        "path": "/v1/chat/completions",
+        "path": "/p/mod14_openai/v1/chat/completions" if named else "/v1/chat/completions",
         "body": CHAT_BODY,
-        "headers": {"Host": "127.0.0.1:{A}"},
+        "headers": {} if named else {"Host": "127.0.0.1:{A}"},
     }
     to_beta = {
-        "path": "/v1/messages",
+        "path": "/p/mod14_anthropic/v1/messages" if named else "/v1/messages",
         "body": MESSAGES_BODY,
-        "headers": {"Host": "127.0.0.1:{B}", **ANTHROPIC_VERSION},
+        "headers": {**({} if named else {"Host": "127.0.0.1:{B}"}), **ANTHROPIC_VERSION},
     }
+    absent = 404 if named else 401
 
     # Replace config.yaml with beta ONLY between route planning and upstream send.
     in_flight, after_alpha, after_beta = _run_proxy(
@@ -679,7 +735,7 @@ def test_mid_request_config_mutation_pins_in_flight_and_running_proxy(tmp_path: 
     )
     _assert_custom_agreement(in_flight, "alpha")
     _assert_custom_agreement(after_alpha, "alpha")
-    assert (after_beta["status"], after_beta["sent"]) == (401, [])
+    assert (after_beta["status"], after_beta["sent"]) == (absent, [])
     assert "mod14_anthropic" in (tmp_path / "tpk" / "config.yaml").read_text(encoding="utf-8")
 
     # Next proxy start in the same home picks up the beta-only configuration cleanly.
@@ -688,7 +744,7 @@ def test_mid_request_config_mutation_pins_in_flight_and_running_proxy(tmp_path: 
         _yaml("beta"),
         [{"label": "r_alpha", **to_alpha}, {"label": "r_beta", **to_beta}],
     )
-    assert (restarted_alpha["status"], restarted_alpha["sent"]) == (401, [])
+    assert (restarted_alpha["status"], restarted_alpha["sent"]) == (absent, [])
     _assert_custom_agreement(restarted_beta, "beta")
 
 
