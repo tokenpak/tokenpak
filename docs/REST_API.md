@@ -607,3 +607,44 @@ Test which model a prompt would be routed to.
  "fallback": "claude-3-5-sonnet-20241022"
 }
 ```
+
+---
+
+## Named Provider Routes
+
+`/p/<provider>/<path>` sends a request to the provider that you name. Without a name, TokenPak
+finds the provider from the path, the headers and the model.
+
+```bash
+curl http://localhost:8766/p/anthropic/v1/messages \
+  -H "x-api-key: $ANTHROPIC_API_KEY" -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{"model": "claude-sonnet-4-6", "max_tokens": 64, "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+| Name | Provider |
+|---|---|
+| `anthropic`, `openai`, `google` (or `gemini`) | The API of that provider, or the address in `TOKENPAK_UPSTREAM_*` |
+| `openai-codex` (or `codex`) | The ChatGPT backend, with a ChatGPT sign-in |
+| A name below `providers:` in `config.yaml` | That endpoint, also as `custom-<name>` |
+
+Upper and lower case are equal in a name. The proxy reads the names when it starts.
+
+- **Credentials.** Send one credential of the provider. For a provider in `config.yaml` you can send
+  none, and TokenPak uses the key in its `api_key_env`. A client that needs some value can send
+  `tokenpak`; the proxy removes it. `openai` never uses a ChatGPT sign-in that is stored on the computer.
+  The credential router (`TOKENPAK_CREDS_ROUTER_ENABLED`) selects nothing for a name, except `openai-codex`.
+- **Paths.** The rules for paths such as `/v1/files` also apply below a name. Local endpoints, such as
+  `/health` or `/v1/messages/forecast`, have no name in front of them. A path with a percent-encoded
+  character gets a `404`.
+- **Spending approvals.** A name changes no limit. See
+  [Another URL for the same session](tokenpak-guard.md#another-url-for-the-same-session).
+
+TokenPak sends nothing in these cases:
+
+| Status | `error.type` | Reason |
+|---|---|---|
+| `404` | `unknown_provider` | No provider had this name when the proxy started. |
+| `400` | `ambiguous_provider_route` | Two providers have the name or the address, or the `Host` header names another provider. |
+| `400` | `ambiguous_credential` | The request has two credentials, or a placeholder as a key in its URL. |
+| `400` | `credential_vendor_mismatch` | The key is one of another provider. |
