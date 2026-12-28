@@ -24,8 +24,6 @@ from tests.proxy.spend_guard.test_reroute_limit_precedence import (
     _isolated,  # noqa: F401
     _Rig,
 )
-from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals
-from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
 
 pytestmark = pytest.mark.needs_proxy
 
@@ -575,9 +573,16 @@ def test_an_unnamed_grant_goes_on_beside_a_named_hold(client, words, before, hoo
     assert (len(c.sent), c.status()[held]) == (2, "pending")
 
 
+def _switching(on: list[bool]) -> Any:
+    return lambda *a: _switch(*a) if on[0] else (a[0], 100, 100, 0)
+
+
+@pytest.mark.parametrize("first", [False, True], ids=["to_other_model", "from_other_model"])
 @pytest.mark.parametrize(
     ("words", "ended"),
     [
+        ("allow=15m", "active"),
+        ("allow=session", "active"),
         ("allow=15m", "expired"),
         ("allow=15m", "cancelled"),
         ("allow=session", "cancelled"),
@@ -585,43 +590,56 @@ def test_an_unnamed_grant_goes_on_beside_a_named_hold(client, words, before, hoo
         ("allow=session max=$0.07", "consumed"),
     ],
 )
-def test_an_ended_unnamed_grant_opens_no_other_one(client, words, ended):
-    """The transform now leaves the model of the client, which had no grant of the directive."""
-    switch = [True]
-    c = client("codex_responses", hook=lambda *a: _switch(*a) if switch[0] else (a[0], 100, 100, 0))
+def test_an_unnamed_directive_opens_no_grant_for_another_model(client, words, ended, first):
+    """The model of its first request had the grant. The transform now chooses another one."""
+    on = [first]
+    c = client("codex_responses", hook=_switching(on))
     body = c.body(f"[TPK: {words}] go", large="x")
     assert c.post(body, c.named()).status_code == 200
     if ended == "expired":
         c.sql("UPDATE context_approvals SET expires_at = ?", (time.time() - 1,))
     elif ended == "cancelled":
         assert c.post(c.body("[TPK: cancel]"), c.named()).status_code == 200
-    else:
+    elif ended == "consumed":
         c.sql("UPDATE context_approvals SET remaining_cost = 0")
     other = {**c.body("Question of the agent", large="y"), "model": "gpt-4-turbo"}
     held = _error(c.post(other, c.named(A)))["pending_id"]
-    open_grants = ("context_approvals", "scope_key || ' ' || coalesce(expires_at, '')")
-    grants, sent = c.rig.rows(*open_grants), len(c.sent)
-    switch[0] = False
+    before, sent = _rows(c), len(c.sent)
+    on[0] = not first
     body["input"] += TOOL
     assert _error(c.post(body, c.named()))["reason"] == "reply_target_uncertain"
-    assert c.rig.rows(*open_grants) == grants
-    assert (len(c.sent), c.status()[held]) == (sent, "pending")
+    assert (_rows(c), len(c.sent), c.status()[held]) == (before, sent, "pending")
+    assert c.rig.rows("budget_reservations", "status").count("active") == 0
 
 
-def test_a_grant_belongs_to_the_turn_that_opened_it(tmp_path):
-    approvals = ContextApprovals(tmp_path / "guard.db")
-    risk = RiskEstimate("gpt-4o", 0, 10, 10, 10, 0.01, 0.0)
-    grant = TIPDirective(allow_scope="session")
-    assert approvals.claim_reply("model", "used")
-    time.sleep(0.05)  # The clock of Windows has steps of 16 ms.
-    approvals.create("model", grant, risk, "first", session_scope_key="session")
-    assert approvals._opened_grant("session", "first")
-    assert not approvals._opened_grant("session", "used")
-    assert not approvals._opened_grant("other session", "first")
-    time.sleep(0.05)
-    approvals.create("model", grant, risk, "second", session_scope_key="session")
-    assert approvals._opened_grant("session", "second")
-    assert not approvals._opened_grant("session", "first")
+@pytest.mark.parametrize("on", [[False], [True]], ids=["same_model", "other_model"])
+@pytest.mark.parametrize("words", ["allow=once", "bypass", "allow=15m", "allow=session"])
+def test_a_used_directive_is_no_answer_to_a_named_hold(client, words, on):
+    """Its small tool loop goes on for the model that the transform chose, and gets no approval."""
+    c = client("codex_responses", hook=_switching(on))
+    body = c.body(f"[TPK: {words}] go")
+    assert c.post(body, c.named()).status_code == 200
+    other = {**c.body("Question of the agent", large="y"), "model": "gpt-4-turbo"}
+    held = _error(c.post(other, c.named(A)))["pending_id"]
+    grants = c.rig.rows("context_approvals", "scope_key")
+    body["input"] += TOOL
+    assert c.post(body, c.named()).status_code == 200
+    assert (len(c.sent), c.status()) == (2, {held: "pending"})
+    assert c.rig.rows("context_approvals", "scope_key") == grants
+
+
+@pytest.mark.parametrize("words", ["allow=once", "bypass"])
+def test_a_used_one_request_directive_approves_no_request_for_another_model(client, words):
+    on = [False]
+    c = client("codex_responses", hook=_switching(on))
+    body = c.body(f"[TPK: {words}] go", large="x")
+    assert c.post(body, c.named()).status_code == 200
+    other = {**c.body("Question of the agent", large="y"), "model": "gpt-4-turbo"}
+    held = _error(c.post(other, c.named(A)))["pending_id"]
+    on[0] = True
+    body["input"] += TOOL
+    _error(c.post(body, c.named()))
+    assert (len(c.sent), c.status()[held]) == (1, "pending")
 
 
 @pytest.mark.parametrize("ended", ["", "cancelled", "late"])
