@@ -35,6 +35,7 @@ from tokenpak.security.dlp import (
     HIGH_CONFIDENCE_SEVERITIES,
     VALID_DLP_MODES,
     DLPScanner,
+    InvalidDLPModeError,
     high_confidence_rule_ids,
     resolve_dlp_mode,
 )
@@ -665,7 +666,8 @@ def build_retention_redaction_policy(
             "command_exports": (
                 "`telemetry export` and the CSV export of `cost` replace a high-confidence secret "
                 "in the provider, model, agent and status fields, in every scanner mode. `pak "
-                "create` and `pak export` copy the user's files without a check."
+                "create` and `pak export` refuse a provider key, a cloud key or a private key, "
+                "unless `--allow-secrets` is given, and warn of the others."
             ),
             "handoffs": "Fail-closed credential check omits any handoff with secrets or scan errors.",
             "workspaces": (
@@ -675,6 +677,33 @@ def build_retention_redaction_policy(
         },
         "outside_managed_storage": [asdict(item) for item in OUTSIDE_MANAGED_STORAGE_DISCLOSURES],
     }
+
+
+#: Keys with a fixed format. The other high-confidence rules often match an example value.
+_FIXED_KEY_RULES = frozenset(
+    {
+        "anthropic-api-key",
+        "aws-access-key",
+        "aws-secret-key",
+        "github-token",
+        "google-api-key",
+        "openai-api-key",
+        "private-key-block",
+        "sendgrid-key",
+        "service-token",
+        "slack-token",
+        "stripe-secret-key",
+    }
+)
+
+
+def _dlp_mode_error() -> Optional[str]:
+    """Why the configured scanner mode is refused, or ``None``."""
+    try:
+        resolve_dlp_mode(read_config_file=True)
+    except InvalidDLPModeError as exc:
+        return str(exc)
+    return None
 
 
 def _high_confidence_scanner() -> DLPScanner:
