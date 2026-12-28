@@ -8,10 +8,10 @@ that no receiver can claim. Only its own publisher may replace it.
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -147,16 +147,16 @@ def test_a_file_that_a_failed_publication_could_not_remove_is_replaced(tmp_path,
     def fail(self, kwargs):
         raise OSError("disk full")
 
-    real = os.unlink
+    real = Path.unlink
 
     def unlink(path, *args, **kwargs):
-        if str(path).endswith(".handoff.v2.json"):
+        if path.name.endswith(".handoff.v2.json"):
             raise PermissionError("in use")
         return real(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(bridge.ContextBridge, "_commit_prepared_handoff", fail)
-        patch.setattr(os, "unlink", unlink)
+        patch.setattr(Path, "unlink", unlink)
         with pytest.raises(OSError, match="disk full"):
             publish(tmp_path)
     assert list((tmp_path / "mailbox").glob("*.json"))
