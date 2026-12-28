@@ -411,6 +411,17 @@ def test_an_image_does_not_lower_the_hard_limit(proxy, monkeypatch):
     assert (status, error["type"]) == (402, "tokenpak_spend_guard_hard_blocked")
 
 
+def test_a_batch_that_costs_exactly_the_hard_limit_is_refused(proxy, monkeypatch):
+    """Without the image allowance it costs 0.50 dollars. The average rate rounds."""
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "0")
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_COST_USD", "0.5")
+    image = {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
+    content = [{"type": "text", "text": "a" * 1_000}, image]
+    models = [OPUS] * 19 + [SONNET] * 10
+    status, error = _send(proxy, _batch(*[_params(content, 750, model) for model in models]))
+    assert (status, error["reason"]) == (402, "projected_cost_exceeds_hard_block")
+
+
 def test_the_rolling_cap_counts_a_small_batch_as_1_38_did(proxy, monkeypatch):
     _forget(monkeypatch)
     monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_CAPS_ENABLED", "1")

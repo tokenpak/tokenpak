@@ -1155,7 +1155,9 @@ def decide(
 
     # 2. Legacy hard-block bands. Dollar plane only engages when the
     #    operator explicitly configured it (>= 0.0 is the disabled state).
-    if cfg.hard_block_cost_usd > 0 and cost - allowance_cost >= cfg.hard_block_cost_usd:
+    #    The rounding removes only the error of the binary fractions.
+    counted = round(cost - allowance_cost, 9)
+    if cfg.hard_block_cost_usd > 0 and counted >= cfg.hard_block_cost_usd:
         return PreflightDecision(
             decision="hard_block",
             reason="projected_cost_exceeds_hard_block",
