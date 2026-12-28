@@ -1619,6 +1619,18 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
     return _DLPResult(mode, findings, redacted, error, invalid_mode)
 
 
+def _warn_of_unknown_reroute_mode() -> None:
+    """One line in the log at start. The proxy goes on with the mode ``advise``."""
+    try:
+        from tokenpak.proxy.reroute import _unknown_mode_warning
+
+        warning = _unknown_mode_warning()
+    except Exception:  # The mode is read again for each request.
+        return
+    if warning:
+        logger.warning("tokenpak.reroute: %s", warning)
+
+
 def _erase_expired_holds() -> None:
     """Remove the content of holds that ended while the proxy was off. Creates no database."""
     _paths._remove_abandoned_copies()
@@ -8733,6 +8745,7 @@ class ProxyServer:
                         "previous proxy restart."
                     )
                 _erase_expired_holds()
+                _warn_of_unknown_reroute_mode()
                 server = _ThreadedHTTPServer((self.host, self.port), _ProxyHandler)
             except Exception:
                 self._lifecycle_state = "start_failed"
