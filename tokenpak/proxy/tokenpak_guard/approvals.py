@@ -257,6 +257,20 @@ class ContextApprovals:
             is not None
         )
 
+    def _active_from(self, turn: str, key: str, session_key: str) -> bool:
+        """Whether ``turn`` opened the active grant of ``key``. Both rows have the same time."""
+        return self.active(key) and bool(
+            self._rows(
+                "SELECT 1 FROM expired_approval_uses AS used JOIN expired_approval_uses AS opened "
+                "ON opened.used_at = used.used_at WHERE used.scope_key = ? AND used.reply_hash = ? "
+                "AND opened.scope_key = ? AND opened.reply_hash = ?",
+                key,
+                turn,
+                session_key,
+                f"grant:{_grant_key(key)}",
+            )
+        )
+
     def _insert_grant_in_tx(
         self,
         conn: sqlite3.Connection,
