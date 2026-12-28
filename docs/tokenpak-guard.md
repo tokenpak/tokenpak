@@ -331,6 +331,8 @@ ORDER BY blocks DESC;
 
 Event types: `block`, `hard_block`, `warn`, `allow`, `tip_bypass`, `approve_yes`, `cancel_no`, `cancel`, `replay`, `reprompt`, `estimate`, `expire`, `anti_loop_hit`, `pending_waiting`, `replay_race`, `rolling_cap_block`, `limit_unmeasurable`, `reservation_block`.
 
+`tip_bypass` is a request that went on with a directive that approves (`allow=`, `bypass` or `max=`). A directive that approves nothing, because it is invalid or has only a `reason=`, gives `allow` instead. That does not count as an approval.
+
 The audit writer is best-effort and non-blocking — guard decisions never wait on the audit row, and IO errors are swallowed at DEBUG level.
 
 ---

@@ -63,19 +63,23 @@ def _codex_bin() -> str:
 def _seed_user_codex_home(
     disposable_homes: DisposableHomes,
     plain_base_url: str,
+    *,
+    own_gateway: bool = True,
 ) -> tuple[dict[str, bytes], str, str]:
     """Seed disposable CODEX_HOME with user config, AGENTS.md (with H2), and hooks.json."""
     codex_home = disposable_homes.codex_home
     user_sentinel = "USER_MOD15_RULE_SENTINEL_919"
     h2_sentinel = "USER_MOD15_H2_AFTER_MANAGED_CPV05"
-    config_bytes = (
-        'cli_auth_credentials_store = "file"\n'
+    gateway = (
         'model_provider = "plain_offline"\n'
         "[model_providers.plain_offline]\n"
         'name = "Plain Offline Control"\n'
         f'base_url = "{plain_base_url}/v1"\n'
         'wire_api = "responses"\n'
         'env_key = "OPENAI_API_KEY"\n'
+    )
+    config_bytes = (
+        'cli_auth_credentials_store = "file"\n' + (gateway if own_gateway else "")
     ).encode("utf-8")
     agents_bytes = (
         f"# User Global Rules\n\n- {user_sentinel}\n\n## My Team Rules\n\n- {h2_sentinel}\n"
@@ -330,11 +334,16 @@ def test_real_codex_plain_vs_wrapped_adapter_and_revocation_isolation(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native launcher comparison")
+@pytest.mark.parametrize("own_gateway", [False, True], ids=["no_gateway", "own_gateway"])
 def test_real_codex_windows_launcher_routes_offline_and_preserves_codex_home(
     disposable_homes: DisposableHomes,
     monkeypatch: pytest.MonkeyPatch,
+    own_gateway: bool,
 ) -> None:
-    """Exercise tokenpak.companion.codex.windows_launcher with real codex.exe offline."""
+    """Exercise tokenpak.companion.codex.windows_launcher with real codex.exe offline.
+
+    A gateway that the user configured is kept. Without one, TokenPak is the route.
+    """
     from tokenpak.companion.codex import windows_launcher
 
     binary = _codex_bin()
@@ -343,7 +352,9 @@ def test_real_codex_windows_launcher_routes_offline_and_preserves_codex_home(
     plain_srv.start()
     wrapped_srv.start()
     try:
-        seeded, user_sentinel, _ = _seed_user_codex_home(disposable_homes, plain_srv.base_url)
+        seeded, user_sentinel, _ = _seed_user_codex_home(
+            disposable_homes, plain_srv.base_url, own_gateway=own_gateway
+        )
         # Supply ONLY the disposable environment to windows_launcher (zero inherited real-home vars).
         env_overrides = dict(disposable_homes.env)
         env_overrides["TOKENPAK_PROXY_URL"] = wrapped_srv.base_url
@@ -366,12 +377,14 @@ def test_real_codex_windows_launcher_routes_offline_and_preserves_codex_home(
                 "Reply MOD15_WIN_OK",
             ]
         )
-        assert any(r.method == "GET" and r.path.startswith("/health") for r in wrapped_srv.requests)
-        assert any(r.method == "POST" and "/responses" in r.path for r in wrapped_srv.requests), (
-            f"windows_launcher did not route real codex to offline proxy (rc={rc})"
+        used, unused = (plain_srv, wrapped_srv) if own_gateway else (wrapped_srv, plain_srv)
+        if not own_gateway:
+            assert any(r.method == "GET" and r.path.startswith("/health") for r in used.requests)
+        assert any(r.method == "POST" and "/responses" in r.path for r in used.requests), (
+            f"windows_launcher did not route real codex to the expected server (rc={rc})"
         )
-        assert not plain_srv.requests, "windows_launcher leaked traffic to plain provider"
-        assert any(user_sentinel in r.body_text for r in wrapped_srv.requests)
+        assert not unused.requests, "windows_launcher sent traffic to the other server"
+        assert any(user_sentinel in r.body_text for r in used.requests)
         _assert_seeded_byte_identical(disposable_homes.codex_home, seeded)
     finally:
         plain_srv.stop()
