@@ -415,7 +415,7 @@ def estimate_only(risk: RiskEstimate, *, prior_count: int | None = None) -> byte
                 f"TokenPakGuard estimate: {risk.projected_input_tokens:,} input tokens, "
                 f"${risk.projected_cost_usd:.4f} projected cost. Nothing was sent."
             ),
-            "estimate": asdict(risk),
+            "estimate": {k: v for k, v in asdict(risk).items() if not k.startswith("_")},
         }
     }
     _describe_input(payload["spend_guard"], risk, prior_count)

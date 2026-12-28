@@ -71,6 +71,7 @@ class RequestAccounting:
         self.ref = None
         self.attempts = 0
         self.unreached = 0
+        self.batch_settled = False
         self.admission_ticket = None
         self.workload = None
         self.tokens = None
@@ -219,6 +220,10 @@ class RequestAccounting:
         output = pessimistic_output_reservation(
             declared[0] if declared else None, context, est.projected_input_tokens
         ) * answer_count(payload)
+        # A replaced evaluate can bring an estimate of its own type.
+        largest = getattr(est, "_largest", ())
+        if largest:  # A batch. Its limits are in the requests.
+            output = max(output, est.projected_output_tokens)
         # Bound the projection against every known token-rate band, including
         # long-context and one-hour writes. Assigned tier/region and extra fees
         # may still be unknown; this is a projection, not a billed-cost bound.
@@ -226,10 +231,12 @@ class RequestAccounting:
         from tokenpak.models import get_pricing
 
         pricing = get_pricing(model)
-        input_rate = est.rates["input"]
-        output_rate = est.rates["output"]
-        if pricing is not None:
-            for rates in (pricing, *pricing.rate_bands):
+        batch_pricing = [get_pricing(name) for name in {one.model for one in largest}]
+        whole = getattr(est, "_whole", None) or est
+        input_rate = max(est.rates["input"], whole.rates["input"])
+        output_rate = max(est.rates["output"], whole.rates["output"])
+        for priced in (pricing, *batch_pricing):
+            for rates in (priced, *priced.rate_bands) if priced is not None else ():
                 input_rate = max(
                     input_rate,
                     rates.input_per_mtok,
@@ -336,6 +343,11 @@ class RequestAccounting:
         """
         if _was_not_processed(exc, answer):
             self.unreached += 1
+
+    def release_refused(self) -> None:
+        """End the holds of a request that the provider refused and that gets no usage row."""
+        self.unreached = self.attempts
+        self.finish()
 
     def release_unsent_ticket(self) -> None:
         """Drop the in-flight spend of a request that the provider never took.

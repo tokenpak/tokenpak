@@ -11,7 +11,8 @@ and provider sizing rules; provider usage can supply a higher input floor.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from tokenpak.core import shared_json
@@ -22,6 +23,9 @@ if TYPE_CHECKING:
     from .usage_anchor import Projection
 
 __all__ = ["RiskEstimate", "estimate"]
+
+# Whether the request creates an Anthropic batch. Its path says so, and not its body.
+_CREATES_BATCH: ContextVar[bool] = ContextVar("tokenpak_guard_creates_batch", default=False)
 
 # char-per-token heuristic. Anthropic tokens are ~3.6 chars on average
 # for English; using 4 keeps us conservative-on-the-low-side.
@@ -271,6 +275,83 @@ def estimate(
         )
         size = InputSize(fresh=_count_text_tokens(text))
 
+    whole = _priced(
+        body_json,
+        model,
+        size,
+        fallback_session_tokens=fallback_session_tokens,
+        projection=projection,
+    )
+    requests = body_json.get("requests")
+    if _CREATES_BATCH.get() and isinstance(requests, list) and requests:
+        return _batch(requests, whole)
+    return whole
+
+
+def _batch(requests: list[Any], whole: RiskEstimate) -> RiskEstimate:
+    """The sum of all requests in an Anthropic batch, each at the rates of its own model.
+
+    No request counts on a cache hit: they run at the same time, and no answer will
+    correct the estimate.
+    """
+    from ._context_window import get_model_max_context
+
+    total = replace(whole, current_context_tokens=0, request_tokens=0, projected_input_tokens=0)
+    total.projected_output_tokens = total.unreadable_input_tokens = 0
+    total.cache_hit_ratio = 0.0
+    allowance_cost = input_cost = output_cost = 0.0
+    windows: dict[str, int | None] = {}
+    largest: dict[tuple[str, bool], tuple[int, RiskEstimate]] = {}
+    for request in requests:
+        params = request.get("params") if isinstance(request, dict) else None
+        params = params if isinstance(params, dict) else {}
+        named = params.get("model")
+        model = named.strip() if isinstance(named, str) else ""
+        size = measure(params, model)
+        size.fresh, size.cached = size.fresh + size.cached, 0
+        one = _priced(params, model, size)
+        total.request_tokens += one.request_tokens
+        total.projected_input_tokens += one.projected_input_tokens
+        total.projected_output_tokens += one.projected_output_tokens
+        total.unreadable_input_tokens += one.unreadable_input_tokens
+        allowance_cost += one.unreadable_input_tokens * one.rates["input"]
+        input_cost += one.projected_input_tokens * one.rates["input"]
+        output_cost += one.projected_output_tokens * one.rates["output"]
+        if model not in windows:
+            windows[model] = get_model_max_context(model)
+        tokens = one.projected_input_tokens
+        if windows[model] is None:
+            tokens += one.projected_output_tokens
+        for readable in (False, True):
+            if readable:
+                tokens -= one.unreadable_input_tokens
+            if tokens > largest.get((model, readable), (-1, one))[0]:
+                largest[model, readable] = (tokens, one)
+    # The limits read the cost of the allowance from these average rates.
+    if total.unreadable_input_tokens:
+        input_rate = allowance_cost / total.unreadable_input_tokens
+    else:
+        input_rate = input_cost / max(1, total.projected_input_tokens)
+    total.rates = {
+        "input": input_rate,
+        "output": output_cost / max(1, total.projected_output_tokens),
+        "cached": whole.rates["cached"],
+    }
+    total.projected_cost_usd = round((input_cost + output_cost) / 1_000_000, 6)
+    total._largest = tuple({id(one): one for _, one in largest.values()}.values())
+    total._whole = whole
+    return total
+
+
+def _priced(
+    body_json: dict[str, Any],
+    model: str,
+    size: InputSize,
+    *,
+    fallback_session_tokens: int = 0,
+    projection: Projection | None = None,
+) -> RiskEstimate:
+    """The estimate of one request with this input."""
     readable = size.cached + size.fresh
     most_cached = size.cached
     unreadable = size.unreadable
@@ -298,7 +379,7 @@ def estimate(
         or body_json.get("max_completion_tokens")
         or _DEFAULT_OUTPUT_TOKENS
     )
-    projected_output *= answer_count(body_json)
+    projected_output = max(0, projected_output) * answer_count(body_json)
 
     # Pricing — always dynamic (per ``feedback_always_dynamic``). Some
     # models cost more per token above a prompt size.

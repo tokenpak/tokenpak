@@ -90,7 +90,7 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -189,6 +189,8 @@ from .provider_paths import (
     TOKEN_COUNT_SOURCE_HEADER,
     TOKEN_COUNTER_HEADER,
     _fitting_headers,
+    _is_batch_target,
+    _is_guarded_target,
     ambiguous_provider_path_error,
     has_explicit_vendor_signal,
     has_unsafe_short_path,
@@ -292,7 +294,7 @@ if TYPE_CHECKING:
     from tokenpak.proxy.admission import AgentConcurrencyGate
     from tokenpak.proxy.custom_providers import CustomProvider
 
-    from .tokenpak_guard.contracts import PendingRequest
+    from .tokenpak_guard.contracts import PendingRequest, RiskEstimate
 
 
 def _body_requests_stream(body: bytes) -> bool:
@@ -3021,10 +3023,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._request_ledger_path = None
             return
         try:
+            from tokenpak.proxy.tokenpak_guard.estimator import _CREATES_BATCH
             from tokenpak.proxy.tokenpak_guard.session_state import using_ledger
 
-            with using_ledger(ledger, ledger_fault_fn):
-                forward()
+            batch = _CREATES_BATCH.set(False)
+            try:
+                with using_ledger(ledger, ledger_fault_fn):
+                    forward()
+            finally:
+                _CREATES_BATCH.reset(batch)
         finally:
             self._request_ledger_path = None
             self._release_request_holds()
@@ -3046,6 +3053,87 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         finally:
             if self._guard_accounting is not None:
                 self._guard_accounting.finish()
+
+    def _record_batch(
+        self,
+        body: bytes,
+        model: str,
+        target_url: str,
+        provider: str,
+        *,
+        admitted: RiskEstimate | None,
+        status: int,
+        started_at: float,
+    ) -> None:
+        """Write the cost row of a batch that the provider took, so that the limits count it.
+
+        The answer has no usage. The row has the input of all requests, each at the
+        rates of its model, as TokenPakGuard estimates it. As at the admission, it is
+        never below the plain estimate of 1.38.0. The output is not known.
+        """
+        from .request_pipeline import (
+            _resolve_agent_id,
+            _resolve_cycle_id,
+            _resolve_session_id,
+        )
+        from .tokenpak_guard.estimator import estimate
+
+        ps, accounting = self._ps, self._guard_accounting
+        try:
+            known = getattr(admitted, "_whole", None) is not None
+            risk = admitted if admitted is not None and known else estimate(body, model)
+            names = {one.model for one in risk._largest or (risk,)}
+            model = (names.pop() if len(names) == 1 else "") or "unknown"
+            tokens = risk.projected_input_tokens - risk.unreadable_input_tokens
+            uncounted = (
+                risk.unreadable_input_tokens * risk.rates["input"]
+                + risk.projected_output_tokens * risk.rates["output"]
+            )
+            plain, rate = len(body) // 4, (risk._whole or risk).rates["input"]
+            tokens = max(tokens, plain)
+            cost = max(risk.projected_cost_usd - uncounted / 1_000_000, plain * rate / 1_000_000)
+            observed = _cost_observation(
+                provider=provider,
+                model=model,
+                status_code=200,
+                usage=_safe_provider_usage_observation(provider, None, body),
+                fallback_input_tokens=tokens,
+                fallback_output_tokens=0,
+                fallback_cache_read_tokens=0,
+                fallback_cache_creation_tokens=0,
+            )
+            with ps._session_lock:
+                ps.session["requests"] += 1
+                ps.session["cost"] += cost
+                for name in ("prompt_tokens", "input_tokens", "sent_input_tokens"):
+                    ps.session[name] += tokens
+            if ps.monitor is not None:
+                ps.monitor.log(
+                    model=model,
+                    input_tokens=tokens,
+                    output_tokens=0,
+                    cost=cost,
+                    latency_ms=int((time.time() - started_at) * 1000),
+                    status_code=status,
+                    endpoint=target_url,
+                    compilation_mode=ps.compilation_mode,
+                    ttl_attribution="none",
+                    user_id=getattr(self, "_tokenpak_user_id", "") or "",
+                    session_id=_resolve_session_id(self.headers, ""),
+                    agent_id=_resolve_agent_id(self.headers),
+                    cycle_id=_resolve_cycle_id(self.headers),
+                    provider_usage_provider=provider,
+                    provider_usage_source="unavailable",
+                    provider_usage_confidence="unknown",
+                    cost_basis=observed["cost_basis"],
+                    pricing_source=observed["pricing_source"],
+                    started_at=datetime.fromtimestamp(started_at, tz=timezone.utc).isoformat(),
+                    admission_ticket=accounting.admission_ticket,
+                    reservation_ref=accounting.ref,
+                )
+        except Exception:
+            # The client has its answer. The holds then wait for their time limit.
+            logger.warning("no cost row for a batch", exc_info=True)
 
     def _write_accounting_block(
         self, outcome, *, extra_headers: Mapping[str, str] | None = None
@@ -3402,6 +3490,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         )
         _is_token_count_path = method == "POST" and is_token_count_target(target_url)
         is_model_request = is_model_inference_target(method, target_url)
+        # What can cost money has the spending limits and the plan that stops a second
+        # send after a restart. A batch is a resource request, but it has both too. The
+        # path of a gateway in front of the path that the client sent changes nothing.
+        _is_guarded = any(_is_guarded_target(method, url) for url in (target_url, self.path))
+        _creates_batch = any(_is_batch_target(method, url) for url in (target_url, self.path))
+        # Or a new name below ``/v1/messages/``.
+        _is_batch = _is_guarded and not is_model_request
 
         content_length = int(self.headers.get("Content-Length", 0))
         body: bytes | None = self.rfile.read(content_length) if content_length > 0 else None
@@ -3557,6 +3652,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             effective_connection_class=_effective_conn_class,
         )
         _is_byte_preserved = _route_plan.is_byte_exact
+        if _is_batch:
+            # A batch goes out as it is. Only a secret in it can be replaced.
+            _route_plan = replace(
+                _route_plan,
+                allowed_transforms=_route_plan.allowed_transforms & {Transform.DLP_REDACT},
+            )
         _applied_transforms: list[Transform] = []
         _skipped_transforms: list[tuple[Transform, str]] = []
         _body_mutated_by_transform = False
@@ -3591,7 +3692,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # failed. Surface it here, before any upstream work, as an explicit
         # TIPError/recovery_status signal instead of letting a stale retry
         # silently re-attempt a request whose original outcome is unknown.
-        if should_log and is_model_request:
+        if should_log and _is_guarded:
             try:
                 _recovered = _execution_ledger_check_restart_recovered_failure(_tip_plan_id)
             except Exception:
@@ -3796,7 +3897,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 None if held_plan.permits(Transform.CACHE_MARKERS) else cache_markers(replay_body)
             )
 
-        if should_log and is_model_request and body:
+        if should_log and _is_guarded and body:
             _sg_received = body  # The guard takes a directive out of ``body``.
             _sg_failure: Exception | None = None
             try:
@@ -3804,7 +3905,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 from tokenpak.proxy import tokenpak_guard as _sg_mod
                 from tokenpak.proxy.request_pipeline import _resolve_session_id
                 from tokenpak.proxy.tokenpak_guard import pending as _sg_pending
+                from tokenpak.proxy.tokenpak_guard.estimator import _CREATES_BATCH
 
+                _CREATES_BATCH.set(_creates_batch)
                 # Stored with a hold, so that its approval cannot send it elsewhere.
                 _sg_route = held_route.describe(
                     self.path if _named is None else _named.sent,
@@ -4274,7 +4377,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self._declare_length(body, _sg_client_body)
 
         # Run compression pipeline hook if registered
-        if should_log and is_model_request and body:
+        if should_log and _is_guarded and body:
             try:
                 route = ps.router.route(target_url, dict(self.headers), body)
                 model = route.model
@@ -4337,7 +4440,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # Cache invalidator detection (log-only).
             # Skip transparent mode — transparent must remain side-effect-free.
             # Runs on original (pre-compression) body so semantic fields are intact.
-            if ps.compilation_mode != "transparent":
+            if ps.compilation_mode != "transparent" and is_model_request:
                 try:
                     from tokenpak.proxy.cache_invalidator import (
                         _body_signature,
@@ -5340,6 +5443,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _logged_model,
                 )
 
+            if not is_model_request:
+                is_streaming = _url_is_streaming  # As for each other resource request.
+
         if sent_input_tokens == 0:
             sent_input_tokens = input_tokens
 
@@ -5736,7 +5842,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sem_provider = _custom_state or _upstream_provider
         if (
             should_log
-            and is_model_request
+            and _is_guarded
             and body
             and (self._guard_accounting.store is not None or _sg_custom_evaluate is not None)
         ):
@@ -5801,6 +5907,30 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(err_body)
             return
 
+        def settle_batch(answer: httpx.Response | None) -> None:
+            """End the holds of a batch once its status is known, before the client gets it.
+
+            So the limits do not depend on the client or on the rest of the answer.
+            """
+            accounting = self._guard_accounting
+            if not _is_batch or not body or answer is None or accounting.batch_settled:
+                return
+            if _retry_policy.status_outcome_unknown(answer.status_code):
+                return
+            accounting.batch_settled = True
+            if answer.status_code >= 300:
+                accounting.release_refused()
+            elif _creates_batch and should_log:
+                self._record_batch(
+                    body,
+                    _sg_admit_model,
+                    target_url,
+                    _usage_parser_provider,
+                    admitted=getattr(_sg_outcome_decision, "risk", None),
+                    status=answer.status_code,
+                    started_at=t0,
+                )
+
         _slot_at = time.perf_counter()
         _last_upstream_attempt = 0
         _send = Send()
@@ -5829,7 +5959,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _ttfb_ms: int | None = None
             _stream_duration_ms: int | None = None
             _inflight_tracker = None
-            if should_log and is_model_request:
+            if should_log and _is_guarded:
                 from .inflight_registry import register as _inflight_register
 
                 _inflight_register(
@@ -5915,6 +6045,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _ustream_attempt,
                                 stream_started=_stream_wrote_to_client,
                             )
+                            if not _retry_decision.should_retry:
+                                settle_batch(resp)
                             if _retry_decision.should_retry:
                                 # Drain body to release the pooled connection, then retry.
                                 # The provider refused, also when this body breaks off.
@@ -6261,6 +6393,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 pass
                             time.sleep(_retry_decision.delay_seconds)
                             continue
+                        settle_batch(resp)
                         if response_has_truncated_json(
                             resp.status_code,
                             resp.headers,
@@ -6290,6 +6423,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             answer=_send.answer,
                         )
                         if not _retry_decision.should_retry:
+                            settle_batch(_send.answer)
                             resp = _refusal_before(_send.answer)
                             if resp is None:
                                 raise
@@ -7004,6 +7138,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # Read-only per-session route receipt for forwarded non-model
                 # requests (zero billing, zero monitor.db rows, zero session
                 # token/cost increments).
+                if _tip_plan_begun and not _charge_unknown:
+                    _tip_plan_completed = _execution_ledger_complete_plan(_tip_plan_id) is not False
                 try:
                     from tokenpak.proxy.request_pipeline import (
                         _resolve_session_id as _rsi_non_model,

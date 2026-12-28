@@ -1946,7 +1946,7 @@ class TestDR2ReviewRegressions:
 
 
 class TestDR2Round2Regressions:
-    def test_anthropic_batch_create_is_dlp_scanned_without_inference_billing(
+    def test_anthropic_batch_create_is_dlp_scanned_without_billing_from_its_answer(
         self, loopback_env: LoopbackEnv, monkeypatch
     ) -> None:
         from tokenpak.proxy import server as proxy_server
@@ -1980,7 +1980,7 @@ class TestDR2Round2Regressions:
         assert headers.get(PROXY_ID_HEADER)
         assert loopback_env.total_upstream_requests() == 0
 
-        # Redact mode scrubs nested batch prompt, forwards, and records ZERO inference billing.
+        # Redact mode scrubs nested batch prompt, forwards, and bills nothing from the usage of the answer.
         monkeypatch.setenv("TOKENPAK_DLP_MODE", "redact")
         loopback_env.reset_all()
         loopback_env.anthropic.behavior = FakeVendorBehavior(
@@ -1996,9 +1996,10 @@ class TestDR2Round2Regressions:
         sent_text = loopback_env.anthropic.recorded[0].body.decode("utf-8")
         assert secret not in sent_text
         assert redacted_mark in sent_text
-        assert loopback_env.proxy.session["requests"] == 0
-        assert loopback_env.proxy.session["input_tokens"] == 0
-        assert loopback_env.proxy.session["cost"] == 0.0
+        # The guard estimates the input of the batch. The answer names 4,000 tokens.
+        assert loopback_env.proxy.session["requests"] == 1
+        assert 0 < loopback_env.proxy.session["input_tokens"] < 50
+        assert 0.0 < loopback_env.proxy.session["cost"] < 0.001
 
     def test_codex_traversal_rejected_and_normalized_paths_get_dlp_and_inference_class(
         self, loopback_env: LoopbackEnv, monkeypatch

@@ -37,6 +37,7 @@ __all__ = (
 )
 
 
+import contextlib
 import json
 import logging
 import threading
@@ -101,6 +102,7 @@ from .contracts import (
     TIPDirective,
 )
 from .directive import _strip_expected_merged_directive
+from .estimator import _CREATES_BATCH
 from .estimator import estimate as run_estimate
 from .intent import Intent, approval_fingerprint, approval_turn, has_human_text, parse_intent
 from .pending import _QUESTION_VERSION, HoldDataError, PendingStore, hash_request
@@ -326,6 +328,8 @@ class InboundGuardContext:
     reply_at: int
     existing_pending_id: str
     expired_to_discard: str = ""
+    #: The hold of an expired question that stays, because a new batch answers no question.
+    unanswered: Optional[PendingRequest] = None
     replay_from_directive: bool = False
     deferred_cancel: bool = False
     #: Ceilings of the other directives in the turn. They stay when an approval is used.
@@ -1141,9 +1145,11 @@ def _resolve_inbound(
 
     # A hold is in scope: approve it, cancel it, ask again or go on without it.
     waiting = InboundGuardResult(outcome=_held_response(hold))
-    if not reply.typed and not _tip_acts(tip_directive):
-        return waiting
     expired = hold.expires_at <= time.time()
+    if not reply.typed and not _tip_acts(tip_directive):
+        if expired and _CREATES_BATCH.get():  # A new batch never has a typed text.
+            return InboundGuardResult(context=replace(context, unanswered=hold))
+        return waiting
     approving = reply.approves and _approves(tip_directive, reply.intent)
     if not _tip_acts(tip_directive) and (
         reply.resent
@@ -1176,6 +1182,13 @@ def _resolve_inbound(
         # not pin an expired hold forever either.
         approving = False
         context = replace(context, tip_directive=reply.limits)
+    if approving and expired and _CREATES_BATCH.get():
+        # The reply has no batch in it that could be sent in place of the held one.
+        with contextlib.suppress(ReplyClaimLost):  # Another request used the reply.
+            answer = _reply_to(hold, body, reply.reply_at)
+            approvals.remember_reply(approval_key, reply_hash, answer)
+        store.discard(hold.pending_id)
+        return InboundGuardResult(outcome=_expired_hold_response(hold))
     if approving and expired:
         return InboundGuardResult(
             context=replace(context, late_pending=hold, late_reply_hash=reply_hash)
@@ -1334,6 +1347,8 @@ def _rolling_cap_check(
     from .rolling_caps import RollingCapsConfig
 
     agent_id = _agent(headers)
+    # A batch counts at least as its body does as one request.
+    views = (est, getattr(est, "_whole", None) or est)
     # A request without the header has no agent to charge, so only the
     # fleet caps can restrain it, and only those that the operator set.
     # With durable reservations the store checks such a request itself.
@@ -1351,9 +1366,9 @@ def _rolling_cap_check(
         require_recording()
     return {
         "agent_id": agent_id,
-        "projected_cost_usd": float(est.projected_cost_usd),
-        "projected_input_tokens": int(est.projected_input_tokens),
-        "projected_output_tokens": int(est.projected_output_tokens),
+        "projected_cost_usd": max(float(view.projected_cost_usd) for view in views),
+        "projected_input_tokens": max(int(view.projected_input_tokens) for view in views),
+        "projected_output_tokens": max(int(view.projected_output_tokens) for view in views),
         # Estimator doesn't directly project cache_read; use ratio
         # from est.cache_hit_ratio applied to projected_input_tokens
         # as a conservative estimate.
@@ -1693,11 +1708,8 @@ def _admit_final(
     if ctx.expired_to_discard and not estimates:
         store.discard(ctx.expired_to_discard)
     if not subagent and not estimates:
-        keep_id = (
-            scope_replay.pending_id
-            if scope_replay is not None
-            else (late_pending.pending_id if late_pending is not None else "")
-        )
+        kept = scope_replay or late_pending or ctx.unanswered
+        keep_id = kept.pending_id if kept is not None else ""
         store.discard_expired(session_id, keep_id=keep_id, headers=headers)
 
     # Commit directive turn-dedup tracking and enforce final_model approval_key.
@@ -2160,6 +2172,9 @@ def _admit_final(
             # An approval outside this band's scope leaves the original hold
             # available for a one-request approval, without adding another row.
             return _held_response(scope_replay)
+        if ctx.unanswered is not None:
+            # A late yes to the first question must not meet a hold that the user never saw.
+            return _held_response(ctx.unanswered)
         # A hold that nobody can answer would only stop its session.
         if subagent or not session_id or thread_of(headers) is None:
             _audit(
