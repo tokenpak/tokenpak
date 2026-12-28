@@ -91,7 +91,7 @@ A key with a fixed format stops the command: a provider key (such as Anthropic, 
    Remove them, or use --allow-secrets to write the Pak with them.
 ```
 
-What only looks like a secret, such as `password=…`, a token, a sign-in header or a US social security number, gives a warning with the file and the rule. The Pak is written.
+A name or a text that only starts like a key, such as `en-SG.validation-messages.json`, gives only a warning with the file and the rule. The same is true for what looks like a secret without a fixed format: `password=…`, a token, a sign-in header or a US social security number. The Pak is written.
 
 - The value is never shown. An example key in a document or a test counts too.
 - `--allow-secrets` writes the Pak without this check. `--no-include-content` leaves all file contents out.

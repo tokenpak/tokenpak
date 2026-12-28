@@ -20,6 +20,7 @@ from __future__ import annotations
 __all__: list[str] = []
 
 import os
+import re
 from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -695,6 +696,42 @@ _FIXED_KEY_RULES = frozenset(
         "stripe-secret-key",
     }
 )
+#: Text that reads like a file name: words and numbers with "-" or "_" between them.
+_NOT_WORDS = (
+    r"(?!(?:(?:[A-Z]?[a-z]+|[A-Z]+|[a-z]*[0-9]+)[_\-]+)*"
+    r"(?:[A-Z]?[a-z]+|[A-Z]+|[a-z]*[0-9]+)?(?![0-9A-Za-z_\-]))"
+)
+#: The complete form of a key, for the rules that also find an ordinary name with the same
+#: start: `SG.validation-messages.json`, `sk-admin-navigation-messages`, `xoxo-…`. The scan
+#: of the requests keeps the wider rules.
+_KEY_FORMS = {
+    rule: re.compile(form)
+    for rule, form in {
+        "anthropic-api-key": rf"sk-ant-(?:[a-z]+[0-9]+-)?{_NOT_WORDS}[0-9A-Za-z_\-]{{20}}",
+        "aws-secret-key": r"(?=.*[0-9])(?=.*[A-Z])(?=.*[a-z])",
+        "github-token": (
+            r"gh[pousr]_(?:[0-9A-Za-z]{36}|[0-9A-Za-z_]*eyJ[0-9A-Za-z_\-]{10,}\.)"
+            r"|github_pat_[0-9A-Za-z]{22}_[0-9A-Za-z]{59}"
+        ),
+        "openai-api-key": (
+            r"sk-or-v1-[0-9A-Za-z]{64}|sk-[0-9A-Za-z]{32}"
+            rf"|sk-(?:proj|svcacct|admin|live)-{_NOT_WORDS}[0-9A-Za-z_\-]{{20}}"
+        ),
+        # The marks around it are not enough: a text about keys has them too.
+        # In JSON text, "\\n" and "\\/" are part of a block.
+        "private-key-block": r"(?:\\{0,7}[0-9A-Za-z+/=]){40}",
+        # 69 characters in all.
+        "sendgrid-key": r"SG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}(?![0-9A-Za-z_\-])",
+        "service-token": rf"glpat-{_NOT_WORDS}|^(?!glpat-)",
+        "slack-token": rf"(?:xox[a-eprs]|xapp-[0-9])-(?:[0-9]{{8,}}-|{_NOT_WORDS})",
+    }.items()
+}
+
+
+def _is_fixed_key(rule_id: str, text: str) -> bool:
+    """Whether *text*, which the rule found, is a complete key and not only its start."""
+    form = _KEY_FORMS.get(rule_id)
+    return rule_id in _FIXED_KEY_RULES and (form is None or form.search(text) is not None)
 
 
 def _dlp_mode_error() -> Optional[str]:

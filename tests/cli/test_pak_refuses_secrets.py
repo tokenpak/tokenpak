@@ -155,6 +155,97 @@ def test_the_name_of_a_field_can_make_a_secret(cli, tmp_path):
     assert code == 0 and "password: password" in err and PASSWORD not in err
 
 
+#: The zero byte ends a record, stands in the key, or both.
+@pytest.mark.parametrize("data", ["A={}\0AWS_REGION=x\0", "x\0{}\0y", "A={}\0B={}\0"])
+def test_a_zero_byte_hides_no_key(cli, source, tmp_path, data):
+    (source / "environ").write_text(data.replace("{}", AWS), newline="")
+    refused(cli("pak", "create", source, "-o", tmp_path / "x"), "environ: aws-access-key")
+
+
+@pytest.mark.parametrize("ending", ["", "\0AWS_REGION"])
+def test_a_place_with_a_zero_byte_does_not_show_the_key(cli, tmp_path, ending):
+    pak = tmp_path / "x.json"
+    pak.write_text(json.dumps({"anchors": [{"path": f"{AWS[:4]}\0{AWS[4:]}{ending}"}], AWS: "x"}))
+    code, _out, err = cli("pak", "export", pak, "-o", tmp_path / "out")
+    assert code == 1 and AWS[4:] not in err and "aws-access-key" in err
+
+
+NAMES = [
+    "en-SG.validation-messages.json",
+    "SG.messages-for-the-new.validation-messages.json",
+    "sk-admin-navigation-and-messages.json",
+    "sk-live-release-notes-v2-2026.md",
+    "sk-ant-colony-optimization-notes.md",
+    "xoxo-2026-holiday-card-draft.txt",
+    "xoxb-token-rotation-guide.md",
+    "ghs_names_of_all_the_settings_in_one_table.md",
+    "github_pat_rotation_guide_for_admins.md",
+    "glpat-rotation-guide-for-admins.md",
+]
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_an_ordinary_file_name_gives_a_warning_only(cli, source, tmp_path, name):
+    (source / name).write_text("")
+    code, out, err = cli("pak", "create", source, "-o", tmp_path / "x.json")
+    assert code == 0 and "✅" in out and "these look like secrets" in err
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Look for -----BEGIN " + "PRIVATE KEY----- in the file.",
+        "-----BEGIN " + "PRIVATE KEY-----\n...\n-----END " + "PRIVATE KEY-----",
+        "aws_secret_access_key=path/to/the/folder/with/all/the/keys/abc",
+    ],
+    ids=["marker", "example-block", "path"],
+)
+def test_a_text_about_keys_gives_a_warning_only(cli, source, tmp_path, text):
+    (source / "guide.md").write_text(text)
+    code, _out, err = cli("pak", "create", source, "-o", tmp_path / "x.json")
+    assert code == 0 and "these look like secrets" in err
+
+
+def test_a_complete_key_still_refuses():
+    """Each format that the scanner knows, also in a log line and in JSON text."""
+    from tests.security.test_dlp import FORMATS, _pem
+    from tokenpak.security.retention_policy import (
+        _FIXED_KEY_RULES,
+        _high_confidence_scanner,
+        _is_fixed_key,
+    )
+
+    scan = _high_confidence_scanner().scan_request_text
+    keys = [(form.replace("{}", key), rule) for form, key, rule in FORMATS]
+    keys += [
+        (_pem(kind + "PRIVATE KEY", eol), "private-key-block")
+        for kind in ("", "RSA ")
+        for eol in ("\n", "\r\n")
+    ]
+    keys = [(text, rule) for text, rule in keys if rule in _FIXED_KEY_RULES]
+    assert {rule for _, rule in keys} == _FIXED_KEY_RULES
+    for text, rule in keys:
+        for whole in (text, f"key {text}\nnext line", json.dumps({"k": f"{text}\nnext"})):
+            assert any(
+                match.rule_id == rule and _is_fixed_key(rule, match.match_text)
+                for match in scan(whole)
+            ), (rule, len(text))
+
+
+@pytest.mark.parametrize("path", ["../{}", "folder/{}"], ids=["unsafe", "not-writable"])
+def test_export_prints_no_secret_of_the_pak(cli, tmp_path, path):
+    secret = f"password={PASSWORD}"
+    pak, out_dir = tmp_path / "x.json", tmp_path / "out"
+    place = path.replace("{}", secret)
+    (out_dir / "folder" / secret).mkdir(parents=True)
+    pak.write_text(
+        json.dumps({"pak_id": f"pak:{secret}", "anchors": [{"path": place, "content": "a"}]})
+    )
+    code, out, err = cli("pak", "export", pak, "-o", out_dir)
+    assert code == 0 and "skipped: 1" in out and "[REDACTED:password]" in out
+    assert PASSWORD not in out + err and ("Skipped" in err or "Could not write" in err)
+
+
 def test_the_rules_that_refuse_are_known():
     from tokenpak.security.dlp import high_confidence_rule_ids
     from tokenpak.security.retention_policy import _FIXED_KEY_RULES

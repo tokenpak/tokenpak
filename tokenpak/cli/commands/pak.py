@@ -47,6 +47,7 @@ import json
 import sqlite3
 import sys
 import unicodedata
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Optional, TypedDict, cast
 
@@ -363,16 +364,25 @@ def _pak_texts(place: str, node: Any) -> Iterator[tuple[str, str]]:
             yield from _pak_texts(place or key, value)
 
 
+@lru_cache(maxsize=256)  # One file can have very many matches.
+def _shown(text: str) -> str:
+    """*text* of a Pak for the terminal: on one line and without a secret."""
+    from tokenpak.cli._spend import display_field
+    from tokenpak.proxy._retention_policy import _high_confidence_scanner
+
+    redact = _high_confidence_scanner().redact
+    return display_field(redact(redact(text).replace("\0", "")))
+
+
 def _pak_refused(command: str, args: Any, payload: Any) -> bool:
     """Say why this Pak is not written: a wrong scanner mode, or a key in *payload*.
 
     What only looks like a secret gives a warning.
     """
-    from tokenpak.cli._spend import display_field
     from tokenpak.proxy._retention_policy import (
-        _FIXED_KEY_RULES,
         _dlp_mode_error,
         _high_confidence_scanner,
+        _is_fixed_key,
     )
 
     error = _dlp_mode_error()
@@ -382,19 +392,20 @@ def _pak_refused(command: str, args: Any, payload: Any) -> bool:
     if getattr(args, "allow_secrets", False):
         return False
     scanner = _high_confidence_scanner()
-    found = {
-        (scanner.redact(place), match.rule_id): None
-        for place, text in _pak_texts("", payload)
-        # Without the zero bytes, a UTF-16 file reads like any other.
-        for match in scanner.scan_request_text(text.replace("\0", ""))
-    }
-    keys = [item for item in found if item[1] in _FIXED_KEY_RULES]
+    found: dict[tuple[str, str], bool] = {}
+    for place, text in _pak_texts("", payload):
+        # A zero byte can end a record. Without them, a UTF-16 file reads like any other.
+        for form in dict.fromkeys((text.replace("\0", "\n"), text.replace("\0", ""))):
+            for match in scanner.scan_request_text(form):
+                item = (_shown(place), match.rule_id)
+                found[item] = found.get(item, False) or _is_fixed_key(*item[1:], match.match_text)
+    keys = [item for item, is_key in found.items() if is_key]
     if keys:
         print(f"✗ tokenpak pak {command} — keys found. Nothing was written.", file=sys.stderr)
     elif found:
         print(f"⚠️  tokenpak pak {command} — these look like secrets:", file=sys.stderr)
     for place, rule in keys or found:
-        print(f"   {display_field(place)}: {rule}", file=sys.stderr)
+        print(f"   {place}: {rule}", file=sys.stderr)
     if keys:
         print("   Remove them, or use --allow-secrets to write the Pak with them.", file=sys.stderr)
     elif found:
@@ -601,7 +612,7 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
         # absolute or ``..``-traversing anchor path before it can escape.
         if not _within_dir(out_dir, rel):
             print(
-                f"⚠️  Skipped unsafe anchor path (escapes export dir): {rel}",
+                f"⚠️  Skipped unsafe anchor path (escapes export dir): {_shown(str(rel))}",
                 file=sys.stderr,
             )
             skipped += 1
@@ -618,11 +629,11 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
             written += 1
         except OSError as exc:
             print(
-                f"⚠️  Could not write {rel}: {exc}",
+                f"⚠️  Could not write {_shown(rel)}: {exc.strerror}",
                 file=sys.stderr,
             )
             skipped += 1
-    print(f"✅ Exported Pak {payload.get('pak_id', '?')} → {out_dir}")
+    print(f"✅ Exported Pak {_shown(str(payload.get('pak_id', '?')))} → {out_dir}")
     print(f"   files written: {written}  skipped: {skipped}  metadata: {pak_json}")
     return 0
 
