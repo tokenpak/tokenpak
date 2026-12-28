@@ -3064,8 +3064,6 @@ class _Purge:
         elif name in (database, *(database + ending for ending in _storage.SIDECARS)):
             main = file.with_name(database)
             self.add(main if os.path.lexists(main) else file)
-        elif name == "execution_ledger.db.lock" and file.is_file():
-            self.add(file)
         else:
             self.kept.append((file, f"it is a copy of {database}"))
         return True

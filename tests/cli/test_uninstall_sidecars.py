@@ -107,27 +107,6 @@ def test_committed_rows_survive(home, capsys, name):
     assert count(home / name) == 3
 
 
-@pytest.mark.parametrize("database", [True, False], ids=["with-ledger", "alone"])
-def test_the_lock_file_of_the_ledger_goes_with_it(home, capsys, database):
-    lock = home / "execution_ledger.db.lock"
-    lock.touch()
-    if database:
-        stopped_in_the_middle(home / "execution_ledger.db")
-    receipt = run(capsys)
-    assert not lock.exists() and str(lock) not in receipt["retained"]
-
-
-@pytest.mark.parametrize(
-    "name", ["companion/recall.db.lock", "execution_ledger.db.lock", "monitor.db.lock"]
-)
-def test_a_folder_with_the_name_of_a_lock_file_stays(home, capsys, name):
-    """``TOKENPAK_COMPANION_JOURNAL_DIR`` can name it."""
-    stopped_in_the_middle(home / name / "journal.db")
-    (home / name).parent.joinpath(Path(name).stem).touch()  # The database beside it goes.
-    run(capsys)
-    assert count(home / name / "journal.db") == 3
-
-
 def test_a_companion_that_still_writes_loses_nothing(home, capsys):
     path = home / "companion" / "journal.db"
     with closing(sqlite3.connect(path)) as writer:
