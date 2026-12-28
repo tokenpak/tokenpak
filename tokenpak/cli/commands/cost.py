@@ -209,13 +209,13 @@ def export_csv_data(period: str = "today") -> str:
         params,
     ).fetchall()
     conn.close()
+    from tokenpak.proxy._retention_policy import _redact_export_row
+
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["timestamp", "model", "input_tokens", "output_tokens", "estimated_cost"])
     for r in rows:
-        w.writerow(
-            [r["timestamp"], r["model"], r["input_tokens"], r["output_tokens"], r["estimated_cost"]]
-        )
+        w.writerow(_redact_export_row(dict(r)).values())
     return buf.getvalue()
 
 

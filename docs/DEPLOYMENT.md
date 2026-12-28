@@ -439,6 +439,10 @@ own limits and its own dashboard. TokenPak has no shared database and no shared
 cache, so it has no setting for a PostgreSQL or Redis address. Do not put the
 SQLite file on a network drive.
 
+Run only one TokenPak proxy per `TOKENPAK_HOME`. A second one on the same home reports
+the open requests of the first as lost when it starts, and a request that is repeated
+with the same plan ID may then be sent twice.
+
 The cache of the provider works across instances: it depends on the request, not
 on the proxy.
 
