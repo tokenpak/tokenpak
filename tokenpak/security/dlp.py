@@ -75,6 +75,7 @@ __all__ = [
 ]
 
 import base64
+import itertools
 import json
 import logging
 import math
@@ -82,7 +83,7 @@ import os
 import re
 import threading
 import time
-from collections import Counter, OrderedDict
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
@@ -1040,7 +1041,7 @@ def _key_refusal(refused: List[DLPMatch]) -> str:
     rules = ", ".join(sorted({finding.rule_id for finding in refused}))
     return (
         f"Request blocked by DLP scanner: it holds a key ({rules}). Nothing was sent. The text "
-        "stays in the conversation, so the next request is refused too. Remove the key "
+        "stays in the conversation, so each request is refused as long as it is there. Remove the key "
         "(rewind or edit the message) or start a new conversation. Or choose another mode: "
         "TOKENPAK_DLP_MODE=redact replaces secrets where the route permits it, and "
         "TOKENPAK_DLP_MODE=warn sends them. Set the variable for the proxy and restart it, or "
@@ -1068,19 +1069,64 @@ _MCP_SERVER_LISTS = ("mcp_servers", "tools")
 _MCP_SERVER_FIELDS = frozenset({"authorization_token", "authorization", "headers"})
 
 
-def _mcp_sign_ins(parsed: Any) -> Iterator[Tuple[str, Dict[str, Any], str]]:
+def _mcp_sign_ins(parsed: Any) -> Iterator[Tuple[str, int, str]]:
     """The fields of a request with which the provider signs in to an MCP server.
 
-    Each as its name for a person, the server, and its key in the server. Only a server
+    Each as its path: the list, the number of the server in it, and the field. Only a server
     directly in one of the lists of the request counts, not the same name elsewhere.
     ``redact`` leaves these fields alone, and ``block-keys`` permits a key in them.
     """
     for place in _MCP_SERVER_LISTS if isinstance(parsed, dict) else ():
         entries = parsed.get(place)
-        for server in entries if isinstance(entries, list) else ():
+        for number, server in enumerate(entries if isinstance(entries, list) else ()):
             if isinstance(server, dict) and server.get("type") in ("url", "mcp"):
                 for name in sorted(_MCP_SERVER_FIELDS.intersection(server)):
-                    yield f"{place}[].{name}", server, name
+                    yield place, number, name
+
+
+_JSON_BETWEEN = re.compile(r"[ \t\n\r,:]*")
+
+
+def _json_spans(text: str, start: int) -> Iterator[Tuple[Any, int, int]]:
+    """The name or number, the start and the end of each value in the object or list
+    at *start* of the valid JSON *text*. Nothing for another value."""
+    if text[start] not in "{[":
+        return
+    decode = json.JSONDecoder().raw_decode
+    pos = _JSON_BETWEEN.match(text, start + 1).end()  # type: ignore[union-attr]
+    for number in itertools.count():
+        if text[pos] in "}]":
+            return
+        name: Any = number
+        if text[start] == "{":
+            name, pos = decode(text, pos)
+            pos = _JSON_BETWEEN.match(text, pos).end()  # type: ignore[union-attr]
+        end = decode(text, pos)[1]
+        yield name, pos, end
+        pos = _JSON_BETWEEN.match(text, end).end()  # type: ignore[union-attr]
+
+
+def _cut_mcp_sign_ins(text: str) -> Tuple[str, List[Tuple[str, str]]]:
+    """The request *text* with ``""`` for each MCP sign-in, and the name and text of each.
+
+    All else stays as the client wrote it, so a scan finds the same there as before.
+    Raises :class:`ValueError` for a text that is not one valid JSON value.
+    """
+    sign_ins = set(_mcp_sign_ins(_strict_json(text)))
+    parts: List[str] = []
+    cut: List[Tuple[str, str]] = []
+    done = 0
+    root = _JSON_BETWEEN.match(text).end()  # type: ignore[union-attr]
+    for place, list_start, _ in _json_spans(text, root) if sign_ins else ():
+        if place not in _MCP_SERVER_LISTS:
+            continue
+        for number, server_start, _ in _json_spans(text, list_start):
+            for name, start, end in _json_spans(text, server_start):
+                if (place, number, name) in sign_ins:
+                    parts += text[done:start], '""'
+                    cut.append((f"{place}[].{name}", text[start:end]))
+                    done = end
+    return "".join([*parts, text[done:]]), cut
 
 
 def _refuse_json_constant(name: str) -> Any:
@@ -1249,26 +1295,20 @@ class DLPScanner:
         if self.mode != "block-keys":
             return ([] if self.mode == "warn" else findings), ""
         keys = [finding for finding in findings if finding._is_key]
-        fields: Set[str] = set()
-        if keys:
-            try:
-                parsed = _strict_json(text)
-            except (ValueError, RecursionError):
-                return keys, ""
-            left = Counter((finding.rule_id, finding.match_text) for finding in keys)
-            for field_name, server, name in _mcp_sign_ins(parsed):
-                value = self.scan_request_text(json.dumps(server[name]))
-                if permitted := [f for f in value if f._is_key]:
-                    left.subtract((f.rule_id, f.match_text) for f in permitted)
-                    fields.add(field_name)
-                    server[name] = ""
-            if fields:  # The same key can also stand in another place.
-                rest = self.scan_request_text(json.dumps(parsed))
-                # Written again, the text can hide a key that the first scan found.
-                keys = [finding for finding in rest if finding._is_key] or [
-                    finding for finding in keys if left[finding.rule_id, finding.match_text] > 0
-                ]
         hint = _NOT_REFUSED
+        if not keys:
+            return [], hint
+        try:
+            rest, sign_ins = _cut_mcp_sign_ins(text)
+        except (ValueError, RecursionError):
+            return keys, ""
+        if sign_ins:  # A key in another place is still in the rest.
+            keys = [finding for finding in self.scan_request_text(rest) if finding._is_key]
+        fields = {
+            name
+            for name, value in sign_ins
+            if any(finding._is_key for finding in self.scan_request_text(f"[{value}]"))
+        }
         if fields:
             hint += f" (a key in {', '.join(sorted(fields))} is permitted for the sign-in there)"
         return keys, hint
@@ -1330,7 +1370,7 @@ class DLPScanner:
             return self.redact(text)
         if not isinstance(parsed, (dict, list)):
             return self.redact(text)
-        sign_ins = {(id(server), name) for _, server, name in _mcp_sign_ins(parsed)}
+        sign_ins = {(id(parsed[a][n]), name) for a, n, name in _mcp_sign_ins(parsed)}
         changed = False
         stack: List[Any] = [parsed]
         while stack:

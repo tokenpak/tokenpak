@@ -27,7 +27,7 @@ Client → [Is this client allowed?] → [TokenPakGuard] → [Secret scan] → P
 ## Content of requests
 
 - The secret scan looks for keys, tokens, US social security numbers and some forms of US phone numbers. `TOKENPAK_DLP_MODE`, or `security.dlp_mode` in the configuration file, says what happens to a finding:
-  - `block-keys` (the default) refuses a request with a complete key of a known format (Anthropic, OpenAI, OpenRouter, AWS, GitHub, GitLab, Google, Slack, Stripe, SendGrid, npm, PyPI, Hugging Face, DigitalOcean, xAI, Groq) or with a private key block. **Everything else only gives a warning in the log, and the request goes out:** passwords, bearer tokens, JSON web tokens, a value after a name such as `api_key=`, social security numbers and phone numbers. The two example values that AWS publishes in its documentation also only give a warning.
+  - `block-keys` (the default) refuses a request with a complete key of a known format (Anthropic, OpenAI, OpenRouter, AWS, GitHub, GitLab, Google, Slack, Stripe, SendGrid, npm, PyPI, Hugging Face, DigitalOcean, xAI, Groq) or with a private key block. **Everything else only gives a warning in the log, and the scan permits the request:** passwords, bearer tokens, JSON web tokens, a value after a name such as `api_key=`, social security numbers and phone numbers. The two example values that AWS publishes in its documentation also only give a warning.
   - `block` refuses a request with any finding. Choose it if personal data and passwords must not leave: set `TOKENPAK_DLP_MODE=block` for the proxy and restart it, or run `tokenpak config set security.dlp_mode block`.
   - `redact` replaces secrets before the request goes out.
   - `warn` only writes a warning to the log.

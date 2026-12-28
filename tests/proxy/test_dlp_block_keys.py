@@ -509,6 +509,50 @@ def test_a_key_that_only_the_first_scan_finds_is_refused(recording_proxy, name, 
     assert (answer.status, recording_proxy.received) == (403, [])
 
 
+def _spellings(body: dict, key: str) -> list[str]:
+    """The same request as different clients can write it."""
+    text, plain = json.dumps(body), json.dumps(key)[1:-1]
+    texts = [
+        text,
+        json.dumps(body, ensure_ascii=False),
+        json.dumps(body, indent=2),
+        "\n " + json.dumps(body, separators=(" , ", " : ")) + " \n",
+        text.replace("/", "\\/"),
+        text.replace("\\n", "\\u000a"),
+    ]
+    for at in (0, 40, 60, len(plain) - 1):
+        if plain[at - 1] != "\\" != plain[at]:
+            escaped = f"{plain[:at]}\\u{ord(plain[at]):04x}{plain[at + 1 :]}"
+            texts.append(text.replace(plain, escaped))
+    assert all(json.loads(text) == body for text in texts) and len(set(texts)) >= 7
+    return texts
+
+
+@pytest.mark.parametrize("name", SIGN_INS)
+@pytest.mark.parametrize(
+    ("key", "rule"),
+    [(_pem("PRIVATE KEY"), "private-key-block"), (ANTHROPIC, "anthropic-api-key")],
+    ids=["private-key", "anthropic"],
+)
+def test_the_spelling_of_the_json_does_not_change_the_decision(recording_proxy, name, key, rule):
+    place, _entry, field = SIGN_INS[name]
+    for text, status in (("caf\u00e9", 200), (f"caf\u00e9 {key}", 403)):
+        body = _with_sign_in(name, text)
+        body[place][0][field] = {"X-Key": key} if field == "headers" else key
+        for spelling in _spellings(body, key):
+            assert _refusals(spelling) == ({rule} if status == 403 else set()), spelling
+            answer = recording_proxy.send("POST", "/v1/messages", spelling.encode(), HEADERS)
+            assert answer.status == status
+
+
+@pytest.mark.parametrize("name", SIGN_INS)
+def test_a_field_does_not_account_for_a_key_that_the_scan_did_not_count(name):
+    """The key is escaped in the field, and another letter hides it in the message."""
+    text = json.dumps(_with_sign_in(name, "PLACE")).replace(GITHUB, "\\u0067" + GITHUB[1:])
+    assert _refusals(text) == set()
+    assert _refusals(text.replace("PLACE", "\\u0041" + GITHUB)) == {"github-token"}
+
+
 def test_a_key_in_several_sign_ins_is_accounted_for():
     entries = [entry for _place, entry, _field in SIGN_INS.values()]
     pem = {"type": "mcp", "headers": {"X-Key": _pem("PRIVATE KEY")}}
