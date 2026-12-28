@@ -81,6 +81,26 @@ def test_doctor_names_what_the_secret_scan_refuses(monkeypatch, tmp_path, mode, 
     )
     assert shown in summary
     assert ("only give a warning" in summary) == ("block-keys" in shown)
+    assert ("sign-in of an MCP server" in summary) == ("block-keys" in shown)
+    assert ('"warn"' in summary) == (enabled == "0")  # As for a guard that is off.
+
+
+@pytest.mark.parametrize("value", ["", "silent"])
+def test_doctor_names_a_wrong_mode_of_the_file(monkeypatch, tmp_path, value):
+    config = tmp_path / "wrong.yaml"
+    config.write_text(f"security:\n  dlp_mode: {value}\n")
+    monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    prepare = _prepare_doctor
+
+    def prepared(*args):
+        prepare(*args)
+        monkeypatch.setenv("TOKENPAK_CONFIG", str(config))
+
+    monkeypatch.setitem(globals(), "_prepare_doctor", prepared)
+    check = json.dumps(_find_check(_doctor_json(monkeypatch, tmp_path), "secret_scan"))
+    assert '"fail"' in check and "security.dlp_mode" in check
+    assert "refuses each request" in check
 
 
 def _parser_verbs() -> set[str]:

@@ -1586,7 +1586,7 @@ class _DLPResult(NamedTuple):
     error: str  # The class of the exception that stopped the scan, or "".
     invalid_mode: bool = False  # True when configured scanner mode is unknown/malformed.
     refused: list[Any] = []  # The findings for which the mode refuses the request.
-    hint: str = ""  # What ``block-keys`` adds to the warning of a request that it sends.
+    hint: str = ""  # What ``block-keys`` adds to the warning of a request that it permits.
 
     @property
     def only_warns(self) -> bool:

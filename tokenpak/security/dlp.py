@@ -82,7 +82,7 @@ import os
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
@@ -109,10 +109,13 @@ _FILE_MODE_CACHE: Tuple[str, int, int, object] | None = None
 
 
 def _extract_config_dlp_mode(config: Mapping[str, Any]) -> object:
-    """Read ``dlp_mode`` below ``security``, as the other readers of the settings do."""
+    """Read ``dlp_mode`` below ``security``, as the other readers of the settings do.
+
+    ``None`` without the name. The name without a value is an empty mode.
+    """
     security = config.get("security")
     if isinstance(security, Mapping) and "dlp_mode" in security:
-        return security["dlp_mode"]
+        return "" if security["dlp_mode"] is None else security["dlp_mode"]
     return None
 
 
@@ -844,8 +847,8 @@ _KEY_FORMS = {
 #: The example values that AWS publishes. They are in very many texts and open nothing.
 #: The first one is split, so that a secret scan of this file does not stop at it.
 _AWS_EXAMPLES = ("AKIA" + "IOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
-#: No name has this length, and the look for words is slow in a longer text.
-_LONGEST_NAME_LIKE_A_KEY = 2048
+#: No file name is longer, and the look for words is slow in a longer text.
+_LONGEST_NAME_LIKE_A_KEY = 255
 
 
 def _is_fixed_key(rule_id: str, text: str, after: str = "") -> bool:
@@ -1045,10 +1048,11 @@ def _key_refusal(refused: List[DLPMatch]) -> str:
     )
 
 
-#: Added to the warning when ``block-keys`` sends a request with other findings.
+#: Added to the warning when ``block-keys`` permits a request with other findings. A guard
+#: or a later scan can still stop it.
 _NOT_REFUSED = (
-    " (sent: TOKENPAK_DLP_MODE=block-keys refuses only complete provider keys and private"
-    " keys; block refuses these findings too, redact replaces them)"
+    " (permitted: TOKENPAK_DLP_MODE=block-keys refuses only complete provider keys and private"
+    " keys; block refuses these findings too)"
 )
 
 
@@ -1240,7 +1244,7 @@ class DLPScanner:
 
     def _refusals(self, text: str, findings: List[DLPMatch]) -> Tuple[List[DLPMatch], str]:
         """The *findings* of the request *text* for which the mode refuses it, when it does
-        not redact, and what ``block-keys`` adds to the warning of a request that it sends.
+        not redact, and what ``block-keys`` adds to the warning of a request that it permits.
         """
         if self.mode != "block-keys":
             return ([] if self.mode == "warn" else findings), ""
@@ -1251,17 +1255,22 @@ class DLPScanner:
                 parsed = _strict_json(text)
             except (ValueError, RecursionError):
                 return keys, ""
+            left = Counter((finding.rule_id, finding.match_text) for finding in keys)
             for field_name, server, name in _mcp_sign_ins(parsed):
-                value = json.dumps(server[name])
-                if any(finding._is_key for finding in self.scan_request_text(value)):
+                value = self.scan_request_text(json.dumps(server[name]))
+                if permitted := [f for f in value if f._is_key]:
+                    left.subtract((f.rule_id, f.match_text) for f in permitted)
                     fields.add(field_name)
                     server[name] = ""
             if fields:  # The same key can also stand in another place.
                 rest = self.scan_request_text(json.dumps(parsed))
-                keys = [finding for finding in rest if finding._is_key]
+                # Written again, the text can hide a key that the first scan found.
+                keys = [finding for finding in rest if finding._is_key] or [
+                    finding for finding in keys if left[finding.rule_id, finding.match_text] > 0
+                ]
         hint = _NOT_REFUSED
         if fields:
-            hint += f" (a key in {', '.join(sorted(fields))} is sent for the sign-in there)"
+            hint += f" (a key in {', '.join(sorted(fields))} is permitted for the sign-in there)"
         return keys, hint
 
     def redact(self, text: str) -> str:

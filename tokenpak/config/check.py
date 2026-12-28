@@ -644,6 +644,8 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
             add(key in GUARD_SECTIONS, name, f"no setting has this name{hint or '.'}{close}")
     for name, allowed in {**_WORDS, "profile": profiles}.items():
         chosen = _deep_get(data, name)
+        if name == "security.dlp_mode" and _deep_get(data, name, "") is None:
+            chosen = ""  # The name without a value. The proxy refuses each request.
         if chosen is None or name in found:
             continue
         if not isinstance(chosen, (bool, str)) or str(chosen).strip().lower() not in allowed:

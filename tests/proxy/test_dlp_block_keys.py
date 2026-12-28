@@ -26,6 +26,8 @@ from tests.proxy.test_custom_evaluate_final_bytes import (
     proxy,
 )
 from tests.security.test_dlp import _UPPER, FORMATS, _jwt, _key, _pem
+from tokenpak.config import check as config_check
+from tokenpak.core import config_loader
 from tokenpak.core.route_plan import Transform
 from tokenpak.proxy import websocket
 from tokenpak.security import dlp
@@ -272,6 +274,37 @@ def test_an_empty_mode_is_refused_and_named(recording_proxy, monkeypatch):
     assert "An empty value is not valid" in error["message"] and "block-keys" in error["message"]
 
 
+@pytest.mark.parametrize("text", ["security:\n  dlp_mode:\n", "security:\n  dlp_mode: null\n"])
+def test_an_empty_setting_is_refused_like_an_empty_variable(
+    recording_proxy, monkeypatch, tmp_path, text
+):
+    config = tmp_path / "empty.yaml"
+    config.write_text(text)
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(config))
+    monkeypatch.setattr(config_loader, "_config", None)
+    named = "The DLP mode in security.dlp_mode is empty"
+    data = {"security": {"dlp_mode": None}}
+    for read in (
+        lambda: dlp.resolve_dlp_mode(read_config_file=True),
+        lambda: dlp.resolve_dlp_mode(env={}, config=data),
+        lambda: config_loader.get("security.dlp_mode", "block-keys", "TOKENPAK_DLP_MODE", str),
+    ):
+        with pytest.raises(ValueError, match=named):
+            read()
+    assert [p.name for p in config_check.check_settings(data) if p.error] == ["security.dlp_mode"]
+    answer = recording_proxy.send("POST", "/v1/messages", _claude("clean"), HEADERS)
+    assert (answer.status, recording_proxy.received) == (403, [])
+    assert "security.dlp_mode" in json.loads(answer.body)["error"]["message"]
+    # Without the name, the default is in effect.
+    for other in ({}, {"security": None}, {"security": {}}):
+        assert dlp.resolve_dlp_mode(env={}, config=other) == "block-keys"
+        assert not [p for p in config_check.check_settings(other) if p.error]
+    config.write_text("port: 8766\n")
+    monkeypatch.setattr(config_loader, "_config", None)
+    assert dlp.resolve_dlp_mode(read_config_file=True) == "block-keys"
+    assert config_loader.get("security.dlp_mode", None, "TOKENPAK_DLP_MODE", str) is None
+
+
 def _websocket(monkeypatch, body: dict) -> tuple[list, list]:
     """The closes of the socket and the bodies for the provider."""
     closed: list[tuple[int, str]] = []
@@ -389,7 +422,9 @@ def test_a_key_for_the_sign_in_of_an_mcp_server_is_sent(recording_proxy, monkeyp
     [request] = recording_proxy.received
     place, entry, field = SIGN_INS[name]
     assert json.loads(request.content)[place][0][field] == entry[field]
-    assert f"a key in {place}[].{field} is sent" in caplog.text
+    assert f"a key in {place}[].{field} is permitted for the sign-in there" in caplog.text
+    # The scan is not the last check, and ``redact`` leaves this field as it is.
+    assert "sent" not in caplog.text and "redact replaces" not in caplog.text
     assert GITHUB not in caplog.text and "mcp.example.com" not in caplog.text
     # The strict mode refuses it, as before.
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
@@ -463,6 +498,25 @@ def test_a_body_that_cannot_be_read_is_refused(recording_proxy, name):
         assert (answer.status, recording_proxy.received) == (403, [])
 
 
+@pytest.mark.parametrize("name", SIGN_INS)
+@pytest.mark.parametrize("key", [ANTHROPIC, GITHUB], ids=["other-key", "same-key"])
+def test_a_key_that_only_the_first_scan_finds_is_refused(recording_proxy, name, key):
+    """After the escape of a letter: written again, the text is `Agh…`, which no rule finds."""
+    text = json.dumps(_with_sign_in(name, "PLACE")).replace("PLACE", "\\u0041" + key)
+    assert json.loads(text)["messages"][0]["content"] == "A" + key
+    assert _refusals(text)
+    answer = recording_proxy.send("POST", "/v1/messages", text.encode(), HEADERS)
+    assert (answer.status, recording_proxy.received) == (403, [])
+
+
+def test_a_key_in_several_sign_ins_is_accounted_for():
+    entries = [entry for _place, entry, _field in SIGN_INS.values()]
+    pem = {"type": "mcp", "headers": {"X-Key": _pem("PRIVATE KEY")}}
+    body = _claude("clean", tools=[*entries, *entries, pem, pem], mcp_servers=entries)
+    for text in (json.dumps(body), json.dumps(body, indent=2), json.dumps(body, sort_keys=True)):
+        assert _refusals(text) == set()
+
+
 def test_redact_and_block_keys_read_one_list(monkeypatch):
     texts = [json.dumps(_with_sign_in(name)) for name in SIGN_INS]
     redact = DLPScanner("redact", pii_email=False)
@@ -497,6 +551,21 @@ def test_a_sign_in_on_the_other_paths(recording_proxy, monkeypatch):
             assert (answer.status, len(recording_proxy.received)) == (200 if sent else 403, sent)
             assert len(_websocket(monkeypatch, body)[1]) == sent
             assert len(_async_server(monkeypatch, body)[1]) == sent
+
+
+def test_the_look_for_words_reads_only_short_texts(monkeypatch):
+    """It is slow for a start of a key that repeats, so a long text counts as a key."""
+    read = []
+
+    class Form:
+        def search(self, text):
+            read.append(len(text))
+
+    monkeypatch.setattr(dlp, "_KEY_FORMS", dict.fromkeys(dlp._KEY_FORMS, Form()))
+    for start in ("sk-" + "proj-", "gh" + "p_", "sk-" + "ant-", "xox" + "b-", "gl" + "pat-"):
+        for size in (100, 250, 300, 2_000, 5_000):
+            DLPScanner().scan(f"{start * (size // len(start))} ")
+    assert len(read) == 10 and max(read) <= 255
 
 
 def test_a_large_body_with_many_sign_ins_is_decided_fast():

@@ -395,6 +395,8 @@ def get(
         # setup stores the proxy settings together. Existing top-level
         # port overrides continue to win when both formats are present.
         file_val = _nested_proxy_port(cfg)
+    if key == "security.dlp_mode" and _deep_get(cfg, key, "") is None:
+        file_val = ""  # The name without a value is an empty mode, not the default.
     if file_val is not None:
         if key == "security.dlp_mode":
             from tokenpak.core._dlp_mode import normalize_dlp_mode
