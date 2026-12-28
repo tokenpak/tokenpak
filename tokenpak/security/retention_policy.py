@@ -36,7 +36,6 @@ from tokenpak.security.dlp import (
     VALID_DLP_MODES,
     DLPScanner,
     InvalidDLPModeError,
-    _refused_findings,
     high_confidence_rule_ids,
     resolve_dlp_mode,
 )
@@ -919,7 +918,7 @@ def check_transfer_allowed(
         )
 
     rule_ids = tuple(sorted({f.rule_id for f in findings}))
-    refused = _refused_findings(validated_mode, findings)
+    refused, _hint = scanner._refusals(text, findings)
     if not refused:
         return TransferDecision(
             allowed=True,
@@ -930,7 +929,7 @@ def check_transfer_allowed(
             reason=(
                 "Explicit warn mode permitted transfer with findings."
                 if validated_mode == "warn"
-                else "Mode block-keys permitted transfer: the findings are no complete key."
+                else "Mode block-keys permitted transfer: no finding is a key that it refuses."
             ),
             rule_ids=rule_ids,
         )

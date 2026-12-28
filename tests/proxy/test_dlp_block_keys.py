@@ -8,11 +8,11 @@ other finding gives a warning, and the request goes out as it is.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from tests.proxy.test_custom_evaluate_final_bytes import (
@@ -29,7 +29,7 @@ from tests.security.test_dlp import _UPPER, FORMATS, _jwt, _key, _pem
 from tokenpak.core.route_plan import Transform
 from tokenpak.proxy import websocket
 from tokenpak.security import dlp
-from tokenpak.security.dlp import _AWS_EXAMPLES, _FIXED_KEY_RULES, DLPScanner, _refused_findings
+from tokenpak.security.dlp import _AWS_EXAMPLES, _FIXED_KEY_RULES, DLPScanner
 
 _FIXTURES = (bodies, proxy)
 HEADERS = {"x-api-key": "example-api-cred", "anthropic-version": "2023-06-01"}
@@ -74,13 +74,15 @@ def _claude(text: str, **fields) -> dict:
     return {"model": "claude-sonnet-4-6", "max_tokens": 16, "messages": messages, **fields}
 
 
+def _refusals(body: str, mode: str | None = None) -> set[str]:
+    """The rules for which the mode refuses *body*."""
+    scanner = DLPScanner(mode)
+    return {f.rule_id for f in scanner._refusals(body, scanner.scan_request_text(body))[0]}
+
+
 def _refused(text: str) -> set[str]:
     """The rules for which the default refuses *text*, as it is and in a JSON body."""
-    scanner = DLPScanner()
-    rules = [
-        {f.rule_id for f in _refused_findings(scanner.mode, scanner.scan_request_text(form))}
-        for form in (text, json.dumps(_claude(text)))
-    ]
+    rules = [_refusals(form) for form in (text, json.dumps(_claude(text)))]
     assert rules[0] == rules[1]
     return rules[0]
 
@@ -270,7 +272,7 @@ def test_an_empty_mode_is_refused_and_named(recording_proxy, monkeypatch):
     assert "An empty value is not valid" in error["message"] and "block-keys" in error["message"]
 
 
-def _websocket(monkeypatch, text: str) -> tuple[list, list]:
+def _websocket(monkeypatch, body: dict) -> tuple[list, list]:
     """The closes of the socket and the bodies for the provider."""
     closed: list[tuple[int, str]] = []
     sent: list[bytes] = []
@@ -287,7 +289,7 @@ def _websocket(monkeypatch, text: str) -> tuple[list, list]:
         request = SimpleNamespace(path="/ws", headers=dict(HEADERS))
 
         async def recv(self):
-            return json.dumps(_claude(text))
+            return json.dumps(body)
 
         async def send(self, _data):
             raise AssertionError("nothing to send")
@@ -302,17 +304,18 @@ def _websocket(monkeypatch, text: str) -> tuple[list, list]:
 
 def test_websocket(monkeypatch, caplog):
     for text, _key_text, rule in KEYS:
-        [(code, reason)], sent = _websocket(monkeypatch, text)
+        [(code, reason)], sent = _websocket(monkeypatch, _claude(text))
         assert (code, sent) == (1008, []) and rule in reason and "TOKENPAK_DLP_MODE" in reason
         assert len(reason.encode()) <= 123  # A longer reason breaks the close frame.
         assert text not in reason
     for text, secret, rule in ONLY_WARN.values():
-        [(code, _reason)], [body] = _websocket(monkeypatch, text)
+        [(code, _reason)], [body] = _websocket(monkeypatch, _claude(text))
         assert code == 1011 and json.loads(body)["messages"] == _claude(text)["messages"]
         assert rule in caplog.text and secret not in caplog.text
 
 
-def test_async_server(monkeypatch, caplog):
+def _async_server(monkeypatch, body: dict) -> tuple:
+    """The answer, if the async server refuses, and the bodies for the provider."""
     from starlette.requests import Request
 
     from tokenpak.proxy import server_async
@@ -322,37 +325,193 @@ def test_async_server(monkeypatch, caplog):
     class Client:
         def stream(self, _method, _url, content=b"", **_kwargs):
             sent.append(content)
-            raise httpx.ConnectError("no provider here")
+            raise RuntimeError("no provider here")
+
+    async def receive():
+        return {"type": "http.request", "body": json.dumps(body).encode()}
 
     monkeypatch.setattr(server_async, "_client", Client)
     monkeypatch.setattr(server_async, "_record_telemetry", lambda *a, **k: None)
-    monkeypatch.setattr(
-        server_async,
-        "_ps",
-        lambda: SimpleNamespace(
-            request_hook=None, telemetry_events=[], session={}, traces=[], monitor=None
-        ),
+    scope = {"type": "http", "method": "POST", "path": "/v1/messages", "query_string": b""}
+    request = Request({**scope, "headers": [(b"content-type", b"application/json")]}, receive)
+    state = SimpleNamespace(
+        request_hook=None, telemetry_events=[], session={}, traces=[], monitor=None
     )
-
-    def post(text):
-        async def receive():
-            return {"type": "http.request", "body": json.dumps(_claude(text)).encode()}
-
-        scope = {"type": "http", "method": "POST", "path": "/v1/messages", "query_string": b""}
-        request = Request({**scope, "headers": [(b"content-type", b"application/json")]}, receive)
-        return asyncio.run(
+    monkeypatch.setattr(server_async, "_ps", lambda: state)
+    answer = None
+    # The provider is not there. What it would get is what counts.
+    with contextlib.suppress(Exception):
+        answer = asyncio.run(
             server_async._forward_request(request, "https://api.anthropic.com/v1/messages")
         )
+    return answer, sent[:1]
 
-    answer = post(f"{ANTHROPIC} password = '{PASSWORD}'")
+
+def test_async_server(monkeypatch, caplog):
+    text, secret, _rule = ONLY_WARN["password"]
+    answer, sent = _async_server(monkeypatch, _claude(f"{ANTHROPIC} {text}"))
     error = json.loads(answer.body)["error"]
     assert (answer.status_code, error["rule_ids"], sent) == (403, ["anthropic-api-key"], [])
     assert "Nothing was sent" in error["message"]
-    text, secret, rule = ONLY_WARN["password"]
-    try:
-        post(text)
-    except Exception:  # The provider is not there. What it would get is what counts.
-        pass
-    assert len(sent) >= 1 and secret in sent[0].decode()
+    _answer, [body] = _async_server(monkeypatch, _claude(text))
+    assert secret in body.decode()
     assert "refuses only complete provider keys" in caplog.text
     assert ANTHROPIC not in caplog.text + answer.body.decode() and secret not in caplog.text
+
+
+#: The list, the fields of the entry, and the name that the warning shows.
+SIGN_INS = {
+    "claude": (
+        "mcp_servers",
+        {"type": "url", "authorization_token": GITHUB},
+        "authorization_token",
+    ),
+    "openai": ("tools", {"type": "mcp", "authorization": GITHUB}, "authorization"),
+    "headers": (
+        "tools",
+        {"type": "mcp", "headers": {"Authorization": f"Bearer {GITHUB}"}},
+        "headers",
+    ),
+}
+
+
+def _with_sign_in(name: str, text: str = "clean", *, first: bool = False) -> dict:
+    place, entry, _field = SIGN_INS[name]
+    server = {"name": "s", "url": "https://mcp.example.com/sse", **entry}
+    body = _claude(text)
+    return {place: [server], **body} if first else {**body, place: [server]}
+
+
+@pytest.mark.parametrize("name", SIGN_INS)
+def test_a_key_for_the_sign_in_of_an_mcp_server_is_sent(recording_proxy, monkeypatch, caplog, name):
+    body = _with_sign_in(name)
+    assert recording_proxy.send("POST", "/v1/messages", body, HEADERS).status == 200
+    [request] = recording_proxy.received
+    place, entry, field = SIGN_INS[name]
+    assert json.loads(request.content)[place][0][field] == entry[field]
+    assert f"a key in {place}[].{field} is sent" in caplog.text
+    assert GITHUB not in caplog.text and "mcp.example.com" not in caplog.text
+    # The strict mode refuses it, as before.
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    assert recording_proxy.send("POST", "/v1/messages", body, HEADERS).status == 403
+    assert len(recording_proxy.received) == 1
+
+
+def _elsewhere(name: str, first: bool) -> list[dict]:
+    """The body with the same key also in a message, a tool result, and so on."""
+    place, entry, field = SIGN_INS[name]
+    result = {"type": "tool_result", "tool_use_id": "t", "content": GITHUB}
+    call = {"type": "tool_use", "id": "t", "name": "n", "input": {"mcp_servers": [entry]}}
+    bodies = [_with_sign_in(name, GITHUB, first=first)]
+    for block in (result, call):
+        bodies.append(_with_sign_in(name, first=first))
+        bodies[-1]["messages"][0]["content"] = [block]
+    in_url = _with_sign_in(name, first=first)
+    in_url[place][0]["url"] = f"https://mcp.example.com/?key={GITHUB}"
+    return [*bodies, in_url]
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["field-first", "field-last"])
+@pytest.mark.parametrize("name", SIGN_INS)
+def test_the_same_key_in_another_place_is_refused(recording_proxy, name, first):
+    for body in _elsewhere(name, first):
+        answer = recording_proxy.send("POST", "/v1/messages", body, HEADERS)
+        assert (answer.status, recording_proxy.received) == (403, []), body
+        assert json.loads(answer.body)["error"]["rule_ids"] == ["github-token"]
+        assert GITHUB not in answer.body.decode()
+
+
+@pytest.mark.parametrize("name", SIGN_INS)
+def test_the_field_in_another_place_is_refused(name):
+    place, entry, field = SIGN_INS[name]
+    value = entry[field]
+    for body in (
+        {field: value},
+        {"metadata": {field: value}},
+        {"metadata": {place: [entry]}},
+        {place: entry},  # Not a list.
+        {place: [[entry]]},
+        {place: [{**entry, "type": "function"}]},
+        {place: [{field: value}]},
+        {place: [{"type": entry["type"], "token": value}]},
+        {place: [{"type": entry["type"], "configuration": {field: value}}]},
+        {"requests": [{"params": {place: [entry]}}]},
+        [{place: [entry]}],
+    ):
+        assert _refusals(json.dumps(body)) == {"github-token"}, body
+    assert _refusals(json.dumps({place: [entry]})) == set()
+
+
+@pytest.mark.parametrize("name", SIGN_INS)
+def test_a_body_that_cannot_be_read_is_refused(recording_proxy, name):
+    text = json.dumps(_with_sign_in(name))
+    place = SIGN_INS[name][0]
+    broken = [
+        text[:-1],
+        text + "}",
+        text.replace('"max_tokens": 16', '"max_tokens": NaN'),
+        # Two values for one name: the provider can read the other one.
+        text[:-1] + f', "{place}": []}}',
+        text.replace('"type": "', '"type": "x", "type": "'),
+        text + "\n" + text,
+        "[" * 100_000 + text,
+    ]
+    for body in broken:
+        assert _refusals(body) == {"github-token"}, body[:80]
+    for body in broken[:2]:
+        answer = recording_proxy.send("POST", "/v1/messages", body.encode(), HEADERS)
+        assert (answer.status, recording_proxy.received) == (403, [])
+
+
+def test_redact_and_block_keys_read_one_list(monkeypatch):
+    texts = [json.dumps(_with_sign_in(name)) for name in SIGN_INS]
+    redact = DLPScanner("redact", pii_email=False)
+    assert [redact._redact_request_text(text) for text in texts] == texts
+    assert [_refusals(text) for text in texts] == [set()] * 3
+    monkeypatch.setattr(dlp, "_MCP_SERVER_FIELDS", frozenset({"other"}))
+    assert not [text for text in texts if GITHUB in redact._redact_request_text(text)]
+    assert [_refusals(text) for text in texts] == [{"github-token"}] * 3
+
+
+@pytest.mark.parametrize("name", SIGN_INS)
+def test_a_sign_in_after_a_transform_and_in_a_held_request(monkeypatch, bodies, proxy, name):
+    place, entry, _field = SIGN_INS[name]
+    monkeypatch.delenv("TOKENPAK_DLP_MODE")
+    held = _hold(monkeypatch, proxy, **{place: [entry]})
+    assert _post(proxy, _chat("yes"))[0] == 200
+    assert [json.loads(body) for body in bodies] == [json.loads(held)]  # The proxy sorts tools.
+    monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", "0")
+    for text, status in (("other", 200), (GITHUB, 403)):
+        changed = _chat(text, **{place: [entry]})
+        proxy.request_hook = lambda body, model, trace, new=changed: (new, 5, 5, 0)
+        assert _post(proxy, _chat("clean"))[0] == status
+    assert len(bodies) == 2 and GITHUB in bodies[1].decode()
+
+
+def test_a_sign_in_on_the_other_paths(recording_proxy, monkeypatch):
+    count = {**HEADERS, "X-TokenPak-Count-Mode": "native"}
+    for name in SIGN_INS:
+        for body, sent in ((_with_sign_in(name), 1), (_with_sign_in(name, GITHUB), 0)):
+            recording_proxy.received.clear()
+            answer = recording_proxy.send("POST", "/v1/messages/count_tokens", body, count)
+            assert (answer.status, len(recording_proxy.received)) == (200 if sent else 403, sent)
+            assert len(_websocket(monkeypatch, body)[1]) == sent
+            assert len(_async_server(monkeypatch, body)[1]) == sent
+
+
+def test_a_large_body_with_many_sign_ins_is_decided_fast():
+    """One more scan of the body, not one for each field."""
+    _place, entry, _field = SIGN_INS["headers"]
+    body = _claude("word " * 200_000, tools=[entry] * 2_000)
+    scans = []
+
+    class Counting(DLPScanner):
+        def scan(self, text):
+            scans.append(len(text))
+            return super().scan(text)
+
+    scanner, text = Counting(), json.dumps(body)
+    findings = scanner.scan_request_text(text)
+    first = sum(scans)
+    assert scanner._refusals(text, findings)[0] == []
+    assert sum(scans) < 4 * first

@@ -1586,17 +1586,11 @@ class _DLPResult(NamedTuple):
     error: str  # The class of the exception that stopped the scan, or "".
     invalid_mode: bool = False  # True when configured scanner mode is unknown/malformed.
     refused: list[Any] = []  # The findings for which the mode refuses the request.
+    hint: str = ""  # What ``block-keys`` adds to the warning of a request that it sends.
 
     @property
     def only_warns(self) -> bool:
         return self.mode == "warn" or (self.mode == "block-keys" and not self.refused)
-
-    @property
-    def hint(self) -> str:
-        """What ``block-keys`` adds to the warning of a request that it sends."""
-        from tokenpak.security.dlp import _NOT_REFUSED
-
-        return _NOT_REFUSED if self.mode == "block-keys" else ""
 
     def refusal(self, other: str) -> str:
         """The message of the refusal: *other*, or the one of ``block-keys``."""
@@ -1615,11 +1609,12 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
     mode = ""
     findings: list[Any] = []
     refused: list[Any] = []
+    hint = ""
     redacted: bytes | None = None
     error = ""
     invalid_mode = False
     try:
-        from tokenpak.security.dlp import DLPScanner, _refused_findings, resolve_dlp_mode
+        from tokenpak.security.dlp import DLPScanner, resolve_dlp_mode
 
         mode = resolve_dlp_mode(read_config_file=True)
         scanner = DLPScanner(mode)
@@ -1632,12 +1627,12 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
                 redacted = new_text.encode("utf-8")
         else:
             findings = scanner.scan_request_text(text)
-            refused = _refused_findings(mode, findings)
+            refused, hint = scanner._refusals(text, findings)
     except Exception as exc:
         error = type(exc).__name__
         if error == "InvalidDLPModeError":
             invalid_mode = True
-    return _DLPResult(mode, findings, redacted, error, invalid_mode, refused)
+    return _DLPResult(mode, findings, redacted, error, invalid_mode, refused, hint)
 
 
 def _warn_of_unknown_reroute_mode() -> None:

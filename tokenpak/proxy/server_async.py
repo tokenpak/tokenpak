@@ -673,10 +673,8 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     if dlp_mode is not None and body:
         try:
             from tokenpak.security.dlp import (
-                _NOT_REFUSED,
                 DLPScanner,
                 _key_refusal,
-                _refused_findings,
                 _warn_findings,
             )
 
@@ -729,9 +727,9 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                     body = redacted.encode("utf-8")
             else:
                 findings = scanner.scan_request_text(decoded)
-                refused = _refused_findings(dlp_mode, findings)
+                refused, hint = scanner._refusals(decoded, findings)
                 if not refused:
-                    _warn_findings(logging.getLogger(__name__), findings, hint=_NOT_REFUSED)
+                    _warn_findings(logging.getLogger(__name__), findings, hint=hint)
                 else:
                     _warn_findings(
                         logging.getLogger(__name__),

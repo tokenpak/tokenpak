@@ -12,7 +12,8 @@ Enterprise (I4).
 Modes (configured via TOKENPAK_DLP_MODE env var, security.dlp_mode config,
 or DLPScanner constructor):
   block-keys (default) — refuses transfer on a complete key of a provider or a private key
-                         block; every other finding only gives a warning
+                         block; every other finding only gives a warning, and so does a key
+                         in a field with which the provider signs in to an MCP server
   block                — refuses transfer / raises DLPBlockError on detected secrets
   redact               — replaces matches with [REDACTED:rule_id] (blocks on byte-exact routes)
   warn                 — logs findings, permits transfer without modifying text
@@ -982,7 +983,7 @@ def _span(rule: _Rule, match: "re.Match[str]") -> Tuple[int, int]:
 _WARN_INTERVAL_SECONDS = 60.0
 _WARN_KEYS_MAX = 64
 _warn_lock = threading.Lock()
-# (action, rule ids) -> [time last logged, warnings suppressed since]
+# (action and hint, rule ids) -> [time last logged, warnings suppressed since]
 _warn_state: OrderedDict[Tuple[str, Tuple[str, ...]], List[float]] = OrderedDict()
 
 
@@ -1004,7 +1005,7 @@ def _warn_findings(
     counts: Dict[str, int] = {}
     for finding in findings:
         counts[finding.rule_id] = counts.get(finding.rule_id, 0) + 1
-    key = (action, tuple(sorted(counts)))
+    key = (action + hint, tuple(sorted(counts)))
     moment = time.monotonic() if now is None else now
     with _warn_lock:
         state = _warn_state.get(key)
@@ -1029,15 +1030,6 @@ def _warn_findings(
         hint,
     )
     return True
-
-
-def _refused_findings(mode: str, findings: List[DLPMatch]) -> List[DLPMatch]:
-    """The findings for which *mode* refuses a request that it does not redact."""
-    if mode == "warn":
-        return []
-    if mode == "block-keys":
-        return [finding for finding in findings if finding._is_key]
-    return findings
 
 
 def _key_refusal(refused: List[DLPMatch]) -> str:
@@ -1072,6 +1064,21 @@ _MCP_SERVER_LISTS = ("mcp_servers", "tools")
 _MCP_SERVER_FIELDS = frozenset({"authorization_token", "authorization", "headers"})
 
 
+def _mcp_sign_ins(parsed: Any) -> Iterator[Tuple[str, Dict[str, Any], str]]:
+    """The fields of a request with which the provider signs in to an MCP server.
+
+    Each as its name for a person, the server, and its key in the server. Only a server
+    directly in one of the lists of the request counts, not the same name elsewhere.
+    ``redact`` leaves these fields alone, and ``block-keys`` permits a key in them.
+    """
+    for place in _MCP_SERVER_LISTS if isinstance(parsed, dict) else ():
+        entries = parsed.get(place)
+        for server in entries if isinstance(entries, list) else ():
+            if isinstance(server, dict) and server.get("type") in ("url", "mcp"):
+                for name in sorted(_MCP_SERVER_FIELDS.intersection(server)):
+                    yield f"{place}[].{name}", server, name
+
+
 def _refuse_json_constant(name: str) -> Any:
     """Refuse ``NaN`` and ``Infinity``, which ``json.dumps`` cannot write as JSON."""
     raise ValueError(f"non-standard JSON constant {name}")
@@ -1093,6 +1100,16 @@ def _unique_json_object(pairs: List[Any]) -> Dict[str, Any]:
             raise ValueError("repeated JSON object key")
         result[key] = value
     return result
+
+
+def _strict_json(text: str) -> Any:
+    """The JSON *text*, or :class:`ValueError` if writing it again would change it."""
+    return json.loads(
+        text,
+        parse_constant=_refuse_json_constant,
+        parse_float=_finite_json_float,
+        object_pairs_hook=_unique_json_object,
+    )
 
 
 class DLPScanner:
@@ -1221,6 +1238,32 @@ class DLPScanner:
                     stack.append(value)
         return findings
 
+    def _refusals(self, text: str, findings: List[DLPMatch]) -> Tuple[List[DLPMatch], str]:
+        """The *findings* of the request *text* for which the mode refuses it, when it does
+        not redact, and what ``block-keys`` adds to the warning of a request that it sends.
+        """
+        if self.mode != "block-keys":
+            return ([] if self.mode == "warn" else findings), ""
+        keys = [finding for finding in findings if finding._is_key]
+        fields: Set[str] = set()
+        if keys:
+            try:
+                parsed = _strict_json(text)
+            except (ValueError, RecursionError):
+                return keys, ""
+            for field_name, server, name in _mcp_sign_ins(parsed):
+                value = json.dumps(server[name])
+                if any(finding._is_key for finding in self.scan_request_text(value)):
+                    fields.add(field_name)
+                    server[name] = ""
+            if fields:  # The same key can also stand in another place.
+                rest = self.scan_request_text(json.dumps(parsed))
+                keys = [finding for finding in rest if finding._is_key]
+        hint = _NOT_REFUSED
+        if fields:
+            hint += f" (a key in {', '.join(sorted(fields))} is sent for the sign-in there)"
+        return keys, hint
+
     def redact(self, text: str) -> str:
         """Return a copy of *text* with all secrets replaced by
         ``[REDACTED:<rule_id>]`` placeholders.
@@ -1273,21 +1316,12 @@ class DLPScanner:
         redacted as text.
         """
         try:
-            parsed = json.loads(
-                text,
-                parse_constant=_refuse_json_constant,
-                parse_float=_finite_json_float,
-                object_pairs_hook=_unique_json_object,
-            )
+            parsed = _strict_json(text)
         except (ValueError, RecursionError):
             return self.redact(text)
         if not isinstance(parsed, (dict, list)):
             return self.redact(text)
-        servers: Set[int] = set()
-        if isinstance(parsed, dict):
-            for field in _MCP_SERVER_LISTS:
-                entries = parsed.get(field)
-                servers.update(map(id, entries if isinstance(entries, list) else ()))
+        sign_ins = {(id(server), name) for _, server, name in _mcp_sign_ins(parsed)}
         changed = False
         stack: List[Any] = [parsed]
         while stack:
@@ -1295,10 +1329,11 @@ class DLPScanner:
             if isinstance(node, dict):
                 if node.get("type") in ("thinking", "redacted_thinking"):
                     continue
-                kept = _OPAQUE_JSON_FIELDS
-                if id(node) in servers and node.get("type") in ("url", "mcp"):
-                    kept |= _MCP_SERVER_FIELDS
-                items = [(k, v) for k, v in node.items() if k not in kept]
+                items = [
+                    (k, v)
+                    for k, v in node.items()
+                    if k not in _OPAQUE_JSON_FIELDS and (id(node), k) not in sign_ins
+                ]
             else:
                 items = list(enumerate(node))
             for key, value in items:

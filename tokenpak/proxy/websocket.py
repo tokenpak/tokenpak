@@ -176,6 +176,7 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
             dlp_mode = ""
             dlp_findings: list[Any] = []
             dlp_refused: list[Any] = []
+            dlp_hint = ""
             dlp_failed = False
             dlp_invalid_mode = False
             # Nothing of a scanner error is kept: its text can quote the request.
@@ -183,9 +184,7 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
             # theirs shows the error.
             try:
                 from tokenpak.security.dlp import (
-                    _NOT_REFUSED,
                     DLPScanner,
-                    _refused_findings,
                     _warn_findings,
                     resolve_dlp_mode,
                 )
@@ -202,7 +201,7 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
                             req_data = json.loads(raw_bytes)
                     else:
                         dlp_findings = dlp.scan_request_text(dlp_text)
-                        dlp_refused = _refused_findings(dlp_mode, dlp_findings)
+                        dlp_refused, dlp_hint = dlp._refusals(dlp_text, dlp_findings)
             except Exception as exc:
                 dlp_failed = True
                 if type(exc).__name__ == "InvalidDLPModeError":
@@ -222,7 +221,7 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
                         action="detected on websocket route; request blocked"
                         if dlp_refused
                         else "detected in outbound request",
-                        hint=_NOT_REFUSED if dlp_mode == "block-keys" and not dlp_refused else "",
+                        hint="" if dlp_refused else dlp_hint,
                     )
                 if dlp_refused:
                     reason = "Blocked by DLP policy"
