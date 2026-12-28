@@ -17,9 +17,15 @@ must round-trip cleanly against the real bytes/headers produced by:
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 from dataclasses import fields
+from pathlib import Path
 
+import pytest
+
+from tokenpak.protocol import control_plane_contract as contract
 from tokenpak.protocol.control_plane_contract import (
     ERR_SESSION_REROUTE_RECOMMENDED,
     ERR_SPEND_GUARD_BLOCKED,
@@ -45,12 +51,14 @@ from tokenpak.proxy.tokenpak_guard.contracts import (
     PreflightDecision,
     RiskEstimate,
 )
+from tokenpak.proxy.tokenpak_guard.rolling_caps import CapBreach
 from tokenpak.sdk import (
     SessionRerouteError,
     SpendGuardBlockedError,
     parse_control_plane_error,
     parse_reroute_headers,
 )
+from tokenpak.sdk.client import _KNOWN_CONTROL_PLANE_ERROR_TYPES
 
 
 def _sample_risk() -> RiskEstimate:
@@ -205,6 +213,83 @@ def test_guard_block_payload_parity_with_live_block_response_emitters():
         )
         assert sdk_err.reason == parsed.reason
         assert sdk_err.pending_id == parsed.pending_id
+
+
+_ROOT = Path(__file__).resolve().parents[2]
+_TYPE = r"tokenpak_(?:spend_guard|guard|reroute)_[a-z_]+"
+
+
+def _sent_types() -> set[str]:
+    """Each error type in the code of the proxy, also one that no test sends."""
+    found: set[str] = set()
+    other: set[str] = set()
+    for path in (_ROOT / "tokenpak/proxy").rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if "tokenpak_" not in text:
+            continue
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.Constant) and re.fullmatch(_TYPE, str(node.value)):
+                found.add(node.value)
+            elif isinstance(node, ast.Dict):  # A type with a name of another form.
+                for key, value in zip(node.keys, node.values):
+                    if isinstance(key, ast.Constant) and key.value == "type":
+                        names = {
+                            str(n.value) for n in ast.walk(value) if isinstance(n, ast.Constant)
+                        }
+                        found |= {name for name in names if name.startswith("tokenpak_")}
+            elif isinstance(node, ast.Call) and getattr(node.func, "id", "") == "ContextVar":
+                other.add(node.args[0].value)  # type: ignore[attr-defined]
+    return found - other
+
+
+def _typescript(path: str, name: str) -> set[str]:
+    text = (_ROOT / path).read_text(encoding="utf-8")
+    listed = re.search(rf"const {name}[^=]*= \[(.*?)\];", text, re.S)
+    assert listed, f"{path} has no list {name}"
+    return set(re.findall(r"'(\w+)'", listed[1]))
+
+
+@pytest.mark.parametrize("path", ["sdk/src/ControlClient.ts", "sdk/dist/ControlClient.js"])
+def test_the_contract_and_both_sdks_know_each_type_that_the_proxy_sends(path):
+    sent = _sent_types()
+    assert len(sent) >= 15
+    assert contract._ERROR_TYPES == sent
+    assert _KNOWN_CONTROL_PLANE_ERROR_TYPES == sent
+    assert _typescript(path, "GUARD_ERROR_TYPES") == sent - {ERR_SESSION_REROUTE_RECOMMENDED}
+    assert _typescript(path, "HARD_STOPS") == set(contract._HARD_STOPS) < sent
+
+
+@pytest.mark.parametrize("status", [402, 503])
+@pytest.mark.parametrize("error_type", sorted(contract._ERROR_TYPES))
+def test_each_type_has_one_class_and_one_default(error_type, status):
+    for sent in ({}, {"retryable": True}, {"retryable": False}):
+        body = {"error": {"type": error_type, "message": "Not sent.", **sent}}
+        found = parse_control_plane_error(status, body)
+        assert found is not None and found.status_code == status
+        if error_type == ERR_SESSION_REROUTE_RECOMMENDED:
+            assert isinstance(found, SessionRerouteError)
+            continue
+        assert isinstance(found, SpendGuardBlockedError) and found.error_type == error_type
+        expected = sent.get("retryable", error_type not in contract._HARD_STOPS)
+        assert found.retryable is expected
+        assert TokenPakGuardBlockPayload.from_dict(body).retryable is expected
+    assert parse_control_plane_error(500, body) is None
+
+
+def test_a_rolling_cap_is_a_hard_stop_for_each_reader():
+    breach = CapBreach("per_agent_cost_usd", "coder", 3600, 9.0, 10.0, 2.0, 60)
+    live = json.loads(block_response.build_rolling_cap_block(breach))
+    assert live["error"]["type"] == ERR_TOKENPAK_GUARD_ROLLING_CAP_BLOCKED
+    assert live["error"]["retryable"] is False
+    earlier = {"error": {k: v for k, v in live["error"].items() if k != "retryable"}}
+    for body in (live, earlier):  # An earlier proxy did not send the field.
+        assert TokenPakGuardBlockPayload.from_dict(body).retryable is False
+        found = parse_control_plane_error(402, body)
+        assert isinstance(found, SpendGuardBlockedError)
+        assert found.error_type == ERR_TOKENPAK_GUARD_ROLLING_CAP_BLOCKED
+        assert found.is_hard_stop and not found.retryable
+        assert found.pending_id is None and found.approval_prompt is None
+        assert str(found) == live["error"]["message"] and found.raw == body
 
 
 def test_session_reroute_payload_parity_with_live_reroute_emitter():

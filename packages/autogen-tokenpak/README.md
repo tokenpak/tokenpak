@@ -14,9 +14,7 @@ TokenPak integration for Microsoft AutoGen — automatic context compression for
 
 ## Installation
 
-```bash
-pip install autogen-tokenpak
-```
+This package is not published. Do not install the name `autogen-tokenpak` from PyPI.
 
 ## Quick Start
 

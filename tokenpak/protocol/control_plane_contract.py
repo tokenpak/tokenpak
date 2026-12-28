@@ -38,11 +38,37 @@ ERR_TOKENPAK_GUARD_CANCELLED: str = "tokenpak_spend_guard_cancelled"
 ERR_TOKENPAK_GUARD_REPROMPT: str = "tokenpak_spend_guard_reprompt"
 ERR_TOKENPAK_GUARD_ROLLING_CAP_BLOCKED: str = "tokenpak_spend_guard_rolling_cap_blocked"
 INFO_TOKENPAK_GUARD_ESTIMATE: str = "tokenpak_spend_guard_estimate"
+#: Refusals that no answer releases, also when the proxy sends no ``retryable``.
+_HARD_STOPS = (
+    ERR_TOKENPAK_GUARD_HARD_BLOCKED,
+    ERR_TOKENPAK_GUARD_ROLLING_CAP_BLOCKED,
+    "tokenpak_guard_cancel_incomplete",
+    "tokenpak_guard_hold_already_settled",
+)
 
 # Backwards-compatible aliases for legacy imports.
 ERR_SPEND_GUARD_BLOCKED: str = ERR_TOKENPAK_GUARD_BLOCKED
 ERR_SPEND_GUARD_HARD_BLOCKED: str = ERR_TOKENPAK_GUARD_HARD_BLOCKED
 ERR_SESSION_REROUTE_RECOMMENDED: str = "tokenpak_reroute_recommended"
+
+#: Each ``error.type`` of TokenPak that the proxy can send with 402 or 503.
+_ERROR_TYPES: frozenset[str] = frozenset(
+    {
+        *_HARD_STOPS,
+        ERR_TOKENPAK_GUARD_BLOCKED,
+        ERR_TOKENPAK_GUARD_PENDING,
+        ERR_TOKENPAK_GUARD_REPROMPT,
+        # These two only when the format of the request is unknown.
+        ERR_TOKENPAK_GUARD_CANCELLED,
+        INFO_TOKENPAK_GUARD_ESTIMATE,
+        ERR_SESSION_REROUTE_RECOMMENDED,
+        "tokenpak_guard_evaluator_body_refused",
+        "tokenpak_guard_replay_route_mismatch",
+        "tokenpak_reroute_unavailable",
+        "tokenpak_spend_guard_reservation_blocked",
+        "tokenpak_spend_guard_unavailable",
+    }
+)
 
 # Canonical inline directive keys ratified in TPK-1.0.
 TPK_DIRECTIVE_KEYS: frozenset[str] = frozenset(
@@ -159,7 +185,7 @@ class TokenPakGuardBlockPayload:
             requires_approval=err.get("requires_approval"),
             approval_prompt=err.get("approval_prompt"),
             approval_prompt_available=err.get("approval_prompt_available"),
-            retryable=bool(err.get("retryable", err_type != ERR_TOKENPAK_GUARD_HARD_BLOCKED)),
+            retryable=bool(err.get("retryable", err_type not in _HARD_STOPS)),
             recovery_status=err.get("recovery_status"),
         )
 

@@ -4,7 +4,6 @@
 
 **TokenPak integration for Langfuse** — Visualize context packs in your traces so developers see structured blocks instead of raw prompts.
 
-[![PyPI version](https://img.shields.io/pypi/v/langfuse-tokenpak)](https://pypi.org/project/langfuse-tokenpak/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 ---
@@ -26,13 +25,7 @@ Every block shows: type, priority, token count, compression status, and provenan
 
 ## Install
 
-```bash
-pip install langfuse-tokenpak
-# Optional: install with Langfuse
-pip install "langfuse-tokenpak[langfuse]"
-# Optional: install with LangChain support
-pip install "langfuse-tokenpak[langchain]"
-```
+This package is not published. Do not install the name `langfuse-tokenpak` from PyPI.
 
 ---
 
@@ -205,4 +198,3 @@ If Langfuse is not installed or unavailable, all tracing operations silently no-
 - [TokenPak Docs](https://tokenpak.dev)
 - [Langfuse Docs](https://langfuse.com/docs)
 - [Integration Guide](https://tokenpak.dev/integrations/langfuse)
-- [PyPI](https://pypi.org/project/langfuse-tokenpak/)

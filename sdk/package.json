@@ -40,7 +40,9 @@
     "axios": "^1.22.0"
   },
   "overrides": {
-    "follow-redirects": "1.16.2"
+    "follow-redirects": "1.16.2",
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.8"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",

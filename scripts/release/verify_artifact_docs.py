@@ -49,16 +49,56 @@ OFFLINE_SCRIPTS = {
     "tokenpak-repair": "tokenpak._offline_repair:main",
     "tokenpak-history": "tokenpak._offline_history:main",
 }
-OFFLINE_MODULES = {"tokenpak/_offline_repair.py", "tokenpak/_offline_history.py"}
+# Named here, not read from the table, so that a changed table cannot hide one.
+SOURCE_ONLY_ADAPTERS = ("langchain-tokenpak",)
+ARCHIVED_ADAPTERS = (
+    "autogen-tokenpak",
+    "crewai-tokenpak",
+    "langfuse-tokenpak",
+    "llamaindex-tokenpak",
+    "tokenpak-agents",
+)
+SOURCE_ONLY = (*SOURCE_ONLY_ADAPTERS, "tokenpak-local", "tokenpak-vectordb")
+UNPUBLISHED = (*SOURCE_ONLY, *ARCHIVED_ADAPTERS)
+
+
+def _installs_unpublished(text):
+    """The unpublished names that a command installs by name. A source path is fine."""
+    text = re.sub(r"\\\r?\n", " ", text)
+    tool = r"(?i)\b(?:pip[3x]?|uvx?|poetry)\b[^\n\x60]*(?<![\w./\\-])"
+    return [
+        name
+        for name in UNPUBLISHED
+        if re.search(tool + name.replace("-", "[-_.]") + r"(?![\w-])", text)
+    ]
+
+
+def _adapter_table(text):
+    """Require one row in the known form, with the known status, for each adapter."""
+    known = {
+        **dict.fromkeys(SOURCE_ONLY_ADAPTERS, "In-repo (not yet published to PyPI"),
+        **dict.fromkeys(ARCHIVED_ADAPTERS, "Inactive / Archived"),
+    }
+    rows = [line for line in text.splitlines() if "|" in line][2:]
+    for name, status in known.items():
+        form = rf"\| \*\*\[{name}\]\(\./{name}/\)\*\* \|[^|]+\| {re.escape(status)}[^|]*\|"
+        _require(
+            sum(bool(re.fullmatch(form, row)) for row in rows) == 1,
+            f"packages/README.md needs one row for {name}: {status}",
+        )
+    _require(len(rows) == len(known), "packages/README.md has an unknown or duplicate row")
 
 
 def _expected_scripts(paths):
-    found = OFFLINE_MODULES.intersection(paths)
-    _require(not found or found == OFFLINE_MODULES, "incomplete offline recovery modules")
-    return {**SCRIPTS, **OFFLINE_SCRIPTS} if found else SCRIPTS.copy()
+    """The two main commands, and each offline command whose module is in ``paths``."""
+    found = dict(SCRIPTS)
+    for name, target in OFFLINE_SCRIPTS.items():
+        if target.split(":")[0].replace(".", "/") + ".py" in paths:
+            found[name] = target
+    return found
 
 
-def _offline_guide(text):
+def _offline_guide(text, tools=OFFLINE_SCRIPTS):
     """Check only fixed shapes and return parsed commands for installed parser verification."""
     allowed = {
         ("tokenpak-repair",),
@@ -66,6 +106,8 @@ def _offline_guide(text):
         ("tokenpak-repair", "--client", "continue"),
         ("tokenpak-repair", "--client", "aider", "--confirm", "PREVIEW_ID"),
         ("tokenpak-repair", "--client", "continue", "--confirm", "PREVIEW_ID"),
+        ("tokenpak-repair", "--client", "cursor"),
+        ("tokenpak-repair", "--client", "cursor", "--confirm", "PREVIEW_ID"),
         ("tokenpak-history", "--store", "canonical"),
         (
             "tokenpak-history",
@@ -77,6 +119,7 @@ def _offline_guide(text):
             "PREVIEW_ID",
         ),
     }
+    allowed = {command for command in allowed if command[0] in tools}
     found = set()
     commands = []
     issues = []
@@ -362,7 +405,7 @@ def _examples(path, text, adapters):
                 if "install" in args:
                     packages = {"tokenpak"} if tool == "npm" else set(adapters)
                     if any(re.split(r"[@=<>\[]", arg)[0] in packages for arg in args):
-                        errors.append(f"{location} installation claims a source-only package")
+                        errors.append(f"{location} installation claims an unpublished package")
         if not cleaned and re.search(r"\bsystemctl\s+stop\s+tokenpak\b", direct):
             errors.append(f"{location} undo routing before stopping the proxy")
     if pending:
@@ -491,13 +534,11 @@ def verify(args):
         and re.search(r"(?m)^\s*shape:\s*\[slim, dev, full\]\s*$", workflow),
         "review test matrix",
     )
-    adapters = sorted(
-        re.findall(
-            r"(?m)^\| \*\*\[([\w-]+)\].*In-repo \(not yet published to PyPI\)",
-            read("packages/README.md"),
-        )
-    )
-    _require(len(set(adapters)) == 5, "review source-only adapters")
+    _adapter_table(read("packages/README.md"))
+    for name in UNPUBLISHED:
+        path = f"packages/{name}/README.md"
+        for found in _installs_unpublished(read(path)):
+            errors.append(f"{path} installs the unpublished name {found}")
     npm = {}
     for location in ("sdk", "packages/tokenpak-js"):
         package = json.loads(read(location + "/package.json"))
@@ -507,7 +548,11 @@ def verify(args):
     minor = published.rsplit(".", 1)[0]
     supported = re.findall(r"(?m)^\|\s*([\d.]+x)\b[^|]*\|\s*✅", security)
     unsupported_rows = re.findall(r"(?m)^\|\s*<\s*([\d.]+)\b[^|]*\|\s*❌", security)
-    if supported != [line] or (unsupported_rows and unsupported_rows != [minor]):
+    # The commit of a minor release already names its own line, before it is public.
+    if not any(
+        supported == [f"{own}.x"] and unsupported_rows in ([], [own])
+        for own in (minor, version.rsplit(".", 1)[0])
+    ):
         errors.append(f"SECURITY.md expected only {line} per supplied public wheel")
     roadmap = read("docs/roadmap.md")
     roadmap_versions = re.findall(rf"(?m)^##\s+Latest published release:\s+v({VERSION})\b", roadmap)
@@ -517,12 +562,14 @@ def verify(args):
         )
     examples = []
     for path in GUIDES:
-        parsed, issues = _examples(path, read(path), adapters)
+        parsed, issues = _examples(path, read(path), UNPUBLISHED)
         examples.extend(parsed)
         errors.extend(issues)
     offline_commands = []
     if _expected_scripts(payload) != SCRIPTS:
-        offline_commands, offline_issues = _offline_guide(read("docs/offline-repair.md"))
+        offline_commands, offline_issues = _offline_guide(
+            read("docs/offline-repair.md"), _expected_scripts(payload)
+        )
         errors.extend(offline_issues)
     all_examples = [(loc, "tokenpak", argv) for loc, argv in examples] + list(offline_commands)
     installations = {}
@@ -561,18 +608,15 @@ def verify(args):
         "installed": installations,
         "distribution": "tokenpak",
         "scripts": _expected_scripts(payload),
-        "source_only": {"python": adapters, "npm": npm},
+        "source_only": {"python": list(SOURCE_ONLY), "npm": npm},
+        "archived": {"python": list(ARCHIVED_ADAPTERS)},
         "general_home_precedence": ["TOKENPAK_HOME", "populated ~/.tpk", "populated ~/.tokenpak"],
         "general_read_fallback": ["existing ~/.tpk", "existing ~/.tokenpak", "~/.tpk"],
         "synthetic_cases": [
             "home precedence",
             "migration preview and apply",
             "Claude routing preview and soft removal",
-            *(
-                ["offline repair and history previews"]
-                if _expected_scripts(payload) != SCRIPTS
-                else []
-            ),
+            *(f"{name} preview" for name in OFFLINE_SCRIPTS if name in _expected_scripts(payload)),
         ],
         "new_install": "~/.tpk",
         "docs_revision": docs,
@@ -597,6 +641,7 @@ def main(argv=None):
         with args.output.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, sort_keys=True, indent=2)
             stream.write("\n")
+        print(*report["errors"], sep="\n", file=sys.stderr)
         return 1 if report["errors"] else 0
     except (
         ValueError,

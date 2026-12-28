@@ -134,7 +134,7 @@ def client(tmp_path, monkeypatch: pytest.MonkeyPatch, reservations: str):
     made: list[_Rig] = []
     clients: list[_Client] = []
 
-    def make(kind: str, published: str = "") -> _Client:
+    def make(kind: str, published: str = "", hook: Any = None) -> _Client:
         """With ``published``, the agents go on in this session of TokenPak 1.38.0."""
         if published:
             with closing(sqlite3.connect(tmp_path / "guard.db")) as conn:
@@ -146,7 +146,7 @@ def client(tmp_path, monkeypatch: pytest.MonkeyPatch, reservations: str):
                     (time.time() + 600,),
                 )
                 conn.commit()
-        made.append(_Rig(tmp_path))
+        made.append(_Rig(tmp_path, hook))
         c = _Client(made[-1], kind)
         clients.append(c)
         c.session = published or LEAD
@@ -541,6 +541,227 @@ def test_an_accepted_unnamed_tool_loop_goes_on_beside_a_named_hold(client, text,
     assert (len(c.sent), _rows(c)) == (2, before)
     assert c.answer(LEAD, "yes").status_code == 200
     assert c.status() == {held: "consumed"}
+
+
+def _switch(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+    """A transform that sends the requests for one model to another one."""
+    data = json.loads(body)
+    data["model"] = data["model"].replace("gpt-4o", "gpt-4o-mini")
+    return json.dumps(data).encode(), 100, 100, 0
+
+
+@pytest.mark.parametrize("before", ["no_hold", "live", "late"])
+@pytest.mark.parametrize("words", ["allow=session", "allow=15m"])
+@pytest.mark.parametrize("hook", [None, _switch], ids=["same_model", "other_model"])
+def test_an_unnamed_grant_goes_on_beside_a_named_hold(client, words, before, hook):
+    """The grant, also of an expired hold, is for the model that the transform chose."""
+    c = client("codex_responses", hook=hook)
+    body = c.body("Question", large="x")
+    if before != "no_hold":
+        _error(c.post(body, c.named()))
+    if before == "late":
+        c.expire()
+    body["input"] += c.body(f"[TPK: {words}] go")["input"]
+    assert c.post(body, c.named()).status_code == 200
+    other = {**c.body("Question of the agent", large="y"), "model": "gpt-4-turbo"}
+    held = _error(c.post(other, c.named(A)))["pending_id"]
+    body["input"] += TOOL
+    assert c.post(body, c.named()).status_code == 200
+    # The same text with a new reply in front of the tool result is another directive.
+    body["input"][-3:-2] = c.body(f"[TPK: {words}] go on")["input"]
+    assert _error(c.post(body, c.named()))["reason"] == "reply_target_uncertain"
+    assert (len(c.sent), c.status()[held]) == (2, "pending")
+
+
+def _switching(on: list[bool]) -> Any:
+    return lambda *a: _switch(*a) if on[0] else (a[0], 100, 100, 0)
+
+
+@pytest.mark.parametrize("first", [False, True], ids=["to_other_model", "from_other_model"])
+@pytest.mark.parametrize(
+    ("words", "ended"),
+    [
+        ("allow=15m", "active"),
+        ("allow=session", "active"),
+        ("allow=15m", "expired"),
+        ("allow=15m", "cancelled"),
+        ("allow=session", "cancelled"),
+        ("allow=15m max=$0.07", "consumed"),
+        ("allow=session max=$0.07", "consumed"),
+    ],
+)
+def test_an_unnamed_directive_opens_no_grant_for_another_model(client, words, ended, first):
+    """The model of its first request had the grant. The transform now chooses another one."""
+    on = [first]
+    c = client("codex_responses", hook=_switching(on))
+    body = c.body(f"[TPK: {words}] go", large="x")
+    assert c.post(body, c.named()).status_code == 200
+    if ended == "expired":
+        c.sql("UPDATE context_approvals SET expires_at = ?", (time.time() - 1,))
+    elif ended == "cancelled":
+        assert c.post(c.body("[TPK: cancel]"), c.named()).status_code == 200
+    elif ended == "consumed":
+        c.sql("UPDATE context_approvals SET remaining_cost = 0")
+    other = {**c.body("Question of the agent", large="y"), "model": "gpt-4-turbo"}
+    held = _error(c.post(other, c.named(A)))["pending_id"]
+    before, sent = _rows(c), len(c.sent)
+    on[0] = not first
+    body["input"] += TOOL
+    assert _error(c.post(body, c.named()))["reason"] == "reply_target_uncertain"
+    assert (_rows(c), len(c.sent), c.status()[held]) == (before, sent, "pending")
+    assert c.rig.rows("budget_reservations", "status").count("active") == 0
+
+
+@pytest.mark.parametrize("on", [[False], [True]], ids=["same_model", "other_model"])
+@pytest.mark.parametrize("words", ["allow=once", "bypass", "allow=15m", "allow=session"])
+def test_a_used_directive_is_no_answer_to_a_named_hold(client, words, on):
+    """Its small tool loop goes on for the model that the transform chose, and gets no approval."""
+    c = client("codex_responses", hook=_switching(on))
+    body = c.body(f"[TPK: {words}] go")
+    assert c.post(body, c.named()).status_code == 200
+    other = {**c.body("Question of the agent", large="y"), "model": "gpt-4-turbo"}
+    held = _error(c.post(other, c.named(A)))["pending_id"]
+    grants = c.rig.rows("context_approvals", "scope_key")
+    body["input"] += TOOL
+    assert c.post(body, c.named()).status_code == 200
+    assert (len(c.sent), c.status()) == (2, {held: "pending"})
+    assert c.rig.rows("context_approvals", "scope_key") == grants
+
+
+@pytest.mark.parametrize("words", ["allow=once", "bypass"])
+def test_a_used_one_request_directive_approves_no_request_for_another_model(client, words):
+    on = [False]
+    c = client("codex_responses", hook=_switching(on))
+    body = c.body(f"[TPK: {words}] go", large="x")
+    assert c.post(body, c.named()).status_code == 200
+    other = {**c.body("Question of the agent", large="y"), "model": "gpt-4-turbo"}
+    held = _error(c.post(other, c.named(A)))["pending_id"]
+    on[0] = True
+    body["input"] += TOOL
+    _error(c.post(body, c.named()))
+    assert (len(c.sent), c.status()[held]) == (1, "pending")
+
+
+def _long_loop(body: dict[str, Any]) -> dict[str, Any]:
+    """The tool loop of ``body`` with a result that needs an approval."""
+    return {**body, "input": [*body["input"], TOOL[0], {**TOOL[1], "output": "word " * 16_000}]}
+
+
+@pytest.mark.parametrize("hook", [None, _switch], ids=["same_model", "other_model"])
+@pytest.mark.parametrize("named", [False, True], ids=["alone", "beside_a_named_hold"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["renewed", "cancelled"])
+@pytest.mark.parametrize(
+    ("limit", "status"),
+    [("max=1k_tokens", 402), ("max=$0.002", 402), ("max=90k_tokens", 200), ("max=$1", 200)],
+)
+def test_a_used_directive_gets_only_the_limit_of_a_newer_grant(
+    client, limit, status, cancel, named, hook
+):
+    c = client("codex_responses", hook=hook)
+    first, newer = c.body("[TPK: allow=15m] go"), c.body(f"[TPK: allow=session {limit}] short")
+    assert c.post(first, c.named()).status_code == 200
+    if cancel:
+        assert c.post(c.body("[TPK: cancel]"), c.named()).status_code == 200
+    time.sleep(0.05)  # The clock of Windows has steps of 16 ms.
+    assert c.post(newer, c.named()).status_code == 200
+    if named:
+        other = {**c.body("Question of the agent", large="y"), "model": "gpt-4-turbo"}
+        _error(c.post(other, c.named(A)))
+    money, sent = c.rig.rows("context_approvals", "remaining_cost"), len(c.sent)
+    assert c.post(_long_loop(first), c.named()).status_code == status
+    assert len(c.sent) == sent + (status == 200)
+    left = c.rig.rows("context_approvals", "remaining_cost")
+    if status == 402:
+        assert left == []  # As for each request above the limit of the grant.
+    else:
+        assert left[0] < money[0] if "$" in limit else left == money == [None]
+        assert c.post(_long_loop(newer), c.named()).status_code == 200
+
+
+@pytest.mark.parametrize("hook", [None, _switch], ids=["same_model", "other_model"])
+@pytest.mark.parametrize("words", ["allow=15m max=$1", "allow=session max=90k_tokens"])
+@pytest.mark.parametrize("agent", [None, LEAD, A], ids=["unnamed", "lead", "agent"])
+@pytest.mark.parametrize("late", [False, True], ids=["at_once", "late_answer"])
+def test_the_tool_loop_of_the_newest_grant_goes_on(client, words, agent, late, hook):
+    """The older grant had ended or not, and an answer to an expired hold opens one too."""
+    c = client("codex_responses", hook=hook)
+    headers = c.named() if agent is None else c.named(agent)
+    assert c.post(c.body("[TPK: allow=session] older"), headers).status_code == 200
+    if late:
+        assert c.post(c.body("[TPK: cancel]"), headers).status_code == 200
+        _error(c.post(c.body("Question", large="x"), headers))
+        c.expire()
+    time.sleep(0.05)
+    body = c.body(f"[TPK: {words}] go", large="x" if late else "")
+    assert c.post(body, headers).status_code == 200
+    grants = c.rig.rows("context_approvals", "remaining_cost")
+    for _ in range(2):
+        assert c.post(_long_loop(body), headers).status_code == 200
+    assert c.rig.rows("context_approvals", "remaining_cost") == grants
+
+
+@pytest.mark.parametrize("agent", [LEAD, A])
+def test_a_used_directive_of_one_thread_gets_the_newer_grant_of_another(client, agent):
+    c = client("codex_responses")
+    first = c.body("[TPK: allow=15m] go")
+    assert c.post(first, c.named(agent)).status_code == 200
+    assert c.post(_long_loop(first), c.named(agent)).status_code == 200
+    time.sleep(0.05)
+    newer = c.body("[TPK: allow=session max=1k_tokens] short")
+    assert c.post(newer, c.named(B)).status_code == 200
+    _error(c.post(_long_loop(first), c.named(agent)))
+    assert len(c.sent) == 3
+
+
+@pytest.mark.parametrize(("limit", "status"), [("max=1k_tokens", 402), ("max=$1", 200)])
+def test_a_sub_agent_uses_the_newer_grant_of_the_lead(client, limit, status):
+    """The directive in its own text approves nothing, before and after the newer grant."""
+    c = client("claude")
+    text = "[TPK: allow=15m] " + "word " * 16_000
+    assert c.ask(LEAD, "[TPK: allow=15m] go").status_code == 200
+    assert c.ask(A, text).status_code == 200
+    time.sleep(0.05)
+    assert c.ask(LEAD, f"[TPK: allow=session {limit}] short").status_code == 200
+    assert c.ask(A, text).status_code == status
+    assert len(c.rig.rows("context_approvals", "scope_key")) == 1
+
+
+@pytest.mark.parametrize("renewed", [False, True], ids=["first", "renewed"])
+def test_the_grant_of_an_older_version_goes_on_after_the_upgrade(client, renewed):
+    """TokenPak 1.38.0 kept the time of the first grant of a model when another one followed."""
+    c = client("codex_responses")
+    body = c.body("[TPK: allow=session max=$1] go")
+    assert c.post(body, c.named()).status_code == 200
+    if renewed:
+        c.sql(
+            "UPDATE expired_approval_uses SET used_at = used_at - 60 WHERE reply_hash LIKE 'grant:%'"
+        )
+    before = c.rig.rows("context_approvals", "remaining_cost")
+    assert c.post(_long_loop(body), c.named()).status_code == 200
+    # Then the request uses the grant as one without the directive does.
+    charged = c.rig.rows("context_approvals", "remaining_cost") != before
+    assert charged == renewed
+
+
+@pytest.mark.parametrize("ended", ["", "cancelled", "late"])
+@pytest.mark.parametrize("words", ["allow=session", "allow=15m", "allow=once", "bypass"])
+def test_a_refused_directive_starts_no_unnamed_tool_loop(client, words, ended):
+    """The guard saw it, but its request was held. The same text without a thread is refused."""
+    c = client("codex_responses")
+    body = c.body(f"[TPK: {words} max=10k_tokens] go")
+    body["input"] += TOOL
+    body["max_output_tokens"] = 12000
+    own = _error(c.post(body, c.named(A)))["pending_id"]
+    if ended == "cancelled":
+        assert c.ask(A, "no").status_code == 200
+        own = c.hold(B)
+    elif ended == "late":
+        c.expire()
+    before = _rows(c)
+    body["max_output_tokens"] = 16
+    assert _error(c.post(body, c.named()))["reason"] == "reply_target_uncertain"
+    assert (c.sent, _rows(c)) == ([], before)
+    assert c.status()[own] in ("pending", "expired")
 
 
 @pytest.mark.parametrize("tool", [[], TOOL], ids=["text", "tool_result"])

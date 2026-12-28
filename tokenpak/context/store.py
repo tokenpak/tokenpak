@@ -631,6 +631,11 @@ class ContextStore:
         with _without_waiting(conn):
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
+    def _has_manifest(self, manifest_id: str) -> bool:
+        """Whether a publication with this ID was ever finished in this store."""
+        with self._connect() as conn:
+            return self._grant_id_exists(conn, manifest_id)
+
     def _grant_id_exists(self, conn: sqlite3.Connection, scoped_id: str) -> bool:
         """True if *scoped_id* was ever used as a manifest/parent grant (active, expired, or revoked)."""
         if conn.execute("SELECT 1 FROM ctx_manifests WHERE manifest_id=?", (scoped_id,)).fetchone():

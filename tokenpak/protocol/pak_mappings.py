@@ -331,16 +331,18 @@ class ReroutePakEnvelope:
     format_version: str = REROUTE_FORMAT_VERSION
     extra: dict[str, Any] = field(default_factory=dict)
     extra_top_level: dict[str, Any] = field(default_factory=dict)
+    #: Fields of the Pak that ``Pak`` does not have, such as ``reroute_metadata``.
+    extra_pak_fields: dict[str, Any] = field(default_factory=dict)
 
 
 def pak_to_reroute_dict(envelope: ReroutePakEnvelope) -> dict[str, Any]:
-    """Serialize a ``ReroutePakEnvelope`` to wire JSON preserving unknown top-level keys."""
+    """Serialize a ``ReroutePakEnvelope`` to wire JSON preserving unknown keys."""
     payload: dict[str, Any] = {
         "format_version": envelope.format_version,
         "plan_id": envelope.plan_id,
         "target_model": envelope.target_model,
         "reason": envelope.reason,
-        "pak": envelope.pak.to_dict(),
+        "pak": {**envelope.extra_pak_fields, **envelope.pak.to_dict()},
     }
     if envelope.extra:
         payload["extra"] = dict(envelope.extra)
@@ -367,6 +369,7 @@ def pak_from_reroute_dict(data: Mapping[str, Any]) -> ReroutePakEnvelope:
         format_version=str(data.get("format_version", REROUTE_FORMAT_VERSION)),
         extra=extra,
         extra_top_level=unknown_top,
+        extra_pak_fields={k: v for k, v in pak_raw.items() if k not in _CANONICAL_PAK_KEYS},
     )
 
 

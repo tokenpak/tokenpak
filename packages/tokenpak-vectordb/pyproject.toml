@@ -23,9 +23,7 @@ classifiers = [
   "Topic :: Software Development :: Libraries",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = [
-  "tokenpak-sdk>=0.1.0",
-]
+dependencies = []
 
 [project.optional-dependencies]
 pinecone = ["pinecone-client>=3.0.0"]

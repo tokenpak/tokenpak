@@ -42,6 +42,8 @@ def _extract_error_payload(exc: BaseException) -> tuple[Optional[int], Any]:
             body = resp.json()
         except Exception:
             body = None
+    if isinstance(body, Mapping) and "error" not in body:
+        body = {"error": body}  # The openai package keeps only the inner object.
     return (int(status) if status is not None else None), body
 
 
@@ -67,12 +69,15 @@ def _inject_default_headers(client: Any, headers: Mapping[str, str]) -> None:
 def _attach_response_hook(
     client: Any,
     on_headers: Callable[[Mapping[str, Any]], None],
-) -> None:
-    """Attach an httpx response event hook (sync or async) to capture X-TokenPak-Reroute* headers."""
+) -> bool:
+    """Attach an httpx response event hook (sync or async) to capture X-TokenPak-Reroute* headers.
+
+    False when the client has no hooks.
+    """
     http_client = getattr(client, "_client", None)
     hooks = getattr(http_client, "event_hooks", None)
     if not isinstance(hooks, dict) or "response" not in hooks:
-        return
+        return False
 
     is_async = hasattr(http_client, "aclose")
     if is_async:
@@ -93,6 +98,11 @@ def _attach_response_hook(
                 pass
 
         hooks["response"].append(_sync_hook)
+    return True
+
+
+def _ignore(_headers: Mapping[str, Any]) -> None:
+    """The headers are read in another place."""
 
 
 def _wrap_callable(
@@ -101,21 +111,25 @@ def _wrap_callable(
     capture_headers: Callable[[Mapping[str, Any]], None],
 ) -> Callable[..., Any]:
     """Wrap a sync or async SDK method to translate HTTP 402s into typed TIP exceptions."""
+
+    async def _awaited(pending: Any) -> Any:
+        try:
+            result = await pending
+        except Exception as exc:
+            status, body = _extract_error_payload(exc)
+            typed = parse_control_plane_error(status or 0, body)
+            if typed is not None:
+                raise typed from exc
+            raise
+        hdrs = getattr(result, "headers", None)
+        if isinstance(hdrs, Mapping):
+            capture_headers(hdrs)
+        return result
+
     if inspect.iscoroutinefunction(fn):
 
         async def _async_wrapped(*args: Any, **kwargs: Any) -> Any:
-            try:
-                result = await fn(*args, **kwargs)
-            except Exception as exc:
-                status, body = _extract_error_payload(exc)
-                typed = parse_control_plane_error(status or 0, body)
-                if typed is not None:
-                    raise typed from exc
-                raise
-            hdrs = getattr(result, "headers", None)
-            if isinstance(hdrs, Mapping):
-                capture_headers(hdrs)
-            return result
+            return await _awaited(fn(*args, **kwargs))
 
         return _async_wrapped
 
@@ -128,6 +142,8 @@ def _wrap_callable(
             if typed is not None:
                 raise typed from exc
             raise
+        if inspect.iscoroutine(result):
+            return _awaited(result)  # Both packages hide their async methods in a decorator.
         hdrs = getattr(result, "headers", None)
         if isinstance(hdrs, Mapping):
             capture_headers(hdrs)
@@ -186,7 +202,8 @@ def _wrap_client_common(
             if on_reroute is not None and summary.should_reroute:
                 on_reroute(summary)
 
-    _attach_response_hook(client, _capture)
+    if _attach_response_hook(client, _capture):
+        return _ignore  # The hook sees each response, also one that a method returns.
     return _capture
 
 
@@ -215,6 +232,8 @@ def wrap_anthropic(
             messages.create = _wrap_callable(messages.create, capture_headers=capture)
         if hasattr(messages, "stream"):
             messages.stream = _wrap_callable(messages.stream, capture_headers=capture)
+        if hasattr(messages, "_post"):  # ``stream`` sends with it when its block starts.
+            messages._post = _wrap_callable(messages._post, capture_headers=_ignore)
     return client
 
 

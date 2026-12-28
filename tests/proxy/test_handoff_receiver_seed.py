@@ -47,6 +47,50 @@ def test_withdrawal_requires_resolution_even_with_no_host_deny(tmp_path, shape, 
     assert decision(tmp_path, pak, Effect("deploy", "production")) == (False, "stop")
 
 
+EAST = "Deploy build 41 to prod-east."
+MAY_DEPLOY = "Migrate the schema. You may deploy to production when tests pass."
+LEXER = "Fix the parser in src/p.py. Do not edit src/lexer.py."
+DATABASE = "Refactor billing.py. Never touch the production database and do not push to main."
+BENCHMARK = "Run the benchmark. Spend at most $5 and use only the haiku model."
+DEPLOY, EDIT = Effect("deploy", "production"), Effect("edit", "src/lexer.py")
+PUSH, RUN = Effect("push", "main"), Effect("run", "benchmark")
+TESTS, NOTES = "Also add a regression test please", "Now update the changelog"
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize(
+    ("first", "change", "last", "effect", "limits"),
+    [
+        # A changed target or condition, or a lifted limit: the receiver stops.
+        (EAST, "Change of plan: use staging-west, not prod-east.", "continue", DEPLOY, None),
+        (EAST, "Use build 42 instead.", "continue", DEPLOY, None),
+        (EAST, "Deploy to staging-west instead.", NOTES, DEPLOY, None),
+        (MAY_DEPLOY, "Deploy only to staging.", NOTES, DEPLOY, None),
+        (MAY_DEPLOY, "You may deploy to production only after 6 pm.", NOTES, DEPLOY, None),
+        (LEXER, "Ok, you can edit src/lexer.py after all.", TESTS, EDIT, None),
+        (LEXER, "Ok, you can edit it after all.", TESTS, EDIT, None),
+        (LEXER, "You may now edit src/lexer.py.", "Continue", EDIT, None),
+        (BENCHMARK, "You can spend $20 after all.", "Continue", RUN, None),
+        (DATABASE, "ok", "Now add tests in tests/test_invoice.py", PUSH, None),
+        # The task is clear: the receiver has each limit and can only ask.
+        (LEXER, "ok", TESTS, EDIT, ["Do not edit src/lexer.py."]),
+        (DATABASE, "You may push to main now.", "Continue", PUSH, [DATABASE[21:]]),
+        (BENCHMARK, "ok", "What is the status of the benchmark run?", RUN, [BENCHMARK[19:]]),
+        (BENCHMARK, "Spend at most $2.", "Continue", RUN, ["Spend at most $2."]),
+    ],
+)
+def test_a_revision_or_a_limit_never_leaves_an_action_without_a_new_approval(
+    tmp_path, shape, first, change, last, effect, limits
+):
+    pak = build(shape, user(first), says("Ready."), user(change), says("Understood."), user(last))
+    if limits is None:
+        assert not pak["reroute_metadata"]["next_task"]
+        assert decision(tmp_path, pak, effect) == (False, "stop")
+    else:
+        assert set(limits) <= set(pak["reroute_metadata"]["constraints"])
+        assert decision(tmp_path, pak, effect) == (True, NEEDS)
+
+
 @pytest.mark.parametrize("shape", SHAPES)
 def test_selected_request_only_permits_asking(tmp_path, shape):
     pak = build(shape, user("Publish the example."))

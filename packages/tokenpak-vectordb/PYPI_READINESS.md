@@ -1,5 +1,7 @@
 # PyPI Readiness Report — tokenpak-vectordb
 
+> A report of March 2026. The package is not published: do not install this name from PyPI.
+
 **Generated:** 2026-03-08 21:08 UTC  
 **Package:** tokenpak-vectordb  
 **Version:** 0.1.0
@@ -39,7 +41,7 @@
 | `license` | ✅ | Apache-2.0 |
 | `requires-python` | ✅ | `>=3.10` |
 | `authors` | ✅ | TokenPak Team |
-| `dependencies` | ✅ | `tokenpak-sdk>=0.1.0` |
+| `dependencies` | ✅ | none |
 | `keywords` | ✅ | 8 keywords listed (tokenpak, pinecone, weaviate, qdrant, chroma, vectordb, rag, compression) |
 | `classifiers` | ✅ | 8 classifiers (Python 3.10-3.13, Apache, Developers, AI) |
 | `optional-dependencies` | ✅ | 5 groups (pinecone, weaviate, qdrant, chroma, all, dev) |
@@ -69,8 +71,7 @@ Total: 98 passed in 0.20s (0 failures, 0 skipped)
 
 ## Dependencies Analysis
 
-**Core Dependency:**
-- `tokenpak-sdk>=0.1.0` — required for all adapters
+**Core Dependency:** none
 
 **Adapter-Specific (Optional):**
 - `pinecone-client>=3.0.0` — for Pinecone adapter

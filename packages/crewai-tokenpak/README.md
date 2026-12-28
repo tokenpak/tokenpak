@@ -6,9 +6,7 @@ TokenPak integration for CrewAI with a minimal hook that intercepts crew context
 
 ## Installation
 
-```bash
-pip install crewai-tokenpak
-```
+This package is not published. Do not install the name `crewai-tokenpak` from PyPI.
 
 ## Quick Start
 

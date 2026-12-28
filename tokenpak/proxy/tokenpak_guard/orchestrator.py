@@ -223,6 +223,25 @@ def _uncertain_response(hold: Optional[PendingRequest], *, unnamed: bool = False
     )
 
 
+def _refuse_uncertain(
+    cfg: SpendGuardConfig,
+    session_id: str,
+    hold: Optional[PendingRequest],
+    tip: Optional[TIPDirective],
+    unnamed: bool,
+) -> GuardOutcome:
+    _audit(
+        cfg,
+        "reply_target_uncertain",
+        session_id,
+        decision_str="block",
+        reason="reply_target_uncertain",
+        pending_id=hold.pending_id if hold else "",
+        tip=tip,
+    )
+    return _uncertain_response(hold, unnamed=unnamed)
+
+
 def _expired_hold_response(pending: PendingRequest) -> GuardOutcome:
     """Distinct 402 response when a hold expires before replay consumption."""
     payload = {
@@ -913,17 +932,10 @@ def _resolve_inbound(
     hold, tip_directive, forward_body = reply.hold, reply.tip, reply.stripped
 
     def refuse(pending: Optional[PendingRequest]) -> InboundGuardResult:
-        _audit(
-            cfg,
-            "reply_target_uncertain",
-            session_id,
-            decision_str="block",
-            reason="reply_target_uncertain",
-            pending_id=pending.pending_id if pending else "",
-            tip=tip_directive,
-        )
         unnamed = _unnamed_reply(store, session_id, headers)
-        return InboundGuardResult(outcome=_uncertain_response(pending, unnamed=unnamed))
+        return InboundGuardResult(
+            outcome=_refuse_uncertain(cfg, session_id, pending, tip_directive, unnamed)
+        )
 
     def cancel(pending: Optional[PendingRequest], reason: str) -> InboundGuardResult:
         hold_id = pending.pending_id if pending else ""
@@ -1056,15 +1068,6 @@ def _resolve_inbound(
         directive_turn, added, used = _directive_usage(
             approvals, session_id, subagent, approval_key, session_scope_key, body, reply.reply_at
         )
-        # Also in front of a tool result it can be for the hold of a named thread, but not
-        # when it came before: then the tool loop of an accepted request goes on.
-        if (
-            (tip_directive.allow_scope or tip_directive.bypass)
-            and not tip_directive.estimate_only
-            and _unnamed_reply(store, session_id, headers)
-            and not approvals.reply_used(session_scope_key, f"{directive_turn}:seen")
-        ):
-            return refuse(hold)
         if added or (not persistent and used):
             tip_directive = with_limits(
                 None if used else _without_approval(tip_directive), reply.limits
@@ -1654,8 +1657,6 @@ def _admit_final(
     store = PendingStore(cfg.audit_db_path)
     # An estimate writes nothing.
     estimates = ctx.tip_directive is not None and ctx.tip_directive.estimate_only
-    if not estimates:
-        _maybe_expire_pending(store)
     approvals = ContextApprovals(store.path)
     approval_key = scope_key(session_id, final_model, headers)
     session_scope_key = scope_key(session_id, "", headers)
@@ -1665,6 +1666,18 @@ def _admit_final(
     directive_turn = ctx.directive_turn
     scope_replay = ctx.scope_replay
     late_pending = ctx.late_pending
+    # A directive in front of a tool result can be for the hold of a named thread. One that
+    # was used for the final model approves nothing more: the tool loop of its request goes on.
+    if (
+        tip_directive is not None
+        and (tip_directive.allow_scope or tip_directive.bypass)
+        and not estimates
+        and not approvals.reply_used(approval_key, directive_turn)
+        and _unnamed_reply(store, session_id, headers)
+    ):
+        return _refuse_uncertain(cfg, session_id, scope_replay or late_pending, tip_directive, True)
+    if not estimates:
+        _maybe_expire_pending(store)
     late_reply_hash = ctx.late_reply_hash
     earlier_hold_expired = False
     eval_body = final_body
@@ -1698,7 +1711,9 @@ def _admit_final(
             directive_turn = directive_turn or (subagent + approval_fingerprint(ctx.raw_body))
             added = False
         used = approvals.reply_used(approval_key, directive_turn)
-        if added or used and not (persistent and approvals.active(approval_key)):
+        # Under a newer grant the request has the limits of that one, as without a directive.
+        own = persistent and approvals._active_from(directive_turn, approval_key, session_scope_key)
+        if added or used and not own:
             tip_directive = with_limits(
                 None if used else _without_approval(tip_directive), ctx.limits
             )

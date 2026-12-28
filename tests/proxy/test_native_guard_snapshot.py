@@ -18,6 +18,7 @@ from tokenpak.proxy import server as server_module
 from tokenpak.proxy.guard_snapshot_endpoint import _effective_policy
 from tokenpak.proxy.spend_guard import rolling_caps as caps
 from tokenpak.proxy.tokenpak_guard.policy import load_config
+from tokenpak.proxy.tokenpak_guard.reservation import ReservationStore
 
 
 @pytest.fixture(autouse=True)
@@ -53,12 +54,25 @@ def _snapshot(db):
     return caps._capture_rolling_snapshot("explicit-session", 3600, monitor_db_path=str(db))
 
 
+PRICED = "spend_guard: {enabled: true, reservations_enabled: true}\n"
+TOKENS = """spend_guard:
+  enabled: true
+  reservations_enabled: true
+  accounting_basis: provider_tokens
+  rolling_caps_per_agent_max_cost_usd: 0
+  rolling_caps_per_fleet_max_cost_usd: 0
+  rolling_caps_per_agent_max_tokens_total: 1000000
+  rolling_caps_per_fleet_max_tokens_total: 1000000
+"""
+
+
 @pytest.fixture
-def proxy(tmp_path, monkeypatch):
+def proxy(request, tmp_path, monkeypatch):
     db = tmp_path / "monitor.db"
     config = tmp_path / "config.yaml"
-    config.write_text("spend_guard:\n  rolling_caps_enabled: true\n")
+    config.write_text(getattr(request, "param", "spend_guard:\n  rolling_caps_enabled: true\n"))
     monkeypatch.setenv("TOKENPAK_CONFIG", str(config))
+    monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", str(tmp_path / "guard.db"))
     monkeypatch.setenv("TOKENPAK_PROXY_KEY", "snapshot-test-key")
     monkeypatch.setattr("tokenpak.proxy.config.MONITOR_DB", str(db))
     instance = server_module.ProxyServer(host="127.0.0.1", port=free_port())
@@ -69,7 +83,7 @@ def proxy(tmp_path, monkeypatch):
         instance.stop()
 
 
-def _post(proxy, body=None, *, headers=None, suffix=""):
+def _post(proxy, body=None, *, headers=None, suffix="", path="guard-snapshot"):
     if body is None:
         body = {"session_id": "explicit-session"}
     raw = json.dumps(body).encode() if not isinstance(body, bytes) else body
@@ -77,7 +91,7 @@ def _post(proxy, body=None, *, headers=None, suffix=""):
     combined.update(headers or {})
     conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
     try:
-        conn.request("POST", "/tpk/v1/sessions/guard-snapshot" + suffix, raw, headers=combined)
+        conn.request("POST", f"/tpk/v1/sessions/{path}{suffix}", raw, headers=combined)
         response = conn.getresponse()
         return response.status, dict(response.getheaders()), json.loads(response.read())
     finally:
@@ -132,6 +146,14 @@ def test_serving_proxy_exposes_components_without_metering_or_spend_permission(p
             "",
             400,
         ),
+        # The thread of an agent does not name the session, and does not hide another one.
+        (
+            {"session_id": "agent"},
+            {"session-id": "explicit-session", "thread-id": "agent"},
+            "",
+            400,
+        ),
+        ({"session_id": "explicit-session"}, {"thread-id": "agent"}, "", 400),
         ({"session_id": "explicit-session"}, {"Content-Type": "text/plain"}, "", 400),
         ({"session_id": "explicit-session"}, {}, "?now=2020-01-01", 400),
         ({"session_id": "explicit-session"}, {"X-TPK-Key": "wrong"}, "", 401),
@@ -148,6 +170,32 @@ def test_invalid_http_input_refuses_before_accounting(
     assert actual == status
     assert response_headers["Cache-Control"] == "no-store"
     assert calls == []
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.parametrize(
+    ("proxy", "path"),
+    [(PRICED, "guard-snapshot"), (PRICED, "workload-snapshot"), (TOKENS, "token-snapshot")],
+    indirect=["proxy"],
+    ids=["guard", "workload", "token"],
+)
+def test_an_agent_of_a_session_gets_the_snapshot_of_that_session(proxy, path):
+    """Codex sends the session of the lead and the thread of the agent."""
+    config = load_config()
+    store = ReservationStore(
+        config.audit_db_path, proxy.monitor.db_path, accounting_basis=config.accounting_basis
+    )
+    store.begin_request("explicit-session", proxy._guard_snapshot_owner_id)
+    body = {"session_id": "explicit-session"}
+    agent = {"session-id": "explicit-session", "thread-id": "agent"}
+    lead = _post(proxy, body, headers={"session-id": "explicit-session"}, path=path)
+    found = _post(proxy, body, headers=agent, path=path)
+    assert (lead[0], found[0]) == (200, 200), found[2]
+    assert found[2]["session_id"] == "explicit-session"
+    assert found[2]["schema_version"].startswith(f"native-{path}/")
+    times = {"produced_at", "observed_at"}
+    assert found[2].keys() == lead[2].keys()
+    assert all(found[2][name] == lead[2][name] for name in lead[2].keys() - times)
 
 
 @pytest.mark.needs_proxy

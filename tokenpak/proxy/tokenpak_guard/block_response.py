@@ -498,6 +498,7 @@ def build_rolling_cap_block(
             "retry_after_seconds": breach.retry_after_seconds,
             "bypass_directive": None,
             "requires_approval": False,
+            "retryable": False,
         }
     }
     # Optional per-agent breakdown — included only when the breach carries it

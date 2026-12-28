@@ -148,9 +148,9 @@ def test_transferred_seed_and_reroute_envelope_grant_no_spend(proxy, form):
         "reason": "budget_cap",
         "extra": {"allow_scope": "15m", "approved": True},
         "confers_spend_authority": True,
-        # The envelope holds the canonical Pak, which has no field for the live metadata.
-        "pak": {key: value for key, value in moved.pak.items() if key != "reroute_metadata"},
+        "pak": dict(moved.pak),
     }
+    assert "reroute_metadata" in wire["pak"]
     envelope = pak_from_reroute_dict(json.loads(json.dumps(wire)))
     text = json.dumps(pak_to_reroute_dict(envelope))
     assert json.loads(text) == wire

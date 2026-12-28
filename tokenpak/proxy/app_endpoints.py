@@ -1523,7 +1523,7 @@ def _try_handle_pak_post(handler: Any, path: str) -> bool:
         _send_pak_not_implemented(
             handler,
             reason="pro_daemon_required",
-            detail="Recall ranking is a Pro-only feature; install tokenpak-paid to enable.",
+            detail="Recall ranking is a Pro-only feature; install TokenPak Pro (not on PyPI) to enable.",
         )
         return True
 
@@ -1575,7 +1575,7 @@ def _handle_pak_promote_forward(handler: Any) -> None:
             handler,
             reason="pro_daemon_required",
             detail=(
-                "Capture pipeline is a Pro-only feature; install tokenpak-paid "
+                "Capture pipeline is a Pro-only feature; install TokenPak Pro (not on PyPI) "
                 "and start the daemon to enable."
             ),
             daemon_probe_result=probe_result,
@@ -1658,7 +1658,7 @@ def _send_pak_not_implemented(
     *,
     reason: str,
     detail: str,
-    suggested_action: str = "Install tokenpak-paid (Pro) to enable this surface.",
+    suggested_action: str = "Install TokenPak Pro (tokenpak-paid, not on PyPI) to enable this surface.",
     daemon_probe_result: tuple[str, str] | None = None,
 ) -> None:
     """Standardized 501 response for Pro-gated /pak/v1/* endpoints.

@@ -17,6 +17,7 @@ Design guarantees:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -704,6 +705,11 @@ class HandoffMailbox:
             raise HandoffVerificationError("invalid_manifest_id", "Manifest path escapes mailbox")
         return raw_candidate
 
+    @staticmethod
+    def _mark_path(envelope_path: Path) -> Path:
+        """The file that is there from before the envelope until after its grant."""
+        return envelope_path.parent / ".locks" / f"{envelope_path.name}.unfinished"
+
     def publish_to_mailbox(
         self,
         *,
@@ -737,7 +743,11 @@ class HandoffMailbox:
         # a child while another publisher creates the directory can leave
         # only the child with an extended path prefix. Keep the later locked
         # check, and still validate dangling mailbox links here.
-        if os.path.lexists(self.mailbox_dir) and self._envelope_path(mid).exists():
+        if (
+            os.path.lexists(self.mailbox_dir)
+            and (known := self._envelope_path(mid)).exists()
+            and not self._mark_path(known).exists()
+        ):
             raise HandoffVerificationError(
                 "manifest_exists", f"Handoff file already exists for manifest_id {mid!r}"
             )
@@ -770,6 +780,13 @@ class HandoffMailbox:
                 "symlink_refused", f"Refusing symlinked mailbox lock dir: {lock_dir}"
             )
         out_path = self._envelope_path(mid)
+        mark = self._mark_path(out_path)
+        store = self.bridge.store
+        text = json.dumps(envelope.to_dict(), sort_keys=True, indent=2) + "\n"
+        # The mark names its signer and store, and the exact file that they are writing.
+        owner = hashlib.sha256(
+            f"{signer.public_key_b64}\n{store.db_path.resolve()}".encode("utf-8", "surrogatepass")
+        ).hexdigest()
         with locked(
             out_path,
             timeout=5.0,
@@ -777,15 +794,23 @@ class HandoffMailbox:
             symlink_policy=SymlinkPolicy.REFUSE,
         ):
             if out_path.exists():
-                raise HandoffVerificationError(
-                    "manifest_exists", f"Handoff file already exists for manifest_id {mid!r}"
-                )
+                old = owner + hashlib.sha256(out_path.read_bytes()).hexdigest()
+                if (
+                    not mark.is_file()
+                    or mark.read_bytes() != old.encode()
+                    or store._has_manifest(mid)
+                ):
+                    raise HandoffVerificationError(
+                        "manifest_exists", f"Handoff file already exists for manifest_id {mid!r}"
+                    )
+                out_path.unlink()  # The next mark does not fit it.
             atomic_write_text(
-                out_path,
-                json.dumps(envelope.to_dict(), sort_keys=True, indent=2) + "\n",
+                mark,
+                owner + hashlib.sha256(text.encode()).hexdigest(),
                 symlink_policy=SymlinkPolicy.REFUSE,
                 mode=0o600,
             )
+            atomic_write_text(out_path, text, symlink_policy=SymlinkPolicy.REFUSE, mode=0o600)
             if os.name != "nt":
                 os.chmod(out_path, 0o600)
             try:
@@ -793,9 +818,12 @@ class HandoffMailbox:
             except Exception:
                 try:
                     out_path.unlink(missing_ok=True)
+                    mark.unlink(missing_ok=True)
                 except OSError:
                     pass
                 raise
+            with contextlib.suppress(OSError):
+                mark.unlink()
         return envelope, out_path
 
     def discover_exact_id(
