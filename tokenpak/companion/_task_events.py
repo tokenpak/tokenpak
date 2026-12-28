@@ -19,6 +19,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TypeVar
 
+from tokenpak import _paths
+
 from . import _sqlite
 from ._task_access import Actor, Right, Task, TaskService, TaskSession, _ids, _positive
 
@@ -186,13 +188,11 @@ def _transaction(
         create = False
     if create:
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            _paths._create_private_file(path)
         except FileExistsError:
             pass
         except OSError as error:
             raise sqlite3.OperationalError("Unable to create the message log") from error
-        else:
-            os.close(fd)
         resolved = path.resolve(strict=True)
         conn = _sqlite.connect(resolved, wait_ms=1000)
     else:

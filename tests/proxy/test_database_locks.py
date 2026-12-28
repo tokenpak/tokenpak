@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Nothing in the proxy makes SQLite lose its locks on a database that is in use.
+
+On POSIX, closing a plain descriptor of a database drops all locks of the process. The next
+other program that closes the database then deletes its ``-wal`` file, and the rows that the
+proxy writes after that are in a deleted file. Windows ties a lock to its handle, so the
+same tests hold there without a special case.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from tests.proxy._proxy_subprocess import ProxyProc
+from tokenpak import _paths
+from tokenpak.companion.mcp.tools import _read_estimate_file
+from tokenpak.proxy.tokenpak_guard import _historical, reservation
+from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+
+posix = pytest.mark.skipif(os.name == "nt", reason="locks belong to the handle on Windows")
+
+_OUTSIDE = (
+    "import sqlite3, sys\n"
+    "c = sqlite3.connect(sys.argv[1])\n"
+    "print(c.execute(sys.argv[2]).fetchone()[0])\n"
+    "c.close()\n"
+)
+
+
+def outside(path: Path, sql: str) -> str:
+    """Another program opens the database, reads it and closes it."""
+    command = [sys.executable, "-c", _OUTSIDE, str(path), sql]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60, check=True)
+    return done.stdout.strip()
+
+
+def ledger(path: Path) -> sqlite3.Connection:
+    """The connection of a proxy: it stays open, and its last rows are only in the -wal."""
+    db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA wal_autocheckpoint=0")
+    db.execute("CREATE TABLE IF NOT EXISTS requests(timestamp TEXT)")
+    db.execute("INSERT INTO requests VALUES ('first')")
+    return db
+
+
+def still_locked(path: Path, db: sqlite3.Connection) -> None:
+    """The rows that *db* writes after another program looked are in the real files."""
+    count = "SELECT count(*) FROM requests"
+    before = int(outside(path, count))
+    db.execute("INSERT INTO requests VALUES ('later')")
+    assert int(outside(path, count)) == before + 1
+    assert Path(f"{path}-wal").exists()
+
+
+READS = {
+    "probe": _paths._probe_monitor_candidate,
+    "probe for a policy": lambda path: _paths._probe_monitor_candidate(path, immutable=True),
+    "header": _paths._is_rollback_mode_header,
+    "estimate": lambda path: _read_estimate_file(str(path)),
+}
+
+
+@pytest.mark.parametrize("empty_wal", [False, True], ids=["rows in the wal", "empty wal"])
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
+def test_a_look_at_the_ledger_keeps_its_locks(tmp_path, read, empty_wal):
+    path = tmp_path / "monitor.db"
+    with closing(ledger(path)) as db:
+        if empty_wal:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        read(path)
+        still_locked(path, db)
+
+
+def test_the_choice_of_the_ledger_keeps_its_locks(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    for name in ("TOKENPAK_DB", "TOKENPAK_MONITOR_DB"):
+        monkeypatch.delenv(name, raising=False)
+    path = tmp_path / "monitor.db"
+    with closing(ledger(path)) as db:
+        assert _paths._resolve_monitor_db_for_write() == (path, None)
+        assert _paths._doubtful_monitor_db() is None
+        assert _paths.monitor_db("read") == path
+        still_locked(path, db)
+
+
+@pytest.mark.parametrize("read", [_historical.inspect, _historical.verify_store])
+def test_a_look_at_the_guard_database_keeps_its_locks(tmp_path, read):
+    path = tmp_path / "spend_guard.db"
+    store = PendingStore(str(path))
+    assert store.get_by_session("s") is None
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("PRAGMA user_version=1")
+        assert Path(f"{path}-wal").stat().st_size
+        read(path)
+        assert outside(path, "PRAGMA user_version") == "1"
+        db.execute("PRAGMA user_version=2")
+        assert outside(path, "PRAGMA user_version") == "2"
+
+
+def test_a_ledger_in_use_is_read_in_place_without_a_copy(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("Windows reads a copy")
+    path = tmp_path / "monitor.db"
+
+    def no_copy(*_args, **_kwargs):
+        raise AssertionError("a copy was made")
+
+    monkeypatch.setattr(_paths.tempfile, "TemporaryDirectory", no_copy)
+    with closing(ledger(path)) as db:
+        files = sorted(entry.name for entry in tmp_path.iterdir())
+        assert _paths._probe_monitor_candidate(path) == "valid"
+        assert sorted(entry.name for entry in tmp_path.iterdir()) == files
+        db.execute("DROP TABLE requests")
+        assert _paths._probe_monitor_candidate(path) == "empty"  # The -wal says so.
+
+
+def test_a_read_only_folder_with_rows_in_the_wal_can_be_read(tmp_path):
+    source, folder = tmp_path / "monitor.db", tmp_path / "folder"
+    folder.mkdir()
+    path = folder / "monitor.db"
+    with closing(ledger(source)):
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copyfile(f"{source}{suffix}", f"{path}{suffix}")
+            os.chmod(f"{path}{suffix}", stat.S_IRUSR)
+    folder.chmod(0o500)
+    try:
+        before = {entry.name: entry.read_bytes() for entry in folder.iterdir()}
+        for immutable in (False, True):
+            assert _paths._probe_monitor_candidate(path, immutable=immutable) == "valid"
+        assert {entry.name: entry.read_bytes() for entry in folder.iterdir()} == before
+    finally:
+        folder.chmod(0o700)
+        for entry in folder.iterdir():
+            entry.chmod(0o600)
+
+
+@posix
+def test_the_header_question_waits_for_nobody_and_makes_no_file(tmp_path):
+    wal, persist = tmp_path / "wal.db", tmp_path / "persist.db"
+    ledger(wal).close()
+    with closing(sqlite3.connect(persist, isolation_level=None)) as db:
+        db.execute("PRAGMA journal_mode=PERSIST")
+        db.execute("CREATE TABLE requests(timestamp TEXT)")
+        files = sorted(entry.name for entry in tmp_path.iterdir())
+        assert not _paths._is_rollback_mode_header(wal)
+        assert _paths._is_rollback_mode_header(persist)
+        db.execute("BEGIN EXCLUSIVE")
+        assert _paths._is_rollback_mode_header(persist)
+        db.execute("COMMIT")
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == files
+
+
+@posix
+def test_a_new_database_has_its_name_only_after_its_descriptor_is_closed(tmp_path, monkeypatch):
+    path = tmp_path / "spend_guard.db"
+    seen = []
+    close = os.close
+    monkeypatch.setattr(os, "close", lambda fd: (seen.append(path.exists()), close(fd)))
+    reservation._private_connection(path, write=True, create=True).close()
+    monkeypatch.undo()
+    assert seen == [False]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and path.stat().st_nlink == 1
+    assert [entry.name for entry in tmp_path.iterdir()] == [path.name]
+
+
+@posix
+def test_a_new_database_on_a_file_system_without_hard_links(tmp_path, monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", refuse)
+    path = tmp_path / "new.db"
+    _paths._create_private_file(path)
+    assert [entry.name for entry in tmp_path.iterdir()] == [path.name]
+    with pytest.raises(FileExistsError):
+        _paths._create_private_file(path)
+
+
+def test_many_threads_create_one_database(tmp_path):
+    path, made = tmp_path / "new.db", []
+
+    def create():
+        try:
+            _paths._create_private_file(path)
+        except FileExistsError:
+            made.append(False)
+        else:
+            made.append(True)
+
+    threads = [threading.Thread(target=create) for _ in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(made) == [False] * 11 + [True]
+    assert [entry.name for entry in tmp_path.iterdir()] == [path.name]
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.timeout(180)
+def test_a_held_request_and_another_program_cost_no_rows(stub_upstream, tmp_path):
+    """The real proxy: a hold, another program reads both databases, and work goes on."""
+    config = tmp_path / "config.json"
+    limits = {"enabled": True, "block_cost_usd": 0.03, "block_tokens": 20000}
+    limits.update(warn_cost_usd=0.01, warn_tokens=10000, hard_block_cost_usd=100.0)
+    # As after `tokenpak setup`: the answer to a hold then has a forecast from the ledger.
+    settings = {"spend_guard": limits, "reroute": {"handoff_mode": "confirm"}}
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    proxy = ProxyProc(
+        f"http://127.0.0.1:{stub_upstream.server_port}",
+        extra_env={
+            "TOKENPAK_SPEND_GUARD_ENABLED": "1",
+            "TOKENPAK_CONFIG": str(config),
+            "TOKENPAK_HOME": str(home),
+            "TOKENPAK_CREDS_ROUTER_ENABLED": "0",
+        },
+    )
+    guard = home / "spend_guard.db"
+    session = {"X-Claude-Code-Session-Id": "held"}
+    status = "SELECT group_concat(status) FROM pending_requests"
+    rows = "SELECT count(*) FROM requests"
+    try:
+        proxy.wait_ready()
+        assert proxy.post_message("Fix one.")[0] == 200
+        assert proxy.wait_row_count(1) == 1
+        big = [
+            {"role": "user", "content": "Fix the login page."},
+            {"role": "assistant", "content": "Done. " + "ledger " * 22000},
+            {"role": "user", "content": "Rewrite the invoice."},
+        ]
+        code, _, body = proxy.post_messages(big, extra_headers=session)
+        assert code == 402, body[:500]
+        assert outside(proxy.db_path, rows) == "1"
+        assert outside(guard, status) == "pending"
+        for number in range(3):
+            assert proxy.post_message(f"Fix {number}.")[0] == 200
+        assert proxy.wait_row_count(4) == 4
+        assert proxy.post_message("yes", extra_headers=session)[0] == 200
+        assert b"Rewrite the invoice." in stub_upstream.last_request_body
+        assert outside(guard, status) == "consumed"
+        assert proxy.wait_row_count(5) == 5
+        proxy.sigkill()  # The rows are on the disk, not only in the process.
+        assert outside(proxy.db_path, rows) == "5"
+    finally:
+        proxy.cleanup()

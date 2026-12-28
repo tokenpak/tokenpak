@@ -55,6 +55,7 @@ from os import fstat
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from tokenpak._paths import _open_here
 from tokenpak.cli.exit_codes import EXIT_BUSY, EXIT_FAILURE, EXIT_OK
 
 COPY = "COPY"
@@ -611,24 +612,6 @@ def _windows_lock_held(fd: int, start: int, length: int) -> bool:
     os.lseek(fd, start, os.SEEK_SET)
     msvcrt.locking(fd, msvcrt.LK_UNLCK, length)
     return False
-
-
-def _open_here() -> set[tuple[int, int]]:
-    """Device and inode of each file this process has open (POSIX)."""
-    for listing in ("/proc/self/fd", "/dev/fd"):
-        try:
-            names = os.listdir(listing)
-        except OSError:
-            continue
-        found: set[tuple[int, int]] = set()
-        for name in names:
-            try:
-                info = os.fstat(int(name))
-            except (OSError, ValueError):
-                continue
-            found.add((info.st_dev, info.st_ino))
-        return found
-    raise OSError("cannot list the files this process has open (no /proc/self/fd or /dev/fd)")
 
 
 def _refuse_if_open_here(path: str) -> None:

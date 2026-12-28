@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from tokenpak import _paths
+
 from .rolling_caps import CapBreach, RollingCapsConfig, RollingUsage, _query_recorded_usage
 
 _DIMENSIONS = (
@@ -138,13 +140,9 @@ def _private_connection(path: Path, *, write: bool, create: bool = False) -> sql
             raise ReservationUnavailable("reservation store must be an owned regular file")
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
-            fd = os.open(
-                path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600
-            )
+            _paths._create_private_file(path)
         except FileExistsError:
             pass
-        else:
-            os.close(fd)
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
         raise ReservationUnavailable("reservation store must be an owned regular file")
