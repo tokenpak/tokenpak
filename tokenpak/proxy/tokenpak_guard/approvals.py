@@ -475,6 +475,22 @@ class ContextApprovals:
             is not None
         )
 
+    def _opened_grant(self, session_key: str, turn: str) -> bool:
+        """Whether ``turn`` opened a grant of this session, for any model.
+
+        A transform can choose another model, and the grant and the used turn have
+        the key of that one. The session has the names of its grants.
+        """
+        return any(
+            self.reply_used(session_key, f"grant:{_grant_key(row[0])}")
+            for row in _sqlite.query(
+                self.path,
+                "SELECT scope_key FROM expired_approval_uses WHERE reply_hash = ?",
+                (turn,),
+                (_ensure_schema,),
+            )
+        )
+
     def text_added_readonly(self, key: str, turn: str, whole: str) -> bool:
         """Read-only check: True iff ``turn`` was already recorded with different full text.
 

@@ -38,6 +38,8 @@ from tokenpak.sdk import (
     wrap_anthropic,
     wrap_openai,
 )
+from tokenpak.sdk.base import TokenPakAdapterError
+from tokenpak.sdk.client import _HARD_STOPS, _KNOWN_CONTROL_PLANE_ERROR_TYPES
 from tokenpak.tip import (
     ALL_OPTIMIZATION_CAPABILITIES,
     CONTROL_PLANE_CAPABILITIES,
@@ -415,6 +417,129 @@ def test_wrap_openai_chat_and_responses():
     with pytest.raises(SessionRerouteError) as rr:
         wrapped.responses.create(trigger_402=True)
     assert rr.value.savings_usd == pytest.approx(0.22)
+
+
+class _VendorError(Exception):
+    """``openai`` keeps only the inner object of the body, ``anthropic`` all of it."""
+
+    def __init__(self, response: httpx.Response, inner: bool) -> None:
+        super().__init__(f"HTTP {response.status_code}")
+        self.response, self.status_code = response, response.status_code
+        try:
+            self.body = response.json()
+        except ValueError:
+            self.body = None
+        if inner and isinstance(self.body, dict):
+            self.body = self.body.get("error", self.body)
+
+
+class _Stream:
+    """Sends the request when the ``with`` block starts, as the helpers of both packages do."""
+
+    def __init__(self, send: Any) -> None:
+        self.send = send
+
+    def __enter__(self) -> Any:
+        return self.send()
+
+    async def __aenter__(self) -> Any:
+        return await self.send()
+
+    def __exit__(self, *_: Any) -> None: ...
+
+    async def __aexit__(self, *_: Any) -> None: ...
+
+
+class _VendorClient:
+    """A client with the calls of ``openai`` 3.63 and ``anthropic`` 0.46, and no network."""
+
+    def __init__(self, vendor: str, is_async: bool, response: httpx.Response) -> None:
+        self.base_url = "https://provider.invalid"
+        self._custom_headers: dict[str, str] = {}
+        self.vendor, self.response = vendor, response
+        self.chat = self.completions = self.responses = self.messages = self
+        self._post = self._async_post if is_async else self._sync_post
+
+    def _sync_post(self) -> Any:
+        if self.response.status_code != 200:
+            raise _VendorError(self.response, self.vendor == "openai")
+        return self.response
+
+    async def _async_post(self) -> Any:
+        return self._sync_post()
+
+    def create(self, stream: bool = False) -> Any:
+        """No coroutine function, also in the async client: a decorator hides it."""
+        return self._post()
+
+    def stream(self) -> _Stream:
+        return _Stream(self.create if self.vendor == "openai" else self._post)
+
+
+def _vendor_call(vendor: str, is_async: bool, call: str, response: httpx.Response) -> Any:
+    wrap = wrap_openai if vendor == "openai" else wrap_anthropic
+    client = wrap(_VendorClient(vendor, is_async, response))
+    if not is_async:
+        if call != "helper":
+            return client.create(stream=call == "stream")
+        with client.stream() as answer:
+            return answer
+
+    async def run() -> Any:
+        if call != "helper":
+            return await client.create(stream=call == "stream")
+        async with client.stream() as answer:
+            return answer
+
+    return asyncio.run(run())
+
+
+_EVERY_CALL = [
+    pytest.param(vendor, is_async, call, id=f"{vendor}-{'async' if is_async else 'sync'}-{call}")
+    for vendor in ("openai", "anthropic")
+    for is_async in (False, True)
+    for call in ("create", "stream", "helper")
+]
+
+
+@pytest.mark.parametrize(("vendor", "is_async", "call"), _EVERY_CALL)
+@pytest.mark.parametrize("error_type", sorted(_KNOWN_CONTROL_PLANE_ERROR_TYPES))
+def test_wrappers_give_each_guard_error_its_type(error_type, vendor, is_async, call):
+    body = {"error": {"type": error_type, "message": "Not sent."}}
+    with pytest.raises(TokenPakAdapterError) as found:
+        _vendor_call(vendor, is_async, call, httpx.Response(402, json=body))
+    reroute = error_type == "tokenpak_reroute_recommended"
+    assert type(found.value) is (SessionRerouteError if reroute else SpendGuardBlockedError)
+    assert (str(found.value), found.value.raw) == ("Not sent.", body)
+    assert isinstance(found.value.__cause__, _VendorError)
+    if not reroute:
+        assert found.value.error_type == error_type
+        assert found.value.is_hard_stop is (error_type in _HARD_STOPS)
+
+
+@pytest.mark.parametrize(("vendor", "is_async", "call"), _EVERY_CALL)
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(402, json={"error": {"type": "insufficient_quota", "message": "Pay."}}),
+        httpx.Response(402, json={"error": "tokenpak_spend_guard_blocked"}),
+        httpx.Response(402, json={"message": "Pay."}),
+        httpx.Response(402, json=["tokenpak_spend_guard_blocked"]),
+        httpx.Response(402, text="Pay."),
+        httpx.Response(429, json={"error": {"type": "tokenpak_spend_guard_blocked"}}),
+    ],
+    ids=["provider_type", "text_error", "no_error", "list", "no_json", "other_status"],
+)
+def test_wrappers_leave_another_error_alone(response, vendor, is_async, call):
+    with pytest.raises(_VendorError) as found:
+        _vendor_call(vendor, is_async, call, response)
+    assert found.value.response is response
+
+
+@pytest.mark.parametrize(("vendor", "is_async", "call"), _EVERY_CALL)
+def test_wrappers_return_the_answer(vendor, is_async, call):
+    response = httpx.Response(200, json={"id": "1"})
+    assert _vendor_call(vendor, is_async, call, response) is response
 
 
 # ---------------------------------------------------------------------------

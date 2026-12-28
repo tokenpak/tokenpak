@@ -42,6 +42,8 @@ def _extract_error_payload(exc: BaseException) -> tuple[Optional[int], Any]:
             body = resp.json()
         except Exception:
             body = None
+    if isinstance(body, Mapping) and "error" not in body:
+        body = {"error": body}  # The openai package keeps only the inner object.
     return (int(status) if status is not None else None), body
 
 
@@ -101,21 +103,25 @@ def _wrap_callable(
     capture_headers: Callable[[Mapping[str, Any]], None],
 ) -> Callable[..., Any]:
     """Wrap a sync or async SDK method to translate HTTP 402s into typed TIP exceptions."""
+
+    async def _awaited(pending: Any) -> Any:
+        try:
+            result = await pending
+        except Exception as exc:
+            status, body = _extract_error_payload(exc)
+            typed = parse_control_plane_error(status or 0, body)
+            if typed is not None:
+                raise typed from exc
+            raise
+        hdrs = getattr(result, "headers", None)
+        if isinstance(hdrs, Mapping):
+            capture_headers(hdrs)
+        return result
+
     if inspect.iscoroutinefunction(fn):
 
         async def _async_wrapped(*args: Any, **kwargs: Any) -> Any:
-            try:
-                result = await fn(*args, **kwargs)
-            except Exception as exc:
-                status, body = _extract_error_payload(exc)
-                typed = parse_control_plane_error(status or 0, body)
-                if typed is not None:
-                    raise typed from exc
-                raise
-            hdrs = getattr(result, "headers", None)
-            if isinstance(hdrs, Mapping):
-                capture_headers(hdrs)
-            return result
+            return await _awaited(fn(*args, **kwargs))
 
         return _async_wrapped
 
@@ -128,6 +134,8 @@ def _wrap_callable(
             if typed is not None:
                 raise typed from exc
             raise
+        if inspect.iscoroutine(result):
+            return _awaited(result)  # Both packages hide their async methods in a decorator.
         hdrs = getattr(result, "headers", None)
         if isinstance(hdrs, Mapping):
             capture_headers(hdrs)
@@ -215,6 +223,8 @@ def wrap_anthropic(
             messages.create = _wrap_callable(messages.create, capture_headers=capture)
         if hasattr(messages, "stream"):
             messages.stream = _wrap_callable(messages.stream, capture_headers=capture)
+        if hasattr(messages, "_post"):  # ``stream`` sends with it when its block starts.
+            messages._post = _wrap_callable(messages._post, capture_headers=capture)
     return client
 
 

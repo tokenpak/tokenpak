@@ -134,7 +134,7 @@ def client(tmp_path, monkeypatch: pytest.MonkeyPatch, reservations: str):
     made: list[_Rig] = []
     clients: list[_Client] = []
 
-    def make(kind: str, published: str = "") -> _Client:
+    def make(kind: str, published: str = "", hook: Any = None) -> _Client:
         """With ``published``, the agents go on in this session of TokenPak 1.38.0."""
         if published:
             with closing(sqlite3.connect(tmp_path / "guard.db")) as conn:
@@ -146,7 +146,7 @@ def client(tmp_path, monkeypatch: pytest.MonkeyPatch, reservations: str):
                     (time.time() + 600,),
                 )
                 conn.commit()
-        made.append(_Rig(tmp_path))
+        made.append(_Rig(tmp_path, hook))
         c = _Client(made[-1], kind)
         clients.append(c)
         c.session = published or LEAD
@@ -541,6 +541,36 @@ def test_an_accepted_unnamed_tool_loop_goes_on_beside_a_named_hold(client, text,
     assert (len(c.sent), _rows(c)) == (2, before)
     assert c.answer(LEAD, "yes").status_code == 200
     assert c.status() == {held: "consumed"}
+
+
+def _switch(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
+    """A transform that sends the requests for one model to another one."""
+    data = json.loads(body)
+    data["model"] = data["model"].replace("gpt-4o", "gpt-4o-mini")
+    return json.dumps(data).encode(), 100, 100, 0
+
+
+@pytest.mark.parametrize("before", ["no_hold", "live", "late"])
+@pytest.mark.parametrize("words", ["allow=session", "allow=15m"])
+@pytest.mark.parametrize("hook", [None, _switch], ids=["same_model", "other_model"])
+def test_an_unnamed_grant_goes_on_beside_a_named_hold(client, words, before, hook):
+    """The grant, also of an expired hold, is for the model that the transform chose."""
+    c = client("codex_responses", hook=hook)
+    body = c.body("Question", large="x")
+    if before != "no_hold":
+        _error(c.post(body, c.named()))
+    if before == "late":
+        c.expire()
+    body["input"] += c.body(f"[TPK: {words}] go")["input"]
+    assert c.post(body, c.named()).status_code == 200
+    other = {**c.body("Question of the agent", large="y"), "model": "gpt-4-turbo"}
+    held = _error(c.post(other, c.named(A)))["pending_id"]
+    body["input"] += TOOL
+    assert c.post(body, c.named()).status_code == 200
+    # The same text with a new reply in front of the tool result is another directive.
+    body["input"][-3:-2] = c.body(f"[TPK: {words}] go on")["input"]
+    assert _error(c.post(body, c.named()))["reason"] == "reply_target_uncertain"
+    assert (len(c.sent), c.status()[held]) == (2, "pending")
 
 
 @pytest.mark.parametrize("ended", ["", "cancelled", "late"])
