@@ -1063,7 +1063,7 @@ def _resolve_inbound(
             and not tip_directive.estimate_only
             and not used
             and _unnamed_reply(store, session_id, headers)
-            and not approvals._opened_grant(session_scope_key, directive_turn)
+            and not (persistent and approvals._opened_grant(session_scope_key, directive_turn))
         ):
             return refuse(hold)
         if added or (not persistent and used):

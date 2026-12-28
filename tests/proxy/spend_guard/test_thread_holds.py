@@ -24,6 +24,8 @@ from tests.proxy.spend_guard.test_reroute_limit_precedence import (
     _isolated,  # noqa: F401
     _Rig,
 )
+from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals
+from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
 
 pytestmark = pytest.mark.needs_proxy
 
@@ -571,6 +573,55 @@ def test_an_unnamed_grant_goes_on_beside_a_named_hold(client, words, before, hoo
     body["input"][-3:-2] = c.body(f"[TPK: {words}] go on")["input"]
     assert _error(c.post(body, c.named()))["reason"] == "reply_target_uncertain"
     assert (len(c.sent), c.status()[held]) == (2, "pending")
+
+
+@pytest.mark.parametrize(
+    ("words", "ended"),
+    [
+        ("allow=15m", "expired"),
+        ("allow=15m", "cancelled"),
+        ("allow=session", "cancelled"),
+        ("allow=15m max=$0.07", "consumed"),
+        ("allow=session max=$0.07", "consumed"),
+    ],
+)
+def test_an_ended_unnamed_grant_opens_no_other_one(client, words, ended):
+    """The transform now leaves the model of the client, which had no grant of the directive."""
+    switch = [True]
+    c = client("codex_responses", hook=lambda *a: _switch(*a) if switch[0] else (a[0], 100, 100, 0))
+    body = c.body(f"[TPK: {words}] go", large="x")
+    assert c.post(body, c.named()).status_code == 200
+    if ended == "expired":
+        c.sql("UPDATE context_approvals SET expires_at = ?", (time.time() - 1,))
+    elif ended == "cancelled":
+        assert c.post(c.body("[TPK: cancel]"), c.named()).status_code == 200
+    else:
+        c.sql("UPDATE context_approvals SET remaining_cost = 0")
+    other = {**c.body("Question of the agent", large="y"), "model": "gpt-4-turbo"}
+    held = _error(c.post(other, c.named(A)))["pending_id"]
+    open_grants = ("context_approvals", "scope_key || ' ' || coalesce(expires_at, '')")
+    grants, sent = c.rig.rows(*open_grants), len(c.sent)
+    switch[0] = False
+    body["input"] += TOOL
+    assert _error(c.post(body, c.named()))["reason"] == "reply_target_uncertain"
+    assert c.rig.rows(*open_grants) == grants
+    assert (len(c.sent), c.status()[held]) == (sent, "pending")
+
+
+def test_a_grant_belongs_to_the_turn_that_opened_it(tmp_path):
+    approvals = ContextApprovals(tmp_path / "guard.db")
+    risk = RiskEstimate("gpt-4o", 0, 10, 10, 10, 0.01, 0.0)
+    grant = TIPDirective(allow_scope="session")
+    assert approvals.claim_reply("model", "used")
+    time.sleep(0.05)  # The clock of Windows has steps of 16 ms.
+    approvals.create("model", grant, risk, "first", session_scope_key="session")
+    assert approvals._opened_grant("session", "first")
+    assert not approvals._opened_grant("session", "used")
+    assert not approvals._opened_grant("other session", "first")
+    time.sleep(0.05)
+    approvals.create("model", grant, risk, "second", session_scope_key="session")
+    assert approvals._opened_grant("session", "second")
+    assert not approvals._opened_grant("session", "first")
 
 
 @pytest.mark.parametrize("ended", ["", "cancelled", "late"])

@@ -542,6 +542,37 @@ def test_wrappers_return_the_answer(vendor, is_async, call):
     assert _vendor_call(vendor, is_async, call, response) is response
 
 
+@pytest.mark.parametrize("hooks", [False, True], ids=["no_hooks", "hooks"])
+@pytest.mark.parametrize("call", ["create", "stream"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("wrap", [wrap_openai, wrap_anthropic])
+def test_wrappers_report_a_reroute_once_for_each_call(wrap, is_async, call, hooks):
+    """``create`` returns the response of ``_post``, with its headers, as a raw response does."""
+    response = httpx.Response(200, headers={"X-TokenPak-Reroute": "warn_reroute"})
+    seen: list[RerouteHeaderSummary] = []
+    client = _VendorClient("anthropic" if wrap is wrap_anthropic else "openai", is_async, response)
+    client.responses = None  # Else the one ``create`` of this client is wrapped twice.
+    if hooks:
+        kind = httpx.AsyncClient if is_async else httpx.Client
+        client._client = kind(transport=httpx.MockTransport(lambda _: response))
+    wrap(client, on_reroute=seen.append)
+
+    async def run() -> None:
+        for _ in range(2):
+            if hooks:
+                await client._client.get("http://proxy.invalid")
+            await client.create(stream=call == "stream")
+
+    if is_async:
+        asyncio.run(run())
+    else:
+        for _ in range(2):
+            if hooks:
+                client._client.get("http://proxy.invalid")
+            client.create(stream=call == "stream")
+    assert len(seen) == 2
+
+
 # ---------------------------------------------------------------------------
 # Adapter upgrades (AnthropicAdapter & OpenAIAdapter)
 # ---------------------------------------------------------------------------

@@ -476,18 +476,27 @@ class ContextApprovals:
         )
 
     def _opened_grant(self, session_key: str, turn: str) -> bool:
-        """Whether ``turn`` opened a grant of this session, for any model.
+        """Whether ``turn`` opened a grant of this session, for any model, that is active.
 
         A transform can choose another model, and the grant and the used turn have
-        the key of that one. The session has the names of its grants.
+        the key of that one. The session has the names of its grants. One transaction
+        records the turn and that name, so both have the same time, and a later turn
+        that opens the grant again changes the time of the name.
         """
         return any(
-            self.reply_used(session_key, f"grant:{_grant_key(row[0])}")
-            for row in _sqlite.query(
-                self.path,
-                "SELECT scope_key FROM expired_approval_uses WHERE reply_hash = ?",
-                (turn,),
-                (_ensure_schema,),
+            self._rows(
+                "SELECT 1 FROM context_approvals AS saved JOIN expired_approval_uses AS name "
+                "ON name.reply_hash = 'grant:' || saved.scope_key "
+                "WHERE saved.scope_key = ? AND name.scope_key = ? AND name.used_at = ? "
+                "AND (saved.expires_at IS NULL OR saved.expires_at > ?) "
+                "AND (saved.remaining_cost IS NULL OR saved.remaining_cost > 0)",
+                _grant_key(key),
+                session_key,
+                used_at,
+                time.time(),
+            )
+            for key, used_at in self._rows(
+                "SELECT scope_key, used_at FROM expired_approval_uses WHERE reply_hash = ?", turn
             )
         )
 

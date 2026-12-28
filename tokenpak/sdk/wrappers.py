@@ -69,12 +69,15 @@ def _inject_default_headers(client: Any, headers: Mapping[str, str]) -> None:
 def _attach_response_hook(
     client: Any,
     on_headers: Callable[[Mapping[str, Any]], None],
-) -> None:
-    """Attach an httpx response event hook (sync or async) to capture X-TokenPak-Reroute* headers."""
+) -> bool:
+    """Attach an httpx response event hook (sync or async) to capture X-TokenPak-Reroute* headers.
+
+    False when the client has no hooks.
+    """
     http_client = getattr(client, "_client", None)
     hooks = getattr(http_client, "event_hooks", None)
     if not isinstance(hooks, dict) or "response" not in hooks:
-        return
+        return False
 
     is_async = hasattr(http_client, "aclose")
     if is_async:
@@ -95,6 +98,11 @@ def _attach_response_hook(
                 pass
 
         hooks["response"].append(_sync_hook)
+    return True
+
+
+def _ignore(_headers: Mapping[str, Any]) -> None:
+    """The headers are read in another place."""
 
 
 def _wrap_callable(
@@ -194,7 +202,8 @@ def _wrap_client_common(
             if on_reroute is not None and summary.should_reroute:
                 on_reroute(summary)
 
-    _attach_response_hook(client, _capture)
+    if _attach_response_hook(client, _capture):
+        return _ignore  # The hook sees each response, also one that a method returns.
     return _capture
 
 
@@ -224,7 +233,7 @@ def wrap_anthropic(
         if hasattr(messages, "stream"):
             messages.stream = _wrap_callable(messages.stream, capture_headers=capture)
         if hasattr(messages, "_post"):  # ``stream`` sends with it when its block starts.
-            messages._post = _wrap_callable(messages._post, capture_headers=capture)
+            messages._post = _wrap_callable(messages._post, capture_headers=_ignore)
     return client
 
 
