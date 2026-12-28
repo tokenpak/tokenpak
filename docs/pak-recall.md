@@ -95,6 +95,7 @@ A name or a text that only starts like a key, such as `en-SG.validation-messages
 
 - The value is never shown. An example key in a document or a test counts too.
 - `--allow-secrets` writes the Pak without this check. `--no-include-content` leaves all file contents out.
+- The check knows fixed key formats. It can miss an unusual key: an AWS secret key without a digit, for example, gives only a warning. It can also refuse a file name that looks exactly like a key; `--allow-secrets` is the way out.
 - Telephone numbers and mail addresses do not count. Compressed and encrypted files are not opened.
 - `TOKENPAK_DLP_MODE` and `TOKENPAK_DLP_ENABLED` do not switch this check off. With an unknown scanner mode, both commands and those that make a handoff (`reroute pack`, `reroute check --pack` and `reroute transfer`, except `--cancel`, `--decline` and the list) are refused.
 

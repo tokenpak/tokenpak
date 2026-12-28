@@ -44,6 +44,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import re
 import sqlite3
 import sys
 import unicodedata
@@ -364,6 +365,11 @@ def _pak_texts(place: str, node: Any) -> Iterator[tuple[str, str]]:
             yield from _pak_texts(place or key, value)
 
 
+def _narrow(text: str) -> str:
+    """UTF-16 *text* as plain text: a run of zero bytes was a zero character, a single one goes."""
+    return re.sub("\0(\0?)\0*", r"\1", text)
+
+
 @lru_cache(maxsize=256)  # One file can have very many matches.
 def _shown(text: str) -> str:
     """*text* of a Pak for the terminal: on one line and without a secret."""
@@ -371,7 +377,7 @@ def _shown(text: str) -> str:
     from tokenpak.proxy._retention_policy import _high_confidence_scanner
 
     redact = _high_confidence_scanner().redact
-    return display_field(redact(redact(text).replace("\0", "")))
+    return display_field(redact(redact(_narrow(redact(text))).replace("\0", "")))
 
 
 def _pak_refused(command: str, args: Any, payload: Any) -> bool:
@@ -394,8 +400,13 @@ def _pak_refused(command: str, args: Any, payload: Any) -> bool:
     scanner = _high_confidence_scanner()
     found: dict[tuple[str, str], bool] = {}
     for place, text in _pak_texts("", payload):
-        # A zero byte can end a record. Without them, a UTF-16 file reads like any other.
-        for form in dict.fromkeys((text.replace("\0", "\n"), text.replace("\0", ""))):
+        # A zero byte can end a record, belong to UTF-16, or stand in a key.
+        forms = (
+            text.replace("\0", "\n"),
+            _narrow(text).replace("\0", "\n"),
+            text.replace("\0", ""),
+        )
+        for form in dict.fromkeys(forms):
             for match in scanner.scan_request_text(form):
                 item = (_shown(place), match.rule_id)
                 found[item] = found.get(item, False) or _is_fixed_key(*item[1:], match.match_text)
@@ -618,8 +629,8 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
             skipped += 1
             continue
         target = out_dir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
         try:
+            target.parent.mkdir(parents=True, exist_ok=True)
             if encoding == "base64":
                 target.write_bytes(base64.b64decode(content))
             else:
@@ -629,7 +640,7 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
             written += 1
         except OSError as exc:
             print(
-                f"⚠️  Could not write {_shown(rel)}: {exc.strerror}",
+                f"⚠️  Could not write {_shown(rel)}: {exc.strerror or type(exc).__name__}",
                 file=sys.stderr,
             )
             skipped += 1

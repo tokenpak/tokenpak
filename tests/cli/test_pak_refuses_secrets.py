@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
 
 import pytest
 
@@ -157,8 +158,9 @@ def test_the_name_of_a_field_can_make_a_secret(cli, tmp_path):
 
 #: The zero byte ends a record, stands in the key, or both.
 @pytest.mark.parametrize("data", ["A={}\0AWS_REGION=x\0", "x\0{}\0y", "A={}\0B={}\0"])
-def test_a_zero_byte_hides_no_key(cli, source, tmp_path, data):
-    (source / "environ").write_text(data.replace("{}", AWS), newline="")
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-16"])
+def test_a_zero_byte_hides_no_key(cli, source, tmp_path, data, encoding):
+    (source / "environ").write_bytes(data.replace("{}", AWS).encode(encoding))
     refused(cli("pak", "create", source, "-o", tmp_path / "x"), "environ: aws-access-key")
 
 
@@ -168,6 +170,36 @@ def test_a_place_with_a_zero_byte_does_not_show_the_key(cli, tmp_path, ending):
     pak.write_text(json.dumps({"anchors": [{"path": f"{AWS[:4]}\0{AWS[4:]}{ending}"}], AWS: "x"}))
     code, _out, err = cli("pak", "export", pak, "-o", tmp_path / "out")
     assert code == 1 and AWS[4:] not in err and "aws-access-key" in err
+
+
+def test_a_utf_16_place_does_not_show_the_key(cli, tmp_path):
+    place = f"{AWS}\0AWS_REGION".encode("utf-16-le").decode("latin-1")
+    pak = tmp_path / "x.json"
+    pak.write_text(json.dumps({"anchors": [{"path": place}]}))
+    code, _out, err = cli("pak", "export", pak, "-o", tmp_path / "out")
+    assert code == 1 and AWS[4:] not in err and "aws-access-key" in err
+
+
+@pytest.mark.parametrize("reason", ["the parent is a file", None])
+def test_a_failed_folder_does_not_show_the_path(cli, tmp_path, monkeypatch, reason):
+    folder = f"password={PASSWORD}"
+    pak, out_dir = tmp_path / "x.json", tmp_path / "out"
+    anchors = [{"path": f"{folder}/notes.txt", "content": "x"}, {"path": "b", "content": "y"}]
+    pak.write_text(json.dumps({"pak_id": "pak:x", "anchors": anchors}))
+    out_dir.mkdir()
+    (out_dir / folder).write_text("")
+    if reason is None:
+        real = Path.mkdir
+
+        def mkdir(self, *args, **kwargs):
+            if self.name == folder:
+                raise OSError(str(self))
+            real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", mkdir)
+    code, out, err = cli("pak", "export", pak, "-o", out_dir)
+    assert code == 0 and "files written: 1  skipped: 1" in out
+    assert "Could not write" in err and "None" not in err and PASSWORD not in out + err
 
 
 NAMES = [
