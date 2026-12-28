@@ -45,9 +45,11 @@ Callsites that need a directory must call ``ensure_home()`` (creates
 from __future__ import annotations
 
 import atexit
+import errno
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -969,6 +971,80 @@ _STAGED_DIRS_LOCK = threading.Lock()
 _ACTIVE_STAGED_DIRS: set[Path] = set()
 
 
+# On POSIX, closing any descriptor of a file drops every lock that the process holds on
+# it, also those of SQLite ("How To Corrupt An SQLite Database File", 2.2). Another
+# program that closes the database then takes itself for the last user and deletes the
+# ``-wal`` file, and the connections here go on writing into the deleted file. So a
+# database that this process can have open is read through SQLite only, which keeps its
+# descriptors until the locks are gone. The ``-wal`` and ``-journal`` files have no locks.
+# ``tests/lint/test_sqlite_file_access.py`` holds the list of the exceptions.
+
+
+def _open_here() -> set[tuple[int, int]]:
+    """Device and inode of each file this process has open (POSIX)."""
+    for listing in ("/proc/self/fd", "/dev/fd"):
+        try:
+            names = os.listdir(listing)
+        except OSError:
+            continue
+        found: set[tuple[int, int]] = set()
+        for name in names:
+            try:
+                info = os.fstat(int(name))
+            except ValueError:
+                continue
+            except OSError as error:
+                if error.errno == errno.EBADF:  # Closed meanwhile, as that of the listing.
+                    continue
+                raise
+            found.add((info.st_dev, info.st_ino))
+        return found
+    raise OSError("cannot list the files this process has open (no /proc/self/fd or /dev/fd)")
+
+
+def _create_private_file(path: Path) -> None:
+    """Create an empty database that only the owner can read, or raise ``FileExistsError``.
+
+    On POSIX the file gets its name after its descriptor is closed. Another thread can
+    open and lock the database as soon as the name is there.
+    """
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    if os.name != "nt":
+        if os.path.lexists(path):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
+        staged = path.with_name(f".{secrets.token_hex(8)}.new")
+        os.close(os.open(staged, flags, 0o600))
+        try:
+            os.link(staged, path)
+            return
+        except FileExistsError:
+            raise
+        except OSError:
+            pass  # A file system without hard links.
+        finally:
+            staged.unlink()
+    os.close(os.open(path, flags, 0o600))
+
+
+def _copy_database_file(source: Path, copy: Path) -> None:
+    """Copy the database file *source* without its ``-wal``, and keep the locks on it.
+
+    A checkpoint that did not end can leave the file shorter than its header says. The
+    ``-wal`` has the missing pages. SQLite copies such a file only with ``writable_schema``;
+    it cannot write to *source*. A file with missing pages that are not in the ``-wal``
+    stays corrupt in the copy.
+    """
+    if os.name == "nt":  # Locks belong to the handle there.
+        shutil.copyfile(source, copy)
+        return
+    uri = f"{source.absolute().as_uri()}?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as original, closing(sqlite3.connect(copy)) as new:
+        original.execute("PRAGMA writable_schema=ON")
+        new.execute("PRAGMA journal_mode=OFF")
+        new.execute("PRAGMA synchronous=OFF")
+        original.backup(new)
+
+
 def _wipe_open_handle(handle: IO[bytes], *, min_size: int = 0) -> None:
     """Zero-overwrite an open binary file handle across its full byte length and fsync."""
     try:
@@ -1083,7 +1159,7 @@ def _staged_sqlite_readonly(
         staged_sidecar = tmp_dir / f"probe.db{sidecar_suffix}"
         sidecar_size = 0
         try:
-            shutil.copyfile(resolved, staged)
+            _copy_database_file(resolved, staged)
             shutil.copyfile(sidecar, staged_sidecar)
             sidecar_size = staged_sidecar.stat().st_size
             for part in (staged, staged_sidecar):
@@ -1137,6 +1213,19 @@ def _is_cold_persist_journal(journal: Path) -> bool:
 
 def _is_rollback_mode_header(db_path: Path) -> bool:
     """True when *db_path*'s SQLite header indicates rollback-journal format (bytes 18-19 == 1, 1)."""
+    if os.name != "nt":
+        # An exclusive connection to a WAL database must first lock the whole file. A
+        # read-only descriptor cannot do that, so it fails before it makes a ``-wal``.
+        uri = f"{db_path.absolute().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
+            conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+            try:
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            except sqlite3.OperationalError as exc:
+                return "locked" in str(exc)  # The caller then waits for the lock.
+            except sqlite3.Error:
+                return False
+        return True
     with open(db_path, "rb") as handle:
         head = handle.read(20)
     return len(head) == 20 and head[:16] == b"SQLite format 3\0" and head[18:20] == b"\x01\x01"
@@ -1156,6 +1245,12 @@ def _open_monitor_readonly(
       a rollback-mode DB header) with zero staging.
     - When a hot or corrupt rollback ``-journal`` (non-zero header or < 28 bytes) exists,
       fails closed with ``OSError`` without staging or mutating source files.
+    - Under ``immutable=False`` with a ``-wal`` and a ``-shm``, on POSIX: another connection
+      can be using the database, also one of this process, so SQLite reads it in place
+      (``?mode=ro``) with the normal locks. The first read is done here: from then on no
+      other connection can delete the two files. If the last writer closes just before that
+      read, SQLite creates them again, as for each ordinary reader. So this is never used
+      under ``immutable=True``.
     - When a non-empty ``-wal`` exists within ``_MAX_STAGED_PROBE_BYTES``, stages a 0o700
       private copy with pre-close zero-overwrite cleanup so real SQLite replays committed
       frames without creating or mutating ``-shm`` next to *resolved*.
@@ -1183,6 +1278,13 @@ def _open_monitor_readonly(
         if not _is_cold_persist_journal(journal):
             raise OSError("cannot safely verify SQLite DB with hot rollback journal")
         has_cold_persist_journal = True
+    has_shm = shm.exists() and not shm.is_symlink() and shm.is_file()
+    if os.name != "nt" and not immutable and wal_present and has_shm:
+        uri = f"{resolved.absolute().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            yield conn
+        return
     if not has_wal:
         use_plain_ro = (
             not immutable
@@ -1197,7 +1299,7 @@ def _open_monitor_readonly(
         return
     total_bytes = resolved.stat().st_size + wal_size
     if total_bytes > _MAX_STAGED_PROBE_BYTES:
-        if not immutable and shm.exists() and not shm.is_symlink() and shm.is_file():
+        if not immutable and has_shm:
             uri = f"{resolved.absolute().as_uri()}?mode=ro"
             with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
                 yield conn

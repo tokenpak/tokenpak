@@ -109,8 +109,21 @@ def _read_estimate_file(file_path: str) -> str | dict[str, str]:
     Returns the text, or an error dict: ``file_not_found``, ``not_a_file``
     for a directory, FIFO or device (opened without blocking, so a FIFO with
     no writer does not hang the companion), ``file_too_large``, or
-    ``file_read_failed``.
+    ``file_read_failed``, also for a database that this process has open: on
+    POSIX, reading it as a file would drop the locks of SQLite on it. A process
+    that cannot find out which files it has open reads none.
     """
+    if os.name != "nt":
+        from tokenpak import _paths
+
+        try:
+            info = os.stat(file_path)
+            if (info.st_dev, info.st_ino) in _paths._open_here():
+                return {"error": "file_read_failed", "detail": "in_use_by_tokenpak"}
+        except FileNotFoundError:
+            return {"error": "file_not_found", "detail": file_path}
+        except (OSError, ValueError) as exc:
+            return {"error": "file_read_failed", "detail": type(exc).__name__}
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(file_path, flags)
