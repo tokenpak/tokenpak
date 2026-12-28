@@ -3588,13 +3588,5 @@ class CodexHarnessAdapter:
         return self.verify().checks
 
 
-__all__ = [
-    "CodexHarnessAdapter",
-    "build_repaired_hooks_json",
-    "codex_hook_command",
-    "find_blocking_manual_global_tokenpak_hooks",
-    "find_broken_global_tokenpak_hooks",
-    "find_stale_windows_bash_hooks",
-    "repair_stale_codex_hooks",
-    "repair_stale_windows_hooks",
-]
+# The hook helpers serve `tokenpak doctor`, `codex` and `uninstall`; they stay out of the public API.
+__all__ = ["CodexHarnessAdapter"]

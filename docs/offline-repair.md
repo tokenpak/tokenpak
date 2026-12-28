@@ -1,6 +1,6 @@
 # Offline repair
 
-This is an unreleased recovery candidate for disposable profiles. The local version label may match an older public version. Identify the build by revision and file digest. Do not replace a running proxy, uninstall a package or start a live pilot on the strength of this check.
+`tokenpak-repair` is new in version 1.39.0. It changes the settings of Aider, Continue and Cursor only. Its report is no proof that every client works without the proxy, so check your clients yourself before you stop the proxy or uninstall the package.
 
 ## Client settings
 

@@ -1,7 +1,7 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-23T07:51:04Z",
-  "package_version": "1.38.0",
+  "generated_at": "2026-12-28T06:29:59Z",
+  "package_version": "1.39.0",
   "symbols": [
     {
       "module": "tokenpak",
@@ -7613,6 +7613,10 @@
     },
     {
       "module": "tokenpak.harnesses",
+      "name": "list_applied_harness_adapters"
+    },
+    {
+      "module": "tokenpak.harnesses",
       "name": "materialize_launch_plan"
     },
     {
@@ -7638,6 +7642,10 @@
     {
       "module": "tokenpak.harnesses",
       "name": "validate_launch_plan"
+    },
+    {
+      "module": "tokenpak.harnesses.codex",
+      "name": "CodexHarnessAdapter"
     },
     {
       "module": "tokenpak.licensing",
@@ -14337,6 +14345,10 @@
     },
     {
       "module": "tokenpak.proxy.spend_guard.pending",
+      "name": "HoldDataError"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.pending",
       "name": "PendingRequest"
     },
     {
@@ -15142,6 +15154,10 @@
     {
       "module": "tokenpak.proxy.tokenpak_guard.pending",
       "name": "HELD_ROUTE"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.pending",
+      "name": "HoldDataError"
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.pending",

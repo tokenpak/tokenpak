@@ -3769,8 +3769,9 @@ def _build_codex_parser(sub: Subparsers) -> None:
         help="Launch Codex with companion active",
         description=(
             "Launch OpenAI Codex CLI with tokenpak companion active.\n\n"
-            "Registers the MCP server, installs hooks, and writes AGENTS.md,\n"
-            "then launches Codex with any user-provided arguments.\n\n"
+            "The MCP server and the hooks belong to this one launch:\n"
+            "in shared mode, TokenPak changes no file in CODEX_HOME. The isolated and\n"
+            "workspace modes also write their own home. All other arguments go to Codex.\n\n"
             "Examples:\n"
             "  tokenpak codex\n"
             "  tokenpak codex --install-only    # set up without launching Codex\n"
@@ -3792,7 +3793,7 @@ def _build_codex_parser(sub: Subparsers) -> None:
     p.add_argument(
         "--install-only",
         action="store_true",
-        help="Run setup (MCP, hooks, AGENTS.md, skills) and exit without launching codex",
+        help="Run setup and exit without launching codex; in shared mode this changes no file of Codex",
     )
     p.add_argument(
         "--receipt-only",
