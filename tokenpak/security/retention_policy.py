@@ -20,7 +20,6 @@ from __future__ import annotations
 __all__: list[str] = []
 
 import os
-import re
 from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -179,6 +178,9 @@ OUTSIDE_MANAGED_STORAGE_DISCLOSURES: tuple[OutsideStorageDisclosure, ...] = (
 )
 
 
+_DEFAULT_BLOCK_SCOPE = "complete_provider_keys_and_private_key_blocks"
+
+
 def _resolve_pii_email(env: Mapping[str, str], mode: str) -> bool:
     """Resolve email PII scanning deterministically from *env* and *mode*."""
     raw_email = env.get("TOKENPAK_DLP_PII_EMAIL", "").strip().lower()
@@ -212,8 +214,8 @@ def resolve_redaction_policy(
         default_mode=DEFAULT_DLP_MODE,
         valid_modes=tuple(sorted(VALID_DLP_MODES)),
         unknown_mode_behavior="fail_closed_reject_before_transfer",
-        high_confidence_default="block",
-        default_block_scope="all_active_rules_including_high_confidence_secrets",
+        high_confidence_default="block_complete_keys_and_warn_of_others",
+        default_block_scope=_DEFAULT_BLOCK_SCOPE,
         high_confidence_severities=tuple(sorted(HIGH_CONFIDENCE_SEVERITIES)),
         high_confidence_rules=high_confidence_rule_ids(),
         pii_email_enabled=pii_email,
@@ -652,7 +654,7 @@ def build_retention_redaction_policy(
         "stores": [asdict(store) for store in stores],
         "transfer_and_export_controls": {
             "unknown_scanner_mode": "reject_fail_closed_before_transfer",
-            "default_block_scope": "all_active_rules_including_high_confidence_secrets",
+            "default_block_scope": _DEFAULT_BLOCK_SCOPE,
             "runtime_enforcement": (
                 "HTTP proxy, WebSocket proxy, and experimental async proxy enforce fail-closed "
                 "DLP mode validation and active outbound scanning; Session Reroute handoffs "
@@ -678,60 +680,6 @@ def build_retention_redaction_policy(
         },
         "outside_managed_storage": [asdict(item) for item in OUTSIDE_MANAGED_STORAGE_DISCLOSURES],
     }
-
-
-#: Keys with a fixed format. The other high-confidence rules often match an example value.
-_FIXED_KEY_RULES = frozenset(
-    {
-        "anthropic-api-key",
-        "aws-access-key",
-        "aws-secret-key",
-        "github-token",
-        "google-api-key",
-        "openai-api-key",
-        "private-key-block",
-        "sendgrid-key",
-        "service-token",
-        "slack-token",
-        "stripe-secret-key",
-    }
-)
-#: Text that reads like a file name: words and numbers with "-" or "_" between them.
-_NOT_WORDS = (
-    r"(?!(?:(?:[A-Z]?[a-z]+|[A-Z]+|[a-z]*[0-9]+)[_\-]+)*"
-    r"(?:[A-Z]?[a-z]+|[A-Z]+|[a-z]*[0-9]+)?(?![0-9A-Za-z_\-]))"
-)
-#: The complete form of a key, for the rules that also find an ordinary name with the same
-#: start: `SG.validation-messages.json`, `sk-admin-navigation-messages`, `xoxo-…`. The scan
-#: of the requests keeps the wider rules.
-_KEY_FORMS = {
-    rule: re.compile(form)
-    for rule, form in {
-        "anthropic-api-key": rf"sk-ant-(?:[a-z]+[0-9]+-)?{_NOT_WORDS}[0-9A-Za-z_\-]{{20}}",
-        "aws-secret-key": r"(?=.*[0-9])(?=.*[A-Z])(?=.*[a-z])",
-        "github-token": (
-            r"gh[pousr]_(?:[0-9A-Za-z]{36}|[0-9A-Za-z_]*eyJ[0-9A-Za-z_\-]{10,}\.)"
-            r"|github_pat_[0-9A-Za-z]{22}_[0-9A-Za-z]{59}"
-        ),
-        "openai-api-key": (
-            r"sk-or-v1-[0-9A-Za-z]{64}|sk-[0-9A-Za-z]{32}"
-            rf"|sk-(?:proj|svcacct|admin|live)-{_NOT_WORDS}[0-9A-Za-z_\-]{{20}}"
-        ),
-        # The marks around it are not enough: a text about keys has them too.
-        # In JSON text, "\\n" and "\\/" are part of a block.
-        "private-key-block": r"(?:\\{0,7}[0-9A-Za-z+/=]){40}",
-        # 69 characters in all.
-        "sendgrid-key": r"SG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}(?![0-9A-Za-z_\-])",
-        "service-token": rf"glpat-{_NOT_WORDS}|^(?!glpat-)",
-        "slack-token": rf"(?:xox[a-eprs]|xapp-[0-9])-(?:[0-9]{{8,}}-|{_NOT_WORDS})",
-    }.items()
-}
-
-
-def _is_fixed_key(rule_id: str, text: str) -> bool:
-    """Whether *text*, which the rule found, is a complete key and not only its start."""
-    form = _KEY_FORMS.get(rule_id)
-    return rule_id in _FIXED_KEY_RULES and (form is None or form.search(text) is not None)
 
 
 def _dlp_mode_error() -> Optional[str]:
@@ -970,14 +918,19 @@ def check_transfer_allowed(
         )
 
     rule_ids = tuple(sorted({f.rule_id for f in findings}))
-    if validated_mode == "warn":
+    refused, _hint = scanner._refusals(text, findings)
+    if not refused:
         return TransferDecision(
             allowed=True,
             action="allow",
             mode=validated_mode,
             destination=destination,
             recipient_scope=recipient_scope,
-            reason="Explicit warn mode permitted transfer with findings.",
+            reason=(
+                "Explicit warn mode permitted transfer with findings."
+                if validated_mode == "warn"
+                else "Mode block-keys permitted transfer: no finding is a key that it refuses."
+            ),
             rule_ids=rule_ids,
         )
     return TransferDecision(
@@ -986,8 +939,8 @@ def check_transfer_allowed(
         mode=validated_mode,
         destination=destination,
         recipient_scope=recipient_scope,
-        reason=f"Blocked {len(findings)} secret finding(s) under mode={validated_mode!r}.",
-        rule_ids=rule_ids,
+        reason=f"Blocked {len(refused)} secret finding(s) under mode={validated_mode!r}.",
+        rule_ids=tuple(sorted({f.rule_id for f in refused})),
     )
 
 
@@ -1004,7 +957,10 @@ def format_retention_redaction_policy(policy: Mapping[str, Any]) -> str:
         f"  Valid modes     : {', '.join(redaction['valid_modes'])}",
         f"  Unknown modes   : {redaction['unknown_mode_behavior']}",
         (
-            f"  Block scope     : all active rules (including "
+            "  Block scope     : complete provider keys and private key blocks. Passwords, bearer "
+            "tokens and personal data only give a warning (TOKENPAK_DLP_MODE=block refuses them)"
+            if redaction["mode"] == "block-keys"
+            else f"  Block scope     : all active rules (including "
             f"{len(redaction['high_confidence_rules'])} high-confidence secret rules)"
         ),
         f"  Email PII scan  : {'on' if redaction['pii_email_enabled'] else 'off (opt-in outside redact)'}",

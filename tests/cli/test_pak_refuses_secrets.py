@@ -243,11 +243,8 @@ def test_a_text_about_keys_gives_a_warning_only(cli, source, tmp_path, text):
 def test_a_complete_key_still_refuses():
     """Each format that the scanner knows, also in a log line and in JSON text."""
     from tests.security.test_dlp import FORMATS, _pem
-    from tokenpak.security.retention_policy import (
-        _FIXED_KEY_RULES,
-        _high_confidence_scanner,
-        _is_fixed_key,
-    )
+    from tokenpak.security.dlp import _FIXED_KEY_RULES
+    from tokenpak.security.retention_policy import _high_confidence_scanner
 
     scan = _high_confidence_scanner().scan_request_text
     keys = [(form.replace("{}", key), rule) for form, key, rule in FORMATS]
@@ -260,10 +257,21 @@ def test_a_complete_key_still_refuses():
     assert {rule for _, rule in keys} == _FIXED_KEY_RULES
     for text, rule in keys:
         for whole in (text, f"key {text}\nnext line", json.dumps({"k": f"{text}\nnext"})):
-            assert any(
-                match.rule_id == rule and _is_fixed_key(rule, match.match_text)
-                for match in scan(whole)
-            ), (rule, len(text))
+            assert any(match.rule_id == rule and match._is_key for match in scan(whole)), (
+                rule,
+                len(text),
+            )
+
+
+@pytest.mark.parametrize("extra", ["", "7Q", f"\nAWS_ACCESS_KEY_ID={AWS}"])
+def test_the_examples_of_aws_give_a_warning_only(cli, source, tmp_path, extra):
+    """The exact values, and only when no real key is with them."""
+    from tokenpak.security.dlp import _AWS_EXAMPLES
+
+    text = "AWS_ACCESS_KEY_ID={}\nAWS_SECRET_ACCESS_KEY={}".format(*_AWS_EXAMPLES)
+    (source / "guide.md").write_text(text + extra)
+    code, _out, err = cli("pak", "create", source, "-o", tmp_path / "x.json")
+    assert (code, "these look like secrets" in err) == ((1, False) if extra else (0, True))
 
 
 @pytest.mark.parametrize("path", ["../{}", "folder/{}"], ids=["unsafe", "not-writable"])
@@ -281,8 +289,7 @@ def test_export_prints_no_secret_of_the_pak(cli, tmp_path, path):
 
 
 def test_the_rules_that_refuse_are_known():
-    from tokenpak.security.dlp import high_confidence_rule_ids
-    from tokenpak.security.retention_policy import _FIXED_KEY_RULES
+    from tokenpak.security.dlp import _FIXED_KEY_RULES, high_confidence_rule_ids
 
     assert set(high_confidence_rule_ids()) - _FIXED_KEY_RULES == {
         "access-token",

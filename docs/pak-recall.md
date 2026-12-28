@@ -93,7 +93,7 @@ A key with a fixed format stops the command: a provider key (such as Anthropic, 
 
 A name or a text that only starts like a key, such as `en-SG.validation-messages.json`, gives only a warning with the file and the rule. The same is true for what looks like a secret without a fixed format: `password=…`, a token, a sign-in header or a US social security number. The Pak is written.
 
-- The value is never shown. An example key in a document or a test counts too.
+- The value is never shown. An example key in a document or a test counts too, except the two example values that AWS publishes: they give only a warning.
 - `--allow-secrets` writes the Pak without this check. `--no-include-content` leaves all file contents out.
 - The check knows fixed key formats. It can miss an unusual key: an AWS secret key without a digit, for example, gives only a warning. It can also refuse a file name that looks exactly like a key; `--allow-secrets` is the way out.
 - Telephone numbers and mail addresses do not count. Compressed and encrypted files are not opened.

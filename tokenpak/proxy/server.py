@@ -108,6 +108,7 @@ from tokenpak import (
 from tokenpak.cache.telemetry import CacheMetrics
 from tokenpak.cache.telemetry import get_collector as _get_cache_collector
 from tokenpak.core import shared_json
+from tokenpak.core._dlp_mode import _INVALID_DLP_MODE
 from tokenpak.core.config import debug_log, get_stats_footer_enabled
 from tokenpak.core.reasoning import REASONING_EFFORTS
 from tokenpak.core.route_plan import (
@@ -1584,6 +1585,18 @@ class _DLPResult(NamedTuple):
     redacted: bytes | None  # The new body, when redaction changed it.
     error: str  # The class of the exception that stopped the scan, or "".
     invalid_mode: bool = False  # True when configured scanner mode is unknown/malformed.
+    refused: list[Any] = []  # The findings for which the mode refuses the request.
+    hint: str = ""  # What ``block-keys`` adds to the warning of a request that it permits.
+
+    @property
+    def only_warns(self) -> bool:
+        return self.mode == "warn" or (self.mode == "block-keys" and not self.refused)
+
+    def refusal(self, other: str) -> str:
+        """The message of the refusal: *other*, or the one of ``block-keys``."""
+        from tokenpak.security.dlp import _key_refusal
+
+        return _key_refusal(self.refused) if self.mode == "block-keys" else other
 
 
 def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
@@ -1595,6 +1608,8 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
     """
     mode = ""
     findings: list[Any] = []
+    refused: list[Any] = []
+    hint = ""
     redacted: bytes | None = None
     error = ""
     invalid_mode = False
@@ -1612,11 +1627,12 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
                 redacted = new_text.encode("utf-8")
         else:
             findings = scanner.scan_request_text(text)
+            refused, hint = scanner._refusals(text, findings)
     except Exception as exc:
         error = type(exc).__name__
         if error == "InvalidDLPModeError":
             invalid_mode = True
-    return _DLPResult(mode, findings, redacted, error, invalid_mode)
+    return _DLPResult(mode, findings, redacted, error, invalid_mode, refused, hint)
 
 
 def _warn_of_unknown_reroute_mode() -> None:
@@ -3162,8 +3178,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
                 return _evaluator_refusal(
                     "dlp_invalid_mode",
-                    "Request blocked: invalid DLP scanner mode configured "
-                    "(fail-closed). Valid modes: block, redact, warn. Nothing was sent.",
+                    _INVALID_DLP_MODE + " Nothing was sent.",
                     status=403,
                     evaluated=evaluated,
                 )
@@ -3187,8 +3202,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             )
         from tokenpak.security.dlp import _warn_findings
 
-        if scan.mode == "warn" or not scan.findings:
-            log_safely(_warn_findings, log, scan.findings, hint=" (detected at guard evaluation)")
+        if scan.only_warns or not scan.findings:
+            log_safely(
+                _warn_findings,
+                log,
+                scan.findings,
+                hint=" (detected at guard evaluation)" + scan.hint,
+            )
             return None
         log_safely(
             _warn_findings,
@@ -3198,12 +3218,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         )
         return _evaluator_refusal(
             "dlp_block_byte_exact" if scan.mode == "redact" and not may_redact else "dlp_block",
-            "Request blocked by final outbound DLP scanner: the request to send after "
-            "guard evaluation contains a secret. Nothing was sent. Remove the secret "
-            "and send a new request." + ("" if evaluated else " No approval was used."),
+            scan.refusal(
+                "Request blocked by final outbound DLP scanner: the request to send after "
+                "guard evaluation contains a secret. Nothing was sent. Remove the secret "
+                "and send a new request."
+            )
+            + ("" if evaluated else " No approval was used."),
             status=403,
             evaluated=evaluated,
-            rule_ids=[f.rule_id for f in scan.findings],
+            rule_ids=[f.rule_id for f in scan.refused],
         )
 
     def _write_guard_outcome(self, outcome, body: bytes, target_url: str) -> None:
@@ -4068,7 +4091,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         # ── DLP outbound secret scan ──────────────────────────────────────────
         # Scans the raw request body for secrets before compression/forwarding.
-        # Default: TOKENPAK_DLP_ENABLED=1, TOKENPAK_DLP_MODE=block (fail-closed).
+        # Default: TOKENPAK_DLP_ENABLED=1, TOKENPAK_DLP_MODE=block-keys: a complete key
+        # of a provider or a private key block is refused, the rest gives a warning.
         # Opt-out: TOKENPAK_DLP_ENABLED=0 or explicit TOKENPAK_DLP_MODE=warn.
         # Unknown scanner modes are rejected fail-closed before transfer.
         # Other requests (embeddings, files, other hosts) get the same scan when
@@ -4079,7 +4103,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         #   route without that grant), redact mode MUST NOT rewrite body bytes;
         #   if secrets are found, it blocks with HTTP 403 and recovery
         #   instructions.
-        # - In redact/block modes, scanner exceptions fail CLOSED (HTTP 403,
+        # - In each mode but warn, scanner exceptions fail CLOSED (HTTP 403,
         #   0 upstream dispatches); warn mode continues to fail open.
         _clean: set[str] = set()  # texts without a finding, for the final scan
         _is_unbounded_dlp_target = should_log and (
@@ -4118,10 +4142,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self._refuse_for_dlp(
                         {
                             "type": "dlp_invalid_mode",
-                            "message": (
-                                "Request blocked: invalid DLP scanner mode configured "
-                                "(fail-closed). Valid modes: block, redact, warn."
-                            ),
+                            "message": _INVALID_DLP_MODE,
                         }
                     )
                     return
@@ -4154,7 +4175,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     "tokenpak.dlp: scan error (passthrough): %s",
                     _dlp.error,
                 )
-            elif _dlp.mode == "warn":
+            elif _dlp.only_warns:
                 from tokenpak.security.dlp import _warn_findings
 
                 # One warning per distinct set of rules per minute.
@@ -4162,7 +4183,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _warn_findings,
                     _dlp_log.getLogger(__name__),
                     _dlp.findings,
-                    hint=(
+                    hint=_dlp.hint
+                    or (
                         " (set TOKENPAK_DLP_MODE=redact to auto-redact"
                         " or TOKENPAK_DLP_ENABLED=0 to disable)"
                     ),
@@ -4218,12 +4240,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._refuse_for_dlp(
                     {
                         "type": "dlp_block",
-                        "message": (
+                        "message": _dlp.refusal(
                             f"Request blocked by DLP scanner: "
                             f"{len(_dlp.findings)} secret(s) detected in outbound "
                             "prompt. Remove secrets before retrying."
                         ),
-                        "rule_ids": [f.rule_id for f in _dlp.findings],
+                        "rule_ids": [f.rule_id for f in _dlp.refused],
                     }
                 )
                 return
@@ -4240,8 +4262,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     {
                         "type": "dlp_invalid_mode" if _is_invalid else "dlp_scan_error",
                         "message": (
-                            "Request blocked: invalid DLP scanner mode configured "
-                            "(fail-closed). Valid modes: block, redact, warn."
+                            _INVALID_DLP_MODE
                             if _is_invalid
                             else "Request blocked: DLP scanner unavailable (fail-closed)."
                         ),
@@ -4762,10 +4783,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         self._refuse_for_dlp(
                             {
                                 "type": "dlp_invalid_mode",
-                                "message": (
-                                    "Request blocked: invalid DLP scanner mode configured "
-                                    "(fail-closed). Valid modes: block, redact, warn."
-                                ),
+                                "message": _INVALID_DLP_MODE,
                             }
                         )
                         return
@@ -4792,14 +4810,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         )
                         return
                     _dlp_scanned = ("", False)
-                elif _post_dlp.mode == "warn":
+                elif _post_dlp.only_warns:
                     from tokenpak.security.dlp import _warn_findings
 
                     log_safely(
                         _warn_findings,
                         _post_dlp_log.getLogger(__name__),
                         _post_dlp.findings,
-                        hint=" (detected after outbound transform)",
+                        hint=" (detected after outbound transform)" + _post_dlp.hint,
                     )
                 elif _post_dlp.redacted is not None and _is_guard_replay:
                     # The approval is for the exact bytes of the held request, and the
@@ -4862,12 +4880,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self._refuse_for_dlp(
                         {
                             "type": "dlp_block",
-                            "message": (
+                            "message": _post_dlp.refusal(
                                 f"Request blocked by final outbound DLP scanner: "
                                 f"{len(_post_dlp.findings)} secret(s) detected after "
                                 "context transform. Remove secrets before retrying."
                             ),
-                            "rule_ids": [f.rule_id for f in _post_dlp.findings],
+                            "rule_ids": [f.rule_id for f in _post_dlp.refused],
                         }
                     )
                     return
@@ -4884,8 +4902,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         {
                             "type": "dlp_invalid_mode" if _is_bad else "dlp_scan_error",
                             "message": (
-                                "Request blocked: invalid DLP scanner mode configured "
-                                "(fail-closed). Valid modes: block, redact, warn."
+                                _INVALID_DLP_MODE
                                 if _is_bad
                                 else "Request blocked: final outbound DLP scanner unavailable (fail-closed)."
                             ),

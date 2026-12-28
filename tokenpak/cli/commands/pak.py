@@ -388,7 +388,6 @@ def _pak_refused(command: str, args: Any, payload: Any) -> bool:
     from tokenpak.proxy._retention_policy import (
         _dlp_mode_error,
         _high_confidence_scanner,
-        _is_fixed_key,
     )
 
     error = _dlp_mode_error()
@@ -409,7 +408,7 @@ def _pak_refused(command: str, args: Any, payload: Any) -> bool:
         for form in dict.fromkeys(forms):
             for match in scanner.scan_request_text(form):
                 item = (_shown(place), match.rule_id)
-                found[item] = found.get(item, False) or _is_fixed_key(*item[1:], match.match_text)
+                found[item] = found.get(item, False) or match._is_key
     keys = [item for item, is_key in found.items() if is_key]
     if keys:
         print(f"✗ tokenpak pak {command} — keys found. Nothing was written.", file=sys.stderr)
