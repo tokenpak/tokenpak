@@ -30,16 +30,19 @@ blocks = adapter.query_as_blocks(embedding, top_k=10)
 
 ## Installation
 
-```bash
-# All adapters
-pip install tokenpak-vectordb[all]
+This package is not published. Do not install the name `tokenpak-vectordb` from PyPI. Install it from the root of a checkout of this repository:
 
-# Specific adapter only
-pip install tokenpak-vectordb[pinecone]
-pip install tokenpak-vectordb[weaviate]
-pip install tokenpak-vectordb[qdrant]
-pip install tokenpak-vectordb[chroma]
+```bash
+pip install --no-deps ./packages/tokenpak-vectordb
+
+# The client of your database
+pip install "pinecone-client>=3.0.0"
+pip install "weaviate-client>=4.0.0"
+pip install "qdrant-client>=1.6.0"
+pip install "chromadb>=0.4.0"
 ```
+
+`--no-deps` is necessary: the metadata names `tokenpak-sdk`, which is not published either and which the code does not use.
 
 ## Quick Start
 

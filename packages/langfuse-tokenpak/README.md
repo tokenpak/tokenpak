@@ -25,13 +25,7 @@ Every block shows: type, priority, token count, compression status, and provenan
 
 ## Install
 
-```bash
-pip install langfuse-tokenpak
-# Optional: install with Langfuse
-pip install "langfuse-tokenpak[langfuse]"
-# Optional: install with LangChain support
-pip install "langfuse-tokenpak[langchain]"
-```
+This package is not published. Do not install the name `langfuse-tokenpak` from PyPI.
 
 ---
 

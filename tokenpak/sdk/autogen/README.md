@@ -12,8 +12,10 @@ TokenPak integration for AutoGen — automatic context compression for multi-age
 
 ## Installation
 
+This code is part of `tokenpak`. The name `autogen-tokenpak` is not published. Do not install it from PyPI.
+
 ```bash
-pip install autogen-tokenpak
+pip install 'tokenpak[autogen]'
 ```
 
 ### Dependencies
@@ -28,7 +30,7 @@ pip install autogen-tokenpak
 Compress conversation history to fit within a token budget:
 
 ```python
-from autogen_tokenpak import compress_messages
+from tokenpak.sdk.autogen.message import compress_messages
 
 messages = [
     {"role": "system", "content": "You are a helpful assistant."},
@@ -45,7 +47,7 @@ compressed = compress_messages(messages, budget=4000)
 Wrap an AutoGen agent to automatically compress message history during conversation:
 
 ```python
-from autogen_tokenpak import TokenPakAssistant
+from tokenpak.sdk.autogen import TokenPakAssistant
 from autogen import AssistantAgent
 
 agent = AssistantAgent(name="assistant", llm_config={"model": "gpt-4"})
@@ -60,7 +62,7 @@ assistant.initiate_chat(recipient, message="Hello!")
 Compress group chat history for multi-agent conversations:
 
 ```python
-from autogen_tokenpak import TokenPakGroupChat
+from tokenpak.sdk.autogen.groupchat import TokenPakGroupChat
 
 groupchat = GroupChat(agents=[agent1, agent2], messages=[], ...)
 compressed_groupchat = TokenPakGroupChat(groupchat, manager, budget=8000)

@@ -8,8 +8,10 @@ Reduces token costs on retrieved documents and chat history while preserving rec
 
 ## Installation
 
+This package is not published. Do not install the name `langchain-tokenpak` from PyPI. Install it from the root of a checkout of this repository:
+
 ```bash
-pip install langchain-tokenpak
+pip install ./packages/langchain-tokenpak
 ```
 
 ## Quick Start

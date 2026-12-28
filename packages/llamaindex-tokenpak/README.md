@@ -12,9 +12,7 @@ Reduces token costs on retrieved nodes while preserving structure — measure yo
 
 ## Installation
 
-```bash
-pip install llamaindex-tokenpak
-```
+This package is not published. Do not install the name `llamaindex-tokenpak` from PyPI.
 
 ---
 

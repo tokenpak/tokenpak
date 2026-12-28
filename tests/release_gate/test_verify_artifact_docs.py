@@ -102,6 +102,7 @@ def _fixture(
         "version.json": json.dumps(RELEASE),
         ".github/workflows/release.yml": ' shape: [slim, dev, full]\n python-version: ["3.10", "3.11", "3.12", "3.13"]',
         "packages/README.md": ADAPTERS,
+        **{f"packages/{name}/README.md": "Not published.\n" for name in gate.UNPUBLISHED},
         "sdk/package.json": npm,
         "packages/tokenpak-js/package.json": npm,
         "SECURITY.md": "| 1.37.x (latest minor) | ✅ Security fixes |\n",
@@ -1010,7 +1011,29 @@ def test_the_adapter_names_fit_the_packages_of_this_tree():
         assert f"pypi.org/project/{name}" not in readme
 
 
-@pytest.mark.parametrize("name", gate.SOURCE_ONLY_ADAPTERS + gate.ARCHIVED_ADAPTERS)
+@pytest.mark.parametrize("name", gate.UNPUBLISHED)
+def test_a_package_readme_cannot_install_an_unpublished_name(tmp_path, monkeypatch, name):
+    root = Path(gate.__file__).resolve().parents[2]
+    path = f"packages/{name}/README.md"
+    current = (root / path).read_text(encoding="utf-8")
+    argv, files, out = _fixture(tmp_path, monkeypatch)
+    files[path] = current + f"\npip install --no-deps ./packages/{name}\n"
+    assert gate.main(argv) == 0, json.loads(out.read_bytes())["errors"]
+    for command in (
+        f"pip install {name}",
+        f'pip install "{name}[all]"',
+        f"python -m pip install -U \\\n  {name.replace('-', '_')}",
+        f"Run \x60uv add {name}\x60.",
+    ):
+        files[path] = f"{current}\n{command}\n"
+        out.unlink()
+        assert gate.main(argv) == 1, command
+        assert json.loads(out.read_bytes())["errors"] == [
+            f"{path} installs the unpublished name {name}"
+        ]
+
+
+@pytest.mark.parametrize("name", gate.UNPUBLISHED)
 def test_a_guide_cannot_install_an_unpublished_adapter(tmp_path, monkeypatch, name):
     argv, files, out = _fixture(tmp_path, monkeypatch)
     files["docs/quickstart.md"] = GUIDE + f"pip install {name}>=0.1"

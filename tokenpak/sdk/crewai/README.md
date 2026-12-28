@@ -11,13 +11,15 @@ tags: [project]
 TokenPak integration for CrewAI.
 
 ## Installation
+This code is part of `tokenpak`. The name `crewai-tokenpak` is not published. Do not install it from PyPI.
+
 ```
-pip install crewai-tokenpak
+pip install tokenpak crewai
 ```
 
 ## Quick Start
 ```python
-from crewai_tokenpak import TokenPakCrew, TokenPakContext
+from tokenpak.sdk.crewai import TokenPakCrew, TokenPakContext
 
 ctx = TokenPakContext(total_budget=8000)
 ctx.register_agent("researcher", budget=4000)

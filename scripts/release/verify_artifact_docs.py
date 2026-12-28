@@ -58,6 +58,18 @@ ARCHIVED_ADAPTERS = (
     "llamaindex-tokenpak",
     "tokenpak-agents",
 )
+UNPUBLISHED = (*SOURCE_ONLY_ADAPTERS, *ARCHIVED_ADAPTERS, "tokenpak-local", "tokenpak-vectordb")
+
+
+def _installs_unpublished(text):
+    """The unpublished names that a command installs by name. A source path is fine."""
+    text = re.sub(r"\\\r?\n", " ", text)
+    tool = r"(?i)\b(?:pip[3x]?|uvx?|poetry)\b[^\n\x60]*(?<![\w./\\-])"
+    return [
+        name
+        for name in UNPUBLISHED
+        if re.search(tool + name.replace("-", "[-_.]") + r"(?![\w-])", text)
+    ]
 
 
 def _adapter_table(text):
@@ -522,7 +534,10 @@ def verify(args):
         "review test matrix",
     )
     _adapter_table(read("packages/README.md"))
-    adapters = SOURCE_ONLY_ADAPTERS + ARCHIVED_ADAPTERS
+    for name in UNPUBLISHED:
+        path = f"packages/{name}/README.md"
+        for found in _installs_unpublished(read(path)):
+            errors.append(f"{path} installs the unpublished name {found}")
     npm = {}
     for location in ("sdk", "packages/tokenpak-js"):
         package = json.loads(read(location + "/package.json"))
@@ -546,7 +561,7 @@ def verify(args):
         )
     examples = []
     for path in GUIDES:
-        parsed, issues = _examples(path, read(path), adapters)
+        parsed, issues = _examples(path, read(path), UNPUBLISHED)
         examples.extend(parsed)
         errors.extend(issues)
     offline_commands = []

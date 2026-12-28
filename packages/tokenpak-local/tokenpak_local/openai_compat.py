@@ -6,7 +6,7 @@ Works with any server that speaks the OpenAI chat completions API, including:
   - Ollama OpenAI endpoint (http://localhost:11434/v1)
   - LocalAI, llama.cpp server, vLLM, TabbyAPI, etc.
 
-Requires: pip install tokenpak-local[openai]
+Requires: pip install openai
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ class TokenPakOpenAICompat:
         """
         if not _OPENAI_AVAILABLE:
             raise ImportError(
-                "openai package is required: pip install tokenpak-local[openai]"
+                "openai package is required: pip install openai"
             )
         self._base_url = base_url
         self._output_fraction = output_fraction
