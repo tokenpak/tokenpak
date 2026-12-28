@@ -782,7 +782,8 @@ class HandoffMailbox:
         out_path = self._envelope_path(mid)
         mark = self._mark_path(out_path)
         store = self.bridge.store
-        # Another signer or store has another mark, so it cannot take this file.
+        text = json.dumps(envelope.to_dict(), sort_keys=True, indent=2) + "\n"
+        # The mark names its signer and store, and the exact file that they are writing.
         owner = hashlib.sha256(
             f"{signer.public_key_b64}\n{store.db_path.resolve()}".encode("utf-8", "surrogatepass")
         ).hexdigest()
@@ -792,21 +793,24 @@ class HandoffMailbox:
             state_dir=lock_dir,
             symlink_policy=SymlinkPolicy.REFUSE,
         ):
-            if out_path.exists() and not (
-                mark.is_file()
-                and mark.read_bytes() == owner.encode()
-                and not store._has_manifest(mid)
-            ):
-                raise HandoffVerificationError(
-                    "manifest_exists", f"Handoff file already exists for manifest_id {mid!r}"
-                )
-            atomic_write_text(mark, owner, symlink_policy=SymlinkPolicy.REFUSE, mode=0o600)
+            if out_path.exists():
+                old = owner + hashlib.sha256(out_path.read_bytes()).hexdigest()
+                if (
+                    not mark.is_file()
+                    or mark.read_bytes() != old.encode()
+                    or store._has_manifest(mid)
+                ):
+                    raise HandoffVerificationError(
+                        "manifest_exists", f"Handoff file already exists for manifest_id {mid!r}"
+                    )
+                out_path.unlink()  # The next mark does not fit it.
             atomic_write_text(
-                out_path,
-                json.dumps(envelope.to_dict(), sort_keys=True, indent=2) + "\n",
+                mark,
+                owner + hashlib.sha256(text.encode()).hexdigest(),
                 symlink_policy=SymlinkPolicy.REFUSE,
                 mode=0o600,
             )
+            atomic_write_text(out_path, text, symlink_policy=SymlinkPolicy.REFUSE, mode=0o600)
             if os.name != "nt":
                 os.chmod(out_path, 0o600)
             try:

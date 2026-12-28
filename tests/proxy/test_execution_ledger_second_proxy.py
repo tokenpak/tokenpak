@@ -153,5 +153,52 @@ def test_a_request_that_another_proxy_takes_over_meanwhile_is_not_reported(proxy
         return found
 
     monkeypatch.setattr(el, "_gone", gone)
-    el.recover_orphaned_plans()
+    assert reported() == []
     assert status("plan") == "in_flight"
+
+
+def lost_without_a_lock(tmp_path, plan):
+    """An open request of a proxy of an older version, which holds no lock."""
+    el.begin_plan(plan)
+    with closing(sqlite3.connect(tmp_path / "ledger.db")) as conn, conn:
+        conn.execute("UPDATE execution_plans SET pid=7 WHERE tip_plan_id=?", (plan,))
+
+
+def test_a_lock_file_that_cannot_be_opened_does_not_stop_the_recovery(proxy, tmp_path):
+    proxy("lost").kill()
+    (tmp_path / "ledger.db.lock").unlink()
+    (tmp_path / "ledger.db.lock").mkdir()
+    assert reported() == ["lost"]
+    el.begin_plan("next")
+    assert status("next") == "in_flight"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_later_lost_request_of_the_same_owner_is_reported(proxy, tmp_path, fails):
+    """This process stays alive, so it must give the lock of the lost owner back."""
+    lost_without_a_lock(tmp_path, "first")
+    with closing(sqlite3.connect(tmp_path / "ledger.db")) as conn, conn:
+        if fails:
+            conn.execute(
+                "CREATE TRIGGER full BEFORE UPDATE ON execution_plans "
+                "BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+            )
+    assert reported() == ([] if fails else ["first"])
+    with closing(sqlite3.connect(tmp_path / "ledger.db")) as conn, conn:
+        conn.execute("DROP TRIGGER IF EXISTS full")
+    lost_without_a_lock(tmp_path, "later")
+    el.begin_plan("live")
+    assert proxy().reported == ("first,later" if fails else "later")
+    assert status("live") == "in_flight"
+
+
+def test_two_paths_to_one_ledger_have_one_lock(proxy, tmp_path, monkeypatch):
+    first = proxy("live")
+    try:
+        (tmp_path / "alias.db").symlink_to(tmp_path / "ledger.db")
+    except OSError:
+        pytest.skip("this user may make no links")
+    monkeypatch.setenv("TOKENPAK_EXECUTION_LEDGER_DB", str(tmp_path / "alias.db"))
+    assert reported() == [] and status("live") == "in_flight"
+    first.kill()
+    assert reported() == ["live"]

@@ -17,7 +17,7 @@ import stat
 from pathlib import Path
 
 #: The files that SQLite and TokenPak keep beside a database.
-SIDECARS = ("-wal", "-shm", "-journal", ".nonempty")
+SIDECARS = ("-wal", "-shm", "-journal", ".nonempty", ".lock")
 
 _DATABASE = re.compile(r"(.+?\.(?:db3?|sqlite3?))(?:[-.].*)?", re.IGNORECASE)
 
