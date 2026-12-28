@@ -327,14 +327,16 @@ def test_the_reply_to_an_expired_hold_counts_once_in_each_form(proxy, monkeypatc
     assert _yes(proxy, forms[1]) == 402 and proxy.received == []
 
 
-def test_another_agent_does_not_remove_an_expired_hold(proxy, monkeypatch):
+@pytest.mark.parametrize("path", [BATCHES, "/v1/messages"])
+def test_another_agent_does_not_remove_an_expired_hold(proxy, monkeypatch, path):
     one, two = ({**_CLAUDE, "X-TokenPak-Agent": name} for name in ("a", "b"))
     assert _send(proxy, LARGE, headers=one)[0] == 402
     _later(monkeypatch, 100_000)
-    assert _send(proxy, SMALL, headers=two)[0] == 200
+    other = SMALL if path == BATCHES else json.dumps(_params()).encode()
+    assert _send(proxy, other, path, headers=two)[0] == 200
     assert _send(proxy, MANY, headers=one)[0] == 402
     assert _yes(proxy, TEXT, **{"X-TokenPak-Agent": "a"}) == 402
-    assert _batches(proxy) == [SMALL]
+    assert _batches(proxy) == [other]
 
 
 def test_the_path_of_a_gateway_does_not_hide_a_batch(proxy):

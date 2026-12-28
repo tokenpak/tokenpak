@@ -776,27 +776,29 @@ class PendingStore:
         Most requests have nothing to discard. A read on the session index
         decides that without taking the write lock; it reads the database,
         so it also sees holds that another process stored. With the ``headers`` of
-        a request, the holds of another agent or thread still wait for a late reply.
+        a request, the holds of another thread, and a batch of another agent,
+        still wait for a late reply.
         """
         from .approvals import _ensure_schema as _ensure_approvals_schema
         from .approvals import _parse_strict_headers, same_thread, scope_key
 
-        def owned(stored: dict[str, str], headers: dict[str, str]) -> bool:
+        def owned(model: str, stored: dict[str, str], headers: dict[str, str]) -> bool:
+            # A batch is held without a model.
             same_agent = scope_key("", "", stored) == scope_key("", "", headers)
-            return same_agent and same_thread(stored, headers)
+            return same_thread(stored, headers) and (same_agent or bool(model))
 
         def superseded(rows: list[Any]) -> list[str]:
-            held = [(row[0], _parse_strict_headers(row[1])) for row in rows]
+            held = [(row[0], _parse_strict_headers(row[1]), row[2]) for row in rows]
             return [
                 name
-                for name, stored in held
-                if headers is None or stored is None or owned(stored, headers)
+                for name, stored, model in held
+                if headers is None or stored is None or owned(model, stored, headers)
             ]
 
         _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))
         params = (session_id, time.time(), keep_id)
         expired = (
-            "SELECT pending_id, raw_request_headers FROM pending_requests "  # nosec B608 - constant
+            "SELECT pending_id, raw_request_headers, model FROM pending_requests "  # nosec B608 - constant
             "WHERE session_id = ? AND status IN ('pending', 'expired') "
             f"AND expires_at <= ? AND pending_id != ? AND {_NO_TRANSFER_RECORD}"
         )
