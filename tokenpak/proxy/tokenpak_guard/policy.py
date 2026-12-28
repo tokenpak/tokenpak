@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 
 from tokenpak import _paths
@@ -1064,8 +1064,8 @@ def decide(
     bands stay reachable as an opt-in profile override.
 
     A batch has one cost, and each request in it has a context window of its own.
-    So the checks of 1, 4, 5 and 6 that compare tokens read its largest requests,
-    and the strictest verdict counts.
+    So the checks of 1, 4, 5 and 6 that compare tokens read its largest requests.
+    The body as one request has a verdict too. The strictest verdict counts.
     """
     if cfg is None:
         cfg = load_config()
@@ -1073,23 +1073,29 @@ def decide(
     if largest and _one is None:
         from ._context_window import get_model_max_context
 
+        views = [(estimate, get_model_max_context(one.model), one) for one in largest]
+        if estimate._whole is not None:
+            views.append((estimate._whole, model_max_context_tokens, estimate._whole))
         verdicts = [
             decide(
-                estimate,
+                risk,
                 cfg,
                 tip,
                 session_running_cost_usd=session_running_cost_usd,
-                model_max_context_tokens=get_model_max_context(one.model),
+                model_max_context_tokens=window,
                 context_soft_approved=context_soft_approved,
                 request_soft_approved=request_soft_approved,
                 _one=one,
             )
-            for one in largest
+            for risk, window, one in views
         ]
         order = ("allow", "warn", "block", "hard_block")
-        return max(
+        strictest = max(
             verdicts, key=lambda v: (order.index(v.decision), not v.requires_approval, v.approved)
         )
+        # A refusal shows the numbers that it compared. All else counts the whole cost.
+        sent = strictest.decision in ("allow", "warn")
+        return replace(strictest, risk=estimate) if sent else strictest
     one = _one or estimate
 
     cost = estimate.projected_cost_usd

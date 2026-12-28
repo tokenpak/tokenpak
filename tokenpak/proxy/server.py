@@ -3048,6 +3048,85 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if self._guard_accounting is not None:
                 self._guard_accounting.finish()
 
+    def _record_batch(
+        self,
+        body: bytes,
+        model: str,
+        target_url: str,
+        provider: str,
+        *,
+        status: int,
+        latency_ms: int,
+        started_at: float,
+    ) -> None:
+        """Write the cost row of a batch that the provider took, so that the limits count it.
+
+        The answer has no usage. The row has the input of all requests, each at the
+        rates of its model, as TokenPakGuard estimates it. The output is not known.
+        """
+        from .request_pipeline import (
+            _resolve_agent_id,
+            _resolve_cycle_id,
+            _resolve_session_id,
+        )
+        from .tokenpak_guard.estimator import estimate
+
+        ps, accounting = self._ps, self._guard_accounting
+        try:
+            risk = estimate(body, model)
+            if risk._whole is None:  # Not a batch, but a new name on its path.
+                return
+            names = {one.model for one in risk._largest}
+            model = (names.pop() if len(names) == 1 else "") or "unknown"
+            tokens = risk.projected_input_tokens - risk.unreadable_input_tokens
+            uncounted = (
+                risk.unreadable_input_tokens * risk.rates["input"]
+                + risk.projected_output_tokens * risk.rates["output"]
+            )
+            cost = max(0.0, risk.projected_cost_usd - uncounted / 1_000_000)
+            observed = _cost_observation(
+                provider=provider,
+                model=model,
+                status_code=200,
+                usage=_safe_provider_usage_observation(provider, None, body),
+                fallback_input_tokens=tokens,
+                fallback_output_tokens=0,
+                fallback_cache_read_tokens=0,
+                fallback_cache_creation_tokens=0,
+            )
+            with ps._session_lock:
+                ps.session["requests"] += 1
+                ps.session["cost"] += cost
+                for name in ("prompt_tokens", "input_tokens", "sent_input_tokens"):
+                    ps.session[name] += tokens
+            if ps.monitor is not None:
+                ps.monitor.log(
+                    model=model,
+                    input_tokens=tokens,
+                    output_tokens=0,
+                    cost=cost,
+                    latency_ms=latency_ms,
+                    status_code=status,
+                    endpoint=target_url,
+                    compilation_mode=ps.compilation_mode,
+                    ttl_attribution="none",
+                    user_id=getattr(self, "_tokenpak_user_id", "") or "",
+                    session_id=_resolve_session_id(self.headers, ""),
+                    agent_id=_resolve_agent_id(self.headers),
+                    cycle_id=_resolve_cycle_id(self.headers),
+                    provider_usage_provider=provider,
+                    provider_usage_source="unavailable",
+                    provider_usage_confidence="unknown",
+                    cost_basis=observed["cost_basis"],
+                    pricing_source=observed["pricing_source"],
+                    started_at=datetime.fromtimestamp(started_at, tz=timezone.utc).isoformat(),
+                    admission_ticket=accounting.admission_ticket,
+                    reservation_ref=accounting.ref,
+                )
+        except Exception:
+            # The client has its answer. The holds then wait for their time limit.
+            logger.warning("no cost row for a batch", exc_info=True)
+
     def _write_accounting_block(
         self, outcome, *, extra_headers: Mapping[str, str] | None = None
     ) -> None:
@@ -3403,8 +3482,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         )
         _is_token_count_path = method == "POST" and is_token_count_target(target_url)
         is_model_request = is_model_inference_target(method, target_url)
-        # A batch is a resource request, but it has the spending limits too.
-        _is_guarded = _is_guarded_target(method, target_url)
+        # A batch is a resource request, but it has the spending limits too. The path of a
+        # gateway in front of the path that the client sent does not change that.
+        _is_guarded = any(_is_guarded_target(method, url) for url in (target_url, self.path))
+        # Or a new name below ``/v1/messages/``.
+        _is_batch = _is_guarded and not is_model_request
 
         content_length = int(self.headers.get("Content-Length", 0))
         body: bytes | None = self.rfile.read(content_length) if content_length > 0 else None
@@ -3560,7 +3642,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             effective_connection_class=_effective_conn_class,
         )
         _is_byte_preserved = _route_plan.is_byte_exact
-        if _is_guarded and not is_model_request:
+        if _is_batch:
             # A batch goes out as it is. Only a secret in it can be replaced.
             _route_plan = replace(
                 _route_plan,
@@ -3813,7 +3895,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 from tokenpak.proxy import tokenpak_guard as _sg_mod
                 from tokenpak.proxy.request_pipeline import _resolve_session_id
                 from tokenpak.proxy.tokenpak_guard import pending as _sg_pending
+                from tokenpak.proxy.tokenpak_guard.estimator import _CREATES_BATCH
 
+                _CREATES_BATCH.set(_is_batch)
                 # Stored with a hold, so that its approval cannot send it elsewhere.
                 _sg_route = held_route.describe(
                     self.path if _named is None else _named.sent,
@@ -5946,6 +6030,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _preserve_rate_limit = _retry_policy.preserve_rate_limit_response(
                                     resp.status_code
                                 )
+                                if _is_batch and not _retry_policy.status_outcome_unknown(
+                                    resp.status_code
+                                ):
+                                    self._guard_accounting.release_refused()
                                 _new_err_body = (
                                     None
                                     if _preserve_rate_limit
@@ -6331,6 +6419,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                 resp_body = resp.content
                 _is_upstream_error = resp.status_code >= 400
+                if (
+                    _is_batch
+                    and _is_upstream_error
+                    and not _retry_policy.status_outcome_unknown(resp.status_code)
+                ):
+                    self._guard_accounting.release_refused()
                 _new_err_body = None
                 if _is_upstream_error and not _preserve_rate_limit:
                     _new_err_body = replacement_for_error(
@@ -6445,9 +6539,22 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _charge_unknown = _retry_policy.status_outcome_unknown(_final_upstream_status)
             if _charge_unknown:
                 _tip_plan_failure = "upstream_outcome_unknown"
-            elif _is_guarded and not is_model_request and (_final_upstream_status or 0) >= 400:
-                # No usage row will release the spend that this refused request held.
-                self._guard_accounting.unreached = self._guard_accounting.attempts
+            if (
+                _is_batch
+                and should_log
+                and body
+                and _final_upstream_status is not None
+                and 200 <= _final_upstream_status < 300
+            ):
+                self._record_batch(
+                    body,
+                    _sg_admit_model,
+                    target_url,
+                    _usage_parser_provider,
+                    status=_final_upstream_status,
+                    latency_ms=latency_ms,
+                    started_at=t0,
+                )
 
             # ── Request logging ───────────────────────────────────────────
             try:

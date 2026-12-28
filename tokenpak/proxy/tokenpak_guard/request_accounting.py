@@ -231,8 +231,9 @@ class RequestAccounting:
 
         pricing = get_pricing(model)
         batch_pricing = [get_pricing(name) for name in {one.model for one in largest}]
-        input_rate = est.rates["input"]
-        output_rate = est.rates["output"]
+        whole = getattr(est, "_whole", None) or est
+        input_rate = max(est.rates["input"], whole.rates["input"])
+        output_rate = max(est.rates["output"], whole.rates["output"])
         for priced in (pricing, *batch_pricing):
             for rates in (priced, *priced.rate_bands) if priced is not None else ():
                 input_rate = max(
@@ -341,6 +342,11 @@ class RequestAccounting:
         """
         if _was_not_processed(exc, answer):
             self.unreached += 1
+
+    def release_refused(self) -> None:
+        """End the holds of a request that the provider refused and that gets no usage row."""
+        self.unreached = self.attempts
+        self.finish()
 
     def release_unsent_ticket(self) -> None:
         """Drop the in-flight spend of a request that the provider never took.

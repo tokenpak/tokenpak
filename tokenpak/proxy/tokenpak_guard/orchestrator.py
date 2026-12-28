@@ -101,6 +101,7 @@ from .contracts import (
     TIPDirective,
 )
 from .directive import _strip_expected_merged_directive
+from .estimator import _CREATES_BATCH
 from .estimator import estimate as run_estimate
 from .intent import Intent, approval_fingerprint, approval_turn, has_human_text, parse_intent
 from .pending import _QUESTION_VERSION, HoldDataError, PendingStore, hash_request
@@ -1141,9 +1142,11 @@ def _resolve_inbound(
 
     # A hold is in scope: approve it, cancel it, ask again or go on without it.
     waiting = InboundGuardResult(outcome=_held_response(hold))
-    if not reply.typed and not _tip_acts(tip_directive):
-        return waiting
     expired = hold.expires_at <= time.time()
+    if not reply.typed and not _tip_acts(tip_directive):
+        if expired and _CREATES_BATCH.get():  # A new batch never has a typed text.
+            return InboundGuardResult(context=replace(context, expired_to_discard=hold.pending_id))
+        return waiting
     approving = reply.approves and _approves(tip_directive, reply.intent)
     if not _tip_acts(tip_directive) and (
         reply.resent
@@ -1334,6 +1337,8 @@ def _rolling_cap_check(
     from .rolling_caps import RollingCapsConfig
 
     agent_id = _agent(headers)
+    # A batch counts at least as its body does as one request.
+    views = (est, getattr(est, "_whole", None) or est)
     # A request without the header has no agent to charge, so only the
     # fleet caps can restrain it, and only those that the operator set.
     # With durable reservations the store checks such a request itself.
@@ -1351,9 +1356,9 @@ def _rolling_cap_check(
         require_recording()
     return {
         "agent_id": agent_id,
-        "projected_cost_usd": float(est.projected_cost_usd),
-        "projected_input_tokens": int(est.projected_input_tokens),
-        "projected_output_tokens": int(est.projected_output_tokens),
+        "projected_cost_usd": max(float(view.projected_cost_usd) for view in views),
+        "projected_input_tokens": max(int(view.projected_input_tokens) for view in views),
+        "projected_output_tokens": max(int(view.projected_output_tokens) for view in views),
         # Estimator doesn't directly project cache_read; use ratio
         # from est.cache_hit_ratio applied to projected_input_tokens
         # as a conservative estimate.

@@ -42,6 +42,8 @@ class RiskEstimate:
     unreadable_input_tokens: int = 0
     # Of a batch: its largest requests for each model. Each has a context window of its own.
     _largest: tuple[RiskEstimate, ...] = field(default=(), repr=False, compare=False)
+    # Of a batch: the body as one request, without a look into the requests.
+    _whole: RiskEstimate | None = field(default=None, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------

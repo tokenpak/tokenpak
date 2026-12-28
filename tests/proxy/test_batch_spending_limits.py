@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """TokenPakGuard checks a new Anthropic batch before it is sent.
 
-A batch is a resource request: it goes out as it is, and the answer gives no cost row.
-But each request in it costs money, so the spending limits count all of them.
+A batch is a resource request: it goes out as it is, and its answer has no usage. But
+each request in it costs money, so the spending limits count all of them. The cost row
+comes from the estimate of the guard.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import sqlite3
+import time
 from contextlib import closing
 
 import httpx
@@ -16,10 +19,11 @@ import pytest
 
 from tests.proxy.test_custom_evaluate_final_bytes import _delegate
 from tests.proxy.test_named_provider_routes import _CLAUDE, _configure, _custom, _holds, proxy
-from tokenpak.proxy import monitor
+from tokenpak.proxy import monitor, server
 from tokenpak.proxy.provider_paths import _is_guarded_target, is_model_inference_target
 from tokenpak.proxy.tokenpak_guard import rolling_caps
-from tokenpak.proxy.tokenpak_guard.estimator import estimate
+from tokenpak.proxy.tokenpak_guard.block_response import estimate_only
+from tokenpak.proxy.tokenpak_guard.estimator import _CREATES_BATCH, estimate
 from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig, decide
 
 _FIXTURES = (proxy,)
@@ -36,6 +40,14 @@ def limits(monkeypatch, proxy):
     monkeypatch.setenv("TOKENPAK_GUARD_DOLLAR_CAP_ENABLED", "1")
     monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "0.5")
     monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_COST_USD", "5")
+
+
+@pytest.fixture
+def batch_path():
+    """The estimate reads the requests of a batch only on the path of a batch."""
+    token = _CREATES_BATCH.set(True)
+    yield
+    _CREATES_BATCH.reset(token)
 
 
 def _params(text: str = "hi", max_tokens: int = 16, model: str = SONNET, **fields) -> dict:
@@ -60,14 +72,28 @@ def _send(proxy, body, path: str = BATCHES, headers=_CLAUDE) -> tuple[int, dict]
     return answer.status, json.loads(answer.body).get("error", {})
 
 
-def _cost_rows(proxy, tmp_path) -> int:
+def _cost_rows(proxy, tmp_path) -> list[tuple]:
     assert monitor._stop_db_write_queue(timeout=3)
     if not (tmp_path / "monitor.db").exists():
-        return 0
+        return []
     with closing(sqlite3.connect(tmp_path / "monitor.db")) as connection:
         if not connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'requests'").fetchall():
-            return 0
-        return connection.execute("SELECT count(*) FROM requests").fetchone()[0]
+            return []
+        return connection.execute(
+            "SELECT model, input_tokens, output_tokens, round(estimated_cost, 6), cost_basis "
+            "FROM requests ORDER BY id"
+        ).fetchall()
+
+
+def _later(monkeypatch, seconds: float) -> None:
+    now = time.time
+    monkeypatch.setattr(time, "time", lambda: now() + seconds)
+
+
+def _forget(monkeypatch) -> None:
+    """What the guard has in memory is gone, as after a restart."""
+    for name in ("_INFLIGHT", "_SESSION_AGENT", "_USAGE_CACHE"):
+        monkeypatch.setattr(rolling_caps, name, {})
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -84,11 +110,10 @@ def test_a_batch_over_the_limit_waits_for_an_approval(proxy, monkeypatch, tmp_pa
     assert request.content == body
     assert str(request.url) == "https://api.anthropic.com" + BATCHES
     assert _holds(tmp_path) == ["consumed"]
-    assert proxy.session["requests"] == 0 and proxy.session["cost"] == 0.0
-    assert _cost_rows(proxy, tmp_path) == 0
     # The approval was for one send.
     status, error = _send(proxy, _batch(_params("word " * 96_001, 16_000)))
     assert (status, len(proxy.received)) == (402, 1) and error["pending_id"]
+    assert proxy.session["requests"] == len(_cost_rows(proxy, tmp_path)) == 1
 
 
 def test_a_no_cancels_the_held_batch(proxy, tmp_path):
@@ -109,10 +134,36 @@ def test_a_batch_under_the_limits_is_sent_unchanged(proxy, tmp_path):
     proxy.request_hook = lambda *a: pytest.fail("a batch gets no transform")
     assert _send(proxy, SMALL)[0] == 200
     assert [request.content for request in proxy.received] == [SMALL]
-    assert _cost_rows(proxy, tmp_path) == 0 and proxy.session["requests"] == 0
 
 
-def test_requests_that_fit_alone_are_not_too_large_together(proxy, monkeypatch):
+def test_the_cost_row_has_the_input_of_all_requests(proxy, tmp_path):
+    """Each at the rates of its model. An answer to a batch has no usage to read."""
+    usage = {"input_tokens": 4_000_000, "output_tokens": 9}
+    proxy.answer = lambda request: httpx.Response(200, json={"id": "b", "usage": usage})
+    cached = [{"type": "text", "text": "word " * 800, "cache_control": {"type": "ephemeral"}}]
+    assert _send(proxy, _batch(_params(cached), _params("word " * 800, model=OPUS)))[0] == 200
+    assert _send(proxy, _batch(_params("word " * 800)))[0] == 200
+    # Another name below the messages has no cost row.
+    assert _send(proxy, _params("word " * 800), "/v1/messages/a-new-name")[0] == 200
+    # 1,000 tokens at 3 dollars, and 1,000 at 5. The output is not known.
+    basis = "local_usage_rate_estimate"
+    assert proxy.session["requests"] == 2 and proxy.session["output_tokens"] == 0
+    assert proxy.session["cost"] == pytest.approx(0.011)
+    assert _cost_rows(proxy, tmp_path) == [
+        ("unknown", 2_000, 0, 0.008, basis),
+        (SONNET, 1_000, 0, 0.003, basis),
+    ]
+
+
+@pytest.mark.parametrize("status", [400, 429, 500, 502])
+def test_a_refused_batch_has_no_cost_row(proxy, monkeypatch, tmp_path, status):
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RETRIES", "0")
+    proxy.answer = lambda request: httpx.Response(status, json={})
+    assert _send(proxy, SMALL)[0] == status
+    assert _cost_rows(proxy, tmp_path) == [] and proxy.session["requests"] == 0
+
+
+def test_requests_that_fit_alone_are_not_too_large_together(proxy, monkeypatch, batch_path):
     """Each request has a context window of its own. Without a limit on the cost it is sent."""
     monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "0")
     monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_COST_USD", "0")
@@ -186,6 +237,63 @@ def test_the_estimate_is_not_lower_than_in_1_38(proxy, monkeypatch, body, limit)
     assert _send(proxy, body)[0] == 200
 
 
+def test_the_token_limit_of_1_38_stays(proxy, monkeypatch):
+    """It read the batch as one request to a model with no known context window."""
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_TOKENS", "2048")
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_TOKENS", "4096")
+    status, error = _send(proxy, _batch(_params(max_tokens=8192)))
+    assert (status, error["reason"]) == (402, "projected_tokens_exceed_hard_block")
+
+
+def test_an_image_does_not_lower_the_hard_limit(proxy, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "0")
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_COST_USD", "0.06")
+    image = {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
+    status, error = _send(proxy, _batch(_params([image])))
+    assert (status, error["type"]) == (402, "tokenpak_spend_guard_hard_blocked")
+
+
+def test_the_rolling_cap_counts_a_small_batch_as_1_38_did(proxy, monkeypatch):
+    _forget(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_CAPS_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_FLEET_COST_USD", "0.06")
+    assert _send(proxy, SMALL)[0] == 402
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_an_expired_hold_does_not_stop_a_later_batch(proxy, monkeypatch, tmp_path, answered):
+    assert _send(proxy, LARGE)[0] == 402
+    assert _send(proxy, SMALL)[0] == 402  # The question waits.
+    _later(monkeypatch, 100_000)
+    assert _send(proxy, SMALL)[0] == 200
+    assert [request.content for request in proxy.received] == [SMALL]
+    # The large one asks again.
+    assert _send(proxy, LARGE)[0] == 402
+    if answered:
+        assert _send(proxy, YES)[0] == 200
+        assert proxy.received[-1].content == LARGE
+
+
+def test_the_path_of_a_gateway_does_not_hide_a_batch(proxy):
+    gateway = "https://gw.example.com/v1/batches"
+    _configure(proxy, _custom("mine", gateway, wire="anthropic-messages"))
+    assert _send(proxy, HUGE, "/p/mine" + BATCHES)[0] == 402 and proxy.received == []
+    assert _send(proxy, b"{}", "/p/mine" + BATCHES + "/mb_1/cancel")[0] == 200
+
+
+def test_only_the_path_makes_a_batch(proxy):
+    """An ordinary request keeps its estimate when it has a field with that name."""
+    body = {**_params("word " * 900), "requests": json.loads(HUGE)["requests"]}
+    assert _send(proxy, HUGE)[0] == 402
+    assert _send(proxy, body, "/v1/messages", {"X-TokenPak-Session": "other", **_CLAUDE})[0] == 200
+
+
+def test_an_estimate_shows_no_internal_fields(batch_path):
+    shown = json.loads(estimate_only(estimate(MANY, "")))["spend_guard"]["estimate"]
+    assert shown["projected_output_tokens"] == 40_000
+    assert not [name for name in shown if name.startswith("_")]
+
+
 def test_a_key_in_a_batch_is_refused_before_the_guard_asks(proxy, tmp_path):
     answer = proxy.send("POST", BATCHES, _batch(_params("word " * 96_000 + KEY)), _CLAUDE)
     assert (answer.status, proxy.received) == (403, [])
@@ -204,6 +312,56 @@ def test_the_rolling_cap_counts_a_batch_that_the_provider_took(proxy, monkeypatc
     assert (second, len(proxy.received)) == ((402, 1) if waits else (400, 2))
 
 
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("cap", ["session", "fleet", "agent", "reserved"])
+def test_a_sent_batch_counts_for_the_whole_window(proxy, monkeypatch, cap, restart):
+    _forget(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "0")
+    if cap == "session":
+        monkeypatch.setenv("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "0.7")
+    else:
+        name = "FLEET" if cap == "fleet" else "AGENT"
+        monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_CAPS_ENABLED", "1")
+        # A reservation counts the highest rates of the model.
+        limit = "1.2" if cap == "reserved" else "0.9"
+        monkeypatch.setenv(f"TOKENPAK_GUARD_ROLLING_PER_{name}_COST_USD", limit)
+    if cap == "reserved":
+        monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+    headers = {**_CLAUDE, **({"X-TokenPak-Agent": "a"} if cap in ("agent", "reserved") else {})}
+    assert _send(proxy, LARGE, headers=headers)[0] == 200
+    assert proxy.monitor.flush()
+    # Past the 10 minutes that a request without a cost row counts.
+    _later(monkeypatch, 700)
+    if restart:
+        _forget(monkeypatch)
+    assert _send(proxy, LARGE, headers=headers)[0] == 402
+    assert len(proxy.received) == 1
+    if cap != "session":
+        _later(monkeypatch, 3_600)
+        assert _send(proxy, LARGE, headers=headers)[0] == 200
+
+
+def test_a_refused_batch_holds_nothing_when_the_client_reads_the_answer(proxy, monkeypatch):
+    _forget(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_CAPS_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_FLEET_COST_USD", "0.7")
+    held = []
+
+    def answer(request):
+        held.append(len(rolling_caps._INFLIGHT))
+        return httpx.Response(400, json={})
+
+    def gone(self, status, *args):
+        held.append(len(rolling_caps._INFLIGHT))
+        raise BrokenPipeError("the client is gone")
+
+    proxy.answer = answer
+    monkeypatch.setattr(server._ProxyHandler, "send_response", gone)
+    with pytest.raises((OSError, http.client.HTTPException)):
+        _send(proxy, SMALL)
+    assert held[:2] == [1, 0]
+
+
 @pytest.mark.parametrize("answer", [200, 400])
 def test_a_reservation_counts_all_requests(proxy, monkeypatch, answer):
     monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
@@ -217,7 +375,7 @@ def test_a_reservation_counts_all_requests(proxy, monkeypatch, answer):
     assert _send(proxy, SMALL, headers=agent)[0] == answer
 
 
-def test_each_request_counts_at_the_rates_of_its_model():
+def test_each_request_counts_at_the_rates_of_its_model(batch_path):
     parts = [_params("word " * 9_000, 700, m) for m in (OPUS, HAIKU, SONNET)]
     alone = [estimate(json.dumps(part).encode(), part["model"]) for part in parts]
     together = estimate(_batch(*parts, *parts), "")
@@ -231,7 +389,7 @@ def test_each_request_counts_at_the_rates_of_its_model():
     assert odd.projected_cost_usd >= sum(e.projected_cost_usd for e in alone)
 
 
-def test_a_ceiling_of_the_user_counts_the_whole_batch():
+def test_a_ceiling_of_the_user_counts_the_whole_batch(batch_path):
     from tokenpak.proxy.tokenpak_guard.contracts import TIPDirective
 
     risk = estimate(MANY, "")
