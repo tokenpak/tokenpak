@@ -1031,6 +1031,7 @@ def decide(
     model_max_context_tokens: Optional[int] = None,
     context_soft_approved: bool = False,
     request_soft_approved: bool = False,
+    _one: Optional[RiskEstimate] = None,
 ) -> PreflightDecision:
     """Compare the estimate to thresholds and return a verdict.
 
@@ -1061,18 +1062,45 @@ def decide(
 
     The canonical default basis is context-window utilisation %. Dollar
     bands stay reachable as an opt-in profile override.
+
+    A batch has one cost, and each request in it has a context window of its own.
+    So the checks of 1, 4, 5 and 6 that compare tokens read its largest requests,
+    and the strictest verdict counts.
     """
     if cfg is None:
         cfg = load_config()
+    largest = getattr(estimate, "_largest", ())
+    if largest and _one is None:
+        from ._context_window import get_model_max_context
+
+        verdicts = [
+            decide(
+                estimate,
+                cfg,
+                tip,
+                session_running_cost_usd=session_running_cost_usd,
+                model_max_context_tokens=get_model_max_context(one.model),
+                context_soft_approved=context_soft_approved,
+                request_soft_approved=request_soft_approved,
+                _one=one,
+            )
+            for one in largest
+        ]
+        order = ("allow", "warn", "block", "hard_block")
+        return max(
+            verdicts, key=lambda v: (order.index(v.decision), not v.requires_approval, v.approved)
+        )
+    one = _one or estimate
 
     cost = estimate.projected_cost_usd
-    tokens = estimate.projected_input_tokens + estimate.projected_output_tokens
+    total_tokens = estimate.projected_input_tokens + estimate.projected_output_tokens
+    tokens = one.projected_input_tokens + one.projected_output_tokens
     # Context-window-% denominator is the projected INPUT (the request
     # context the model receives), not input+output. Output tokens are
     # produced by the model and don't push past the context window.
-    input_tokens = estimate.projected_input_tokens
-    allowance = estimate.unreadable_input_tokens
-    allowance_cost = allowance * estimate.rates.get("input", 0.0) / 1_000_000
+    input_tokens = one.projected_input_tokens
+    allowance = one.unreadable_input_tokens
+    allowance_cost = estimate.unreadable_input_tokens * estimate.rates.get("input", 0.0) / 1_000_000
 
     # Resolve the effective LEGACY block-tokens band (advisory fallback for
     # the case where the model's max context window is unknown).
@@ -1173,7 +1201,7 @@ def decide(
         # A token-only domain has no price to compare with a dollar limit.
         priced = cfg.accounting_basis != "provider_tokens"
         cost_ok = tip.max_cost_usd is None or (priced and cost <= tip.max_cost_usd)
-        tokens_ok = tip.max_tokens is None or tokens <= tip.max_tokens
+        tokens_ok = tip.max_tokens is None or total_tokens <= tip.max_tokens
         if not cost_ok or not tokens_ok:
             return PreflightDecision(
                 decision="block",

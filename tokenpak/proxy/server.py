@@ -90,7 +90,7 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -189,6 +189,7 @@ from .provider_paths import (
     TOKEN_COUNT_SOURCE_HEADER,
     TOKEN_COUNTER_HEADER,
     _fitting_headers,
+    _is_guarded_target,
     ambiguous_provider_path_error,
     has_explicit_vendor_signal,
     has_unsafe_short_path,
@@ -3402,6 +3403,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         )
         _is_token_count_path = method == "POST" and is_token_count_target(target_url)
         is_model_request = is_model_inference_target(method, target_url)
+        # A batch is a resource request, but it has the spending limits too.
+        _is_guarded = _is_guarded_target(method, target_url)
 
         content_length = int(self.headers.get("Content-Length", 0))
         body: bytes | None = self.rfile.read(content_length) if content_length > 0 else None
@@ -3557,6 +3560,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             effective_connection_class=_effective_conn_class,
         )
         _is_byte_preserved = _route_plan.is_byte_exact
+        if _is_guarded and not is_model_request:
+            # A batch goes out as it is. Only a secret in it can be replaced.
+            _route_plan = replace(
+                _route_plan,
+                allowed_transforms=_route_plan.allowed_transforms & {Transform.DLP_REDACT},
+            )
         _applied_transforms: list[Transform] = []
         _skipped_transforms: list[tuple[Transform, str]] = []
         _body_mutated_by_transform = False
@@ -3796,7 +3805,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 None if held_plan.permits(Transform.CACHE_MARKERS) else cache_markers(replay_body)
             )
 
-        if should_log and is_model_request and body:
+        if should_log and _is_guarded and body:
             _sg_received = body  # The guard takes a directive out of ``body``.
             _sg_failure: Exception | None = None
             try:
@@ -4274,7 +4283,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self._declare_length(body, _sg_client_body)
 
         # Run compression pipeline hook if registered
-        if should_log and is_model_request and body:
+        if should_log and _is_guarded and body:
             try:
                 route = ps.router.route(target_url, dict(self.headers), body)
                 model = route.model
@@ -4337,7 +4346,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # Cache invalidator detection (log-only).
             # Skip transparent mode — transparent must remain side-effect-free.
             # Runs on original (pre-compression) body so semantic fields are intact.
-            if ps.compilation_mode != "transparent":
+            if ps.compilation_mode != "transparent" and is_model_request:
                 try:
                     from tokenpak.proxy.cache_invalidator import (
                         _body_signature,
@@ -5340,6 +5349,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _logged_model,
                 )
 
+            if not is_model_request:
+                is_streaming = _url_is_streaming  # As for each other resource request.
+
         if sent_input_tokens == 0:
             sent_input_tokens = input_tokens
 
@@ -5736,7 +5748,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sem_provider = _custom_state or _upstream_provider
         if (
             should_log
-            and is_model_request
+            and _is_guarded
             and body
             and (self._guard_accounting.store is not None or _sg_custom_evaluate is not None)
         ):
@@ -6433,6 +6445,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _charge_unknown = _retry_policy.status_outcome_unknown(_final_upstream_status)
             if _charge_unknown:
                 _tip_plan_failure = "upstream_outcome_unknown"
+            elif _is_guarded and not is_model_request and (_final_upstream_status or 0) >= 400:
+                # No usage row will release the spend that this refused request held.
+                self._guard_accounting.unreached = self._guard_accounting.attempts
 
             # ── Request logging ───────────────────────────────────────────
             try:

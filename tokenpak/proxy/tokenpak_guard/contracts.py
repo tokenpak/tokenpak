@@ -40,6 +40,8 @@ class RiskEstimate:
     # Share of projected_input_tokens that is only an allowance, for files and
     # images whose size the request does not show.
     unreadable_input_tokens: int = 0
+    # Of a batch: its largest requests for each model. Each has a context window of its own.
+    _largest: tuple[RiskEstimate, ...] = field(default=(), repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------

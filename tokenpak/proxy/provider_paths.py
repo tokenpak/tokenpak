@@ -746,6 +746,32 @@ def _is_inference_path(decoded: str) -> bool:
     return False
 
 
+def _is_below_messages(decoded: str) -> bool:
+    """Whether a POST to the path can carry messages without being an inference path."""
+    parts = [p for p in decoded.split("/") if p]
+    for index, part in enumerate(parts[:-1]):
+        if part == "messages" and _is_inference_path("/".join(parts[: index + 1])):
+            below = parts[index + 1 :]
+            cancels = len(below) == 3 and (below[0], below[2]) == ("batches", "cancel")
+            return not (cancels or below == ["count_tokens"])
+    return False
+
+
+def _is_guarded_target(method: str, target_url: str) -> bool:
+    """Whether TokenPakGuard checks the request before it is sent.
+
+    These are the inference requests, and each other POST below ``/v1/messages/``:
+    an Anthropic batch costs money for every request in it, and a new name can too.
+    To cancel a batch and to count tokens is free.
+    """
+    if is_model_inference_target(method, target_url):
+        return True
+    if method != "POST" or is_token_count_target(target_url):
+        return False
+    readings = (*_path_readings(target_url), _repeatedly_decoded_outbound_path(target_url))
+    return any(_is_below_messages(reading) for reading in readings)
+
+
 def is_dlp_scanned_target(method: str, target_url: str) -> bool:
     """Dedicated outbound DLP classifier for unbounded prompt-bearing endpoints.
 

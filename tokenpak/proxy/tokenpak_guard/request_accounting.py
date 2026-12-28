@@ -219,6 +219,10 @@ class RequestAccounting:
         output = pessimistic_output_reservation(
             declared[0] if declared else None, context, est.projected_input_tokens
         ) * answer_count(payload)
+        # A replaced evaluate can bring an estimate of its own type.
+        largest = getattr(est, "_largest", ())
+        if largest:  # A batch. Its limits are in the requests.
+            output = max(output, est.projected_output_tokens)
         # Bound the projection against every known token-rate band, including
         # long-context and one-hour writes. Assigned tier/region and extra fees
         # may still be unknown; this is a projection, not a billed-cost bound.
@@ -226,10 +230,11 @@ class RequestAccounting:
         from tokenpak.models import get_pricing
 
         pricing = get_pricing(model)
+        batch_pricing = [get_pricing(name) for name in {one.model for one in largest}]
         input_rate = est.rates["input"]
         output_rate = est.rates["output"]
-        if pricing is not None:
-            for rates in (pricing, *pricing.rate_bands):
+        for priced in (pricing, *batch_pricing):
+            for rates in (priced, *priced.rate_bands) if priced is not None else ():
                 input_rate = max(
                     input_rate,
                     rates.input_per_mtok,
