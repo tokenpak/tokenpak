@@ -185,11 +185,13 @@ def cmd_telemetry_export(args: argparse.Namespace) -> None:
     if until_str:
         until_ts = _parse_date_to_ts(until_str, "until") + 86399
 
+    from tokenpak.proxy._retention_policy import _redact_export_row
+
+    filters = _redact_export_row({"since": since_str, "until": until_str, "provider": provider})
     conn = _connect(db_path)
     if conn is None:
         if fmt == "json":
             summary = {"total_requests": 0, "total_tokens": 0, "total_cost_usd": 0.0}
-            filters = {"since": since_str, "until": until_str, "provider": provider}
             print(_format_json([], summary, filters))
         else:
             buf = io.StringIO()
@@ -199,14 +201,11 @@ def cmd_telemetry_export(args: argparse.Namespace) -> None:
             print(buf.getvalue(), end="")
         return
 
-    from tokenpak.proxy._retention_policy import _redact_export_row
-
     rows = _query_events(conn, since_ts=since_ts, until_ts=until_ts, provider=provider)
     conn.close()
     rows = [_redact_export_row(row) for row in rows]
 
     summary = _compute_summary(rows)
-    filters = _redact_export_row({"since": since_str, "until": until_str, "provider": provider})
 
     if fmt == "json":
         print(_format_json(rows, summary, filters))

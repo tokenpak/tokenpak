@@ -203,8 +203,8 @@ def hash_request(body: Optional[bytes]) -> str:
     return hashlib.sha256(body or b"").hexdigest()
 
 
-# This process with its ledger, the open lock file, and the number of this proxy: the
-# process ID, or another one if a container with the same ledger has the same ID.
+# This process with its ledger, the open lock file, and the number of this proxy. It is a
+# random one, because the system and other containers use a process ID again.
 _OWNER: Optional[tuple[tuple[int, str], int, int]] = None
 
 
@@ -239,23 +239,27 @@ def _gone(path: Path, numbers: set[int]) -> set[int]:
     """
     global _OWNER
     own = _own_number(path)
-    if own is not None:
-        numbers = numbers - {own}  # Of another server in this process.
-    else:
+    if own is None:
         if _OWNER:
             os.close(_OWNER[1])
             _OWNER = None
-        real, own = os.path.realpath(path), os.getpid()  # A link has the lock of its target.
+        real = os.path.realpath(path)  # A link has the lock of its target.
         try:
             file = os.open(f"{real}.lock", os.O_RDWR | os.O_CREAT, 0o600)
         except OSError:
             logger.warning("execution_ledger: no lock file, so all open plans count as lost")
             return numbers
-        if not _take(file, own):
-            own = 2**32 + secrets.randbelow(2**48)
-            _take(file, own)
+        own = 2**32 + secrets.randbelow(2**48)
+        _take(file, own)
         _OWNER = (os.getpid(), real), file, own
-    return {item for item in numbers if item == own or _take(_OWNER[1], item)}
+    return {item for item in numbers if item != own and _take(_OWNER[1], item)}
+
+
+def _give_back(numbers: set[int]) -> None:
+    """End the locks of :func:`_gone`, so that they can tell again whether a proxy lives."""
+    if _OWNER:
+        for number in numbers:
+            _take(_OWNER[1], number, back=True)
 
 
 # ---------------------------------------------------------------------------
@@ -270,7 +274,7 @@ def begin_plan(
     request_hash: str = "",
     target_url: str = "",
     stream_started: bool = False,
-) -> None:
+) -> bool:
     """Durably record that ``tip_plan_id`` is about to be sent upstream.
 
     Must be called BEFORE the upstream call is dispatched — that ordering is
@@ -278,16 +282,19 @@ def begin_plan(
     and the matching :func:`complete_plan`/:func:`fail_plan`, the row is left
     ``in_flight`` and the next startup's :func:`recover_orphaned_plans` finds
     it.
+
+    Returns False if another proxy has the plan in flight: do not send it.
     """
     if not _enabled() or not tip_plan_id:
-        return
+        return True
     now = time.time()
     try:
         path = _db_path()
         conn = _connect(path)
         try:
             _ensure_schema_once(conn, path)
-            conn.execute(
+            own = _own_number(path)
+            begun = conn.execute(
                 """INSERT INTO execution_plans
                        (tip_plan_id, request_id, request_hash, target_url,
                         stream_started, status, failure_reason,
@@ -304,7 +311,8 @@ def begin_plan(
                        updated_at=excluded.updated_at,
                        recovered_at=NULL,
                        acknowledged=0,
-                       pid=excluded.pid""",
+                       pid=excluded.pid
+                   WHERE status<>'in_flight' OR pid=excluded.pid OR ?""",
                 (
                     tip_plan_id,
                     request_id,
@@ -313,14 +321,17 @@ def begin_plan(
                     1 if stream_started else 0,
                     now,
                     now,
-                    _own_number(path) or os.getpid(),
+                    own or os.getpid(),
+                    own is None,
                 ),
             )
             conn.commit()
+            return begun.rowcount != 0
         finally:
             conn.close()
     except (sqlite3.Error, OSError):
         logger.warning("execution_ledger: begin_plan failed (fail-open)", exc_info=True)
+    return True
 
 
 def complete_plan(tip_plan_id: str) -> bool:
@@ -444,8 +455,7 @@ def recover_orphaned_plans(
             conn.commit()
         finally:
             conn.close()
-            for number in gone - {_own_number(path)} if _OWNER else ():
-                _take(_OWNER[1], number, back=True)  # It can belong to a lost proxy again.
+            _give_back(gone)
     except (sqlite3.Error, OSError):
         logger.warning("execution_ledger: recover_orphaned_plans failed (fail-open)", exc_info=True)
         return []
@@ -460,30 +470,37 @@ def check_restart_recovered_failure(tip_plan_id: str) -> Optional[dict[str, Any]
     marked it terminally failed, the FIRST subsequent request carrying that
     plan id gets the record back (and the row is marked acknowledged so a
     legitimate later reuse of the same header value is not blocked forever).
+    A plan that another proxy has in flight gets a record too: on each request
+    while that proxy lives (``live``), and once after it died.
     Returns ``None`` on no match, on an already-acknowledged row, or on any
     ledger failure (fail-open — never block a request over ledger trouble).
     """
     if not _enabled() or not tip_plan_id:
         return None
+    gone: set[int] = set()
     try:
         path = _db_path()
         conn = _connect(path)
         try:
             _ensure_schema_once(conn, path)
             row = conn.execute(
-                "SELECT * FROM execution_plans WHERE tip_plan_id=? AND status='failed' "
-                "AND failure_reason=? AND acknowledged=0",
-                (tip_plan_id, RESTART_FAILURE_REASON),
+                "SELECT * FROM execution_plans WHERE tip_plan_id=? AND acknowledged=0 AND "
+                "(status='failed' AND failure_reason=? OR status='in_flight' AND pid<>?)",
+                (tip_plan_id, RESTART_FAILURE_REASON, _own_number(path)),  # No number: no match.
             ).fetchone()
             if row is None:
                 return None
-            conn.execute(
-                "UPDATE execution_plans SET acknowledged=1 WHERE tip_plan_id=?",
-                (tip_plan_id,),
-            )
-            conn.commit()
+            live = row["status"] == "in_flight" and not (gone := _gone(path, {row["pid"]}))
+            if not live:
+                conn.execute(
+                    "UPDATE execution_plans SET status='failed', failure_reason=?, "
+                    "acknowledged=1 WHERE tip_plan_id=? AND status=? AND pid=?",
+                    (RESTART_FAILURE_REASON, tip_plan_id, row["status"], row["pid"]),
+                )
+                conn.commit()
         finally:
             conn.close()
+            _give_back(gone)
     except (sqlite3.Error, OSError):
         logger.warning(
             "execution_ledger: check_restart_recovered_failure failed (fail-open)",
@@ -498,6 +515,7 @@ def check_restart_recovered_failure(tip_plan_id: str) -> Optional[dict[str, Any]
         "stream_started": bool(row["stream_started"]),
         "started_at": row["created_at"],
         "recovered_at": row["recovered_at"],
+        "live": live,
     }
 
 

@@ -3001,6 +3001,27 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._request_ledger_path = None
             self._release_request_holds()
 
+    def _answer_begun(self, request_id: str, plan_id: str, record: Any, used: str = "") -> None:
+        """Say that this plan was begun already, so that it must not be sent again."""
+        what = (
+            "Another TokenPak proxy has this request in flight."
+            if record.get("live")
+            else "TokenPak proxy restarted while this request was in flight."
+        )
+        payload = build_terminal_recovery_payload(
+            request_id=request_id,
+            tip_plan_id=plan_id,
+            error_type="proxy_restart_detected",
+            message=f"{what} {_CHARGE_NOTE}",
+            stream_started=bool(record.get("stream_started")),
+        )
+        body = _note_used_approval(json.dumps(payload).encode(), used)
+        self.send_response(502)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _release_request_holds(self) -> None:
         """Release the request's provider probe and close its accounting.
 
@@ -3562,21 +3583,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 _recovered = None
             if _recovered is not None:
-                _recovery_payload = build_terminal_recovery_payload(
-                    request_id=_req_id,
-                    tip_plan_id=_tip_plan_id,
-                    error_type="proxy_restart_detected",
-                    message=(
-                        f"TokenPak proxy restarted while this request was in flight. {_CHARGE_NOTE}"
-                    ),
-                    stream_started=bool(_recovered.get("stream_started")),
-                )
-                _recovery_body = json.dumps(_recovery_payload).encode()
-                self.send_response(502)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(_recovery_body)))
-                self.end_headers()
-                self.wfile.write(_recovery_body)
+                self._answer_begun(_req_id, _tip_plan_id, _recovered)
                 return
 
         model = "unknown"
@@ -5812,14 +5819,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # this line and the completion/failure calls further down
                 # leaves a detectable orphaned "in_flight" row for the next
                 # process's startup recovery pass (ProxyServer.start()).
-                _tip_plan_begun = True
-                _execution_ledger_begin_plan(
+                _tip_plan_begun = _execution_ledger_begin_plan(
                     _tip_plan_id,
                     request_id=_req_id,
                     request_hash=_execution_ledger_hash_request(body),
                     target_url=target_url,
                     stream_started=False,
                 )
+                if _tip_plan_begun is False:
+                    self._release_request_holds()
+                    self._answer_begun(_req_id, _tip_plan_id, {"live": True}, _sg_approval_used)
+                    return
 
             _sent_markers = (
                 _client_markers

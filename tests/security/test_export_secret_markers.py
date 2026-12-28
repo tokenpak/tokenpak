@@ -137,6 +137,16 @@ def test_the_filter_in_the_telemetry_header_is_a_name_too(tmp_path, capsys):
     assert AWS not in out and len(json.loads(out)["data"]) == 1
 
 
+def test_the_filter_is_hidden_also_without_a_database(tmp_path, capsys):
+    cmd_telemetry_export(
+        argparse.Namespace(
+            format="json", since=None, until=None, provider=AWS, _db_path=tmp_path / "none.db"
+        )
+    )
+    out = capsys.readouterr().out
+    assert json.loads(out)["meta"]["filters"]["provider"] == "[REDACTED:aws-access-key]"
+
+
 @pytest.mark.parametrize("fmt", ["json", "csv"])
 def test_telemetry_export_never_changes_an_id(tmp_path, capsys, fmt):
     """Two records with one redacted ID could not be told apart."""

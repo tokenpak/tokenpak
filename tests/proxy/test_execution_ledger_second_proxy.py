@@ -7,6 +7,7 @@ and have the same process ID, so some of them say that they have the number of a
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import subprocess
@@ -16,6 +17,7 @@ from contextlib import closing
 import pytest
 
 from tokenpak.proxy import execution_ledger as el
+from tokenpak.proxy import server
 
 PROXY = """
 import os, sys
@@ -74,7 +76,6 @@ def status(plan):
 def test_a_second_proxy_leaves_the_request_of_a_live_one(proxy):
     first = proxy("live")
     assert reported() == [] and status("live") == "in_flight"
-    assert el.check_restart_recovered_failure("live") is None
     first.kill()
     assert reported() == ["live"]
     assert el.check_restart_recovered_failure("live") is not None
@@ -143,18 +144,18 @@ def test_without_locks_every_open_request_is_reported(proxy, monkeypatch):
     assert reported() == ["live"]
 
 
-def test_a_request_that_another_proxy_takes_over_meanwhile_is_not_reported(proxy, monkeypatch):
+def test_a_request_that_ends_meanwhile_is_not_reported(proxy, monkeypatch):
     proxy("plan", number=7).kill()
     real = el._gone
 
     def gone(path, numbers):
         found = real(path, numbers)
-        el.begin_plan("plan")
+        el.fail_plan("plan", reason="other")
         return found
 
     monkeypatch.setattr(el, "_gone", gone)
     assert reported() == []
-    assert status("plan") == "in_flight"
+    assert el.lookup_plan("plan")["failure_reason"] == "other"
 
 
 def lost_without_a_lock(tmp_path, plan):
@@ -190,6 +191,77 @@ def test_a_later_lost_request_of_the_same_owner_is_reported(proxy, tmp_path, fai
     el.begin_plan("live")
     assert proxy().reported == ("first,later" if fails else "later")
     assert status("live") == "in_flight"
+
+
+def test_a_failed_start_with_the_same_process_id_does_not_hide_a_lost_request(proxy, tmp_path):
+    proxy("lost", number=7).kill()
+    with closing(sqlite3.connect(tmp_path / "ledger.db")) as conn, conn:
+        conn.execute(
+            "CREATE TRIGGER full BEFORE UPDATE ON execution_plans "
+            "BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        )
+    assert proxy(number=7).reported == ""
+    with closing(sqlite3.connect(tmp_path / "ledger.db")) as conn, conn:
+        conn.execute("DROP TRIGGER full")
+    assert reported() == ["lost"]
+
+
+def test_a_live_plan_of_another_proxy_is_answered_until_it_ends(proxy):
+    first = proxy("plan")
+    assert reported() == []
+    before = el.lookup_plan("plan")
+    for _ in range(2):
+        assert el.check_restart_recovered_failure("plan")["live"] is True
+        assert el.begin_plan("plan", request_id="again") is False
+    assert el.lookup_plan("plan") == before
+    first.kill()  # Now it is lost: one answer, and then the client may send it again.
+    assert el.check_restart_recovered_failure("plan")["live"] is False
+    assert el.check_restart_recovered_failure("plan") is None
+    assert el.begin_plan("plan") is True and status("plan") == "in_flight"
+
+
+def test_a_plan_of_this_proxy_can_be_sent_again(proxy):
+    assert reported() == []
+    assert el.begin_plan("plan", request_id="one") is True
+    assert el.check_restart_recovered_failure("plan") is None
+    assert el.begin_plan("plan", request_id="two") is True
+    assert el.lookup_plan("plan")["request_id"] == "two"
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["at-ingress", "before-the-send"])
+def test_a_retry_through_the_second_proxy_is_not_sent(proxy, recording_proxy, monkeypatch, late):
+    proxy("shared-1")
+    assert reported() == []
+    if late:  # The other proxy began it while this one still worked on the request.
+        monkeypatch.setattr(
+            server, "_execution_ledger_check_restart_recovered_failure", lambda plan: None
+        )
+    body = {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 9,
+        "messages": [{"role": "user", "content": "Hello"}],
+    }
+
+    headers = {"x-api-key": "k", "anthropic-version": "2023-06-01"}
+
+    def send(plan):
+        return recording_proxy.send("POST", "/v1/messages", body, headers | {"X-TIP-Plan-ID": plan})
+
+    answer = send("shared-1")
+    error = json.loads(answer.body)["error"]
+    assert answer.status == 502 and error["type"] == "proxy_restart_detected"
+    assert error["retryable"] is False and error["tip_plan_id"] == "shared-1"
+    assert "Another TokenPak proxy" in error["message"]
+    assert recording_proxy.received == [] and status("shared-1") == "in_flight"
+    assert send("other").status == 200 and len(recording_proxy.received) == 1
+
+
+def test_an_answer_does_not_hide_other_requests_of_the_same_owner(proxy, tmp_path):
+    assert reported() == []
+    for plan in ("asked", "other"):
+        lost_without_a_lock(tmp_path, plan)
+    assert el.check_restart_recovered_failure("asked")["live"] is False
+    assert proxy().reported == "other"
 
 
 def test_two_paths_to_one_ledger_have_one_lock(proxy, tmp_path, monkeypatch):
