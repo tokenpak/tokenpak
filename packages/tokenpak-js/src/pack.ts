@@ -202,25 +202,24 @@ export class TokenPak {
     const total = blocks.reduce((s, b) => s + b.tokens, 0);
     if (total <= maxTokens) return blocks;
 
-    const rankOrder = ['internal', 'low', 'medium', 'high', 'critical'];
-    const result = [...blocks];
-
-    for (const priority of rankOrder) {
-      if (priority === 'critical') break; // never drop critical
-
-      let current = result.reduce((s, b) => s + b.tokens, 0);
+    // Remove by position. A run of low-priority blocks near the beginning
+    // must not shift the protected tail once per removal.
+    const dropped = new Uint8Array(blocks.length);
+    for (const priority of ['internal', 'low', 'medium', 'high']) {
+      // Recount survivors in source order at tier boundaries, including
+      // user-supplied fractional counts, as in the original implementation.
+      let current = priority === 'internal'
+        ? total
+        : blocks.reduce((sum, b, i) => dropped[i] ? sum : sum + b.tokens, 0);
       if (current <= maxTokens) break;
-
-      // Find removable blocks of this priority (last to first)
-      for (let i = result.length - 1; i >= 0 && current > maxTokens; i--) {
-        if (result[i].priority === priority) {
-          current -= result[i].tokens;
-          result.splice(i, 1);
+      for (let i = blocks.length - 1; i >= 0 && current > maxTokens; i--) {
+        if (blocks[i].priority === priority) {
+          current -= blocks[i].tokens;
+          dropped[i] = 1;
         }
       }
     }
-
-    return result;
+    return blocks.filter((_, i) => !dropped[i]);
   }
 
   // ── Serialization ────────────────────────────────────────────────────────

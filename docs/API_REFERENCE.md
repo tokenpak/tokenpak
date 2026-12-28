@@ -10033,11 +10033,11 @@ def stop(self, timeout: float = 5.0) -> None
 - **Returns:** `None`
 - **Description:** Flush remaining queue entries and stop the background thread.
 
-### `tokenpak.pack.CompiledResult`
+### `tokenpak.compression.pack.CompiledResult`
 
 **Bases:** object
 
-Return value of ContextPack.compile().
+Import `CompiledResult` from `tokenpak`. Its `text` and `report` describe the prompt. The `tokenizer` attribute identifies the counter used by strict compilation. It defaults to `None` for legacy results and stays out of `to_json()`.
 
 Stack-neutral output methods allow the compiled result to be used
 with any LLM provider without requiring the TokenPak gateway.
@@ -10087,16 +10087,13 @@ def to_json(self) -> Dict[str, Any]
 - **Returns:** `Dict[str, Any]`
 - **Description:** Return the full compiled result as a JSON-serializable dict.
 
-### `tokenpak.pack.ContextPack`
+### `tokenpak.compression.pack.ContextPack`
 
 **Bases:** object
 
 Budget-aware context compiler with full transparency reports.
 
-Args:
- budget: Total token budget for the compiled output.
- quality_threshold: Blocks with quality < this are REMOVED (default 0.5).
- separator: String placed between blocks in text output.
+Import `ContextPack` and `PackBlock` from `tokenpak`. Set `budget` for the prompt, `quality_threshold` to filter low-quality context and `separator` to join the parts. Strict mode exempts critical and high priorities from the quality filter.
 
 #### `__init__`
 
@@ -10127,12 +10124,22 @@ def clear(self) -> 'ContextPack'
 #### `compile`
 
 ```python
-def compile(self, *, strict: bool = False) -> CompiledResult
+def compile(self, *, strict: bool = False, tokenizer: str = "auto") -> CompiledResult
 ```
 
-- **Returns:** `CompiledResult`
-- **Raises:** `ValueError` (only with `strict=True`)
-- **Description:** Compile all blocks into a budgeted output with a full report. `strict=True` opts in to a whole rendered prompt limit: the text, separators included, fits `budget`; critical blocks are never cut or dropped by the total limit, and `ValueError` is raised when they cannot fit. The default keeps the per-block accounting. `pack_prompt(..., strict=True)` uses the same path.
+The default path budgets block content. It can shorten or drop critical blocks and groups repeated labels. Use distinct IDs.
+
+With `strict=True` the whole rendered prompt, including separators, fits the selected counter's budget. The compiler raises `ValueError` if required blocks cannot fit. An explicitly supplied block cap can still shorten a critical block.
+
+The `tokenizer` keyword accepts `"auto"`, `"estimate"` and `"cl100k_base"`. The latter two require strict mode. An estimate uses about four characters per token without downloading a vocabulary. Auto uses tiktoken when installed. Requiring cl100k_base raises `ValueError` if that vocabulary is unavailable. First use may require a download.
+
+#### `pack_prompt`
+
+```python
+def pack_prompt(system=None, docs=None, history=None, budget=8000, *, strict=False, tokenizer="auto") -> str
+```
+
+Import `pack_prompt` from `tokenpak`. It returns text and uses the same strict and tokenizer options. Use `ContextPack.compile` for a decision report. See the [coding guide](guides/coding-prompts.md) for examples.
 
 ### `tokenpak.processors.code.CodeProcessor`
 

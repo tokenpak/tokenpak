@@ -9,10 +9,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from tokenpak import ContextPack, PackBlock
 from tokenpak.core._limits import check_count, check_text
 from tokenpak.core.tokens import _count_ordinary as count
-from tokenpak.core.tokens import tokenizer_name
+from tokenpak.core.tokens import _prompt_counting
 
 
 def _read(path: str) -> tuple[str, str]:
@@ -36,7 +35,7 @@ def _read(path: str) -> tuple[str, str]:
         raise ValueError(f"{label} must be UTF-8 text.") from exc
 
 
-def _compile(args: argparse.Namespace) -> dict[str, Any]:
+def _compile(args: argparse.Namespace, sample: dict[str, str] | None = None) -> dict[str, Any]:
     check_count(args.budget, "budget")
     check_count(args.reserve, "reserve")
     if args.reserve >= args.budget:
@@ -47,12 +46,24 @@ def _compile(args: argparse.Namespace) -> dict[str, Any]:
     if (args.keep + args.log + args.include).count("-") > 1:
         raise ValueError("Use '-' only once. A pipe can only be read once.")
 
+    # Choose before reading the pipe. Use the same counter for log recipes,
+    # the strict compiler and the original input in the workflow report.
+    with _prompt_counting(getattr(args, "tokenizer", "auto")) as counter:
+        return _build_prompt(args, counter, sample)
+
+
+def _build_prompt(
+    args: argparse.Namespace, counter: str, sample: dict[str, str] | None
+) -> dict[str, Any]:
+    from tokenpak import ContextPack, PackBlock
+
     pack = ContextPack(budget=args.budget - args.reserve)
     pack.add(PackBlock("task", "instructions", args.task, priority="critical"))
     files: list[dict[str, Any]] = []
     # Only a requested report needs to retain the original logs. Share
     # unmodified strings with the pack instead of copying each input twice.
-    original = [args.task] if args.log and (args.json or args.report_only) else None
+    needs_report = sample is not None or args.json or args.report_only
+    original = [args.task] if args.log and needs_report else None
     if args.log:
         from tokenpak import RecipeSDK
 
@@ -62,7 +73,7 @@ def _compile(args: argparse.Namespace) -> dict[str, Any]:
     # transform is the log recipe explicitly requested with --log.
     for kind, paths in (("keep", args.keep), ("log", args.log), ("include", args.include)):
         for number, path in enumerate(paths, 1):
-            label, text = _read(path)
+            label, text = (path, sample[path]) if sample is not None else _read(path)
             source = text
             key = f"{kind}-{number}"
             detail: dict[str, Any] = {"block_id": key, "source": label}
@@ -117,7 +128,7 @@ def _compile(args: argparse.Namespace) -> dict[str, Any]:
         "savings_percent": round((before - final) / before * 100, 1) if before else 0.0,
     }
     report.update(
-        tokenizer=tokenizer_name() or "character estimate",
+        tokenizer=counter,
         reserve=args.reserve,
         files=files,
     )
@@ -131,8 +142,12 @@ def _main() -> None:
         epilog="Repeat file options as needed. Use '-' once for standard input. Inspect the result before sharing.",
         allow_abbrev=False,
     )
+    parser.add_argument("--task", help="Instructions for your own files")
     parser.add_argument(
-        "--task", required=True, help="Required instructions for the coding assistant"
+        "--demo", action="store_true", help="Try a failing test offline (default with no arguments)"
+    )
+    parser.add_argument(
+        "--short-log", action="store_true", help="Try the same example with no repeated log lines"
     )
     parser.add_argument(
         "--keep",
@@ -164,6 +179,16 @@ def _main() -> None:
     parser.add_argument(
         "--reserve", type=int, default=0, help="Leave room for tools, formatting and the answer"
     )
+    parser.add_argument(
+        "--tokenizer",
+        choices=("auto", "estimate", "cl100k_base"),
+        default="auto",
+        help=(
+            "auto uses tiktoken if installed. estimate uses about four characters "
+            "per token offline. cl100k_base requires tiktoken. Loading a vocabulary "
+            "for the first time may download it."
+        ),
+    )
     output = parser.add_mutually_exclusive_group()
     output.add_argument(
         "--json", action="store_true", help="Include the prompt and selection report as JSON"
@@ -173,14 +198,31 @@ def _main() -> None:
         action="store_true",
         help="Print JSON decisions and file names without prompt text",
     )
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    args = parser.parse_args(argv)
+    sample = None
+    if not argv or args.demo or args.short_log:
+        if any(arg not in {"--demo", "--short-log", "--json", "--report-only"} for arg in argv):
+            parser.error("The demo accepts only --short-log, --json or --report-only.")
+        from tokenpak.sdk import _coding_demo
+
+        sample = _coding_demo.sample(args.short_log)
+        args.task = _coding_demo.TASK
+        args.keep = ["cart.py", "test_cart.py"]
+        args.log = ["short-output.log" if args.short_log else "test-output.log"]
+        args.include = ["notes.md"]
+        args.budget, args.reserve, args.tokenizer = 512, 192, "estimate"
+    elif args.task is None:
+        parser.error("Use --task for your files or --demo to run the offline example.")
     try:
-        result = _compile(args)
+        result = _compile(args, sample)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 
     if args.json or args.report_only:
         print(json.dumps(result if args.json else result["report"], indent=2))
+    elif sample is not None:
+        sys.stdout.buffer.write(_coding_demo.explain(result).encode("utf-8"))
     else:
         # Write exactly what was counted, even when redirected on Windows.
         sys.stdout.buffer.write(result["text"].encode("utf-8"))

@@ -10,16 +10,14 @@ total budget, and raises ``ValueError`` when the critical blocks cannot fit.
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 from tokenpak.core._limits import check_count, check_fraction, check_text
 from tokenpak.core.tokens import tokenizer_name
 
 from ._token_budget import count, truncate
+from .pack import CompiledResult, ContextPack
 from .report import Action, CompileReport, Decision
-
-if TYPE_CHECKING:
-    from .pack import CompiledResult, ContextPack
 
 _RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
@@ -41,10 +39,21 @@ def _remove_for_budget(decision: Decision) -> None:
     decision.method = None
 
 
+def _render(
+    separator: str, order: list[int], parts: list[str], decisions: list[Decision]
+) -> tuple[str, int]:
+    """Reuse a lone block receipt. Token boundaries can change when joining."""
+    if len(order) == 1:
+        index = order[0]
+        return parts[index], decisions[index].tokens_after
+    prompt = separator.join(parts[i] for i in order)
+    return prompt, count(prompt)
+
+
 def _fit(
-    pack: "ContextPack", order: list[int], parts: list[str], decisions: list[Decision]
-) -> list[int]:
-    """Select whole blocks first, with a partial last high block."""
+    pack: ContextPack, order: list[int], parts: list[str], decisions: list[Decision], by_chars: bool
+) -> tuple[list[int], str, int]:
+    """Return the selected blocks with their verified text and token count."""
     blocks = pack._blocks
     # Measure the protected prefix as delivered. Tokens can merge at
     # boundaries, so adding standalone counts can reject a valid prompt.
@@ -53,8 +62,7 @@ def _fit(
         if blocks[i].priority.lower() != "critical":
             break
         required.append(i)
-    prefix = pack.separator.join(parts[i] for i in required)
-    used = count(prefix)
+    prefix, used = _render(pack.separator, required, parts, decisions)
     if used > pack.budget:
         raise ValueError(
             f"critical blocks need {used} tokens, budget is {pack.budget}. "
@@ -63,7 +71,6 @@ def _fit(
 
     # The fallback counts the joined character length, including any
     # remainder from previous parts. BPE counts are verified after joining.
-    by_chars = tokenizer_name() is None
     remaining = pack.budget - used
     if by_chars:
         remaining = 4 * pack.budget + (3 if pack.budget else 0) - len(prefix)
@@ -80,7 +87,7 @@ def _fit(
                 cap = 1
             if cap > 0 and decision.priority.lower() in ("critical", "high"):
                 source = parts[i][:available] if by_chars else parts[i]
-                cut, actual = truncate(source, cap)
+                cut, actual = truncate(source, cap, known_tokens=None if by_chars else cost)
                 if cut:
                     parts[i] = cut
                     decision.action = Action.TRUNCATED
@@ -94,23 +101,29 @@ def _fit(
         remaining = available - cost
         selected.append(i)
 
-    # With subword tokenizers a boundary can also increase the count.
-    # Find a verified fitting prefix without removing a protected block.
-    if not by_chars and count(pack.separator.join(parts[i] for i in selected)) > pack.budget:
-        lo, hi = len(required), len(selected) - 1
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if count(pack.separator.join(parts[i] for i in selected[:mid])) <= pack.budget:
-                lo = mid
-            else:
-                hi = mid - 1
-        for i in selected[lo:]:
-            _remove_for_budget(decisions[i])
-        del selected[lo:]
-    return selected
+    if len(selected) == len(required):
+        return selected, prefix, used
+    output, size = _render(pack.separator, selected, parts, decisions)
+    if by_chars or size <= pack.budget:
+        return selected, output, size
+
+    # A subword boundary can increase the count. Keep the last verified
+    # fitting prefix, initially the required text, as we narrow the search.
+    lo, hi = len(required), len(selected) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        trial, size = _render(pack.separator, selected[:mid], parts, decisions)
+        if size <= pack.budget:
+            lo, prefix, used = mid, trial, size
+        else:
+            hi = mid - 1
+    for i in selected[lo:]:
+        _remove_for_budget(decisions[i])
+    del selected[lo:]
+    return selected, prefix, used
 
 
-def compile_strict(pack: "ContextPack") -> "CompiledResult":
+def compile_strict(pack: ContextPack) -> CompiledResult:
     """Render a prompt and one decision per input in insertion order.
 
     Report totals count the entire input and output, including separators.
@@ -118,8 +131,6 @@ def compile_strict(pack: "ContextPack") -> "CompiledResult":
     never shortens or discards a critical block. A cap explicitly set on a
     critical block still applies.
     """
-    from .pack import CompiledResult
-
     started = time.perf_counter()
     check_count(pack.budget, "budget")
     check_fraction(pack.quality_threshold, "quality_threshold")
@@ -133,20 +144,30 @@ def compile_strict(pack: "ContextPack") -> "CompiledResult":
     tiers: list[list[int]] = [[], [], [], []]
     cuts: dict[tuple[str, int], tuple[str, int, str]] = {}
     by_chars = tokenizer_name() is None
+    # Reuse repeated source measurements only for this compile. Keeping
+    # prompts in a global cache would outlive a user's request.
+    counts: dict[str, int] = {}
     modified = False
     for index, block in enumerate(blocks):
         check_text(block.id, "id")
         check_text(block.type, "type")
         check_text(block.content, "content")
         rank = _rank(block.priority)
-        tiers[rank].append(index)
         if block.max_tokens is not None:
             check_count(block.max_tokens, "max_tokens")
         if block.quality is not None:
             check_fraction(block.quality, "quality")
 
         text = block.content
-        before = ((len(text) // 4 or 1) if text else 0) if by_chars else count(text)
+        if by_chars:
+            before = (len(text) // 4 or 1) if text else 0
+        elif type(text) is not str:
+            before = count(text)
+        else:
+            cached = counts.get(text)
+            if cached is None:
+                counts[text] = cached = count(text)
+            before = cached
         after = before
         action = Action.KEPT
         if rank >= 2 and block.quality is not None and block.quality < pack.quality_threshold:
@@ -156,10 +177,17 @@ def compile_strict(pack: "ContextPack") -> "CompiledResult":
         elif block.max_tokens is not None and before > block.max_tokens:
             # Reuse an identical cut while keeping a distinct receipt per block.
             key = (text, block.max_tokens)
-            if key not in cuts:
-                excerpt, used = truncate(text, block.max_tokens)
-                cuts[key] = (excerpt, used, f"exceeded block budget (max {block.max_tokens:,})")
-            text, after, reason = cuts[key]
+            if type(text) is str and type(block.max_tokens) is int:
+                cut = cuts.get(key)
+                if cut is None:
+                    excerpt, used = truncate(text, block.max_tokens, known_tokens=before)
+                    cut = excerpt, used, f"exceeded block budget (max {block.max_tokens:,})"
+                    cuts[key] = cut
+                text, after, reason = cut
+            else:
+                # A valid str or int subclass may not support hashing.
+                text, after = truncate(text, block.max_tokens, known_tokens=before)
+                reason = f"exceeded block budget (max {block.max_tokens:,})"
             action = Action.COMPACTED if text else Action.REMOVED
         elif not text:
             action = Action.REMOVED
@@ -168,6 +196,10 @@ def compile_strict(pack: "ContextPack") -> "CompiledResult":
             reason = f"{block.priority} priority"
 
         modified = modified or text is not block.content
+        # The character estimator can sum original lengths in any order.
+        # The tokenizer still needs the original priority order for inputs.
+        if text or not by_chars:
+            tiers[rank].append(index)
         parts.append(text)
         decisions.append(
             Decision(
@@ -184,7 +216,7 @@ def compile_strict(pack: "ContextPack") -> "CompiledResult":
         )
 
     ordered = tiers[0] + tiers[1] + tiers[2] + tiers[3]
-    survivors = [i for i in ordered if parts[i]]
+    survivors = ordered if by_chars else [i for i in ordered if parts[i]]
     output = None
     if by_chars:
         # Count characters across block boundaries before rendering.
@@ -197,18 +229,17 @@ def compile_strict(pack: "ContextPack") -> "CompiledResult":
             chars = sum(map(len, contents)) + (len(contents) - 1) * len(pack.separator)
             input_tokens = max(1, chars // 4) if contents else 0
     else:
-        output = pack.separator.join(parts[i] for i in survivors)
-        output_tokens = count(output)
+        output, output_tokens = _render(pack.separator, survivors, parts, decisions)
         input_tokens = output_tokens
-        if modified:
+        if modified and len(blocks) == 1:
+            input_tokens = decisions[0].tokens_before
+        elif modified:
             input_tokens = count(
                 pack.separator.join(blocks[i].content for i in ordered if blocks[i].content)
             )
 
     if output_tokens > pack.budget:
-        survivors = _fit(pack, survivors, parts, decisions)
-        output = pack.separator.join(parts[i] for i in survivors)
-        output_tokens = count(output)
+        survivors, output, output_tokens = _fit(pack, survivors, parts, decisions, by_chars)
     elif output is None:
         output = pack.separator.join(parts[i] for i in survivors)
 

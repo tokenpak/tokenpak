@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from tokenpak.core.tokens import _count_ordinary, _get_encoder
+from tokenpak.core.tokens import _count_ordinary
+from tokenpak.core.tokens import _prompt_encoder as _get_encoder
 
 
 def _encode(enc: Any) -> Any:
@@ -47,11 +48,12 @@ def _token_prefix(enc: Any, text: str, limit: int) -> Optional[tuple[str, int]]:
     return (prefix, used) if used <= limit else None
 
 
-def truncate(text: str, max_tokens: int) -> tuple[str, int]:
+def truncate(text: str, max_tokens: int, *, known_tokens: int | None = None) -> tuple[str, int]:
     """Return a verified prefix of at most ``max_tokens`` and its count."""
     if max_tokens <= 0 or not text:
         return "", 0
-    current = count(text)
+    # Only pass a receipt for this exact source, never for a larger slice.
+    current = count(text) if known_tokens is None else known_tokens
     if current <= max_tokens:
         return text, current
 

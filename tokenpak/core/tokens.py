@@ -10,6 +10,9 @@ __all__ = (
     "truncate_to_tokens",
 )
 
+from collections.abc import Iterator as _Iterator
+from contextlib import contextmanager as _contextmanager
+from contextvars import ContextVar as _ContextVar
 from functools import lru_cache
 from typing import Optional, Protocol, Sequence, Tuple
 
@@ -54,11 +57,46 @@ def _get_encoder() -> Optional[_Encoder]:
     return _ENC
 
 
+# Strict prompt estimates are local to the calling context. They must never
+# change the process-wide encoder or feed approximate values to count_tokens.
+_estimate_prompt: _ContextVar[bool] = _ContextVar("tokenpak_estimate_prompt", default=False)
+
+
+def _prompt_encoder() -> Optional[_Encoder]:
+    return None if _estimate_prompt.get() else _get_encoder()
+
+
 def tokenizer_name() -> Optional[str]:
     """Name of the live tokenizer, or ``None`` when the chars/4 fallback is
     active. Callers that report token counts to a user should disclose which
     estimator produced the number."""
-    return "tiktoken:cl100k_base" if _get_encoder() is not None else None
+    return "tiktoken:cl100k_base" if _prompt_encoder() is not None else None
+
+
+@_contextmanager
+def _prompt_counting(mode: str) -> _Iterator[str]:
+    """Scope a single strict compilation or CLI workflow to its requested counter."""
+    if not isinstance(mode, str) or mode not in ("auto", "estimate", "cl100k_base"):
+        raise ValueError("tokenizer must be auto, estimate or cl100k_base.")
+    # The CLI may already have selected an estimator for its log recipes.
+    estimate = mode == "estimate" or (mode == "auto" and _estimate_prompt.get())
+    flag = _estimate_prompt.set(estimate)
+    try:
+        try:
+            counter = tokenizer_name()
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                "Could not load cl100k_base. Cache the vocabulary with tiktoken while "
+                "online or use tokenizer='estimate' (--tokenizer estimate) offline."
+            ) from exc
+        if mode == "cl100k_base" and counter is None:
+            raise ValueError(
+                "Exact counts require tiktoken. Install tokenpak[tokens] and cache cl100k_base "
+                "or use tokenizer='estimate' (--tokenizer estimate)."
+            )
+        yield counter or "character estimate"
+    finally:
+        _estimate_prompt.reset(flag)
 
 
 def _count_ordinary(text: str) -> int:
@@ -69,7 +107,7 @@ def _count_ordinary(text: str) -> int:
     """
     if not text:
         return 0
-    enc = _get_encoder()
+    enc = _prompt_encoder()
     if enc is not None:
         encode = getattr(enc, "encode_ordinary", enc.encode)
         return len(encode(text))
