@@ -642,6 +642,107 @@ def test_a_used_one_request_directive_approves_no_request_for_another_model(clie
     assert (len(c.sent), c.status()[held]) == (1, "pending")
 
 
+def _long_loop(body: dict[str, Any]) -> dict[str, Any]:
+    """The tool loop of ``body`` with a result that needs an approval."""
+    return {**body, "input": [*body["input"], TOOL[0], {**TOOL[1], "output": "word " * 16_000}]}
+
+
+@pytest.mark.parametrize("hook", [None, _switch], ids=["same_model", "other_model"])
+@pytest.mark.parametrize("named", [False, True], ids=["alone", "beside_a_named_hold"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["renewed", "cancelled"])
+@pytest.mark.parametrize(
+    ("limit", "status"),
+    [("max=1k_tokens", 402), ("max=$0.002", 402), ("max=90k_tokens", 200), ("max=$1", 200)],
+)
+def test_a_used_directive_gets_only_the_limit_of_a_newer_grant(
+    client, limit, status, cancel, named, hook
+):
+    c = client("codex_responses", hook=hook)
+    first, newer = c.body("[TPK: allow=15m] go"), c.body(f"[TPK: allow=session {limit}] short")
+    assert c.post(first, c.named()).status_code == 200
+    if cancel:
+        assert c.post(c.body("[TPK: cancel]"), c.named()).status_code == 200
+    time.sleep(0.05)  # The clock of Windows has steps of 16 ms.
+    assert c.post(newer, c.named()).status_code == 200
+    if named:
+        other = {**c.body("Question of the agent", large="y"), "model": "gpt-4-turbo"}
+        _error(c.post(other, c.named(A)))
+    money, sent = c.rig.rows("context_approvals", "remaining_cost"), len(c.sent)
+    assert c.post(_long_loop(first), c.named()).status_code == status
+    assert len(c.sent) == sent + (status == 200)
+    left = c.rig.rows("context_approvals", "remaining_cost")
+    if status == 402:
+        assert left == []  # As for each request above the limit of the grant.
+    else:
+        assert left[0] < money[0] if "$" in limit else left == money == [None]
+        assert c.post(_long_loop(newer), c.named()).status_code == 200
+
+
+@pytest.mark.parametrize("hook", [None, _switch], ids=["same_model", "other_model"])
+@pytest.mark.parametrize("words", ["allow=15m max=$1", "allow=session max=90k_tokens"])
+@pytest.mark.parametrize("agent", [None, LEAD, A], ids=["unnamed", "lead", "agent"])
+@pytest.mark.parametrize("late", [False, True], ids=["at_once", "late_answer"])
+def test_the_tool_loop_of_the_newest_grant_goes_on(client, words, agent, late, hook):
+    """The older grant had ended or not, and an answer to an expired hold opens one too."""
+    c = client("codex_responses", hook=hook)
+    headers = c.named() if agent is None else c.named(agent)
+    assert c.post(c.body("[TPK: allow=session] older"), headers).status_code == 200
+    if late:
+        assert c.post(c.body("[TPK: cancel]"), headers).status_code == 200
+        _error(c.post(c.body("Question", large="x"), headers))
+        c.expire()
+    time.sleep(0.05)
+    body = c.body(f"[TPK: {words}] go", large="x" if late else "")
+    assert c.post(body, headers).status_code == 200
+    grants = c.rig.rows("context_approvals", "remaining_cost")
+    for _ in range(2):
+        assert c.post(_long_loop(body), headers).status_code == 200
+    assert c.rig.rows("context_approvals", "remaining_cost") == grants
+
+
+@pytest.mark.parametrize("agent", [LEAD, A])
+def test_a_used_directive_of_one_thread_gets_the_newer_grant_of_another(client, agent):
+    c = client("codex_responses")
+    first = c.body("[TPK: allow=15m] go")
+    assert c.post(first, c.named(agent)).status_code == 200
+    assert c.post(_long_loop(first), c.named(agent)).status_code == 200
+    time.sleep(0.05)
+    newer = c.body("[TPK: allow=session max=1k_tokens] short")
+    assert c.post(newer, c.named(B)).status_code == 200
+    _error(c.post(_long_loop(first), c.named(agent)))
+    assert len(c.sent) == 3
+
+
+@pytest.mark.parametrize(("limit", "status"), [("max=1k_tokens", 402), ("max=$1", 200)])
+def test_a_sub_agent_uses_the_newer_grant_of_the_lead(client, limit, status):
+    """The directive in its own text approves nothing, before and after the newer grant."""
+    c = client("claude")
+    text = "[TPK: allow=15m] " + "word " * 16_000
+    assert c.ask(LEAD, "[TPK: allow=15m] go").status_code == 200
+    assert c.ask(A, text).status_code == 200
+    time.sleep(0.05)
+    assert c.ask(LEAD, f"[TPK: allow=session {limit}] short").status_code == 200
+    assert c.ask(A, text).status_code == status
+    assert len(c.rig.rows("context_approvals", "scope_key")) == 1
+
+
+@pytest.mark.parametrize("renewed", [False, True], ids=["first", "renewed"])
+def test_the_grant_of_an_older_version_goes_on_after_the_upgrade(client, renewed):
+    """TokenPak 1.38.0 kept the time of the first grant of a model when another one followed."""
+    c = client("codex_responses")
+    body = c.body("[TPK: allow=session max=$1] go")
+    assert c.post(body, c.named()).status_code == 200
+    if renewed:
+        c.sql(
+            "UPDATE expired_approval_uses SET used_at = used_at - 60 WHERE reply_hash LIKE 'grant:%'"
+        )
+    before = c.rig.rows("context_approvals", "remaining_cost")
+    assert c.post(_long_loop(body), c.named()).status_code == 200
+    # Then the request uses the grant as one without the directive does.
+    charged = c.rig.rows("context_approvals", "remaining_cost") != before
+    assert charged == renewed
+
+
 @pytest.mark.parametrize("ended", ["", "cancelled", "late"])
 @pytest.mark.parametrize("words", ["allow=session", "allow=15m", "allow=once", "bypass"])
 def test_a_refused_directive_starts_no_unnamed_tool_loop(client, words, ended):

@@ -1711,7 +1711,9 @@ def _admit_final(
             directive_turn = directive_turn or (subagent + approval_fingerprint(ctx.raw_body))
             added = False
         used = approvals.reply_used(approval_key, directive_turn)
-        if added or used and not (persistent and approvals.active(approval_key)):
+        # Under a newer grant the request has the limits of that one, as without a directive.
+        own = persistent and approvals._active_from(directive_turn, approval_key, session_scope_key)
+        if added or used and not own:
             tip_directive = with_limits(
                 None if used else _without_approval(tip_directive), ctx.limits
             )
