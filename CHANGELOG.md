@@ -94,7 +94,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - In the audit of the guard, `tip_bypass` means that a directive really approved the request. A directive that approved nothing gives an `allow` row. ([#961](https://github.com/tokenpak/tokenpak/pull/961))
 - The companion tool that estimates the tokens of a file answers `file_read_failed` for a file that the companion has open itself (Linux and macOS). ([#966](https://github.com/tokenpak/tokenpak/pull/966))
 - `TOKENPAK_RETRY_PERSIST_BODY` has no effect any more: no text of a failed request is stored. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
-- When the guard is busy (HTTP 503), the SDKs raise `SpendGuardBlockedError` with status code 503. `retryable` is true, except when your approval is already used up: then it is false, and the request needs a new approval. A script should read `retryable` before it tries again. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+- When the guard is busy (HTTP 503), the SDKs raise `SpendGuardBlockedError` with status code 503. Read `retryable` before you try again: it is false when the reply that approved the request is already used. Then follow the error message. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
 - Before you go back to 1.38.0 or earlier, answer or cancel the open holds of all agents. Those versions do not know which agent caused a hold. The [release log](docs/release-log/v1.39.0.md#rollback) has all steps. ([#959](https://github.com/tokenpak/tokenpak/pull/959))
 
 ### Known issues
