@@ -37,6 +37,7 @@ __all__ = (
 )
 
 
+import contextlib
 import json
 import logging
 import threading
@@ -1183,7 +1184,9 @@ def _resolve_inbound(
         context = replace(context, tip_directive=reply.limits)
     if approving and expired and _CREATES_BATCH.get():
         # The reply has no batch in it that could be sent in place of the held one.
-        approvals.remember_reply(approval_key, reply_hash)
+        with contextlib.suppress(ReplyClaimLost):  # Another request used the reply.
+            answer = _reply_to(hold, body, reply.reply_at)
+            approvals.remember_reply(approval_key, reply_hash, answer)
         store.discard(hold.pending_id)
         return InboundGuardResult(outcome=_expired_hold_response(hold))
     if approving and expired:

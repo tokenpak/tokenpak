@@ -521,13 +521,15 @@ class ContextApprovals:
                 is None
             )
 
-    def remember_reply(self, key: str, reply_hash: str) -> None:
+    def remember_reply(self, key: str, reply_hash: str, answer: _Answer | None = None) -> None:
         """A rejected late reply cannot approve the replacement hold."""
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
                 (key, reply_hash, time.time()),
             )
+            if answer:
+                self._record_answer(conn, key, answer)
 
     @staticmethod
     def _answered_another(conn: sqlite3.Connection, key: str, answer: tuple[str, str]) -> bool:

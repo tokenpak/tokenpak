@@ -776,17 +776,21 @@ class PendingStore:
         Most requests have nothing to discard. A read on the session index
         decides that without taking the write lock; it reads the database,
         so it also sees holds that another process stored. With the ``headers`` of
-        a request, the holds of another thread still wait for a late reply.
+        a request, the holds of another agent or thread still wait for a late reply.
         """
         from .approvals import _ensure_schema as _ensure_approvals_schema
-        from .approvals import _parse_strict_headers, same_thread
+        from .approvals import _parse_strict_headers, same_thread, scope_key
+
+        def owned(stored: dict[str, str], headers: dict[str, str]) -> bool:
+            same_agent = scope_key("", "", stored) == scope_key("", "", headers)
+            return same_agent and same_thread(stored, headers)
 
         def superseded(rows: list[Any]) -> list[str]:
             held = [(row[0], _parse_strict_headers(row[1])) for row in rows]
             return [
                 name
                 for name, stored in held
-                if headers is None or stored is None or same_thread(stored, headers)
+                if headers is None or stored is None or owned(stored, headers)
             ]
 
         _sqlite.ensure_schema(self.path, (_ensure_approvals_schema,))

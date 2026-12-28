@@ -216,6 +216,7 @@ def test_the_gateway_has_no_batches(proxy):
 
 @pytest.mark.parametrize("prefix", ["", "/p/anthropic", "https://api.anthropic.com"])
 def test_to_cancel_a_batch_needs_no_approval(proxy, monkeypatch, prefix):
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "0")
     monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_COST_USD", "0.0001")
     for body in (b"", b"{}"):
         assert _send(proxy, body, prefix + BATCHES + "/msgbatch_1/cancel")[0] == 200
@@ -223,6 +224,7 @@ def test_to_cancel_a_batch_needs_no_approval(proxy, monkeypatch, prefix):
 
 
 def test_openai_batches_are_as_before(proxy, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "0")
     monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_COST_USD", "0.0001")
     body = {"input_file_id": "file-1", "endpoint": "/v1/responses", "completion_window": "24h"}
     openai = {"Authorization": "Bearer sk-" + "synthetic"}
@@ -307,6 +309,32 @@ def test_a_late_reply_never_sends_another_batch(proxy, monkeypatch, tmp_path, be
         assert _send(proxy, YES)[0] == 402 and _batches(proxy) == sent
     assert _send(proxy, {"messages": [{"role": "user", "content": "ok"}]})[0] == 200
     assert _batches(proxy) == [*sent, MANY]
+
+
+TEXT, BLOCKS = "yes", [{"type": "text", "text": "yes"}]
+
+
+def _yes(proxy, content, **headers) -> int:
+    body = {"messages": [{"role": "user", "content": content}]}
+    return _send(proxy, body, headers={**_CLAUDE, **headers})[0]
+
+
+@pytest.mark.parametrize("forms", [(TEXT, BLOCKS), (BLOCKS, TEXT), (TEXT, TEXT)])
+def test_the_reply_to_an_expired_hold_counts_once_in_each_form(proxy, monkeypatch, forms):
+    _first_hold_expires(proxy, monkeypatch)
+    assert _yes(proxy, forms[0]) == 402
+    assert _send(proxy, MANY)[0] == 402
+    assert _yes(proxy, forms[1]) == 402 and proxy.received == []
+
+
+def test_another_agent_does_not_remove_an_expired_hold(proxy, monkeypatch):
+    one, two = ({**_CLAUDE, "X-TokenPak-Agent": name} for name in ("a", "b"))
+    assert _send(proxy, LARGE, headers=one)[0] == 402
+    _later(monkeypatch, 100_000)
+    assert _send(proxy, SMALL, headers=two)[0] == 200
+    assert _send(proxy, MANY, headers=one)[0] == 402
+    assert _yes(proxy, TEXT, **{"X-TokenPak-Agent": "a"}) == 402
+    assert _batches(proxy) == [SMALL]
 
 
 def test_the_path_of_a_gateway_does_not_hide_a_batch(proxy):
@@ -486,6 +514,37 @@ def test_a_ceiling_of_the_user_counts_the_whole_batch(batch_path):
     assert decide(risk, config, TIPDirective(max_tokens=30_000)).threshold_hit == "tip_ceiling"
 
 
+_NAMES = [
+    ("/batches", True),
+    ("/a-new-name", True),
+    ("/batches/mb_1/cancel", False),
+    ("/count_tokens", False),
+]
+
+
+@pytest.mark.parametrize(("name", "guarded"), _NAMES)
+@pytest.mark.parametrize("prefix", ["", "/messages", "/v1/batches", "/v1/messages"])
+@pytest.mark.parametrize("form", ["named", "absolute"])
+def test_a_gateway_in_front_changes_no_limit(proxy, monkeypatch, form, prefix, name, guarded):
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "0")
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_COST_USD", "0.0001")
+    path = "/v1/messages" + name
+    if form == "named":
+        gateway = "https://gw.example.com" + prefix
+        _configure(proxy, _custom("mine", gateway, wire="anthropic-messages"))
+        path = "/p/mine" + path
+    else:
+        path = "https://api.anthropic.com" + prefix + path
+    assert _send(proxy, _params(), path)[0] == (402 if guarded else 200)
+
+
+def test_a_long_path_is_read_once():
+    path = "/v1/threads" + "/messages" * 7_000
+    started = time.perf_counter()
+    _is_guarded_target("POST", path)
+    assert time.perf_counter() - started < 2
+
+
 @pytest.mark.parametrize(
     ("path", "guarded"),
     [
@@ -497,6 +556,8 @@ def test_a_ceiling_of_the_user_counts_the_whole_batch(batch_path):
         (BATCHES + "/mb_1/cancel", False),
         (BATCHES + "/mb_1/cancel/", False),
         ("/v1/messages/count_tokens", False),
+        ("/v1/files/messages/v1/messages/batches/mb_1/cancel", False),
+        ("/v1/messages/x/messages/a-new-name", True),
         ("/v1/threads/t_1/messages/m_1", False),
         ("/v1/chat/completions/c_1/messages/m", False),
         ("https://gw.example.com/v1/batches/v1/messages/batches", True),
