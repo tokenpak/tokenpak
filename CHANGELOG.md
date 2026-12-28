@@ -6,6 +6,115 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.39.0] — 2026-12-28
+
+**Read this before you upgrade.** Three defaults are different:
+
+- **A request with a complete provider key or a private key block is refused.** The secret scan has a new default mode, `block-keys`. The answer is HTTP 403 with the names of the rules, and nothing is sent. Before, the scan only wrote a warning. ([#948](https://github.com/tokenpak/tokenpak/pull/948), [#963](https://github.com/tokenpak/tokenpak/pull/963))
+  - **Only a warning:** passwords, bearer tokens and personal data (social security and phone numbers). The scan permits these requests. The two example values that AWS publishes also only give a warning.
+  - **Stricter:** `TOKENPAK_DLP_MODE=block` or `security.dlp_mode: block` in `config.yaml` refuses these too. The variable wins: while it is set, the setting in the file has no effect. Restart the proxy after the change.
+  - **As before:** `TOKENPAK_DLP_MODE=warn` refuses nothing and only writes warnings.
+  - The text stays in your conversation, so each request is refused as long as it is there. Remove it, or start a new conversation.
+- **A wrong or empty mode of the secret scan refuses each request.** Before, a wrong or empty `TOKENPAK_DLP_MODE` worked as `warn`. This is about the mode in effect: the variable, or without it the new setting `security.dlp_mode`. `TOKENPAK_DLP_ENABLED=0` still switches off the scan and this check in the proxy, but not for Paks and handoffs. The values are `block-keys`, `block`, `redact` and `warn`. ([#948](https://github.com/tokenpak/tokenpak/pull/948), [#963](https://github.com/tokenpak/tokenpak/pull/963))
+- **`tokenpak codex` in shared mode writes nothing to `CODEX_HOME`.** Before, it added the MCP server, hooks and a section in `AGENTS.md` there, and skills in `~/.agents/skills`. Now the route, the hooks and the MCP server are options of that launch, and it installs no skills. Changes that an earlier version made there stay until you run `tokenpak codex uninstall`. ([#949](https://github.com/tokenpak/tokenpak/pull/949))
+
+### Added
+
+- `tokenpak reroute transfer` moves the task of a held request into a new session, after a preview and one confirmed command. The old request is then not sent. TokenPak starts no client: you paste the handoff yourself. ([#948](https://github.com/tokenpak/tokenpak/pull/948), [#959](https://github.com/tokenpak/tokenpak/pull/959))
+- `reroute.handoff_mode` (`advise` or `confirm`) offers this transfer in the answer to a held request. New setups get `confirm`. Existing configurations do not change. `auto` is not available and works as `confirm`. ([#959](https://github.com/tokenpak/tokenpak/pull/959))
+- `/p/<provider>/<path>` names the provider of a request. An unclear name or key is refused before anything is sent, and approvals do not carry over to another route. ([#952](https://github.com/tokenpak/tokenpak/pull/952))
+- `/gateway/v1` serves the models that you list in `gateway.models` of `config.yaml` through one OpenAI-compatible address. It is off without that list. ([#953](https://github.com/tokenpak/tokenpak/pull/953))
+- `tokenpak doctor` shows the mode of the secret scan and what it refuses. A switched-off scan is a warning there. ([#963](https://github.com/tokenpak/tokenpak/pull/963))
+- `tokenpak cleanup --policy` shows which request text TokenPak keeps, where, and how to remove it. `--guard-record` and `--recovery-record` remove the text of one held or failed request, and `--scrub-guard` finishes this when the database was in use. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+- `tokenpak-repair` reports leftover TokenPak settings of Aider, Continue and Cursor and removes them after a preview. ([#946](https://github.com/tokenpak/tokenpak/pull/946))
+- `tokenpak integrate codex --default on|off|status` works for Codex, the first client with an adapter. `on` adds the TokenPak guidance to `AGENTS.md`, and `off` removes it. The route stays with `tokenpak codex`. ([#949](https://github.com/tokenpak/tokenpak/pull/949))
+- `TOKENPAK_CODEX_REQUIRE_GUARD=1` refuses a Codex launch that cannot enforce TokenPakGuard. ([#949](https://github.com/tokenpak/tokenpak/pull/949))
+- `tokenpak doctor`, `tokenpak start` and the proxy log warn of an unknown `reroute.mode` or `TOKENPAK_REROUTE_MODE`. The mode is still `advise` then. ([#962](https://github.com/tokenpak/tokenpak/pull/962))
+
+### Changed
+
+- New profiles do not add cache markers or sort tools. Set `features.sdk_cache_markers` or `features.sdk_tool_ordering` to turn them on. Existing profiles keep their behavior. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+- `tokenpak codex` refuses Codex options that attach to a remote session in shared mode. ([#949](https://github.com/tokenpak/tokenpak/pull/949))
+- In the mode `block-keys`, a key in a field with which the provider signs in to an MCP server (`authorization_token`, `authorization`, `headers`) only gives a warning that names the field. The same key anywhere else in the request is refused. `block` refuses both. ([#963](https://github.com/tokenpak/tokenpak/pull/963))
+- `tokenpak pak create` and `tokenpak pak export` refuse to write a provider key, a cloud key or a private key block: exit code 1, and nothing is written. `--allow-secrets` allows it. Text that only looks like a secret, and the two example values that AWS publishes, give a warning. ([#962](https://github.com/tokenpak/tokenpak/pull/962), [#963](https://github.com/tokenpak/tokenpak/pull/963))
+- `pak create`, `pak export` and the reroute handoff commands refuse an unknown `TOKENPAK_DLP_MODE`. ([#962](https://github.com/tokenpak/tokenpak/pull/962))
+- The estimate of the guard shows the input and the allowance for files as two numbers. ([#946](https://github.com/tokenpak/tokenpak/pull/946))
+- `tokenpak doctor` warns if `failover.enabled` is switched on in the configuration file. Automatic failover is not active in this version. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+- The proxy sends the `X-Request-ID` of the provider once. Before, it added its own ID under the same name. Its own ID is in `X-TokenPak-Request-ID`. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+- `TOKENPAK_NATIVE_COUNT_TOKENS=native` sends `/v1/messages/count_tokens` to Anthropic. `auto` does so if there is a sign-in for Anthropic or a custom provider for the request, and gives the local estimate otherwise. The header `X-TokenPak-Count-Mode` of a request wins over the variable. The default is still the local estimate, and an unknown value gets HTTP 400. The header `X-TokenPak-Token-Count-Source` of the answer says which one it is. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+- The companion no longer estimates tokens for a database file that it has open itself (Linux and macOS). ([#966](https://github.com/tokenpak/tokenpak/pull/966))
+
+### Fixed
+
+- **Held requests and approvals**
+  - Only the agent that caused a held request can answer it. Before, a `yes` or `no` in another agent of the same Codex session could release or cancel it, and one hold stopped all agents of the session. ([#959](https://github.com/tokenpak/tokenpak/pull/959))
+  - A reply acts only on the hold and the conversation that it answers. An unclear reply gets HTTP 402, and nothing is sent or changed. ([#954](https://github.com/tokenpak/tokenpak/pull/954))
+  - A new limit in a message, such as `[TPK: max=1k_tokens]`, counts when an approval that was already used stands before it. ([#957](https://github.com/tokenpak/tokenpak/pull/957))
+  - The newest approval keeps its own limit, also when one message has several replies or when a client sends an older `allow=15m` or `allow=session` again. ([#954](https://github.com/tokenpak/tokenpak/pull/954), [#960](https://github.com/tokenpak/tokenpak/pull/960))
+  - A refused `allow`, `bypass` or `max` directive that is sent again without its thread does not pass the guard while another thread waits for an answer. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+  - An estimate sends nothing and changes no hold and no recorded cost. ([#948](https://github.com/tokenpak/tokenpak/pull/948), [#954](https://github.com/tokenpak/tokenpak/pull/954))
+  - A late reply that is too large no longer discards the held request, unless a new hold replaces it. ([#954](https://github.com/tokenpak/tokenpak/pull/954))
+  - A directive that approves nothing no longer counts as an approval in the audit and summary of the guard. ([#961](https://github.com/tokenpak/tokenpak/pull/961))
+- **Your settings**
+  - `tokenpak integrate <client> --apply` keeps the current permission mode unless you name a tier. Uninstall restores only values that TokenPak wrote. ([#946](https://github.com/tokenpak/tokenpak/pull/946))
+  - TokenPak keeps a gateway address that you set. This includes an `ANTHROPIC_BASE_URL` on Windows when you start `tokenpak claude` without the proxy. ([#946](https://github.com/tokenpak/tokenpak/pull/946))
+  - `tokenpak integrate claude-code --revert` does not replace settings without TokenPak values by an old backup. ([#946](https://github.com/tokenpak/tokenpak/pull/946))
+  - Uninstall and repair keep a hook that has both a command of yours and one of TokenPak. ([#949](https://github.com/tokenpak/tokenpak/pull/949))
+- **Requests**
+  - Files, batches, models and other resource paths go to the provider that they belong to. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+  - TokenPak adds no cache markers to a request that already has some. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+  - TokenPakGuard now adds up all requests in a new Anthropic batch (`POST /v1/messages/batches`), each at the rates of its own model, and applies your spending limits to the total. An accepted batch then counts in your session and rolling limits with its estimated input cost; its output is not known. 1.38.0 checked every batch as one answer of 4,096 tokens. ([#965](https://github.com/tokenpak/tokenpak/pull/965))
+  - Requests do not wait while the request database is locked at start, for example by `tokenpak cleanup`. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+  - A Codex sub-agent gets the guard, workload and token snapshots of its session, not HTTP 400. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+- **SDKs**
+  - `wrap_openai` and `wrap_anthropic` raise `SpendGuardBlockedError` or `SessionRerouteError` when TokenPakGuard or Session Reroute refuses a request, also for OpenAI clients, async clients and streams. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+  - The Python and TypeScript SDKs know each error type of TokenPakGuard and Session Reroute, also `tokenpak_spend_guard_unavailable` with HTTP 503. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+  - A refusal by a rolling cap has `retryable: false`, and both SDKs report it as a hard stop. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+- **Other**
+  - Words after `--` in `tokenpak codex` go to Codex as they are and never change the budget or the receipt. ([#949](https://github.com/tokenpak/tokenpak/pull/949))
+  - A handoff publication that was interrupted, for example by a crash, can be finished with a retry. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+  - Install instructions and error messages no longer name packages that are not published. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+  - HybridPak checks its input once, with the same limits on every path. ([#946](https://github.com/tokenpak/tokenpak/pull/946))
+  - Catalog dates with a UTC offset are read on Python 3.10. Times of prices and in the error log name their UTC offset. ([#946](https://github.com/tokenpak/tokenpak/pull/946))
+
+### Compatibility
+
+- An approved request is never changed. If `redact` would change it, the answer is HTTP 403 and the request stays held. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+- With a client sign-in, a request in which `redact` finds something gets HTTP 403, not a changed request. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+- `tokenpak integrate <client> --apply` without `--tier` no longer sets the standard permission tier for Claude Code and Codex. ([#946](https://github.com/tokenpak/tokenpak/pull/946))
+- `DLPScanner()` without a mode now uses `block-keys` (1.38.0: `warn`), if `TOKENPAK_DLP_MODE` is not set. A wrong or empty mode raises `InvalidDLPModeError`, a `ValueError` (1.38.0: used `warn`). Pass `mode="block"` or `mode="warn"` to choose. `block_check()` still counts every finding. ([#963](https://github.com/tokenpak/tokenpak/pull/963))
+- `tokenpak codex` on Windows keeps a model provider that you name with `-c` or in `config.toml`, as on Linux. Before, it sent the requests through TokenPak. ([#946](https://github.com/tokenpak/tokenpak/pull/946))
+- Code that catches `openai.APIStatusError` or `anthropic.APIStatusError` around a wrapped client does not catch a refusal of TokenPakGuard or Session Reroute any more. Catch `TokenPakAdapterError` too. The vendor error is in `__cause__`. A refusal of the secret scan (HTTP 403) and errors of the provider keep the vendor type. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+- `get_rates()`, `get_model_costs()` and `estimate_cost()` raise `ValueError` for a text in `as_of` without a time and a time zone, such as `2027-01-12`. Before, they did so only for a model with dated prices. Use `2027-01-12T10:00:00Z` or a `datetime`. ([#946](https://github.com/tokenpak/tokenpak/pull/946))
+- `tokenpak reroute pack --json`, its `--out` file, `reroute check --pack --json` and `POST /v1/messages/reroute` can now succeed without the Pak: `pak` or `tip_handoff_pak` is missing and `authorization_required` is `true`. This happens when the handoff is not complete, for example because follow-ups were left out. `seed_prompt` is still there. For the Pak, give both `--reader-capabilities` and `--authorization-record`; the HTTP route has no such option. The [release log](docs/release-log/v1.39.0.md#compatibility) has the fields. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+- The errors of the proxy for an unknown address (HTTP 404) have the type `unsupported_path` (1.38.0: `proxy_error`) and the fields `path`, `method` and `hint`, not `detail`. `HEAD` and `OPTIONS` get HTTP 405, not 501. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+- These POST requests go to the provider without the guard and without a cost record, because they do not ask a model for an answer: `/v1/messages/batches/{id}/cancel`, `/v1/responses/{id}/cancel` and other addresses below `/v1/responses/{id}/`, `/v1/chat/completions/{id}` and `/v1/threads/{id}/messages`. `/v1/completions` now passes the guard and gets a cost record. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+- TokenPakGuard can hold or refuse an Anthropic batch that 1.38.0 sent, because it now counts all its requests. To cancel a batch and to count tokens stays free. Another new address below `/v1/messages/` passes the guard as before, but gets no cost record. The circuit breakers of the proxy do not count or stop a batch any more. ([#965](https://github.com/tokenpak/tokenpak/pull/965))
+- A script that makes a Pak with a key in it ends with exit code 1. Remove the key, or use `--allow-secrets`. ([#962](https://github.com/tokenpak/tokenpak/pull/962))
+- In the audit of the guard, `tip_bypass` means that a directive really approved the request. A directive that approved nothing gives an `allow` row. ([#961](https://github.com/tokenpak/tokenpak/pull/961))
+- The companion tool that estimates the tokens of a file answers `file_read_failed` for a file that the companion has open itself (Linux and macOS). ([#966](https://github.com/tokenpak/tokenpak/pull/966))
+- `TOKENPAK_RETRY_PERSIST_BODY` has no effect any more: no text of a failed request is stored. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+- When the guard is busy (HTTP 503), the SDKs raise `SpendGuardBlockedError` with `retryable` true and status code 503. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+- Before you go back to 1.38.0 or earlier, answer or cancel the open holds of all agents. Those versions do not know which agent caused a hold. The [release log](docs/release-log/v1.39.0.md#rollback) has all steps. ([#959](https://github.com/tokenpak/tokenpak/pull/959))
+
+### Known issues
+
+- By default, a request with a password, a bearer token, a social security number or a phone number only causes a warning. `TOKENPAK_DLP_MODE=block` refuses it. ([#963](https://github.com/tokenpak/tokenpak/pull/963))
+- Google Vertex requests with `:rawPredict` or `:streamRawPredict`, and `:generateContent` or `:streamGenerateContent` requests with a full Vertex address, can go past the limits.
+- The answer 503 to an ordinary request is still repeated, by default up to three sends in all. `TOKENPAK_UPSTREAM_RETRIES=1` prevents that.
+- With `reroute.handoff_mode: confirm`, the first answer to a very large held request takes longer: on a slow machine, about 1.5 seconds for 1 MB, instead of 0.5 seconds. ([#961](https://github.com/tokenpak/tokenpak/pull/961))
+- A request that is not valid JSON goes to the provider without the check of the context window. ([#961](https://github.com/tokenpak/tokenpak/pull/961))
+- After the client stops a streamed answer, the trace says `complete` and the receipt says `error`. ([#961](https://github.com/tokenpak/tokenpak/pull/961))
+- The [release log](docs/release-log/v1.39.0.md#known-issues) has more known issues.
+
+### Security
+
+- The proxy removes the text of a held request when the request is sent, cancelled or transferred. After a hold expires, the next sweep removes it: at a start of the proxy, or with requests at most every 5 minutes. It stores no text of a failed request. **Text that an earlier version stored stays** until you remove it with `tokenpak cleanup`; the [release log](docs/release-log/v1.39.0.md#upgrade) has the commands. ([#948](https://github.com/tokenpak/tokenpak/pull/948))
+- The start banner of `tokenpak claude`, its refusal message and `tokenpak integrate` do not print the credential, path or query of an address. ([#946](https://github.com/tokenpak/tokenpak/pull/946))
+- `tokenpak telemetry export` and the CSV exports of `tokenpak cost` hide secrets in name fields. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+- A prompt that starts with a dash stays out of the accounting receipt. ([#949](https://github.com/tokenpak/tokenpak/pull/949))
+- The source packages no longer depend on the unpublished name `tokenpak-sdk`. ([#960](https://github.com/tokenpak/tokenpak/pull/960))
+
 ## [1.38.0] — 2026-12-24
 
 ### Added

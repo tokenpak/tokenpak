@@ -152,7 +152,7 @@ once to trust a changed command (`/hooks`).
 Older versions wrote `bash …` into `hooks.json` on Windows too. There,
 `bash` is often the starter of WSL, so each hook failed. `tokenpak codex doctor` finds such
 hooks, and also those of a Python environment that does not exist any more.
-`tokenpak codex --install-only` repairs them. The hooks of other tools stay at their
+`tokenpak doctor --fix` repairs them. The hooks of other tools stay at their
 place in the file, so you do not have to trust them again.
 
 ### Tools the companion exposes
