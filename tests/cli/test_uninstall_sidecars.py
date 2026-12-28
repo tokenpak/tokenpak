@@ -107,6 +107,16 @@ def test_committed_rows_survive(home, capsys, name):
     assert count(home / name) == 3
 
 
+@pytest.mark.parametrize("database", [True, False], ids=["with-ledger", "alone"])
+def test_the_lock_file_of_the_ledger_goes_with_it(home, capsys, database):
+    lock = home / "execution_ledger.db.lock"
+    lock.touch()
+    if database:
+        stopped_in_the_middle(home / "execution_ledger.db")
+    receipt = run(capsys)
+    assert not lock.exists() and str(lock) not in receipt["retained"]
+
+
 def test_a_companion_that_still_writes_loses_nothing(home, capsys):
     path = home / "companion" / "journal.db"
     with closing(sqlite3.connect(path)) as writer:

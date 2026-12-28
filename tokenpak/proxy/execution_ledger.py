@@ -208,18 +208,18 @@ def hash_request(body: Optional[bytes]) -> str:
 _OWNER: Optional[tuple[tuple[int, str], int, int]] = None
 
 
-def _take(file: int, number: int) -> bool:
-    """Lock the byte *number* until this process ends. False if another one holds it."""
+def _take(file: int, number: int, *, back: bool = False) -> bool:
+    """Lock the byte *number*, or give it *back*. False if another process holds it."""
     try:
         if sys.platform == "win32":
             import msvcrt
 
             os.lseek(file, number, os.SEEK_SET)
-            msvcrt.locking(file, msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(file, msvcrt.LK_UNLCK if back else msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
 
-            fcntl.lockf(file, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, number)
+            fcntl.lockf(file, fcntl.LOCK_UN if back else fcntl.LOCK_EX | fcntl.LOCK_NB, 1, number)
     except (BlockingIOError, PermissionError):
         return False
     except OSError:  # No locks here: report a request too many, not one too few.
@@ -228,11 +228,15 @@ def _take(file: int, number: int) -> bool:
 
 
 def _own_number(path: Path) -> Optional[int]:
-    return _OWNER[2] if _OWNER and _OWNER[0] == (os.getpid(), str(path)) else None
+    owner = os.getpid(), os.path.realpath(path)
+    return _OWNER[2] if _OWNER and _OWNER[0] == owner else None
 
 
 def _gone(path: Path, numbers: set[int]) -> set[int]:
-    """Which of the *numbers* no live proxy has. The first call also takes one for this proxy."""
+    """Which of the *numbers* no live proxy has. The first call also takes one for this proxy.
+
+    Without a lock file, nobody knows, so all of them count as gone.
+    """
     global _OWNER
     own = _own_number(path)
     if own is not None:
@@ -240,11 +244,17 @@ def _gone(path: Path, numbers: set[int]) -> set[int]:
     else:
         if _OWNER:
             os.close(_OWNER[1])
-        file, own = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600), os.getpid()
+            _OWNER = None
+        real, own = os.path.realpath(path), os.getpid()  # A link has the lock of its target.
+        try:
+            file = os.open(f"{real}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            logger.warning("execution_ledger: no lock file, so all open plans count as lost")
+            return numbers
         if not _take(file, own):
             own = 2**32 + secrets.randbelow(2**48)
             _take(file, own)
-        _OWNER = (os.getpid(), str(path)), file, own
+        _OWNER = (os.getpid(), real), file, own
     return {item for item in numbers if item == own or _take(_OWNER[1], item)}
 
 
@@ -394,6 +404,7 @@ def recover_orphaned_plans(
     if not _enabled():
         return []
     recovered: list[dict[str, Any]] = []
+    gone: set[int] = set()
     try:
         path = _db_path()
         conn = _connect(path)
@@ -403,12 +414,14 @@ def recover_orphaned_plans(
             rows = conn.execute("SELECT * FROM execution_plans WHERE status='in_flight'").fetchall()
             gone = _gone(path, {row["pid"] for row in rows})
             for row in (row for row in rows if row["pid"] in gone):
-                conn.execute(
+                changed = conn.execute(
                     "UPDATE execution_plans SET status='failed', "
                     "failure_reason=?, updated_at=?, recovered_at=? "
                     "WHERE tip_plan_id=? AND status='in_flight' AND pid=?",
                     (RESTART_FAILURE_REASON, now, now, row["tip_plan_id"], row["pid"]),
-                )
+                ).rowcount
+                if not changed:  # Its owner ended it, or another proxy took it over.
+                    continue
                 recovered.append(
                     {
                         "tip_plan_id": row["tip_plan_id"],
@@ -431,6 +444,8 @@ def recover_orphaned_plans(
             conn.commit()
         finally:
             conn.close()
+            for number in gone - {_own_number(path)} if _OWNER else ():
+                _take(_OWNER[1], number, back=True)  # It can belong to a lost proxy again.
     except (sqlite3.Error, OSError):
         logger.warning("execution_ledger: recover_orphaned_plans failed (fail-open)", exc_info=True)
         return []

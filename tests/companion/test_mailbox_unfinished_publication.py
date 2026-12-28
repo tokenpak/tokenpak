@@ -36,9 +36,9 @@ def killed(self, kwargs):
 write = bridge.atomic_write_text
 def written(path, *args, **kwargs):
     write(path, *args, **kwargs)
-    if path.suffix == ".json":
+    if path.suffix == {"file": ".json", "mark": ".unfinished"}[sys.argv[2]]:
         os._exit(9)
-if sys.argv[2] == "file":
+if sys.argv[2] in ("file", "mark"):
     bridge.atomic_write_text = written
 bridge.ContextBridge._commit_prepared_handoff = killed
 publish(Path(sys.argv[1]), text="first")
@@ -71,8 +71,7 @@ def publish(folder, *, text="again", issuer="agent:one", store="ctx.db"):
 def kill(folder, moment):
     command = [sys.executable, "-c", KILLED, str(folder), moment]
     assert subprocess.run(command, timeout=60).returncode == 9
-    (path,) = (folder / "mailbox").glob("*.json")
-    return path
+    return next((folder / "mailbox").glob("*.json"), None)
 
 
 def grants(folder, store="ctx.db"):
@@ -124,6 +123,24 @@ def test_a_file_without_a_known_publisher_stays(tmp_path):
     _, path = publish(tmp_path, store="other.db")
     refused(tmp_path, path)
     assert grants(tmp_path) == [0, 0]
+
+
+def test_an_older_mark_gives_no_right_to_a_later_file_of_another_one(tmp_path):
+    """An older version does not see the mark, so it publishes and leaves it there."""
+    assert kill(tmp_path, "mark") is None
+    (mark,) = (tmp_path / "mailbox" / ".locks").glob("*.unfinished")
+    kept = mark.read_bytes()
+    mark.unlink()
+    _, path = publish(tmp_path, store="other.db")
+    mark.write_bytes(kept)
+    refused(tmp_path, path)
+    assert grants(tmp_path, "other.db") == [1, 1]
+
+
+def test_a_retry_that_was_killed_too_can_be_repeated(tmp_path):
+    kill(tmp_path, "before")
+    kill(tmp_path, "mark")
+    assert publish(tmp_path) and grants(tmp_path) == [1, 1]
 
 
 def test_a_file_that_a_failed_publication_could_not_remove_is_replaced(tmp_path, monkeypatch):
