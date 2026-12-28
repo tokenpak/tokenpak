@@ -5,7 +5,7 @@ LM Studio exposes an OpenAI-compatible API at http://localhost:1234/v1.
 This module is a thin specialization of TokenPakOpenAICompat with LM Studio
 defaults and context window detection.
 
-Requires: pip install tokenpak-local[openai]
+Requires: pip install openai
 """
 
 from __future__ import annotations

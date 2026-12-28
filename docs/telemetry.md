@@ -13,7 +13,7 @@ The proxy sits between your LLM client and your provider. It reads:
 
 - **Request metadata**: model name, token counts, timestamps, HTTP status codes
 - **Sizes**: raw token count, compressed token count, cost estimate
-- **Routing**: which provider was used, whether failover occurred
+- **Routing**: which provider was used
 
 ### What recent receipts omit
 

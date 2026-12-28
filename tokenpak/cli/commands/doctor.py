@@ -1926,17 +1926,13 @@ def run_doctor(
         try:
             failover = read_file(failover_cfg_path).get("failover")
             fo = cast(dict[str, Any], failover) if isinstance(failover, dict) else {}
-            if fo.get("enabled") and fo.get("chain"):
-                _record(
-                    "failover_config",
-                    "pass",
-                    f"Failover config     {failover_cfg_path} — {len(fo['chain'])} provider(s)",
-                )
-            elif fo.get("enabled"):
+            if fo.get("enabled"):
                 _record(
                     "failover_config",
                     "warn",
-                    "Failover config     enabled but no providers in chain",
+                    "Failover config     saved but not active in this version — "
+                    "a failed request goes to no other provider",
+                    detail=f"failover.enabled in {failover_cfg_path}",
                 )
             else:
                 _record(

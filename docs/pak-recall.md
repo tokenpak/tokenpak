@@ -35,7 +35,7 @@ PakRecall status
 📦 Promotion candidates   : 0
 
 ℹ️  Pro daemon not installed — Vault Pak inspection still works via the OSS
-   adapter. Install tokenpak-paid for the full surface.
+   adapter. Install TokenPak Pro (not on PyPI) for the full surface.
 ```
 
 `tokenpak pak status --json` emits the same JSON shape as `GET /pak/v1/status` (including the deprecated `multipak_enabled` alias alongside `pak_recall_enabled` for backwards compatibility):
@@ -112,7 +112,7 @@ Every Pro-gated endpoint returns this shape, so clients can treat `error == "not
   "error": "not_implemented",
   "reason": "pro_daemon_required",
   "detail": "<human message>",
-  "suggested_action": "Install tokenpak-paid (Pro) to enable this surface.",
+  "suggested_action": "Install TokenPak Pro (tokenpak-paid, not on PyPI) to enable this surface.",
   "daemon_state": "unavailable"
 }
 ```

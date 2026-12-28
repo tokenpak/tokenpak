@@ -36,7 +36,7 @@ pack.add(new Block({
 pack.add(new Block({
   type: 'conversation',
   id: 'recent_chat',
-  content: 'User: How do I install TokenPak?\nAssistant: Run `npm install tokenpak`.',
+  content: 'User: How do I install TokenPak?\nAssistant: Run `pip install tokenpak`.',
   priority: 'medium',
 }));
 

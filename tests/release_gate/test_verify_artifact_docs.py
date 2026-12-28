@@ -7,6 +7,8 @@ import argparse
 import hashlib
 import io
 import json
+import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -18,6 +20,7 @@ import pytest
 
 from scripts.release import _installed_claims as worker
 from scripts.release import verify_artifact_docs as gate
+from tests.ci._bash import workflow_bash
 
 REVISION = "1" * 40
 DOCS = "v1.18.5-docs@" + "2" * 40
@@ -28,7 +31,15 @@ SCRIPTS = b"[console_scripts]\ntokenpak=tokenpak.cli:main\ntokenpak-main=tokenpa
 GUIDE = "tokenpak doctor\n"
 REMOVE = "tokenpak uninstall --soft\npython -m pip uninstall tokenpak\n"
 BAD = [None, [], {}, "", "unknown", True, -1, 0.5, 10**400, float("nan"), float("inf"), "\ud800"]
-
+BASH = workflow_bash()
+ADAPTERS = "| Package | Framework | Status |\n|---|---|---|\n" + "".join(
+    f"| **[{name}](./{name}/)** | x | {status} |\n"
+    for names, status in (
+        (gate.SOURCE_ONLY_ADAPTERS, "In-repo (not yet published to PyPI)"),
+        (gate.ARCHIVED_ADAPTERS, "Inactive / Archived"),
+    )
+    for name in names
+)
 
 PYPROJECT = (
     b'[project]\nname = "tokenpak"\nrequires-python = ">=3.10"\n\n'
@@ -91,9 +102,8 @@ def _fixture(
         "pyproject.toml": pyproject_bytes.decode(),
         "version.json": json.dumps(RELEASE),
         ".github/workflows/release.yml": ' shape: [slim, dev, full]\n python-version: ["3.10", "3.11", "3.12", "3.13"]',
-        "packages/README.md": "".join(
-            f"| **[adapter{i}] | In-repo (not yet published to PyPI) |\n" for i in range(5)
-        ),
+        "packages/README.md": ADAPTERS,
+        **{f"packages/{name}/README.md": "Not published.\n" for name in gate.UNPUBLISHED},
         "sdk/package.json": npm,
         "packages/tokenpak-js/package.json": npm,
         "SECURITY.md": "| 1.37.x (latest minor) | ✅ Security fixes |\n",
@@ -139,7 +149,13 @@ def test_local_pair_and_scoped_claims(tmp_path, monkeypatch):
     assert report["version"] == "1.37.1" and report["supported_minor"] == "1.37.x"
     assert report["scripts"] == gate.SCRIPTS
     assert report["source_only"]["npm"]["sdk"] == "tokenpak"
-    assert len(report["source_only"]["python"]) == 5
+    assert report["source_only"]["python"] == [
+        "langchain-tokenpak",
+        "tokenpak-local",
+        "tokenpak-vectordb",
+    ]
+    assert report["archived"]["python"] == list(gate.ARCHIVED_ADAPTERS)
+    assert not any("tokenpak-" in case for case in report["synthetic_cases"])
     assert set(report["installed"]) == {"wheel", "sdist"}
     assert set(gate.GUIDES) <= set(report["source_sha256"])
     assert report["examples_checked_per_install"] == len(gate.GUIDES)
@@ -232,7 +248,7 @@ def test_source_receipt_needs_exact_text_fields(tmp_path, monkeypatch, field, ba
         ("docs/DEPLOYMENT.md", "tokenpak uninstall --soft\n\x60\x60\x60\npip uninstall tokenpak"),
         ("docs/DEPLOYMENT.md", GUIDE),
         ("README.md", GUIDE + "npm install tokenpak"),
-        ("docs/quickstart.md", GUIDE + "pip install adapter1>=0.1"),
+        ("docs/quickstart.md", GUIDE + "pip install langchain-tokenpak>=0.1"),
         ("docs/faq.md", ""),
         ("docs/faq.md", GUIDE + "tokenpak trace --last || true"),
         ("docs/faq.md", GUIDE + "tokenpak trace --last; exit 0"),
@@ -244,6 +260,24 @@ def test_stale_or_missing_claims_leave_a_failing_review_receipt(tmp_path, monkey
     files[key] = claim
     assert gate.main(argv) == 1
     assert json.loads(out.read_bytes())["errors"]
+
+
+@pytest.mark.parametrize(("line", "code"), [("1.36", 0), ("1.37", 0), ("1.35", 1), ("1.38", 1)])
+def test_a_minor_release_can_name_its_own_line_before_it_is_public(
+    tmp_path, monkeypatch, capsys, line, code
+):
+    argv, files, _ = _fixture(tmp_path, monkeypatch)
+    public = tmp_path / "tokenpak-1.36.0-py3-none-any.whl"
+    with zipfile.ZipFile(public, "w") as archive:
+        archive.writestr("tokenpak-1.36.0.dist-info/METADATA", META.replace(b"1.37.1", b"1.36.0"))
+    argv[argv.index("--published-wheel") + 1] = str(public)
+    argv[argv.index("--published-wheel-sha256") + 1] = hashlib.sha256(
+        public.read_bytes()
+    ).hexdigest()
+    files["docs/roadmap.md"] = "## Latest published release: v1.36.0\n"
+    files["SECURITY.md"] = f"| {line}.x (latest minor) | ✅ yes |\n| < {line} | ❌ no |\n"
+    assert gate.main(argv) == code
+    assert ("SECURITY.md expected" in capsys.readouterr().err) is bool(code)
 
 
 def test_missing_guide_cannot_pass(tmp_path, monkeypatch):
@@ -918,16 +952,168 @@ def test_offline_smoke_does_not_start_clients_or_contact_services(event):
         worker._offline(event, ())
 
 
-def test_offline_commands_require_both_source_modules_and_exact_names():
-    assert gate._expected_scripts({}) == gate.SCRIPTS
-    for path in gate.OFFLINE_MODULES:
-        with pytest.raises(ValueError, match="incomplete"):
-            gate._expected_scripts([path])
-    assert gate._expected_scripts(gate.OFFLINE_MODULES) == {
-        **gate.SCRIPTS,
-        "tokenpak-repair": "tokenpak._offline_repair:main",
-        "tokenpak-history": "tokenpak._offline_history:main",
+def test_each_offline_command_is_expected_with_its_module():
+    modules = {
+        "tokenpak/_offline_repair.py": {"tokenpak-repair": "tokenpak._offline_repair:main"},
+        "tokenpak/_offline_history.py": {"tokenpak-history": "tokenpak._offline_history:main"},
     }
+    assert gate._expected_scripts({}) == gate.SCRIPTS
+    for path, script in modules.items():
+        assert gate._expected_scripts([path]) == {**gate.SCRIPTS, **script}
+    assert gate._expected_scripts(modules) == {**gate.SCRIPTS, **gate.OFFLINE_SCRIPTS}
+
+
+def test_the_offline_guide_and_commands_of_this_tree_fit_the_gate():
+    root = Path(gate.__file__).resolve().parents[2]
+    project = gate.tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    modules = {path.relative_to(root).as_posix() for path in root.glob("tokenpak/_offline_*.py")}
+    scripts = gate._expected_scripts(modules)
+    assert scripts == project["scripts"]
+    guide = (root / "docs/offline-repair.md").read_text(encoding="utf-8")
+    commands, issues = gate._offline_guide(guide, scripts)
+    assert issues == []
+    assert {args[1] for _, _, args in commands if args} == {"aider", "continue", "cursor"}
+
+
+ROW = ADAPTERS.splitlines(keepends=True)[2]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        ("**[langchain-tokenpak](./langchain-tokenpak/)**", "[langchain-tokenpak](./x/)"),
+        ("**[langchain-tokenpak](./langchain-tokenpak/)**", "langchain-tokenpak"),
+        ("[crewai-tokenpak](./crewai-tokenpak/)", "[crewai2-tokenpak](./crewai2-tokenpak/)"),
+        ("(./crewai-tokenpak/)", "(./other/)"),
+        (ROW, ""),
+        (ROW, ROW + ROW),
+        (ROW, ROW + ROW.replace("**", "")),
+        (ROW, ROW + "| **[new-tokenpak](./new-tokenpak/)** | x | Inactive / Archived |\n"),
+        (ROW, "  " + ROW),
+        ("In-repo (not yet published to PyPI)", "Published on PyPI"),
+        ("In-repo (not yet published to PyPI)", "Inactive / Archived"),
+        ("Inactive / Archived", "In-repo (not yet published to PyPI)"),
+    ],
+)
+def test_a_changed_adapter_table_cannot_hide_a_package(tmp_path, monkeypatch, change):
+    argv, files, out = _fixture(tmp_path, monkeypatch)
+    assert change[0] in ADAPTERS
+    files["packages/README.md"] = ADAPTERS.replace(*change)
+    assert gate.main(argv) == 2 and not out.exists()
+
+
+def test_the_adapter_names_fit_the_packages_of_this_tree():
+    packages = Path(gate.__file__).resolve().parents[2] / "packages"
+    gate._adapter_table((packages / "README.md").read_text(encoding="utf-8"))
+    archived = {
+        path.parent.name
+        for path in packages.glob("*/pyproject.toml")
+        if "7 - Inactive" in path.read_text(encoding="utf-8")
+    }
+    assert archived == set(gate.ARCHIVED_ADAPTERS)
+    for name in gate.SOURCE_ONLY_ADAPTERS + gate.ARCHIVED_ADAPTERS:
+        readme = (packages / name / "README.md").read_text(encoding="utf-8")
+        assert f"pypi.org/project/{name}" not in readme
+
+
+@pytest.mark.parametrize("name", gate.UNPUBLISHED)
+def test_a_package_readme_cannot_install_an_unpublished_name(tmp_path, monkeypatch, name):
+    root = Path(gate.__file__).resolve().parents[2]
+    path = f"packages/{name}/README.md"
+    current = (root / path).read_text(encoding="utf-8")
+    argv, files, out = _fixture(tmp_path, monkeypatch)
+    files[path] = current + f"\npip install --no-deps ./packages/{name}\n"
+    assert gate.main(argv) == 0, json.loads(out.read_bytes())["errors"]
+    for command in (
+        f"pip install {name}",
+        f'pip install "{name}[all]"',
+        f"python -m pip install -U \\\n  {name.replace('-', '_')}",
+        f"Run \x60uv add {name}\x60.",
+    ):
+        files[path] = f"{current}\n{command}\n"
+        out.unlink()
+        assert gate.main(argv) == 1, command
+        assert json.loads(out.read_bytes())["errors"] == [
+            f"{path} installs the unpublished name {name}"
+        ]
+
+
+@pytest.mark.parametrize("name", gate.UNPUBLISHED)
+def test_a_guide_cannot_install_an_unpublished_adapter(tmp_path, monkeypatch, name):
+    argv, files, out = _fixture(tmp_path, monkeypatch)
+    files["docs/quickstart.md"] = GUIDE + f"pip install {name}>=0.1"
+    assert gate.main(argv) == 1
+    assert "unpublished package" in "".join(json.loads(out.read_bytes())["errors"])
+
+
+# Stands in for every Python call of the script. The first new environment also changes the
+# wheel and its list, as an installed package could do.
+FAKE_PYTHON = """#!/bin/sh
+echo "$@" >> "$CALLS"
+case "$1 $2" in
+  "-m pip") [ "$3" != download ] || : > "$9/public.whl" ;;
+  "-m venv")
+    mkdir -p "$3/bin"
+    cp "$0" "$3/bin/python"
+    echo changed > dist/tokenpak-1.0-py3-none-any.whl
+    echo changed > SHA256SUMS ;;
+esac
+"""
+
+
+@pytest.mark.skipif(not BASH, reason="requires Bash")
+@pytest.mark.parametrize(
+    "case", ["ok", "repacked", "missing", "extra", "hidden", "renamed", "listed_twice", "no_list"]
+)
+def test_only_the_files_of_the_build_are_installed(tmp_path, case):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    wheel, sdist = dist / "tokenpak-1.0-py3-none-any.whl", dist / "tokenpak-1.0.tar.gz"
+
+    def pack(year):
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr(zipfile.ZipInfo("tokenpak/a.py", (year, 1, 1, 0, 0, 0)), b"same\n")
+        return hashlib.sha256(wheel.read_bytes()).hexdigest()
+
+    sdist.write_bytes(b"sdist")
+    pins = [pack(2020), hashlib.sha256(b"sdist").hexdigest()]
+    lines = [f"{pin}  {path.name}\n" for pin, path in zip(pins, (wheel, sdist))]
+    if case == "repacked":
+        assert pack(2021) != pins[0]
+    elif case == "missing":
+        sdist.unlink()
+    elif case == "extra":
+        (dist / "tokenpak-1.1-py3-none-any.whl").write_bytes(b"")
+    elif case == "hidden":
+        (dist / ".extra").write_bytes(b"")
+    elif case == "renamed":
+        sdist.rename(dist / "tokenpak-1.1.tar.gz")
+    elif case == "listed_twice":
+        lines.append(lines[0])
+    if case != "no_list":
+        (tmp_path / "SHA256SUMS").write_bytes("".join(lines).encode())
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    (fake / "python").write_bytes(FAKE_PYTHON.encode())
+    (fake / "python").chmod(0o755)
+    calls = tmp_path / "calls"
+    script = Path(gate.__file__).resolve().with_name("check_dist_docs.sh")
+    result = subprocess.run(
+        [BASH, "-c", 'PATH="$PWD/fake:$PATH"; . "$0" manifest.json', script.as_posix()],
+        cwd=tmp_path,
+        env={**os.environ, "CALLS": calls.as_posix()},
+        capture_output=True,
+        text=True,
+    )
+    if case != "ok":
+        assert result.returncode != 0
+        assert not calls.exists()
+        return
+    assert result.returncode == 0, result.stderr
+    last = calls.read_text(encoding="utf-8").splitlines()[-1]
+    assert "verify_artifact_docs.py" in last
+    for role, pin in zip(("wheel", "sdist"), pins):
+        assert f"--{role}-sha256 {pin} " in last
 
 
 def test_offline_guide_requires_client_and_record_previews():
@@ -937,13 +1123,15 @@ def test_offline_guide_requires_client_and_record_previews():
             "tokenpak-repair --client continue",
             "tokenpak-repair --client aider --confirm PREVIEW_ID",
             "tokenpak-repair --client continue --confirm PREVIEW_ID",
+            "tokenpak-repair --client cursor",
+            "tokenpak-repair --client cursor --confirm PREVIEW_ID",
             "tokenpak-history --store canonical",
             "tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID",
         ]
     )
     commands, issues = gate._offline_guide(guide)
     assert issues == []
-    assert len(commands) == 6
+    assert len(commands) == 8
     assert gate._offline_guide(guide.replace("--record PENDING_ID", "--all"))[1]
     assert gate._offline_guide(guide.replace("tokenpak-repair --client aider\n", ""))[1]
     assert gate._offline_guide(guide + "\nRun " + chr(96) + "tokenpak-repair --force" + chr(96))[1]
@@ -969,6 +1157,8 @@ def test_offline_recovery_options_verified_against_installed_parser(drop):
             "tokenpak-repair --client continue",
             "tokenpak-repair --client aider --confirm PREVIEW_ID",
             "tokenpak-repair --client continue --confirm PREVIEW_ID",
+            "tokenpak-repair --client cursor",
+            "tokenpak-repair --client cursor --confirm PREVIEW_ID",
             "tokenpak-history --store canonical",
             "tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID",
         ]
@@ -979,7 +1169,7 @@ def test_offline_recovery_options_verified_against_installed_parser(drop):
     def repair_main(argv=None):
         p = argparse.ArgumentParser()
         if drop != "repair_client":
-            choices = ("aider",) if drop == "repair_continue" else ("aider", "continue")
+            choices = ("aider",) if drop == "repair_continue" else ("aider", "continue", "cursor")
             p.add_argument("--client", choices=choices)
         if drop != "repair_confirm":
             p.add_argument("--confirm", metavar="PREVIEW_ID")
@@ -1044,6 +1234,8 @@ def test_gate_fails_when_offline_recovery_parser_drops_documented_option(tmp_pat
             "tokenpak-repair --client continue",
             "tokenpak-repair --client aider --confirm PREVIEW_ID",
             "tokenpak-repair --client continue --confirm PREVIEW_ID",
+            "tokenpak-repair --client cursor",
+            "tokenpak-repair --client cursor --confirm PREVIEW_ID",
             "tokenpak-history --store canonical",
             "tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID",
         ]
@@ -1051,7 +1243,7 @@ def test_gate_fails_when_offline_recovery_parser_drops_documented_option(tmp_pat
 
     def repair_main():
         p = argparse.ArgumentParser()
-        p.add_argument("--client", choices=("aider", "continue"))
+        p.add_argument("--client", choices=("aider", "continue", "cursor"))
         p.add_argument("--confirm")
         p.parse_args()
 
@@ -1088,9 +1280,10 @@ def test_gate_fails_when_offline_recovery_parser_drops_documented_option(tmp_pat
     report = json.loads(out.read_bytes())
     assert "wheel failed installed checks or documentation examples" in report["errors"]
     assert "sdist failed installed checks or documentation examples" in report["errors"]
+    assert report["synthetic_cases"][-2:] == ["tokenpak-repair preview", "tokenpak-history preview"]
     for role in ("wheel", "sdist"):
         assert report["installed"][role]["unsupported_examples"] == [
-            "docs/offline-repair.md:6 tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID"
+            "docs/offline-repair.md:8 tokenpak-history --store canonical --record PENDING_ID --confirm PREVIEW_ID"
         ]
 
 
@@ -1118,6 +1311,24 @@ def test_offline_entry_points_cannot_modify_an_empty_home(tmp_path, monkeypatch,
     scripts = {"tokenpak-repair": "repair", "tokenpak-history": "history"}
     if broken == "ok":
         worker._empty_previews(scripts, tmp_path)
+        worker._empty_previews({"tokenpak-repair": "repair"}, tmp_path)
     else:
         with pytest.raises(ValueError, match="offline previews"):
             worker._empty_previews(scripts, tmp_path)
+
+
+def test_no_package_depends_on_an_unpublished_tokenpak_name():
+    """Such an install would run what a stranger publishes under that name."""
+    root = Path(__file__).resolve().parents[2]
+    found = {}
+    for path in [
+        *root.glob("packages/*/pyproject.toml"),
+        *root.glob("tokenpak/sdk/*/pyproject.toml"),
+    ]:
+        text = path.read_text(encoding="utf-8")
+        own = re.search(r'^name = "([^"]+)"', text, re.M).group(1)
+        names = re.findall(r'"([a-z0-9_-]*tokenpak[a-z0-9_-]*)', text)
+        names = {name.replace("_", "-").rstrip("-") for name in names}
+        found[path.parent.name] = names - {"tokenpak", own}
+    assert len(found) >= 12
+    assert not any(found.values()), found

@@ -6,16 +6,13 @@ TokenPak integration for LlamaIndex — automatic context compression for RAG pi
 
 Reduces token costs on retrieved nodes while preserving structure — measure your savings with `tokenpak savings`.
 
-[![PyPI version](https://img.shields.io/pypi/v/llamaindex-tokenpak)](https://pypi.org/project/llamaindex-tokenpak/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 ---
 
 ## Installation
 
-```bash
-pip install llamaindex-tokenpak
-```
+This package is not published. Do not install the name `llamaindex-tokenpak` from PyPI.
 
 ---
 

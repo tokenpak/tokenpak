@@ -73,10 +73,10 @@ def run_startup_checks(port: int) -> Tuple[bool, List[str]]:
         from tokenpak.proxy.failover import load_failover_config
 
         fc = load_failover_config()
-        if fc.enabled and not fc.chain:
+        if fc.enabled:
             msg = (
-                "Failover is enabled in ~/.tokenpak/config.yaml but no providers "
-                "are configured. Add at least one provider under 'failover.chain'."
+                "The setting failover.enabled is saved but not active in this version. "
+                "A failed request goes to no other provider."
             )
             logger.warning("startup: %s", msg)
             warnings.append(msg)

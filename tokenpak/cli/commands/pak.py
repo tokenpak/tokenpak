@@ -282,7 +282,7 @@ def cmd_pak_status(args: Any) -> int:
         print()
         print(
             "ℹ️  Pro daemon not installed — Vault Pak inspection still works "
-            "via the OSS adapter. Install tokenpak-paid for the full surface."
+            "via the OSS adapter. Install TokenPak Pro (not on PyPI) for the full surface."
         )
     return 0
 
@@ -1352,14 +1352,14 @@ def _emit_pro_required(detail: str, *, as_json: bool) -> int:
         "error": "not_implemented",
         "reason": "pro_daemon_required",
         "detail": detail,
-        "suggested_action": "Install tokenpak-paid (Pro) to enable this surface.",
+        "suggested_action": "Install TokenPak Pro (tokenpak-paid, not on PyPI) to enable this surface.",
     }
     if as_json:
         print(json.dumps(payload, indent=2))
     else:
         print(f"✗ tokenpak pak — {detail}", file=sys.stderr)
         print(
-            "  Install tokenpak-paid (Pro) to enable this surface.",
+            "  Install TokenPak Pro (tokenpak-paid, not on PyPI) to enable this surface.",
             file=sys.stderr,
         )
     return 1
@@ -1424,7 +1424,7 @@ def cmd_pak_plan_preview(args: Any) -> int:
         if p.get("risk_flags"):
             print(f"      risks  : {', '.join(p['risk_flags'])}")
     print()
-    print("Scoring is Pro — install tokenpak-paid for ranked previews.")
+    print("Scoring is Pro — install TokenPak Pro (not on PyPI) for ranked previews.")
     return 0
 
 

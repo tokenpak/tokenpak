@@ -49,6 +49,9 @@ When a provider includes a `Retry-After` header, it takes priority over the comp
 
 ### Circuit Breaker
 
+The `RetryEngine` is library code. The proxy does not use it: it can send a refused request
+again to the same provider, but it never sends a failed request to another provider.
+
 The `RetryEngine` implements a 5-level escalation circuit breaker:
 
 - **Level 0:** Exponential backoff retries (configured `wait_seconds` list)
