@@ -28,6 +28,7 @@ CHECKED = (
     "security/retention_policy.py",
 )
 _METHODS = {"open", "read_bytes", "read_text", "write_bytes", "write_text", "touch"}
+_METHODS |= {"FileIO", "truncate"}
 _SHUTIL = {"copy", "copy2", "copyfile", "copytree", "move"}
 
 #: These can open a database, its ``-wal`` or its ``-journal`` as a file.
@@ -89,6 +90,14 @@ _OTHER_FILES = {
 def _calls(path: Path) -> Counter[str]:
     found: Counter[str] = Counter()
     name = path.relative_to(ROOT).as_posix()
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = {"open": "open", **{function: function for function in _SHUTIL}}
+    modules = {"shutil": "shutil"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module in ("io", "os", "shutil"):
+            names.update({alias.asname or alias.name: alias.name for alias in node.names})
+        elif isinstance(node, ast.Import):
+            modules.update({alias.asname or alias.name: alias.name for alias in node.names})
 
     def visit(node: ast.AST, function: str) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -96,10 +105,10 @@ def _calls(path: Path) -> Counter[str]:
         if isinstance(node, ast.Call):
             called = node.func
             if isinstance(called, ast.Name):
-                hit = called.id in {"open", *_SHUTIL}
+                hit = names.get(called.id) in _METHODS | _SHUTIL
             elif isinstance(called, ast.Attribute):
                 owner = called.value.id if isinstance(called.value, ast.Name) else ""
-                hit = called.attr in (_SHUTIL if owner == "shutil" else _METHODS)
+                hit = called.attr in (_SHUTIL if modules.get(owner) == "shutil" else _METHODS)
             else:
                 hit = False
             if hit:
@@ -107,7 +116,7 @@ def _calls(path: Path) -> Counter[str]:
         for child in ast.iter_child_nodes(node):
             visit(child, function)
 
-    visit(ast.parse(path.read_text(encoding="utf-8")), "<module>")
+    visit(tree, "<module>")
     return found
 
 
@@ -126,7 +135,12 @@ def test_the_check_sees_each_way_to_open_a_file(tmp_path, monkeypatch):
     code.write_text(
         "def f(db):\n"
         "    open(db); os.open(db, 0); io.open(db); db.open('rb'); Path(db).read_bytes()\n"
-        "    shutil.copyfile(db, 'x'); copyfile(db, 'x'); db.touch(); {}.copy()\n",
+        "    shutil.copyfile(db, 'x'); copyfile(db, 'x'); db.touch(); {}.copy()\n"
+        "import shutil as s\n"
+        "from io import open as a, FileIO as b\n"
+        "from shutil import copy2 as c\n"
+        "def g(db):\n"
+        "    a(db); b(db); c(db, 'x'); s.move(db, 'x'); io.FileIO(db); os.truncate(db, 0)\n",
         encoding="utf-8",
     )
-    assert _calls(code) == {"x.py:f": 8}
+    assert _calls(code) == {"x.py:f": 8, "x.py:g": 6}

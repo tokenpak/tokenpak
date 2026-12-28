@@ -25,8 +25,10 @@ import pytest
 from tests.proxy._proxy_subprocess import ProxyProc
 from tokenpak import _paths
 from tokenpak.companion.mcp.tools import _read_estimate_file
+from tokenpak.core.runtime import _cleanup_plan
 from tokenpak.proxy.tokenpak_guard import _historical, reservation
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+from tokenpak.security import retention_policy
 
 posix = pytest.mark.skipif(os.name == "nt", reason="locks belong to the handle on Windows")
 
@@ -81,6 +83,59 @@ def test_a_look_at_the_ledger_keeps_its_locks(tmp_path, read, empty_wal):
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         read(path)
         still_locked(path, db)
+
+
+@posix
+def test_no_estimate_when_the_open_files_are_unknown(tmp_path, monkeypatch):
+    path, listdir = tmp_path / "monitor.db", os.listdir
+
+    def no_listing(folder="."):
+        if folder in ("/proc/self/fd", "/dev/fd"):
+            raise FileNotFoundError(2, "No such file or directory", folder)
+        return listdir(folder)
+
+    with closing(ledger(path)) as db:
+        monkeypatch.setattr(os, "listdir", no_listing)
+        answer = _read_estimate_file(str(path))
+        monkeypatch.undo()
+        assert answer == {"error": "file_read_failed", "detail": "OSError"}
+        still_locked(path, db)
+
+
+@posix
+def test_the_last_writer_closes_during_a_look(tmp_path):
+    """The look holds both files from the start, so SQLite does not make new ones."""
+    path = tmp_path / "monitor.db"
+    sides = [Path(f"{path}{suffix}") for suffix in ("-wal", "-shm")]
+    db = ledger(path)
+    before = [side.stat().st_ino for side in sides]
+    with _paths._open_monitor_readonly(path) as look:
+        db.close()
+        assert [side.stat().st_ino for side in sides] == before
+        assert look.execute("SELECT count(*) FROM requests").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("empty_wal", [False, True], ids=["rows in the wal", "empty wal"])
+def test_a_preview_never_opens_the_ledger_as_an_ordinary_reader(tmp_path, monkeypatch, empty_wal):
+    """An ordinary reader can make or change the side files. A preview promises no change."""
+    path, opened, connect = tmp_path / "monitor.db", [], sqlite3.connect
+
+    def record(database, *args, **kwargs):
+        opened.append(str(database))
+        return connect(database, *args, **kwargs)
+
+    with closing(ledger(path)) as db:
+        if empty_wal:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        files = sorted(entry.name for entry in tmp_path.iterdir())
+        monkeypatch.setattr(sqlite3, "connect", record)
+        monkeypatch.setattr(_paths, "_monitor_db_candidates", lambda: [path])
+        assert retention_policy._resolve_monitor_db_path(tmp_path, {}) == path
+        assert _cleanup_plan._has_requests(path)
+        monkeypatch.undo()
+        assert sorted(entry.name for entry in tmp_path.iterdir()) == files
+    assert opened
+    assert all("immutable=1" in uri for uri in opened if path.as_uri() in uri), opened
 
 
 def test_the_choice_of_the_ledger_keeps_its_locks(tmp_path, monkeypatch):
@@ -182,7 +237,7 @@ def test_a_new_database_on_a_file_system_without_hard_links(tmp_path, monkeypatc
         raise PermissionError(1, "Operation not permitted")
 
     monkeypatch.setattr(os, "link", refuse)
-    path = tmp_path / "new.db"
+    path = tmp_path / ("n" * 255)  # The name before it is not longer.
     _paths._create_private_file(path)
     assert [entry.name for entry in tmp_path.iterdir()] == [path.name]
     with pytest.raises(FileExistsError):

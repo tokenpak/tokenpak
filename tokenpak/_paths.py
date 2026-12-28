@@ -1008,7 +1008,7 @@ def _create_private_file(path: Path) -> None:
     if os.name != "nt":
         if os.path.lexists(path):
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
-        staged = path.with_name(f".{path.name}.{secrets.token_hex(8)}.new")
+        staged = path.with_name(f".{secrets.token_hex(8)}.new")
         os.close(os.open(staged, flags, 0o600))
         try:
             os.link(staged, path)
@@ -1236,7 +1236,10 @@ def _open_monitor_readonly(
       fails closed with ``OSError`` without staging or mutating source files.
     - Under ``immutable=False`` with a ``-wal`` and a ``-shm``, on POSIX: another connection
       can be using the database, also one of this process, so SQLite reads it in place
-      (``?mode=ro``) with the normal locks. That creates no file.
+      (``?mode=ro``) with the normal locks. The first read is done here: from then on no
+      other connection can delete the two files. If the last writer closes just before that
+      read, SQLite creates them again, as for each ordinary reader. So this is never used
+      under ``immutable=True``.
     - When a non-empty ``-wal`` exists within ``_MAX_STAGED_PROBE_BYTES``, stages a 0o700
       private copy with pre-close zero-overwrite cleanup so real SQLite replays committed
       frames without creating or mutating ``-shm`` next to *resolved*.
@@ -1268,6 +1271,7 @@ def _open_monitor_readonly(
     if os.name != "nt" and not immutable and wal_present and has_shm:
         uri = f"{resolved.absolute().as_uri()}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             yield conn
         return
     if not has_wal:
