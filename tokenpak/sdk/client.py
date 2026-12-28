@@ -29,6 +29,10 @@ from typing import Any, Mapping, Optional, Sequence
 
 import httpx
 
+from tokenpak.protocol.control_plane_contract import (
+    _ERROR_TYPES as _KNOWN_CONTROL_PLANE_ERROR_TYPES,
+)
+from tokenpak.protocol.control_plane_contract import _HARD_STOPS
 from tokenpak.sdk.base import (
     TokenPakAdapterError,
     TokenPakAuthError,
@@ -129,14 +133,6 @@ _KNOWN_CONTROL_PLANE_ACTION_IDS: frozenset[str] = frozenset(
         "reroute",
         "estimate",
         "skip_reroute",
-    }
-)
-_KNOWN_CONTROL_PLANE_ERROR_TYPES: frozenset[str] = frozenset(
-    {
-        "tokenpak_reroute_recommended",
-        "tokenpak_spend_guard_blocked",
-        "tokenpak_spend_guard_hard_blocked",
-        "tokenpak_spend_guard_unavailable",
     }
 )
 
@@ -264,8 +260,8 @@ def _filter_control_plane_actions(
 
 
 def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakAdapterError]:
-    """Translate a TokenPak HTTP 402 JSON error payload into a typed exception."""
-    if status_code != 402 or not isinstance(body, Mapping):
+    """Translate a TokenPak HTTP 402 or 503 JSON error payload into a typed exception."""
+    if status_code not in (402, 503) or not isinstance(body, Mapping):
         return None
     err = body.get("error")
     if not isinstance(err, Mapping):
@@ -275,7 +271,7 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
         return None
     msg = _safe_text(
         err.get("message"),
-        default=f"TokenPak control plane returned HTTP 402 ({err_type})",
+        default=f"TokenPak control plane returned HTTP {status_code} ({err_type})",
     )
 
     version_state, version_str = _classify_contract_version(err.get("contract_version"))
@@ -286,7 +282,7 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
             UserWarning,
             stacklevel=2,
         )
-        return TokenPakAdapterError(msg, status_code=402, raw=body)
+        return TokenPakAdapterError(msg, status_code=status_code, raw=body)
     if version_state == "unknown_minor":
         warnings.warn(
             f"Unknown TokenPak control-plane minor contract_version {version_str!r}; "
@@ -318,7 +314,7 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
                 UserWarning,
                 stacklevel=2,
             )
-            return TokenPakAdapterError(msg, status_code=402, raw=body)
+            return TokenPakAdapterError(msg, status_code=status_code, raw=body)
         assert continue_horizon_usd is not None
         assert cold_start_horizon_usd is not None
         assert savings_usd is not None
@@ -341,6 +337,7 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
             bypass_directive=_safe_text(err.get("bypass_directive"), default="[TIP: reroute=skip]"),
             raw=body,
         )
+        result.status_code = status_code
         result._retained_actions = retained_actions  # type: ignore[attr-defined]
         result._skipped_action_ids = skipped_action_ids  # type: ignore[attr-defined]
         return result
@@ -356,7 +353,7 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
             UserWarning,
             stacklevel=2,
         )
-        return TokenPakAdapterError(msg, status_code=402, raw=body)
+        return TokenPakAdapterError(msg, status_code=status_code, raw=body)
     result = SpendGuardBlockedError(
         msg,
         error_type=err_type,
@@ -367,9 +364,10 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
         projected_cost_usd=projected_cost_usd,
         pending_id=_safe_optional_text(err.get("pending_id")),
         approval_prompt=_safe_optional_text(err.get("approval_prompt")),
-        retryable=bool(err.get("retryable", err_type != "tokenpak_spend_guard_hard_blocked")),
+        retryable=bool(err.get("retryable", err_type not in _HARD_STOPS)),
         raw=body,
     )
+    result.status_code = status_code
     result._retained_actions = retained_actions  # type: ignore[attr-defined]
     result._skipped_action_ids = skipped_action_ids  # type: ignore[attr-defined]
     return result
@@ -561,10 +559,9 @@ def _handle_http_response(resp: httpx.Response) -> dict[str, Any]:
         payload = resp.json()
     except Exception:
         payload = resp.text
-    if resp.status_code == 402:
-        typed = parse_control_plane_error(402, payload)
-        if typed is not None:
-            raise typed
+    typed = parse_control_plane_error(resp.status_code, payload)
+    if typed is not None:
+        raise typed
     if resp.status_code >= 400:
         raise TokenPakAdapterError(
             f"TokenPak proxy returned HTTP {resp.status_code}.",

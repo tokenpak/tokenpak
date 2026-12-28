@@ -8622,6 +8622,8 @@ class ProxyServer:
         self._ledger_fault: Exception | None = None  # Why ``monitor`` is None.
         self._ledger_doubt: Path | None = None  # An unreadable file that can be the current one.
         self._ledger_lock = threading.RLock()
+        # An open can wait for the database. No request may wait for that, so it has its own lock.
+        self._ledger_open_lock = threading.Lock()
         self._ledger_wait_ended = threading.Event()
         problem = self._open_ledger()
         if problem:
@@ -9084,7 +9086,7 @@ class ProxyServer:
 
     def _open_ledger(self, *, preserve_on_error: bool = False) -> str:
         """Open the request ledger. Return the problem, or an empty text."""
-        with self._ledger_lock:
+        with self._ledger_open_lock:
             try:
                 from tokenpak import _paths
                 from tokenpak.proxy import config as _proxy_cfg
@@ -9100,17 +9102,19 @@ class ProxyServer:
                     db_path = str(target)
                 monitor = _DbMonitor(db_path)
             except Exception as exc:
-                keep_fallback = preserve_on_error or (
-                    self.monitor is not None and self._ledger_doubt is not None
-                )
-                if not keep_fallback:
-                    self.monitor = None
-                    self._ledger_fault = exc
-                    self._ledger_doubt = None
+                with self._ledger_lock:
+                    keep_fallback = preserve_on_error or (
+                        self.monitor is not None and self._ledger_doubt is not None
+                    )
+                    if not keep_fallback:
+                        self.monitor = None
+                        self._ledger_fault = exc
+                        self._ledger_doubt = None
                 return str(exc) or type(exc).__name__
-            self.monitor = monitor
-            self._ledger_fault = None
-            self._ledger_doubt = doubt
+            with self._ledger_lock:
+                self.monitor = monitor
+                self._ledger_fault = None
+                self._ledger_doubt = doubt
         if doubt is not None:
             logger.warning(
                 "The usage database %s cannot be read. TokenPak records in %s, and requests "
