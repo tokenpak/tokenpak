@@ -427,6 +427,6 @@ ignore_missing_imports = true
 constraint-dependencies = [
     "pillow==12.3.0; python_version < '3.11'",
     "pillow>=13.0.0; python_version >= '3.11'",
-    "filelock==3.31.0; python_version < '3.11'",
+    "filelock==4.1.0; python_version < '3.11'",
     "filelock>=4.2.1; python_version >= '3.11'",
 ]
