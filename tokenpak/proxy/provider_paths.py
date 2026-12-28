@@ -1049,3 +1049,7 @@ def provider_path_mismatch_error(
         }
     }
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+# Path rules of the proxy; excluded from the frozen public API snapshot.
+__all__: list[str] = []

@@ -78,3 +78,11 @@ def estimate_tokens(text: str) -> int:
 def count_tokens(text: str) -> int:
     """Estimate nonempty text with the optional tokenizer or chars/4."""
     return _token_count_cached(text, _encoder()) if text else 0
+
+
+# `estimate_tokens` is a helper of the proxy and stays out of the public API.
+__all__ = [
+    "cache_stats",
+    "count_tokens",
+    "counter_name",
+]

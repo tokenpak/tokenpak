@@ -31,4 +31,5 @@ def register_builtin_harnesses(
     return registry
 
 
-__all__ = ["build_builtin_adapters", "register_builtin_harnesses"]
+# `tokenpak.harnesses.get_default_registry` calls these; excluded from the frozen public API snapshot.
+__all__: list[str] = []

@@ -1364,3 +1364,15 @@ def _row_to_pending(row: sqlite3.Row | dict[str, Any]) -> PendingRequest:
             pending._expired_question = None
             pending.status = "retired"
     return pending
+
+
+# `peek_hold` is a helper of the guard and stays out of the public API.
+__all__ = [
+    "HELD_ROUTE",
+    "HoldDataError",
+    "PendingRequest",
+    "PendingStore",
+    "hash_request",
+    "redact_headers",
+    "reset_schema_cache_for_testing",
+]

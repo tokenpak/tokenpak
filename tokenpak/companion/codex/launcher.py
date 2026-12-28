@@ -1951,3 +1951,16 @@ def main(
                 )
                 return 1
         return exit_code
+
+
+# The names that a release has. Imports of helpers stay out of the public API.
+__all__ = [
+    "CompanionConfig",
+    "build_receipt",
+    "empty_usage",
+    "main",
+    "merge_usage",
+    "usage_from_json_line",
+    "utc_now",
+    "write_receipt",
+]

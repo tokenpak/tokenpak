@@ -171,3 +171,14 @@ def _path_list(key: str) -> list[Path]:
         if part:
             out.append(Path(os.path.expanduser(part)))
     return out
+
+
+# Imports of helpers stay out of the public API.
+__all__ = [
+    "CompanionConfig",
+    "JOURNAL_DIR_ENV",
+    "journal_read_dirs",
+    "journal_run_dir",
+    "journal_write_dir",
+    "resolve_journal_file",
+]

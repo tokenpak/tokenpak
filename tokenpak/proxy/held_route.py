@@ -352,3 +352,18 @@ def refuse_other_route(held: PendingRequest, route: str, audit_db_path: str) -> 
         http_status=402,
         pending_id=held.pending_id,
     )
+
+
+# The names that a release has. Other helpers of the guard stay out of the public API.
+__all__ = [
+    "CREDENTIAL_HEADERS",
+    "GuardOutcome",
+    "PendingRequest",
+    "PendingStore",
+    "credential_kinds",
+    "describe",
+    "keep_held_credentials",
+    "provider_from_url",
+    "refuse_other_route",
+    "without_credentials",
+]
