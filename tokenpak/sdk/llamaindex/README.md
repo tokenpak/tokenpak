@@ -21,7 +21,7 @@ pip install 'tokenpak[llamaindex]'
 ```python
 from tokenpak.sdk.llamaindex import TokenPakIndex
 
-tp_index = TokenPakIndex(index=your_index, default_budget=4000)
+tp_index = TokenPakIndex(index=your_index, budget=4000)
 engine = tp_index.as_query_engine()
 ```
 

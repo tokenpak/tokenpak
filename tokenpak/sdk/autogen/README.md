@@ -47,7 +47,7 @@ compressed = compress_messages(messages, budget=4000)
 Wrap an AutoGen agent to automatically compress message history during conversation:
 
 ```python
-from tokenpak.sdk.autogen import TokenPakAssistant
+from tokenpak.sdk.autogen.assistant import TokenPakAssistant
 from autogen import AssistantAgent
 
 agent = AssistantAgent(name="assistant", llm_config={"model": "gpt-4"})

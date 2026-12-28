@@ -149,7 +149,11 @@ def test_local_pair_and_scoped_claims(tmp_path, monkeypatch):
     assert report["version"] == "1.37.1" and report["supported_minor"] == "1.37.x"
     assert report["scripts"] == gate.SCRIPTS
     assert report["source_only"]["npm"]["sdk"] == "tokenpak"
-    assert report["source_only"]["python"] == ["langchain-tokenpak"]
+    assert report["source_only"]["python"] == [
+        "langchain-tokenpak",
+        "tokenpak-local",
+        "tokenpak-vectordb",
+    ]
     assert report["archived"]["python"] == list(gate.ARCHIVED_ADAPTERS)
     assert not any("tokenpak-" in case for case in report["synthetic_cases"])
     assert set(report["installed"]) == {"wheel", "sdist"}

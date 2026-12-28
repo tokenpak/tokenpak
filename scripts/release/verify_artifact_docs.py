@@ -58,7 +58,8 @@ ARCHIVED_ADAPTERS = (
     "llamaindex-tokenpak",
     "tokenpak-agents",
 )
-UNPUBLISHED = (*SOURCE_ONLY_ADAPTERS, *ARCHIVED_ADAPTERS, "tokenpak-local", "tokenpak-vectordb")
+SOURCE_ONLY = (*SOURCE_ONLY_ADAPTERS, "tokenpak-local", "tokenpak-vectordb")
+UNPUBLISHED = (*SOURCE_ONLY, *ARCHIVED_ADAPTERS)
 
 
 def _installs_unpublished(text):
@@ -78,7 +79,7 @@ def _adapter_table(text):
         **dict.fromkeys(SOURCE_ONLY_ADAPTERS, "In-repo (not yet published to PyPI"),
         **dict.fromkeys(ARCHIVED_ADAPTERS, "Inactive / Archived"),
     }
-    rows = [line for line in text.splitlines() if line.lstrip().startswith("|")][2:]
+    rows = [line for line in text.splitlines() if "|" in line][2:]
     for name, status in known.items():
         form = rf"\| \*\*\[{name}\]\(\./{name}/\)\*\* \|[^|]+\| {re.escape(status)}[^|]*\|"
         _require(
@@ -607,7 +608,7 @@ def verify(args):
         "installed": installations,
         "distribution": "tokenpak",
         "scripts": _expected_scripts(payload),
-        "source_only": {"python": list(SOURCE_ONLY_ADAPTERS), "npm": npm},
+        "source_only": {"python": list(SOURCE_ONLY), "npm": npm},
         "archived": {"python": list(ARCHIVED_ADAPTERS)},
         "general_home_precedence": ["TOKENPAK_HOME", "populated ~/.tpk", "populated ~/.tokenpak"],
         "general_read_fallback": ["existing ~/.tpk", "existing ~/.tokenpak", "~/.tpk"],
