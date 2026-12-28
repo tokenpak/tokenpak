@@ -2114,14 +2114,16 @@ def _admit_final(
                     + int(est.projected_output_tokens),
                     tip=tip_directive,
                 )
-            # Even with TIP-bypass we audit (allow path with tip_directive set)
+            # Even with TIP-bypass we audit (allow path with tip_directive set).
+            # An invalid or refused directive approves nothing, so it is no bypass.
             if tip_directive is not None:
+                bypass = decision.reason == "tip_bypass_within_ceiling"
                 _audit(
                     cfg,
-                    "tip_bypass",
+                    "tip_bypass" if bypass else "allow",
                     session_id,
                     decision_str="allow",
-                    reason=f"tip_bypass:{decision.reason}",
+                    reason=f"tip_bypass:{decision.reason}" if bypass else decision.reason,
                     projected_cost=est.projected_cost_usd,
                     projected_tokens=int(est.projected_input_tokens)
                     + int(est.projected_output_tokens),
