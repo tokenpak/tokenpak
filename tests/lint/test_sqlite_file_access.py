@@ -29,6 +29,7 @@ CHECKED = (
 )
 _METHODS = {"open", "read_bytes", "read_text", "write_bytes", "write_text", "touch"}
 _METHODS |= {"FileIO", "truncate"}
+_MODULES = {"builtins", "io", "os", "shutil"}
 _SHUTIL = {"copy", "copy2", "copyfile", "copytree", "move"}
 
 #: These can open a database, its ``-wal`` or its ``-journal`` as a file.
@@ -94,10 +95,15 @@ def _calls(path: Path) -> Counter[str]:
     names = {"open": "open", **{function: function for function in _SHUTIL}}
     modules = {"shutil": "shutil"}
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in ("io", "os", "shutil"):
+        if isinstance(node, ast.ImportFrom) and node.module in _MODULES:
             names.update({alias.asname or alias.name: alias.name for alias in node.names})
         elif isinstance(node, ast.Import):
             modules.update({alias.asname or alias.name: alias.name for alias in node.names})
+        elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Name, ast.Attribute)):
+            value = node.value
+            function = value.id if isinstance(value, ast.Name) else value.attr
+            if function in _METHODS | _SHUTIL:
+                names.update({to.id: function for to in node.targets if isinstance(to, ast.Name)})
 
     def visit(node: ast.AST, function: str) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -140,7 +146,11 @@ def test_the_check_sees_each_way_to_open_a_file(tmp_path, monkeypatch):
         "from io import open as a, FileIO as b\n"
         "from shutil import copy2 as c\n"
         "def g(db):\n"
-        "    a(db); b(db); c(db, 'x'); s.move(db, 'x'); io.FileIO(db); os.truncate(db, 0)\n",
+        "    a(db); b(db); c(db, 'x'); s.move(db, 'x'); io.FileIO(db); os.truncate(db, 0)\n"
+        "from builtins import open as d\n"
+        "def h(db):\n"
+        "    e = open; f = os.open\n"
+        "    d(db); e(db); f(db, 0)\n",
         encoding="utf-8",
     )
-    assert _calls(code) == {"x.py:f": 8, "x.py:g": 6}
+    assert _calls(code) == {"x.py:f": 8, "x.py:g": 6, "x.py:h": 3}

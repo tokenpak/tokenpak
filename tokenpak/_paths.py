@@ -991,8 +991,12 @@ def _open_here() -> set[tuple[int, int]]:
         for name in names:
             try:
                 info = os.fstat(int(name))
-            except (OSError, ValueError):
+            except ValueError:
                 continue
+            except OSError as error:
+                if error.errno == errno.EBADF:  # Closed meanwhile, as that of the listing.
+                    continue
+                raise
             found.add((info.st_dev, info.st_ino))
         return found
     raise OSError("cannot list the files this process has open (no /proc/self/fd or /dev/fd)")
@@ -1023,12 +1027,19 @@ def _create_private_file(path: Path) -> None:
 
 
 def _copy_database_file(source: Path, copy: Path) -> None:
-    """Copy the database file *source* without its ``-wal``, and keep the locks on it."""
+    """Copy the database file *source* without its ``-wal``, and keep the locks on it.
+
+    A checkpoint that did not end can leave the file shorter than its header says. The
+    ``-wal`` has the missing pages. SQLite copies such a file only with ``writable_schema``;
+    it cannot write to *source*. A file with missing pages that are not in the ``-wal``
+    stays corrupt in the copy.
+    """
     if os.name == "nt":  # Locks belong to the handle there.
         shutil.copyfile(source, copy)
         return
     uri = f"{source.absolute().as_uri()}?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as original, closing(sqlite3.connect(copy)) as new:
+        original.execute("PRAGMA writable_schema=ON")
         new.execute("PRAGMA journal_mode=OFF")
         new.execute("PRAGMA synchronous=OFF")
         original.backup(new)

@@ -9,6 +9,7 @@ same tests hold there without a special case.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -100,6 +101,98 @@ def test_no_estimate_when_the_open_files_are_unknown(tmp_path, monkeypatch):
         monkeypatch.undo()
         assert answer == {"error": "file_read_failed", "detail": "OSError"}
         still_locked(path, db)
+
+
+@posix
+def test_an_unknown_descriptor_is_not_passed_over(monkeypatch):
+    def fail(number):
+        def fstat(_fd):
+            raise OSError(number, os.strerror(number))
+
+        return fstat
+
+    answers = []
+    for number in (errno.EBADF, errno.EIO):  # The first was closed after the listing.
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fstat", fail(number))
+            try:
+                answers.append(_paths._open_here())
+            except OSError as error:
+                answers.append(error.errno)
+    assert answers == [set(), errno.EIO]
+
+
+def interrupted_checkpoint(path: Path, fill, size: int) -> None:
+    """The files after a crash in a checkpoint: page 1 is new, and later pages are missing."""
+    source = path.with_name("source.db")
+    with closing(sqlite3.connect(source, isolation_level=None)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        fill(db)
+        shutil.copyfile(f"{source}-wal", f"{path}-wal")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        shutil.copyfile(source, path)
+    assert path.stat().st_size > size
+    os.truncate(path, size)
+
+
+def _many_rows(db: sqlite3.Connection) -> None:
+    db.execute("CREATE TABLE requests(timestamp TEXT)")
+    db.executemany("INSERT INTO requests VALUES (?)", [("x" * 3000,)] * 40)
+
+
+@pytest.mark.parametrize("size", [4096, 8192, 10000])
+def test_a_checkpoint_that_did_not_end(tmp_path, size):
+    path = tmp_path / "monitor.db"
+    interrupted_checkpoint(path, _many_rows, size)
+    before = {name: (tmp_path / name).read_bytes() for name in ("monitor.db", "monitor.db-wal")}
+    assert _paths._probe_monitor_candidate(path, immutable=True) == "valid"
+    assert _cleanup_plan._has_requests(path)
+    with _paths._open_monitor_readonly(path, immutable=True) as look:
+        assert look.execute("SELECT count(*) FROM requests").fetchone() == (40,)
+    after = {entry.name: entry.read_bytes() for entry in tmp_path.glob("monitor.db*")}
+    assert after == before
+
+
+def test_a_guard_preview_after_a_checkpoint_that_did_not_end(tmp_path):
+    def fill(db):
+        script = sqlite3.connect(whole)
+        with closing(script):
+            for (sql,) in script.execute("SELECT sql FROM sqlite_master WHERE sql NOT NULL"):
+                if "sqlite_" not in sql:
+                    db.execute(sql)
+
+    whole, path = tmp_path / "whole.db", tmp_path / "spend_guard.db"
+    assert PendingStore(str(whole)).get_by_session("s") is None
+    interrupted_checkpoint(path, fill, 4096)
+    Path(f"{path}-shm").touch()
+    _historical.verify_store(path)
+    assert _historical.inspect(path) == _historical.inspect(whole)
+
+
+def test_a_checkpoint_that_did_not_end_with_the_file_open_here(tmp_path):
+    path = tmp_path / "monitor.db"
+    interrupted_checkpoint(path, _many_rows, 4096)
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("INSERT INTO requests VALUES ('here')")
+        assert path.stat().st_size == 4096
+        assert _paths._probe_monitor_candidate(path, immutable=True) == "valid"
+        still_locked(path, db)
+
+
+def test_missing_pages_that_are_not_in_the_wal_stay_unreadable(tmp_path):
+    path, source = tmp_path / "monitor.db", tmp_path / "source.db"
+    with closing(sqlite3.connect(source, isolation_level=None)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        _many_rows(db)
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.execute("UPDATE requests SET timestamp='y' WHERE rowid=1")
+        shutil.copyfile(source, path)
+        shutil.copyfile(f"{source}-wal", f"{path}-wal")
+    os.truncate(path, 8192)
+    assert _paths._probe_monitor_candidate(path, immutable=True) == "unreadable"
 
 
 @posix
