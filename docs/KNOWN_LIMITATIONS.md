@@ -19,7 +19,7 @@ An honest list of what isn't yet at production quality in the open-source releas
     - **Hard stop:** a request estimated at 100% or more of the context window gets HTTP `402` with `error.type` `tokenpak_spend_guard_hard_blocked`. No reply or directive releases it.
     - The local proxy answers a blocked request itself and does not forward it. Guard decisions are recorded in the local `spend_guard.db` audit log in your TokenPak home.
     - Limits apply only to requests sent through the TokenPak proxy, and they use pre-send estimates, not your provider's final bill.
-    - A new setup also gets a command in the `402` that moves the held task into a new session (`reroute.handoff_mode: confirm`). You run it in a terminal and paste the handoff yourself. TokenPak starts no client, `auto` is not available, and how each client shows the text is not verified yet. With `confirm`, TokenPak makes a forecast before the first `402` of a held request, so this answer takes longer for a very large request: up to about one second more for 1 MB on a slow machine.
+    - A new setup also gets a command in the `402` that moves the held task into a new session (`reroute.handoff_mode: confirm`). You run it in a terminal and paste the handoff yourself. TokenPak starts no client, `auto` is not available, and how each client shows the text is not verified yet. With `confirm`, TokenPak makes a forecast before the first `402` of a held request, so this answer takes longer for a very large request: up to about one second more for 1 MB on a slow machine. It makes no forecast for a request above 2 MiB or with `reroute=skip`.
     - The open-source build has no automation that acts on a block for you. Pro reroute recommendations are planned and are not part of this release.
 - **Workaround:** release or cancel held requests yourself. For a run you expect to be large, pre-declare it with `[TPK: allow=once max=$N]`. Thresholds, the `402` response shape and audit queries are in the [TokenPakGuard guide](spend-guard.md).
 - **Retirement condition:** Pro automation for held requests ships and is documented as available.
@@ -28,7 +28,7 @@ An honest list of what isn't yet at production quality in the open-source releas
 
 - **What this affects:** a request whose body TokenPak receives as malformed JSON, for example from a script with an error. The usual clients send valid JSON.
 - **Intentional vs. bug:** known gap.
-- **Current behavior:** TokenPakGuard cannot read the model of such a body. So it does not check the context window of that model, and it counts the text only against the token limits for an unknown model (`block_tokens` and `hard_block_tokens`). Below them the proxy sends the body unchanged, and the provider normally refuses it. The outbound secret scan still reads the text.
+- **Current behavior:** TokenPakGuard cannot read a model from such a body. Unless the URL names the model, it does not check the context window. The token limits (`block_tokens` and `hard_block_tokens`) and the cost limits that you set still apply. Below them the proxy sends the body unchanged, and the provider normally refuses it. The outbound secret scan still reads the text.
 - **Workaround:** none is needed for normal clients. In your own scripts, build the body with a JSON library.
 - **Retirement condition:** the proxy refuses a body that is not valid JSON before it sends anything.
 
