@@ -321,7 +321,7 @@ def test_the_path_of_a_gateway_does_not_hide_a_batch(proxy):
 def test_another_name_below_the_messages_has_the_limits_too(proxy):
     body = _params("word " * 96_000, 16_000)
     assert _send(proxy, body, "/v1/messages/a-new-name")[0] == 402
-    assert _send(proxy, YES, "/v1/messages/a-new-name")[0] == 200
+    assert _send(proxy, {**YES, "model": SONNET}, "/v1/messages/a-new-name")[0] == 200
     assert [json.loads(request.content) for request in proxy.received] == [body]
 
 
