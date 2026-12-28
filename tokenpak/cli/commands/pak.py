@@ -41,12 +41,16 @@ fleet automation and dashboards see one canonical shape.
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import json
+import re
 import sqlite3
 import sys
 import unicodedata
+from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Iterator, Optional, TypedDict, cast
 
 if TYPE_CHECKING:
     from tokenpak.tip.pak import Pak
@@ -88,6 +92,7 @@ def build_pak_parser(sub: Any) -> None:
     p_export = paksub.add_parser("export", help="Extract Pak content + anchors to a directory")
     p_export.add_argument("pak_ref", help="Pak ID to export")
     p_export.add_argument("--output", "-o", required=True, help="Output directory")
+    p_export.add_argument("--allow-secrets", action="store_true", help=_ALLOW_SECRETS_HELP)
     p_export.set_defaults(func=cmd_pak_export)
 
     p_create = paksub.add_parser(
@@ -129,6 +134,7 @@ def build_pak_parser(sub: Any) -> None:
         default=2_000_000,
         help="Skip files larger than this when embedding content (default: 2 MiB)",
     )
+    p_create.add_argument("--allow-secrets", action="store_true", help=_ALLOW_SECRETS_HELP)
     p_create.set_defaults(func=cmd_pak_create)
 
     p_import = paksub.add_parser(
@@ -334,6 +340,102 @@ def cmd_pak_inspect(args: Any) -> int:
     )
 
 
+_ALLOW_SECRETS_HELP = "Write the Pak also if it holds a provider key, a cloud key or a private key"
+
+
+def _pak_texts(place: str, node: Any) -> Iterator[tuple[str, str]]:
+    """Each text of a Pak with the file or the field that it is in."""
+    if isinstance(node, str):
+        yield place, node
+    elif isinstance(node, list):
+        for item in node:
+            yield from _pak_texts(place, item)
+    elif isinstance(node, dict):
+        path = node.get("path")
+        if isinstance(path, str) and path:
+            place = path
+        for key, value in node.items():
+            yield place or "a field name", key
+            if key == "content" and node.get("encoding") == "base64" and isinstance(value, str):
+                yield place, value  # `pak.json` holds it as it is.
+                with contextlib.suppress(ValueError):
+                    value = base64.b64decode(value).decode("latin-1")
+            elif key != "content" and isinstance(value, str):
+                value = f'"{key}": "{value}"'  # Some rules need the name of the field.
+            yield from _pak_texts(place or key, value)
+
+
+def _narrow(text: str) -> str:
+    """UTF-16 *text* as plain text: a run of zero bytes was a zero character, a single one goes."""
+    return re.sub("\0(\0?)\0*", r"\1", text)
+
+
+@lru_cache(maxsize=256)  # One file can have very many matches.
+def _shown(text: str) -> str:
+    """*text* of a Pak for the terminal: on one line and without a secret."""
+    from tokenpak.cli._spend import display_field
+    from tokenpak.proxy._retention_policy import _high_confidence_scanner
+
+    redact = _high_confidence_scanner().redact
+    return display_field(redact(redact(_narrow(redact(text))).replace("\0", "")))
+
+
+def _pak_refused(command: str, args: Any, payload: Any) -> bool:
+    """Say why this Pak is not written: a wrong scanner mode, or a key in *payload*.
+
+    What only looks like a secret gives a warning.
+    """
+    from tokenpak.proxy._retention_policy import (
+        _dlp_mode_error,
+        _high_confidence_scanner,
+        _is_fixed_key,
+    )
+
+    error = _dlp_mode_error()
+    if error is not None:
+        print(f"✗ tokenpak pak {command} — {error} Nothing was written.", file=sys.stderr)
+        return True
+    if getattr(args, "allow_secrets", False):
+        return False
+    scanner = _high_confidence_scanner()
+    found: dict[tuple[str, str], bool] = {}
+    for place, text in _pak_texts("", payload):
+        # A zero byte can end a record, belong to UTF-16, or stand in a key.
+        forms = (
+            text.replace("\0", "\n"),
+            _narrow(text).replace("\0", "\n"),
+            text.replace("\0", ""),
+        )
+        for form in dict.fromkeys(forms):
+            for match in scanner.scan_request_text(form):
+                item = (_shown(place), match.rule_id)
+                found[item] = found.get(item, False) or _is_fixed_key(*item[1:], match.match_text)
+    keys = [item for item, is_key in found.items() if is_key]
+    if keys:
+        print(f"✗ tokenpak pak {command} — keys found. Nothing was written.", file=sys.stderr)
+    elif found:
+        print(f"⚠️  tokenpak pak {command} — these look like secrets:", file=sys.stderr)
+    for place, rule in keys or found:
+        print(f"   {place}: {rule}", file=sys.stderr)
+    if keys:
+        print("   Remove them, or use --allow-secrets to write the Pak with them.", file=sys.stderr)
+    elif found:
+        print("   The Pak holds them. Check them before you share it.", file=sys.stderr)
+    return bool(keys)
+
+
+def _make_export_dir(out_dir: Path) -> bool:
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(
+            f"✗ tokenpak pak export — cannot create output directory: {exc}",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
 def cmd_pak_export(args: Any) -> int:
     """Export a Pak to a directory.
 
@@ -361,14 +463,6 @@ def cmd_pak_export(args: Any) -> int:
             return 1
 
     out_dir = Path(output)
-    try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        print(
-            f"✗ tokenpak pak export — cannot create output directory: {exc}",
-            file=sys.stderr,
-        )
-        return 1
 
     # Vault form
     if pak_ref.startswith("vault:"):
@@ -378,6 +472,8 @@ def cmd_pak_export(args: Any) -> int:
                 f"✗ tokenpak pak export — vault block not indexed: {pak_ref}",
                 file=sys.stderr,
             )
+            return 1
+        if _pak_refused("export", args, pak.to_dict()) or not _make_export_dir(out_dir):
             return 1
         pak_json_path = out_dir / "pak.json"
         pak_json_path.write_text(json.dumps(pak.to_dict(), indent=2))
@@ -396,11 +492,11 @@ def cmd_pak_export(args: Any) -> int:
                 file=sys.stderr,
             )
             return 1
-        return _export_file_pak(str(store_candidate), out_dir)
+        return _export_file_pak(str(store_candidate), out_dir, args)
 
     # Path form — file-on-disk Pak
     if "/" in pak_ref or pak_ref.endswith(".pak") or pak_ref.endswith(".json"):
-        return _export_file_pak(pak_ref, out_dir)
+        return _export_file_pak(pak_ref, out_dir, args)
 
     return _emit_pro_required(
         f"Exporting Pak {pak_ref!r} requires the Pro daemon.",
@@ -492,7 +588,7 @@ def _within_dir(base: Path, rel: str) -> bool:
     return (base_resolved / rel).resolve().is_relative_to(base_resolved)
 
 
-def _export_file_pak(path: str, out_dir: Path) -> int:
+def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
     """Write a file-form Pak's anchors back to ``out_dir``.
 
     Embedded utf-8 content is restored verbatim; base64 anchors are
@@ -509,6 +605,8 @@ def _export_file_pak(path: str, out_dir: Path) -> int:
         print(f"✗ tokenpak pak export — cannot parse Pak file: {exc}", file=sys.stderr)
         return 1
 
+    if _pak_refused("export", args, payload) or not _make_export_dir(out_dir):
+        return 1
     pak_json = out_dir / "pak.json"
     pak_json.write_text(json.dumps(payload, indent=2))
     anchors = payload.get("anchors") or []
@@ -525,17 +623,23 @@ def _export_file_pak(path: str, out_dir: Path) -> int:
         # absolute or ``..``-traversing anchor path before it can escape.
         if not _within_dir(out_dir, rel):
             print(
-                f"⚠️  Skipped unsafe anchor path (escapes export dir): {rel}",
+                f"⚠️  Skipped unsafe anchor path (escapes export dir): {_shown(str(rel))}",
                 file=sys.stderr,
             )
             skipped += 1
             continue
         target = out_dir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:  # Stop: the folder holds other files than this Pak expects.
+            print(
+                f"✗ tokenpak pak export — cannot make the folder of {_shown(rel)}: "
+                f"{exc.strerror or type(exc).__name__}",
+                file=sys.stderr,
+            )
+            return 1
         try:
             if encoding == "base64":
-                import base64
-
                 target.write_bytes(base64.b64decode(content))
             else:
                 # Anchor hashes cover the original bytes. Translating LF to
@@ -544,11 +648,11 @@ def _export_file_pak(path: str, out_dir: Path) -> int:
             written += 1
         except OSError as exc:
             print(
-                f"⚠️  Could not write {rel}: {exc}",
+                f"⚠️  Could not write {_shown(rel)}: {exc.strerror or type(exc).__name__}",
                 file=sys.stderr,
             )
             skipped += 1
-    print(f"✅ Exported Pak {payload.get('pak_id', '?')} → {out_dir}")
+    print(f"✅ Exported Pak {_shown(str(payload.get('pak_id', '?')))} → {out_dir}")
     print(f"   files written: {written}  skipped: {skipped}  metadata: {pak_json}")
     return 0
 
@@ -631,8 +735,6 @@ def cmd_pak_create(args: Any) -> int:
                 anchor["content"] = data.decode("utf-8")
                 anchor["encoding"] = "utf-8"
             except UnicodeDecodeError:
-                import base64
-
                 anchor["content"] = base64.b64encode(data).decode("ascii")
                 anchor["encoding"] = "base64"
             anchor["snippet_available"] = True
@@ -679,6 +781,8 @@ def cmd_pak_create(args: Any) -> int:
     pak_payload["checksum"] = _compute_checksum(pak_payload)
     pak_id = _derive_pak_id(pak_payload["checksum"])
     pak_payload["pak_id"] = pak_id
+    if _pak_refused("create", args, pak_payload):
+        return 1
 
     try:
         out.parent.mkdir(parents=True, exist_ok=True)

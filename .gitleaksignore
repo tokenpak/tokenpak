@@ -33,3 +33,7 @@ c8b10a9bfc24bf5e5af9bf5f621a42a8ad096d49:tests/license/test_license_lifecycle_re
 # that a handoff leaves it out.
 e6f474c5e6eb70896496a5572bb2414a9be0cf51:tests/proxy/test_handoff_seed.py:generic-api-key:512
 d40f87b67467bf46bd6477f8cf85f67c3e369722:tests/proxy/test_handoff_seed.py:generic-api-key:548
+
+# A file name made of plain words that only starts like a GitLab key. The test
+# checks that the name is not refused.
+8cc633a9f849afcb51e18a73265d579b812188c6:tests/cli/test_pak_refuses_secrets.py:gitlab-pat:183

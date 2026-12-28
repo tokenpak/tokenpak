@@ -28,6 +28,7 @@ from types import ModuleType
 from typing import Any, NamedTuple
 
 from tokenpak.core._handoff_mode import HANDOFF_MODES, HANDOFF_VARIABLE, resolve_handoff_mode
+from tokenpak.core._reroute_mode import REROUTE_VARIABLE, resolve_reroute_mode
 from tokenpak.core.config_loader import GUARD_SECTIONS, _deep_get
 
 #: Settings that a running proxy reads again for each use.
@@ -182,7 +183,6 @@ _CHECKED_FIELDS = (
 _WORDS = {
     "mode": ("strict", "safe", "hybrid", "aggressive", "transparent"),
     "reroute.handoff_mode": HANDOFF_MODES,
-    "reroute.mode": ("off", "false", "advise", "enforce"),
     "security.dlp_mode": ("block", "redact", "warn"),
     "validation.mode": ("off", "false", "warn", "strict"),
     "vault.retrieval_backend": ("json_blocks", "sqlite"),
@@ -445,6 +445,10 @@ def check_variables(environ: Mapping[str, str], *, names: bool = True) -> list[P
     if not resolve_handoff_mode({}, environ).valid:
         words = ", ".join(HANDOFF_MODES)
         problems.append(Problem(True, HANDOFF_VARIABLE, f"must be one of: {words}."))
+    if REROUTE_VARIABLE in environ:
+        _, name, wrong_mode = resolve_reroute_mode(None, environ)
+        if wrong_mode:
+            problems.append(Problem(True, name, wrong_mode))
     settings = setting_variables() | _GUARD_VARIABLES
     try:
         known = known_settings()
@@ -640,6 +644,9 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
         if not isinstance(chosen, (bool, str)) or str(chosen).strip().lower() not in allowed:
             words = ", ".join(word for word in allowed if word != "false")
             add(True, name, f"must be one of: {words}.")
+    reroute = data.get("reroute")
+    if isinstance(reroute, dict) and "reroute.mode" not in found:
+        add(True, "reroute.mode", resolve_reroute_mode(reroute.get("mode"), {})[2])
     if not found.keys() & GUARD_SECTIONS:
         guard: dict[str, Any] = dict(data)
         wrong_names = {_flat(name) for name in found if name.startswith(GUARD_SECTIONS)}

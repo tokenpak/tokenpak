@@ -258,6 +258,19 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _dlp_mode_refused(args: argparse.Namespace) -> bool:
+    """Say that no handoff is made while the scanner mode is a wrong value."""
+    from tokenpak.proxy._retention_policy import _dlp_mode_error
+
+    error = _dlp_mode_error()
+    if error is None:
+        return False
+    if getattr(args, "json", False):
+        print(json.dumps({"status": "rejected", "reason": "invalid_dlp_mode"}, indent=2))
+    print(f"No handoff was made. {error}", file=sys.stderr)
+    return True
+
+
 def cmd_reroute_check(args: argparse.Namespace) -> int:
     from tokenpak.proxy.reroute import (
         _read_session_cache_context,
@@ -266,6 +279,8 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
         load_reroute_config,
     )
 
+    if getattr(args, "pack", False) and _dlp_mode_refused(args):
+        return 1
     try:
         payload, raw = _load_request_json(getattr(args, "request_json", None))
     except Exception as exc:
@@ -399,6 +414,8 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
         load_reroute_config,
     )
 
+    if _dlp_mode_refused(args):
+        return 1
     try:
         payload, raw = _load_request_json(args.request_json)
     except Exception as exc:
@@ -822,6 +839,10 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
             print("Error: this action requires --hold-id.", file=sys.stderr)
             return 2
         return _list_open_holds(args, db_path)
+    # A wrong setting must not keep a hold open, so --cancel and --decline still work.
+    ends = getattr(args, "cancel", False) or getattr(args, "decline", False)
+    if not ends and _dlp_mode_refused(args):
+        return 1
     hold_id = str(args.hold_id)
     transfer_dir = getattr(args, "transfer_dir", None)
     as_json = bool(getattr(args, "json", False))

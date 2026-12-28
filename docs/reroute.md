@@ -55,6 +55,13 @@ Environment variable overrides:
 - `TOKENPAK_REROUTE_CACHE_TTL_SECONDS=300`
 - `TOKENPAK_REROUTE_WRITE_HANDOFF=1|0`
 
+An unknown mode, for example `enforced`, counts as `advise`: no request is paused. The user then sees the setting, the value and the valid values:
+
+- for the variable and the file: in `tokenpak doctor`, `tokenpak config doctor`, `tokenpak start`, `tokenpak restart` and, for the one that applies, in one line of the proxy log at start.
+- for the file alone: in `tokenpak config validate`, `tokenpak validate-config FILE`, `tokenpak config-check FILE`, `tokenpak home validate` and `tokenpak diagnose`. These commands do not check variables.
+
+A value that is not a short plain word is not shown. `off` can stand with or without quotes. The variable wins over the file, also when its value is empty or unknown.
+
 ---
 
 ## Handoff preference

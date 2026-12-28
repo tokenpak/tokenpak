@@ -39,11 +39,12 @@ import uuid
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Union
+from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Union, cast
 
 from tokenpak import _json_output, _paths
 from tokenpak.core._handoff_mode import HandoffMode, resolve_handoff_mode
 from tokenpak.core._ledger_time import request_epoch
+from tokenpak.core._reroute_mode import resolve_reroute_mode
 from tokenpak.proxy._handoff_check import (
     OMITTED_REASON,
     HandoffOmitted,
@@ -261,27 +262,32 @@ def _parse_bool(val: Any, default: bool) -> bool:
     return default
 
 
-def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> RerouteConfig:
-    """Load RerouteConfig from ``config.yaml`` / ``config.json`` (``reroute:``) + env overrides."""
+def _saved_section(name: str, config_path: Optional[Union[str, Path]] = None) -> dict[str, Any]:
+    """The section *name* of the configuration file, or nothing."""
     from tokenpak.core.config_loader import config_read_path, read_file
 
-    raw: dict[str, Any] = {}
     try:
-        section = read_file(Path(config_path) if config_path else config_read_path()).get("reroute")
+        section = read_file(Path(config_path) if config_path else config_read_path()).get(name)
     except (OSError, ValueError):
         section = None
-    if isinstance(section, dict):
-        raw = dict(section)
+    return dict(section) if isinstance(section, dict) else {}
+
+
+def _unknown_mode_warning() -> str:
+    """What to say if the configured mode is not a known one, or ``""``."""
+    _, name, problem = resolve_reroute_mode(_saved_section("reroute").get("mode"), os.environ)
+    return f"{name}: {problem}" if problem else ""
+
+
+def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> RerouteConfig:
+    """Load RerouteConfig from ``config.yaml`` / ``config.json`` (``reroute:``) + env overrides."""
+    raw = _saved_section("reroute", config_path)
 
     enabled = _parse_bool(
         os.environ.get("TOKENPAK_REROUTE_ENABLED", raw.get("enabled", True)),
         True,
     )
-    saved = raw.get("mode", "advise")
-    if saved is False:
-        saved = "off"  # YAML reads `mode: off` as false.
-    mode_raw = str(os.environ.get("TOKENPAK_REROUTE_MODE", saved)).strip().lower()
-    mode: RerouteMode = mode_raw if mode_raw in ("off", "advise", "enforce") else "advise"  # type: ignore[assignment]
+    mode = cast(RerouteMode, resolve_reroute_mode(raw.get("mode"), os.environ)[0])
     if not enabled:
         mode = "off"
 

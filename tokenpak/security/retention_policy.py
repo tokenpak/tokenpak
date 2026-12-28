@@ -20,6 +20,7 @@ from __future__ import annotations
 __all__: list[str] = []
 
 import os
+import re
 from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -35,6 +36,7 @@ from tokenpak.security.dlp import (
     HIGH_CONFIDENCE_SEVERITIES,
     VALID_DLP_MODES,
     DLPScanner,
+    InvalidDLPModeError,
     high_confidence_rule_ids,
     resolve_dlp_mode,
 )
@@ -665,7 +667,8 @@ def build_retention_redaction_policy(
             "command_exports": (
                 "`telemetry export` and the CSV export of `cost` replace a high-confidence secret "
                 "in the provider, model, agent and status fields, in every scanner mode. `pak "
-                "create` and `pak export` copy the user's files without a check."
+                "create` and `pak export` refuse a provider key, a cloud key or a private key, "
+                "unless `--allow-secrets` is given, and warn of the others."
             ),
             "handoffs": "Fail-closed credential check omits any handoff with secrets or scan errors.",
             "workspaces": (
@@ -675,6 +678,69 @@ def build_retention_redaction_policy(
         },
         "outside_managed_storage": [asdict(item) for item in OUTSIDE_MANAGED_STORAGE_DISCLOSURES],
     }
+
+
+#: Keys with a fixed format. The other high-confidence rules often match an example value.
+_FIXED_KEY_RULES = frozenset(
+    {
+        "anthropic-api-key",
+        "aws-access-key",
+        "aws-secret-key",
+        "github-token",
+        "google-api-key",
+        "openai-api-key",
+        "private-key-block",
+        "sendgrid-key",
+        "service-token",
+        "slack-token",
+        "stripe-secret-key",
+    }
+)
+#: Text that reads like a file name: words and numbers with "-" or "_" between them.
+_NOT_WORDS = (
+    r"(?!(?:(?:[A-Z]?[a-z]+|[A-Z]+|[a-z]*[0-9]+)[_\-]+)*"
+    r"(?:[A-Z]?[a-z]+|[A-Z]+|[a-z]*[0-9]+)?(?![0-9A-Za-z_\-]))"
+)
+#: The complete form of a key, for the rules that also find an ordinary name with the same
+#: start: `SG.validation-messages.json`, `sk-admin-navigation-messages`, `xoxo-…`. The scan
+#: of the requests keeps the wider rules.
+_KEY_FORMS = {
+    rule: re.compile(form)
+    for rule, form in {
+        "anthropic-api-key": rf"sk-ant-(?:[a-z]+[0-9]+-)?{_NOT_WORDS}[0-9A-Za-z_\-]{{20}}",
+        "aws-secret-key": r"(?=.*[0-9])(?=.*[A-Z])(?=.*[a-z])",
+        "github-token": (
+            r"gh[pousr]_(?:[0-9A-Za-z]{36}|[0-9A-Za-z_]*eyJ[0-9A-Za-z_\-]{10,}\.)"
+            r"|github_pat_[0-9A-Za-z]{22}_[0-9A-Za-z]{59}"
+        ),
+        "openai-api-key": (
+            r"sk-or-v1-[0-9A-Za-z]{64}|sk-[0-9A-Za-z]{32}"
+            rf"|sk-(?:proj|svcacct|admin|live)-{_NOT_WORDS}[0-9A-Za-z_\-]{{20}}"
+        ),
+        # The marks around it are not enough: a text about keys has them too.
+        # In JSON text, "\\n" and "\\/" are part of a block.
+        "private-key-block": r"(?:\\{0,7}[0-9A-Za-z+/=]){40}",
+        # 69 characters in all.
+        "sendgrid-key": r"SG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}(?![0-9A-Za-z_\-])",
+        "service-token": rf"glpat-{_NOT_WORDS}|^(?!glpat-)",
+        "slack-token": rf"(?:xox[a-eprs]|xapp-[0-9])-(?:[0-9]{{8,}}-|{_NOT_WORDS})",
+    }.items()
+}
+
+
+def _is_fixed_key(rule_id: str, text: str) -> bool:
+    """Whether *text*, which the rule found, is a complete key and not only its start."""
+    form = _KEY_FORMS.get(rule_id)
+    return rule_id in _FIXED_KEY_RULES and (form is None or form.search(text) is not None)
+
+
+def _dlp_mode_error() -> Optional[str]:
+    """Why the configured scanner mode is refused, or ``None``."""
+    try:
+        resolve_dlp_mode(read_config_file=True)
+    except InvalidDLPModeError as exc:
+        return str(exc)
+    return None
 
 
 def _high_confidence_scanner() -> DLPScanner:

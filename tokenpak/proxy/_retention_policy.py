@@ -7,6 +7,9 @@ __all__: list[str] = []
 
 from tokenpak.core._dlp_mode import InvalidDLPModeError
 from tokenpak.security.retention_policy import (
+    _dlp_mode_error,
+    _high_confidence_scanner,
+    _is_fixed_key,
     _redact_export_row,
     build_retention_redaction_policy,
     format_retention_redaction_policy,
@@ -15,6 +18,9 @@ from tokenpak.security.retention_policy import (
 
 _EXPORTS = (
     InvalidDLPModeError,
+    _dlp_mode_error,
+    _high_confidence_scanner,
+    _is_fixed_key,
     _redact_export_row,
     build_retention_redaction_policy,
     format_retention_redaction_policy,

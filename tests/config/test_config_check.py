@@ -141,7 +141,10 @@ def test_one_name_with_a_dot_beside_the_right_one_is_a_warning():
 def test_the_errors_come_first_and_name_the_words_to_write():
     problems = check_settings({"prot": 1, "reroute": {"mode": "maybe"}, "tpy": 1})
     assert [problem.error for problem in problems] == [True, False, False]
-    assert str(problems[0]) == "reroute.mode: must be one of: off, advise, enforce."
+    assert str(problems[0]) == (
+        "reroute.mode: must be one of: off, advise, enforce. "
+        'The unknown value "maybe" counts as advise.'
+    )
 
 
 def test_each_setting_is_right_with_its_default_value():

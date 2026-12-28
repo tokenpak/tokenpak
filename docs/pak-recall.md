@@ -55,9 +55,9 @@ PakRecall status
 
 | Command | OSS support | Notes |
 |---|---|---|
-| `tokenpak pak create <dir> -o <pak>` | ✅ always | Package a directory into a plain JSON Pak; encrypted archives + capture pipeline are Pro |
+| `tokenpak pak create <dir> -o <pak>` | ✅ always | Package a directory into a plain JSON Pak; refuses keys unless `--allow-secrets`; encrypted archives + capture pipeline are Pro |
 | `tokenpak pak inspect <pak-id-or-file>` | Vault & file: ✅, others: ❌ | `--json` for machine output |
-| `tokenpak pak export <pak-id> -o <dir>` | Vault & file: ✅, others: ❌ | Vault Paks export to `pak.json` |
+| `tokenpak pak export <pak-id> -o <dir>` | Vault & file: ✅, others: ❌ | Vault Paks export to `pak.json`; refuses keys unless `--allow-secrets` |
 | `tokenpak pak import <pak-file>` | ✅ always | Copies a Pak file into the local store with checksum verification |
 | `tokenpak pak migrate <pak-file>` | ✅ always | Upgrades a legacy Pak file to the canonical schema (checksum re-stamped, `pak_id` preserved) |
 | `tokenpak pak plan [preview\|explain\|report]` | ✅ always (read-only) | Dry-run preview, single-Pak metadata explanation, and recall-store summary over `recall.db` |
@@ -77,7 +77,27 @@ $ tokenpak pak plan preview
 $ tokenpak pak plan report
 ```
 
-Exit codes: `0` success, `1` user-facing error (missing Pak, Pro required), `2` argparse usage error.
+Exit codes: `0` success, `1` user-facing error (missing Pak, Pro required, key found, unknown scanner mode), `2` argparse usage error.
+
+### Secrets in a Pak
+
+`pak create` and `pak export` look for secrets in all that they would write, also in file names and field names.
+
+A key with a fixed format stops the command: a provider key (such as Anthropic, OpenAI, GitHub, Google, Slack or Stripe), an AWS key or a private key block. Nothing is written, each file and rule is named, and the exit code is 1:
+
+```
+✗ tokenpak pak create — keys found. Nothing was written.
+   deploy/app.env: aws-access-key
+   Remove them, or use --allow-secrets to write the Pak with them.
+```
+
+A name or a text that only starts like a key, such as `en-SG.validation-messages.json`, gives only a warning with the file and the rule. The same is true for what looks like a secret without a fixed format: `password=…`, a token, a sign-in header or a US social security number. The Pak is written.
+
+- The value is never shown. An example key in a document or a test counts too.
+- `--allow-secrets` writes the Pak without this check. `--no-include-content` leaves all file contents out.
+- The check knows fixed key formats. It can miss an unusual key: an AWS secret key without a digit, for example, gives only a warning. It can also refuse a file name that looks exactly like a key; `--allow-secrets` is the way out.
+- Telephone numbers and mail addresses do not count. Compressed and encrypted files are not opened.
+- `TOKENPAK_DLP_MODE` and `TOKENPAK_DLP_ENABLED` do not switch this check off. With an unknown scanner mode, both commands and those that make a handoff (`reroute pack`, `reroute check --pack` and `reroute transfer`, except `--cancel`, `--decline` and the list) are refused.
 
 ### Pak ID format
 
