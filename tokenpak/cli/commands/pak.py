@@ -631,6 +631,14 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
         target = out_dir / rel
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:  # Stop: the folder holds other files than this Pak expects.
+            print(
+                f"✗ tokenpak pak export — cannot make the folder of {_shown(rel)}: "
+                f"{exc.strerror or type(exc).__name__}",
+                file=sys.stderr,
+            )
+            return 1
+        try:
             if encoding == "base64":
                 target.write_bytes(base64.b64decode(content))
             else:

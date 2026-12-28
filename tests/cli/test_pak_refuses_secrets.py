@@ -188,6 +188,7 @@ def test_a_failed_folder_does_not_show_the_path(cli, tmp_path, monkeypatch, reas
     pak.write_text(json.dumps({"pak_id": "pak:x", "anchors": anchors}))
     out_dir.mkdir()
     (out_dir / folder).write_text("")
+    (out_dir / "b").write_text("mine")
     if reason is None:
         real = Path.mkdir
 
@@ -198,8 +199,9 @@ def test_a_failed_folder_does_not_show_the_path(cli, tmp_path, monkeypatch, reas
 
         monkeypatch.setattr(Path, "mkdir", mkdir)
     code, out, err = cli("pak", "export", pak, "-o", out_dir)
-    assert code == 0 and "files written: 1  skipped: 1" in out
-    assert "Could not write" in err and "None" not in err and PASSWORD not in out + err
+    assert code == 1 and "Exported" not in out
+    assert (out_dir / "b").read_text() == "mine"  # The export stops there.
+    assert "cannot make the folder" in err and "None" not in err and PASSWORD not in out + err
 
 
 NAMES = [
