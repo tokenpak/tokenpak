@@ -3068,7 +3068,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         """Write the cost row of a batch that the provider took, so that the limits count it.
 
         The answer has no usage. The row has the input of all requests, each at the
-        rates of its model, as TokenPakGuard estimates it. The output is not known.
+        rates of its model, as TokenPakGuard estimates it. As at the admission, it is
+        never below the plain estimate of 1.38.0. The output is not known.
         """
         from .request_pipeline import (
             _resolve_agent_id,
@@ -3088,7 +3089,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 risk.unreadable_input_tokens * risk.rates["input"]
                 + risk.projected_output_tokens * risk.rates["output"]
             )
-            cost = max(0.0, risk.projected_cost_usd - uncounted / 1_000_000)
+            plain, rate = len(body) // 4, (risk._whole or risk).rates["input"]
+            tokens = max(tokens, plain)
+            cost = max(risk.projected_cost_usd - uncounted / 1_000_000, plain * rate / 1_000_000)
             observed = _cost_observation(
                 provider=provider,
                 model=model,
@@ -3487,8 +3490,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         )
         _is_token_count_path = method == "POST" and is_token_count_target(target_url)
         is_model_request = is_model_inference_target(method, target_url)
-        # A batch is a resource request, but it has the spending limits too. The path of a
-        # gateway in front of the path that the client sent does not change that.
+        # What can cost money has the spending limits and the plan that stops a second
+        # send after a restart. A batch is a resource request, but it has both too. The
+        # path of a gateway in front of the path that the client sent changes nothing.
         _is_guarded = any(_is_guarded_target(method, url) for url in (target_url, self.path))
         _creates_batch = any(_is_batch_target(method, url) for url in (target_url, self.path))
         # Or a new name below ``/v1/messages/``.
@@ -3688,7 +3692,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # failed. Surface it here, before any upstream work, as an explicit
         # TIPError/recovery_status signal instead of letting a stale retry
         # silently re-attempt a request whose original outcome is unknown.
-        if should_log and is_model_request:
+        if should_log and _is_guarded:
             try:
                 _recovered = _execution_ledger_check_restart_recovered_failure(_tip_plan_id)
             except Exception:
@@ -5955,7 +5959,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _ttfb_ms: int | None = None
             _stream_duration_ms: int | None = None
             _inflight_tracker = None
-            if should_log and is_model_request:
+            if should_log and _is_guarded:
                 from .inflight_registry import register as _inflight_register
 
                 _inflight_register(
@@ -7134,6 +7138,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # Read-only per-session route receipt for forwarded non-model
                 # requests (zero billing, zero monitor.db rows, zero session
                 # token/cost increments).
+                if _tip_plan_begun and not _charge_unknown:
+                    _tip_plan_completed = _execution_ledger_complete_plan(_tip_plan_id) is not False
                 try:
                     from tokenpak.proxy.request_pipeline import (
                         _resolve_session_id as _rsi_non_model,

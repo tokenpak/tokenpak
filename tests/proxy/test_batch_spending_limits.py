@@ -8,7 +8,9 @@ comes from the estimate of the guard.
 
 from __future__ import annotations
 
+import ast
 import http.client
+import inspect
 import json
 import sqlite3
 import time
@@ -26,7 +28,7 @@ from tests.proxy.test_named_provider_routes import (
     _rows,
     proxy,
 )
-from tokenpak.proxy import monitor, server
+from tokenpak.proxy import execution_ledger, monitor, server
 from tokenpak.proxy.provider_paths import _is_guarded_target, is_model_inference_target
 from tokenpak.proxy.tokenpak_guard import rolling_caps
 from tokenpak.proxy.tokenpak_guard.block_response import estimate_only
@@ -148,19 +150,166 @@ def test_the_cost_row_has_the_input_of_all_requests(proxy, tmp_path):
     usage = {"input_tokens": 4_000_000, "output_tokens": 9}
     proxy.answer = lambda request: httpx.Response(200, json={"id": "b", "usage": usage})
     cached = [{"type": "text", "text": "word " * 800, "cache_control": {"type": "ephemeral"}}]
-    assert _send(proxy, _batch(_params(cached), _params("word " * 800, model=OPUS)))[0] == 200
-    assert _send(proxy, _batch(_params("word " * 800)))[0] == 200
+    mixed = _batch(_params(cached), _params("word " * 800, model=OPUS))
+    single = _batch(_params("word " * 800))
+    assert [_send(proxy, body)[0] for body in (mixed, single)] == [200, 200]
     # Another name below the messages has no cost row.
     assert _send(proxy, _params("word " * 800), "/v1/messages/a-new-name")[0] == 200
     assert _send(proxy, SMALL, "/v1/messages/a-new-name")[0] == 200
-    # 1,000 tokens at 3 dollars, and 1,000 at 5. The output is not known.
+    # 1,000 tokens at 3 dollars, and 1,000 at 5. The output is not known. But 1.38.0
+    # counted a quarter of the bytes at 3 dollars, and the row has the larger number.
+    large, small = (len(body) // 4 for body in (mixed, single))
+    assert 2_000 < large < 2_600 and 1_000 < small < 1_300
+    price = round(small * 3 / 1_000_000, 6)
     basis = "local_usage_rate_estimate"
     assert proxy.session["requests"] == 2 and proxy.session["output_tokens"] == 0
-    assert proxy.session["cost"] == pytest.approx(0.011)
+    assert proxy.session["cost"] == pytest.approx(0.008 + price, abs=1e-6)
     assert _cost_rows(proxy, tmp_path) == [
-        ("unknown", 2_000, 0, 0.008, basis),
-        (SONNET, 1_000, 0, 0.003, basis),
+        ("unknown", large, 0, 0.008, basis),
+        (SONNET, small, 0, price, basis),
     ]
+
+
+@pytest.mark.parametrize(
+    ("cap", "limit"), [("ROLLING_PER_FLEET_TOKENS", "20000"), ("ROLLING_PER_FLEET_COST_USD", "0.1")]
+)
+@pytest.mark.parametrize("model", [HAIKU, SONNET, OPUS])
+def test_a_sent_batch_counts_at_least_as_in_1_38(proxy, monkeypatch, model, cap, limit):
+    """Text of another script has more bytes than characters."""
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_CAPS_ENABLED", "1")
+    monkeypatch.setenv(f"TOKENPAK_GUARD_{cap}", limit)
+    _forget(monkeypatch)
+    requests = [
+        {"custom_id": f"r{n}", "params": _params("文" * 200, model=model)} for n in range(100)
+    ]
+    body = json.dumps({"requests": requests}, ensure_ascii=False).encode()
+    assert _send(proxy, body)[0] == 200
+    assert proxy.monitor.flush()
+    _forget(monkeypatch)
+    assert _send(proxy, body.replace(b"r0", b"s0"))[0] == 402
+    assert len(proxy.received) == 1
+
+
+def _plan() -> str | None:
+    return (execution_ledger.lookup_plan("tip-plan-batch-42") or {}).get("status")
+
+
+@pytest.mark.parametrize("path", [BATCHES, "/v1/messages/a-new-name", "/v1/messages"])
+def test_a_retry_after_a_restart_is_not_sent_twice(proxy, monkeypatch, path):
+    headers = {**_CLAUDE, "X-Request-ID": "batch-42"}
+    during = []
+
+    def answer(request):
+        during.append(_plan())
+        return httpx.Response(200, json={})
+
+    proxy.answer = answer
+    body = SMALL if path == BATCHES else _params()
+    # The proxy ends before it can store the outcome.
+    with monkeypatch.context() as crash:
+        crash.setattr(server, "_execution_ledger_complete_plan", lambda plan: False)
+        crash.setattr(server, "_execution_ledger_fail_plan", lambda plan, reason: None)
+        assert _send(proxy, body, path, headers)[0] == 200
+    assert execution_ledger.recover_orphaned_plans()
+    status, error = _send(proxy, body, path, headers)
+    assert (status, error["type"], len(proxy.received)) == (502, "proxy_restart_detected", 1)
+    # The client was told once. It decides, and a request that ended is not stopped.
+    for sent in (2, 3):
+        assert _send(proxy, body, path, headers)[0] == 200
+        assert (_plan(), len(proxy.received)) == ("completed", sent)
+        assert not execution_ledger.recover_orphaned_plans()
+    assert during == ["in_flight"] * 3
+
+
+@pytest.mark.parametrize("status", [200, 400, 502])
+def test_the_plan_of_a_batch_ends_with_its_answer(proxy, status):
+    proxy.answer = lambda request: httpx.Response(status, json={})
+    assert _send(proxy, SMALL, headers={**_CLAUDE, "X-Request-ID": "batch-42"})[0] == status
+    # Behind a gateway error the batch can exist.
+    assert _plan() == ("failed" if status == 502 else "completed")
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", BATCHES + "/mb_1/cancel"),
+        ("POST", "/v1/messages/count_tokens"),
+        ("GET", BATCHES),
+        ("GET", BATCHES + "/mb_1"),
+        ("GET", BATCHES + "/mb_1/results"),
+    ],
+)
+def test_a_free_request_has_no_plan(proxy, method, path):
+    headers = {**_CLAUDE, "X-Request-ID": "batch-42"}
+    body = _params() if method == "POST" else None
+    assert proxy.send(method, path, body, headers).status == 200
+    assert _plan() is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "sends"),
+    [(429, 3), (503, 3), (500, 1), (502, 1), (504, 1), (529, 1)]
+    + [(httpx.ConnectError, 3), (httpx.ReadTimeout, 1), (httpx.ReadError, 1)],
+)
+def test_a_batch_is_sent_again_only_when_the_provider_did_not_take_it(
+    proxy, monkeypatch, answer, sends
+):
+    """The same sends as in 1.38.0."""
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RETRY_BASE_WAIT", "0.01")
+
+    def fail(request):
+        if isinstance(answer, int):
+            return httpx.Response(answer, json={})
+        raise answer("no answer")
+
+    proxy.answer = fail
+    assert _send(proxy, SMALL)[0] == (answer if isinstance(answer, int) else 502)
+    assert len(proxy.received) == sends
+
+
+# Each step of the proxy that only inference requests have, by its first statement, and
+# why a batch does without it. A step that protects money or data asks ``_is_guarded``.
+_ONLY_INFERENCE = {
+    "_is_batch = _is_guarded and (not is_model_request)": "names the others",
+    "_is_unbounded_dlp_target = ": "a batch is in is_dlp_scanned_target",
+    "is_streaming = _url_is_streaming": "how the answer is read",
+    "_raw_spool_started = True": "how the answer is read",
+    "sse_buffer += chunk": "usage of a stream, a batch has none",
+    "sse_observation_buffer = sse_buffer": "usage of a stream, a batch has none",
+    "from .streaming import IncrementalUsageTracker": "usage of a stream, a batch has none",
+    "if _inflight_tracker is not None:": "usage of a stream, a batch has none",
+    "from .inflight_registry import mark_ttfb": "display",
+    "body_for_metrics = ": "usage of an answer, a batch has none",
+    "if not _charge_unknown:": "cost row from the usage, see _record_batch",
+    "trace = PipelineTrace(": "display",
+    "import logging as _logging": "display",
+    "_ph = _compute_stable_prefix_hash(body)": "display",
+    "ps.compression_stats.record_compression(": "display",
+    "_rr_failure = ''": "optimization: advice to start a new session",
+    "try: from tokenpak.proxy.cache_invalidator import": "optimization: a log of cache changes",
+    "try: from tokenpak.proxy.request_pipeline import": "optimization: a forecast in the answer",
+    "_cb_provider = ": "health of the provider, a refused request is free",
+    "if get_rate_limit_registry().is_open(_cb_provider):": "health of the provider",
+    "_record_upstream_limit(": "health of the provider",
+    "if body:": "schema of one message, not of a batch",
+    "auth_err = validate_auth(": "the provider refuses a request without a key",
+}
+
+
+def test_each_step_for_inference_only_has_a_decision_about_batches():
+    tree = ast.parse(inspect.getsource(server))
+    statements = [node for node in ast.walk(tree) if isinstance(node, (ast.If, ast.Assign))]
+    found = set()
+    for node in statements:
+        asked = node.test if isinstance(node, ast.If) else node.value
+        if "is_model_request" in {n.id for n in ast.walk(asked) if isinstance(n, ast.Name)}:
+            text = ast.unparse(node.body[0] if isinstance(node, ast.If) else node)
+            found.add(" ".join(text.split()))
+    names = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "is_model_request"]
+    known = {step for step in found if step.startswith(tuple(_ONLY_INFERENCE))}
+    assert found == known, "Decide: does this step protect the money or the data of a batch?"
+    assert all(any(step.startswith(name) for step in found) for name in _ONLY_INFERENCE)
+    assert len(names) == 25, "A new use of is_model_request: decide about batches above."
 
 
 @pytest.mark.parametrize("status", [400, 429, 500, 502])
