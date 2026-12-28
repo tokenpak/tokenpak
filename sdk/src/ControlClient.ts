@@ -199,15 +199,41 @@ export class SessionRerouteError extends TokenPakError {
   }
 }
 
+/** No answer releases these, also when the proxy sends no `retryable`. */
+const HARD_STOPS: string[] = [
+  'tokenpak_guard_cancel_incomplete',
+  'tokenpak_guard_hold_already_settled',
+  'tokenpak_spend_guard_hard_blocked',
+  'tokenpak_spend_guard_rolling_cap_blocked',
+];
+
+/** `_ERROR_TYPES` in tokenpak/protocol/control_plane_contract.py has the same ones. */
+const GUARD_ERROR_TYPES: string[] = [
+  'tokenpak_guard_cancel_incomplete',
+  'tokenpak_guard_evaluator_body_refused',
+  'tokenpak_guard_hold_already_settled',
+  'tokenpak_guard_replay_route_mismatch',
+  'tokenpak_reroute_unavailable',
+  'tokenpak_spend_guard_blocked',
+  'tokenpak_spend_guard_cancelled',
+  'tokenpak_spend_guard_estimate',
+  'tokenpak_spend_guard_hard_blocked',
+  'tokenpak_spend_guard_pending',
+  'tokenpak_spend_guard_reprompt',
+  'tokenpak_spend_guard_reservation_blocked',
+  'tokenpak_spend_guard_rolling_cap_blocked',
+  'tokenpak_spend_guard_unavailable',
+];
+
 /**
- * Translate a TokenPak HTTP 402 JSON body into a typed SpendGuardBlockedError
- * or SessionRerouteError, or return null if the payload is not a TIP 402 error.
+ * Translate a TokenPak HTTP 402 or 503 JSON body into a typed SpendGuardBlockedError
+ * or SessionRerouteError, or return null if the payload is not an error of TokenPak.
  */
 export function parseControlPlaneError(
   statusCode: number | undefined,
   body: unknown
 ): SpendGuardBlockedError | SessionRerouteError | null {
-  if (statusCode !== 402 || !body || typeof body !== 'object') {
+  if ((statusCode !== 402 && statusCode !== 503) || !body || typeof body !== 'object') {
     return null;
   }
   const obj = body as Record<string, unknown>;
@@ -216,7 +242,7 @@ export function parseControlPlaneError(
       ? (obj.error as Record<string, unknown>)
       : obj;
   const errType = String(err.type ?? '');
-  const message = String(err.message ?? 'TokenPak control-plane intervention (HTTP 402)');
+  const message = String(err.message ?? 'TokenPak control-plane intervention (HTTP ' + statusCode + ')');
 
   if (errType === 'tokenpak_reroute_recommended') {
     const reasons = Array.isArray(err.reasons) ? err.reasons.map(String) : [];
@@ -224,7 +250,7 @@ export function parseControlPlaneError(
       err.topic_drift && typeof err.topic_drift === 'object'
         ? (err.topic_drift as Record<string, unknown>)
         : {};
-    return new SessionRerouteError(message, {
+    const found = new SessionRerouteError(message, {
       action: String(err.action ?? 'reroute'),
       cacheState: String(err.cache_state ?? 'unknown'),
       continueHorizonUsd: Number(err.continue_horizon_usd ?? 0),
@@ -242,14 +268,11 @@ export function parseControlPlaneError(
       bypassDirective: String(err.bypass_directive ?? '[TIP: reroute=skip]'),
       raw: body,
     });
+    return Object.assign(found, { statusCode });
   }
 
-  // No answer releases these, also when an earlier proxy sends no `retryable`.
-  const hardStop =
-    errType === 'tokenpak_spend_guard_hard_blocked' ||
-    errType === 'tokenpak_spend_guard_rolling_cap_blocked';
-  if (errType === 'tokenpak_spend_guard_blocked' || hardStop) {
-    return new SpendGuardBlockedError(message, {
+  if (GUARD_ERROR_TYPES.includes(errType)) {
+    const found = new SpendGuardBlockedError(message, {
       errorType: errType,
       reason: String(err.reason ?? ''),
       thresholdHit: typeof err.threshold_hit === 'string' ? err.threshold_hit : null,
@@ -266,9 +289,10 @@ export function parseControlPlaneError(
       pendingId: typeof err.pending_id === 'string' ? err.pending_id : null,
       approvalPrompt:
         typeof err.approval_prompt === 'string' ? err.approval_prompt : null,
-      retryable: Boolean(err.retryable ?? !hardStop),
+      retryable: Boolean(err.retryable ?? !HARD_STOPS.includes(errType)),
       raw: body,
     });
+    return Object.assign(found, { statusCode });
   }
 
   return null;

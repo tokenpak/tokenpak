@@ -225,6 +225,35 @@ describe('TIP Control-Plane TypeScript SDK', () => {
     }
   });
 
+  test.each([
+    ['tokenpak_guard_cancel_incomplete', 402, false],
+    ['tokenpak_guard_evaluator_body_refused', 402, true],
+    ['tokenpak_guard_hold_already_settled', 402, false],
+    ['tokenpak_guard_replay_route_mismatch', 402, true],
+    ['tokenpak_reroute_unavailable', 402, true],
+    ['tokenpak_spend_guard_blocked', 402, true],
+    ['tokenpak_spend_guard_cancelled', 402, true],
+    ['tokenpak_spend_guard_estimate', 402, true],
+    ['tokenpak_spend_guard_hard_blocked', 402, false],
+    ['tokenpak_spend_guard_pending', 402, true],
+    ['tokenpak_spend_guard_reprompt', 402, true],
+    ['tokenpak_spend_guard_reservation_blocked', 402, true],
+    ['tokenpak_spend_guard_rolling_cap_blocked', 402, false],
+    ['tokenpak_spend_guard_unavailable', 503, true],
+  ])('%s has a typed error', (type, status, byDefault) => {
+    for (const sent of [undefined, true, false]) {
+      const error = { type, message: 'Not sent.', retryable: sent };
+      const found = parseControlPlaneError(status, { error }) as SpendGuardBlockedError;
+      expect(found).toBeInstanceOf(SpendGuardBlockedError);
+      expect(found.errorType).toBe(type);
+      expect(found.statusCode).toBe(status);
+      expect(found.retryable).toBe(sent ?? byDefault);
+      expect(parseControlPlaneError(500, { error })).toBeNull();
+    }
+    const own = { error: { type: 'service_unavailable', message: 'Busy.' } };
+    expect(parseControlPlaneError(status, own)).toBeNull();
+  });
+
   test('parseRerouteHeaders & tipDirective helpers work cleanly', () => {
     const summary = parseRerouteHeaders({
       'X-TokenPak-Reroute': 'warn_reroute',

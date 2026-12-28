@@ -144,8 +144,8 @@ export declare class SessionRerouteError extends TokenPakError {
     constructor(message: string, details: SessionRerouteErrorDetails);
 }
 /**
- * Translate a TokenPak HTTP 402 JSON body into a typed SpendGuardBlockedError
- * or SessionRerouteError, or return null if the payload is not a TIP 402 error.
+ * Translate a TokenPak HTTP 402 or 503 JSON body into a typed SpendGuardBlockedError
+ * or SessionRerouteError, or return null if the payload is not an error of TokenPak.
  */
 export declare function parseControlPlaneError(statusCode: number | undefined, body: unknown): SpendGuardBlockedError | SessionRerouteError | null;
 /**

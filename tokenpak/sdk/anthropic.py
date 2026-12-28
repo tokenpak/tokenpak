@@ -199,10 +199,9 @@ class AnthropicAdapter(TokenPakAdapter):
                 err_body = resp.json()
             except Exception:
                 err_body = resp.text
-            if resp.status_code == 402:
-                typed = _parse_control_plane_error(402, err_body)
-                if typed is not None:
-                    raise typed
+            typed = _parse_control_plane_error(resp.status_code, err_body)
+            if typed is not None:
+                raise typed
             raise TokenPakAdapterError(
                 f"AnthropicAdapter.send: proxy returned HTTP {resp.status_code}.",
                 status_code=resp.status_code,
