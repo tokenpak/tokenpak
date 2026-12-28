@@ -27,6 +27,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, NamedTuple
 
+from tokenpak.core._handoff_mode import HANDOFF_MODES, HANDOFF_VARIABLE, resolve_handoff_mode
 from tokenpak.core.config_loader import GUARD_SECTIONS, _deep_get
 
 #: Settings that a running proxy reads again for each use.
@@ -53,6 +54,7 @@ _MORE: dict[str, object] = {
     "reroute.enabled": True,
     "reroute.handoff_compression_ratio": 0.08,
     "reroute.handoff_dir": "",
+    "reroute.handoff_mode": None,
     "reroute.horizon_turns": 6,
     "reroute.max_handoff_tokens": 2500,
     "reroute.min_handoff_tokens": 400,
@@ -179,6 +181,7 @@ _CHECKED_FIELDS = (
 #: The words that a setting can have. YAML reads `off` without quotes as false.
 _WORDS = {
     "mode": ("strict", "safe", "hybrid", "aggressive", "transparent"),
+    "reroute.handoff_mode": HANDOFF_MODES,
     "reroute.mode": ("off", "false", "advise", "enforce"),
     "security.dlp_mode": ("block", "redact", "warn"),
     "validation.mode": ("off", "false", "warn", "strict"),
@@ -439,6 +442,9 @@ def check_variables(environ: Mapping[str, str], *, names: bool = True) -> list[P
             problems.append(
                 Problem(True, "TOKENPAK_DLP_MODE", "must be one of: block, redact, warn.")
             )
+    if not resolve_handoff_mode({}, environ).valid:
+        words = ", ".join(HANDOFF_MODES)
+        problems.append(Problem(True, HANDOFF_VARIABLE, f"must be one of: {words}."))
     settings = setting_variables() | _GUARD_VARIABLES
     try:
         known = known_settings()

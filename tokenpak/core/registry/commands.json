@@ -892,7 +892,7 @@
       "category": "TPK Spine",
       "description": "Continue-vs-cold-start session forecasting, topic-drift detection, and Handoff Paks",
       "aliases": [],
-      "usage": "/tokenpak reroute {status,check,simulate,pack} [options]",
+      "usage": "/tokenpak reroute {status,check,simulate,pack,transfer} [options]",
       "detail": "Calculate whether continuing an active cached or uncached session beats cold-starting a fresh session seeded with a compact Handoff Pak, accounting for cache TTL expiration penalties and off-topic pivots.",
       "related": [
         "cache-audit",

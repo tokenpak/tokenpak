@@ -52,11 +52,15 @@ from tokenpak.proxy.safe_log import log_safely
 
 from ._transition import Turn, limits_of, read_turn, strip_turn, with_limits
 from .approvals import (
+    THREAD_HEADER,
     ContextApprovals,
     ReplyClaimLost,
     UnreadableHistory,
+    _Answer,
+    _in_thread,
     _on_held_route,
     scope_key,
+    thread_of,
 )
 from .block_response import (
     ERR_BLOCKED,
@@ -185,7 +189,7 @@ def _ask_again(pending: PendingRequest) -> GuardOutcome:
     )
 
 
-def _uncertain_response(hold: Optional[PendingRequest]) -> GuardOutcome:
+def _uncertain_response(hold: Optional[PendingRequest], *, unnamed: bool = False) -> GuardOutcome:
     """Refuse a reply that does not name one held request. Nothing changes."""
     error: dict[str, Any] = {
         "type": ERR_BLOCKED,
@@ -201,6 +205,13 @@ def _uncertain_response(hold: Optional[PendingRequest]) -> GuardOutcome:
         "retryable": True,
         "recovery_status": "user_action_required",
     }
+    if unnamed:
+        error["message"] = (
+            "TokenPakGuard cannot tell which agent thread of this session sent this message, and "
+            "a request of a named one is held. Nothing was sent, and nothing was approved or "
+            "cancelled. First answer yes or no in the thread where the request was held. Then "
+            "send this message again."
+        )
     if hold is not None:
         error |= {"pending_id": hold.pending_id, "expires_at": hold.expires_at}
     return GuardOutcome(
@@ -431,7 +442,7 @@ def _inbound_hold(
     if session_id and (len(parts) > 1 or hold is not None):
         try:
             count, asked_by = approvals.last_question(
-                scope_key(session_id, "", headers), key, turn, session_id, body
+                scope_key(session_id, "", headers), key, turn, session_id, body, headers
             )
         except UnreadableHistory:
             readable = False
@@ -472,7 +483,7 @@ def _inbound_hold(
     if active and not asks and parse_intent(stripped, 1) == Intent.NEGATIVE:
         intent = Intent.NEGATIVE
     if hold is None and not subagent and intent == Intent.NEGATIVE:
-        hold = store.latest_hold(session_id, model=model, headers={})
+        hold = store.latest_hold(session_id, model=model, headers=_unscoped(headers))
     typed = has_human_text(stripped)
     if intent == Intent.NEGATIVE and tip is not None and not tip.cancel:
         tip = limits_of(tip, estimate=True)  # A "no" with an approval approves nothing.
@@ -556,7 +567,9 @@ def _inbound_hold(
             uncertain = any(part.media for part in parts[:lead]) and not asked_now
     elif hold is None and approves and intent == Intent.POSITIVE and not subagent:
         # It can be the reply to an open hold that is damaged, which nobody can read.
-        uncertain = store._has_corrupt_open_hold(session_id)
+        uncertain = store._has_corrupt_open_hold(session_id, headers)
+    if cancels or approves:
+        uncertain = uncertain or _unnamed_reply(store, session_id, headers)
     if hold is not None and hold.created_at > seen_at and (approves or cancels):
         uncertain = True  # Another request opened it after this reply arrived.
     return _Reply(
@@ -575,6 +588,18 @@ def _inbound_hold(
         asked_by=asked_by,
         uncertain=uncertain,
     )
+
+
+def _unscoped(headers: dict[str, str]) -> dict[str, str]:
+    """The headers without the principal, but with the thread."""
+    return {k: v for k, v in headers.items() if k.lower() == THREAD_HEADER}
+
+
+def _unnamed_reply(store: PendingStore, session_id: str, headers: dict[str, str]) -> bool:
+    """Whether a reply names no thread while a hold of the session has one."""
+    if _subagent(headers) or thread_of(headers):
+        return False
+    return store._held_for_a_named_thread(session_id)
 
 
 def _approves(tip: Optional[TIPDirective], intent: Intent) -> bool:
@@ -897,7 +922,8 @@ def _resolve_inbound(
             pending_id=pending.pending_id if pending else "",
             tip=tip_directive,
         )
-        return InboundGuardResult(outcome=_uncertain_response(pending))
+        unnamed = _unnamed_reply(store, session_id, headers)
+        return InboundGuardResult(outcome=_uncertain_response(pending, unnamed=unnamed))
 
     def cancel(pending: Optional[PendingRequest], reason: str) -> InboundGuardResult:
         hold_id = pending.pending_id if pending else ""
@@ -917,7 +943,7 @@ def _resolve_inbound(
             )
             failed = "" if done else why
         lost = bool(failed) and failed not in _REVOCATION_INCOMPLETE
-        if not failed and store._has_corrupt_open_hold(session_id):
+        if not failed and store._has_corrupt_open_hold(session_id, headers):
             failed = "corrupt_open_hold_in_session"
         elif corrupted:
             failed = "corrupted_session_hold_headers"
@@ -962,7 +988,7 @@ def _resolve_inbound(
             hold is not None
             and hold.expires_at > time.time()
             and reply.approves
-            and approvals.answered_another(approval_key, _reply_to(hold, body, reply.reply_at))
+            and _answered_another(approvals, approval_key, hold, body, reply.reply_at)
         ):
             # It is known: this reply approved its own question before.
             return InboundGuardResult(outcome=_held_response(hold))
@@ -985,7 +1011,7 @@ def _resolve_inbound(
         if not subagent and existing is None:
             existing = store.latest_hold(session_id, headers=headers)
             if existing is None:
-                existing = store.latest_hold(session_id, model=model, headers={})
+                existing = store.latest_hold(session_id, model=model, headers=_unscoped(headers))
             if existing and (
                 existing.created_at > seen_at
                 or _asked_elsewhere(existing, reply.asked_by, reply.question_key)
@@ -996,7 +1022,7 @@ def _resolve_inbound(
             if not subagent:
                 result = cancel(existing, "tip_directive_cancel")
                 if result.outcome is not None and result.outcome.kind == "cancel":
-                    store.discard_expired(session_id)
+                    store.discard_expired(session_id, headers=headers)
                 return result
             return InboundGuardResult(
                 outcome=GuardOutcome(
@@ -1015,7 +1041,7 @@ def _resolve_inbound(
         hold is None
         and not subagent
         and reply.intent == Intent.NEGATIVE
-        and store._has_corrupt_open_hold(session_id)
+        and store._has_corrupt_open_hold(session_id, headers)
     ):
         return cancel(None, "pending_intent_resolved:negative")
 
@@ -1030,6 +1056,15 @@ def _resolve_inbound(
         directive_turn, added, used = _directive_usage(
             approvals, session_id, subagent, approval_key, session_scope_key, body, reply.reply_at
         )
+        # Also in front of a tool result it can be for the hold of a named thread, but not
+        # when it came before: then the tool loop of an accepted request goes on.
+        if (
+            (tip_directive.allow_scope or tip_directive.bypass)
+            and not tip_directive.estimate_only
+            and _unnamed_reply(store, session_id, headers)
+            and not approvals.reply_used(session_scope_key, f"{directive_turn}:seen")
+        ):
+            return refuse(hold)
         if added or (not persistent and used):
             tip_directive = with_limits(
                 None if used else _without_approval(tip_directive), reply.limits
@@ -1044,7 +1079,9 @@ def _resolve_inbound(
     recent = (
         None
         if subagent or final_body is not None
-        else store.recent_block_by_hash(request_hash, within_seconds=30.0, session_id=session_id)
+        else store.recent_block_by_hash(
+            request_hash, within_seconds=30.0, session_id=session_id, headers=headers
+        )
     )
     if (
         recent is not None
@@ -1120,12 +1157,15 @@ def _resolve_inbound(
         if not expired:
             return waiting
         approving = False
-    reply_hash = directive_turn or approval_fingerprint(forward_body)
+    # A directive is used for the whole session, a bare answer only in its thread.
+    words = approval_fingerprint(forward_body)
+    reply_hash = directive_turn or _in_thread(hold.raw_request_headers, words)
     # The text behind a used directive ("go") is used too.
     if approving and (
         spent
         or approvals.reply_used(approval_key, reply_hash)
-        or approvals.answered_another(approval_key, _reply_to(hold, body, reply.reply_at))
+        or approvals.reply_used(approval_key, directive_turn or words)  # Stored with no thread.
+        or _answered_another(approvals, approval_key, hold, body, reply.reply_at)
     ):
         if not expired:
             return waiting
@@ -1645,7 +1685,7 @@ def _admit_final(
             if scope_replay is not None
             else (late_pending.pending_id if late_pending is not None else "")
         )
-        store.discard_expired(session_id, keep_id=keep_id)
+        store.discard_expired(session_id, keep_id=keep_id, headers=headers)
 
     # Commit directive turn-dedup tracking and enforce final_model approval_key.
     persistent = tip_directive is not None and tip_directive.allow_scope in ("15m", "session")
@@ -1677,7 +1717,9 @@ def _admit_final(
     # retries from inserting duplicate holds for identical bodies/models).
     if scope_replay is None and not subagent and not _tip_acts(tip_directive):
         post_hash = hash_request(eval_body, final_model)
-        recent = store.recent_block_by_hash(post_hash, within_seconds=30.0, session_id=session_id)
+        recent = store.recent_block_by_hash(
+            post_hash, within_seconds=30.0, session_id=session_id, headers=headers
+        )
         if (
             recent is not None
             and recent.status in ("pending", "expired", "discarded")
@@ -2101,7 +2143,8 @@ def _admit_final(
             # An approval outside this band's scope leaves the original hold
             # available for a one-request approval, without adding another row.
             return _held_response(scope_replay)
-        if subagent or not session_id:
+        # A hold that nobody can answer would only stop its session.
+        if subagent or not session_id or thread_of(headers) is None:
             _audit(
                 cfg,
                 "block",
@@ -2295,10 +2338,19 @@ def _held_turn(pending: PendingRequest) -> str:
     return approval_turn(pending.raw_request_blob)
 
 
-def _reply_to(pending: PendingRequest, body: bytes, reply_at: int) -> tuple[str, str]:
+def _reply_to(pending: PendingRequest, body: bytes, reply_at: int) -> _Answer:
     """The keys of a reply, and of that reply together with the question of a hold."""
-    reply = f"reply:{approval_turn(body, reply_at)}"
-    return reply, f"{reply}:{_held_turn(pending)}"
+    turn, held = approval_turn(body, reply_at), _held_turn(pending)
+    own = _in_thread(pending.raw_request_headers, turn)
+    return (f"reply:{own}", f"reply:{own}:{held}"), (f"reply:{turn}", f"reply:{turn}:{held}")
+
+
+def _answered_another(
+    approvals: ContextApprovals, key: str, hold: PendingRequest, body: bytes, reply_at: int
+) -> bool:
+    """Whether this reply was for another question of its thread, or of an unknown one."""
+    # An earlier version stored the answer without its thread.
+    return any(approvals.answered_another(key, keys) for keys in _reply_to(hold, body, reply_at))
 
 
 def _question(pending: PendingRequest, body: bytes) -> str:

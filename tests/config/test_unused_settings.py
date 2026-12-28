@@ -501,7 +501,8 @@ def test_doctor_fix_writes_a_file_that_all_commands_accept(home, monkeypatch, ca
         path.write_text(before)
     run_doctor(fix=True)
     shown = capsys.readouterr().out
-    assert path.read_text(encoding="utf-8") == loader.generate_default_yaml()
+    new = "" if before else "reroute:\n  handoff_mode: confirm\n"
+    assert path.read_text(encoding="utf-8") == loader.generate_default_yaml() + new
     assert not (home / "config.json").exists()
     assert check_file(path) == []
     assert _run(monkeypatch, "config", "validate") == 0

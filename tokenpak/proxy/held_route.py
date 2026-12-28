@@ -9,19 +9,30 @@ some providers name the model in the URL, not in the body.
 from __future__ import annotations
 
 import json
+import os.path
+import time
 from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import suppress
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from tokenpak.proxy.circuit_breaker import provider_from_url
 from tokenpak.proxy.tokenpak_guard.contracts import GuardOutcome, PendingRequest
 from tokenpak.proxy.tokenpak_guard.contracts import TIPDirective as _TIPDirective
-from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+from tokenpak.proxy.tokenpak_guard.pending import PendingStore, peek_hold
 from tokenpak.proxy.url_credentials import (
     CREDENTIAL_HEADERS,
     credential_kinds,
     without_credentials,
 )
+
+if TYPE_CHECKING:
+    from tokenpak.proxy.reroute import RerouteConfig, RerouteDecision
+
+#: Above this size only the command for a preview is shown. The forecast and the check of a
+#: handoff read the whole request and cannot be stopped halfway.
+_MAX_AUTOMATIC_PREVIEW_BYTES = 2 * 1024 * 1024
 
 
 def describe(sent_url: str, target_url: str, headers: Mapping[str, str]) -> str:
@@ -64,6 +75,34 @@ def _forget_spent_skip() -> None:
         HELD_ROUTE.set(json.dumps(route[:3]))
 
 
+def _forecast(held: PendingRequest, payload: Any, cfg: RerouteConfig) -> RerouteDecision | None:
+    """Compare the held request with a fresh session. Writes and sends nothing."""
+    from tokenpak.proxy.reroute import evaluate_reroute
+
+    if not isinstance(payload, dict) or not (
+        isinstance(payload.get("messages"), list) or isinstance(payload.get("input"), (list, str))
+    ):
+        return None
+    # Importing MONITOR_DB resolves a path on disk. Only the forecast
+    # needs it; if the path cannot be resolved, fall back to a
+    # history-free forecast (db_path=None) so enforce still gives the
+    # normal pause with its way out and advise stays optional.
+    db_path: str | None = None
+    with suppress(Exception):
+        from tokenpak.proxy.config import MONITOR_DB
+
+        db_path = MONITOR_DB
+
+    return evaluate_reroute(
+        {**payload, "model": held.model},
+        db_path=db_path,
+        session_id=held.session_id,
+        config=cfg,
+        include_handoff=False,
+        live_request=True,
+    )
+
+
 def _replay_pause(
     held: PendingRequest,
     body: bytes,
@@ -76,7 +115,6 @@ def _replay_pause(
     from tokenpak.proxy.reroute import (
         build_reroute_block_response,
         checked_decision,
-        evaluate_reroute,
         load_reroute_config,
     )
 
@@ -99,30 +137,7 @@ def _replay_pause(
         return None
 
     def forecast():
-        payload = shared_json.read(body, "replace")
-        if not isinstance(payload, dict) or not (
-            isinstance(payload.get("messages"), list)
-            or isinstance(payload.get("input"), (list, str))
-        ):
-            return None
-        # Importing MONITOR_DB resolves a path on disk. Only the forecast
-        # needs it; if the path cannot be resolved, fall back to a
-        # history-free forecast (db_path=None) so enforce still gives the
-        # normal pause with its way out and advise stays optional.
-        db_path: str | None = None
-        with suppress(Exception):
-            from tokenpak.proxy.config import MONITOR_DB
-
-            db_path = MONITOR_DB
-
-        return evaluate_reroute(
-            {**payload, "model": held.model},
-            db_path=db_path,
-            session_id=held.session_id,
-            config=cfg,
-            include_handoff=False,
-            live_request=True,
-        )
+        return _forecast(held, shared_json.read(body, "replace"), cfg)
 
     if cfg.mode == "advise":
         # Advice is optional. Attach it only if the evaluator actually selects
@@ -182,6 +197,105 @@ def _replay_pause(
         http_status=402,
         pending_id=held.pending_id,
     )
+
+
+def _with_handoff(outcome: GuardOutcome) -> GuardOutcome:
+    """*outcome* with the choices for its open hold: send once, cancel, or a new session.
+
+    Only a handoff preference that somebody wrote adds them. Sends nothing, changes no hold
+    and repeats no text of the request. After any failure the answer stays as it was.
+    """
+    if outcome.kind not in ("block", "reprompt") or not outcome.pending_id:
+        return outcome
+    try:
+        from tokenpak.proxy.reroute import load_reroute_config
+
+        cfg = load_reroute_config()
+        if cfg.handoff.effective not in ("advise", "confirm"):
+            return outcome
+        payload = json.loads(outcome.response_body or b"{}")
+        if not _add_choices(payload["error"], outcome.pending_id, cfg):
+            return outcome
+        return replace(outcome, response_body=json.dumps(payload).encode())
+    except Exception:
+        return outcome
+
+
+def _transfer_places(cfg: RerouteConfig) -> tuple[str, str]:
+    """The database of the holds and the folder of the handoffs of this proxy, both absolute.
+
+    A command names them, because another terminal can have another folder, home or variable.
+    """
+    from tokenpak.core._guard_path import _expand_guard_path
+    from tokenpak.proxy._handoff_transfer import _transfer_folder
+    from tokenpak.proxy.tokenpak_guard.policy import load_config
+
+    folder = os.path.abspath(_transfer_folder(cfg))
+    return str(_expand_guard_path(load_config().audit_db_path)), folder
+
+
+def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> bool:
+    from tokenpak.proxy._handoff_transfer import preview_held_transfer, transfer_command
+    from tokenpak.proxy.reroute import request_messages
+    from tokenpak.proxy.tokenpak_guard.orchestrator import _unnamed_reply
+
+    # An answer that ``yes`` cannot release, such as a pause of Session Reroute, has neither.
+    if not (error.get("requires_approval") or error.get("approval_prompt")):
+        return False
+    store, folder = _transfer_places(cfg)
+    found = peek_hold(store, hold_id)  # Without a database this fails, and the answer stays.
+    if found is None or found[0].status != "pending" or found[0].expires_at <= time.time():
+        return False
+    held = found[0]
+    # The guard refuses each reply to it while a hold of a named thread is open.
+    if _unnamed_reply(PendingStore(store), held.session_id, held.raw_request_headers):
+        return False
+
+    target = ("--hold-id", hold_id), ("--destination", "new-session")
+    places = ("--db", store), ("--transfer-dir", folder)
+    look = transfer_command(*target, *places)
+    handoff: dict[str, Any] = {**cfg.handoff.to_dict(), "recommended": False}
+    fresh = {"id": "reroute", "label": "Continue in a new session", "preview_command": look}
+    text = f" To continue in a new session instead, look at the handoff in a terminal: {look}"
+
+    skipped = json.loads(held.held_route or "[]")[3:] == ["reroute=skip"]
+    small = len(held.raw_request_blob) <= _MAX_AUTOMATIC_PREVIEW_BYTES
+    if cfg.handoff.effective == "confirm" and small and not skipped:
+        body = json.loads(held.raw_request_blob)
+        decision = _forecast(held, body, cfg)
+        if decision is not None and decision.action == "reroute":
+            preview = preview_held_transfer(hold_id, destination="new-session", audit_db_path=store)
+            count, size = len(request_messages(body)), len(preview.seed_prompt)
+            handoff |= {
+                "recommended": True,
+                "has_task": preview.has_task,
+                "messages": count,
+                "characters": size,
+                "savings_usd": round(decision.savings_usd, 6),
+            }
+            text = (
+                " Session Reroute recommends a new session (estimated saving"
+                f" ${decision.savings_usd:.2f} over {decision.horizon_turns} turns). The handoff"
+                f" has {'a task' if preview.has_task else 'no task'}, {size:,} characters from"
+                f" {count:,} messages. Look at it in a terminal: {look}"
+            )
+            if preview.has_task:
+                digest = ("--confirmation-digest", preview.binding.confirmation_digest)
+                fresh["command"] = transfer_command(*target, digest, *places) + " --confirm"
+                text += f" Start fresh, which closes this hold: {fresh['command']}"
+    if cfg.handoff.configured == "auto" or not cfg.handoff.valid:
+        text += f" (Handoff preference: {cfg.handoff.reason}.)"
+
+    if not any(word in error["message"] for word in ("'no'", "yes or no")):
+        text = " Reply 'no' to cancel." + text
+    error["actions"] = [
+        {"id": "continue_once", "label": "Send this request once", "reply": "yes"},
+        {"id": "cancel", "label": "Cancel this request", "reply": "no"},
+        fresh,
+    ]
+    error["handoff"] = handoff
+    error["message"] += text
+    return True
 
 
 def _place(destination: str) -> str:

@@ -877,6 +877,20 @@ def _preserved_profile_sections(existing: Path | None) -> tuple[JsonObject, Json
     return preserved_features, preserved_sdk
 
 
+def _handoff_preference(existing: Path | None) -> JsonObject:
+    """The ``reroute`` settings to keep of the *existing* file."""
+    from tokenpak.core.config_loader import read_file
+
+    if existing is None:
+        return {}
+    try:
+        section = read_file(existing).get("reroute")
+    except (OSError, ValueError):
+        section = None
+    value = section.get("handoff_mode") if isinstance(section, dict) else None
+    return {} if value is None else {"handoff_mode": value}
+
+
 def _sdk_profile_features(existing: Path | None) -> JsonObject:
     """Compatibility wrapper returning the preserved ``features`` section."""
     return _preserved_profile_sections(existing)[0]
@@ -1007,6 +1021,8 @@ def cmd_init(args: CommandArgs) -> int:
     }
     if vault_path:
         config["vault_path"] = vault_path
+    if handoff := _handoff_preference(existing_config):
+        config["reroute"] = handoff
     sdk_features, sdk_section = _preserved_profile_sections(existing_config)
     if sdk_features:
         config["features"] = sdk_features
@@ -1218,8 +1234,11 @@ def cmd_setup(args: CommandArgs) -> int:
     profile = get_profile(profile_name)
 
     reroute_mode = getattr(args, "reroute_mode", None)
+    reroute = _handoff_preference(existing_config)
     if reroute_mode in ("off", "advise", "enforce"):
-        config["reroute"] = {"mode": reroute_mode}
+        reroute = {"mode": reroute_mode, **reroute}
+    if reroute:
+        config["reroute"] = reroute
     # The local proxy has no daily budget cap. Spend Guard refuses unknown
     # keys and fails closed, so writing ``daily_budget_usd`` made every
     # proxied request return 402. Record nothing and say so instead.
@@ -6587,9 +6606,14 @@ def _exact_output_requested(args: CommandArgs) -> bool:
     return str(getattr(args, "format", "")).lower() in _MACHINE_OUTPUT_FORMATS - {"markdown"}
 
 
+def _is_offline_command(args: CommandArgs) -> bool:
+    """A held-request transfer promises to send nothing, and its preview to write nothing."""
+    return args.command == "reroute" and getattr(args, "reroute_action", None) == "transfer"
+
+
 def _update_nudge_suppressed(args: CommandArgs) -> bool:
-    """Suppress automatic checks for machine, launcher, and long-running flows."""
-    if _machine_output_requested(args):
+    """Suppress automatic checks for machine, launcher, offline, and long-running flows."""
+    if _machine_output_requested(args) or _is_offline_command(args):
         return True
     if getattr(args, "watch", False):
         return True
@@ -7994,7 +8018,8 @@ def _main() -> None:
     # ── First-run welcome ──────────────────────────────────────────────────────
     machine_output = _machine_output_requested(args)
     suppress_update_nudge = _update_nudge_suppressed(args)
-    if _is_first_run() and args.command not in ("help",) and not machine_output:
+    quiet_start = machine_output or args.command == "help" or _is_offline_command(args)
+    if not quiet_start and _is_first_run():
         print(
             "Welcome to TokenPak! It looks like this is your first time.\n"
             "   First measured receipt: "

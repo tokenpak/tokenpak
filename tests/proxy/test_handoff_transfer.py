@@ -805,6 +805,7 @@ def test_b6_interrupted_commit_recovery_orphan_cleanup_and_honest_status_write_f
         json.dumps(
             {
                 "hold_id": held2_orphan.pending_id,
+                "stage_nonce": "a" * 32,
                 "store_fingerprint": ht._store_fingerprint(db),
             }
         ),

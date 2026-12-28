@@ -32,6 +32,7 @@ Add a `reroute:` block to your TokenPak `config.yaml` (or use `TOKENPAK_REROUTE_
 reroute:
   enabled: true
   mode: advise                 # off | advise | enforce
+  handoff_mode: confirm        # advise | confirm | auto, see "Handoff preference"
   horizon_turns: 6             # lookahead turns for break-even calculation
   min_history_tokens: 12000    # ignore short sessions below this history size
   min_savings_usd: 0.02        # minimum projected USD savings over horizon
@@ -45,6 +46,7 @@ Environment variable overrides:
 
 - `TOKENPAK_REROUTE_ENABLED=1|0`
 - `TOKENPAK_REROUTE_MODE=off|advise|enforce`
+- `TOKENPAK_REROUTE_HANDOFF_MODE=advise|confirm|auto`
 - `TOKENPAK_REROUTE_HORIZON_TURNS=6`
 - `TOKENPAK_REROUTE_MIN_HISTORY_TOKENS=12000`
 - `TOKENPAK_REROUTE_MIN_SAVINGS_USD=0.02`
@@ -52,6 +54,28 @@ Environment variable overrides:
 - `TOKENPAK_REROUTE_DRIFT_THRESHOLD=0.72`
 - `TOKENPAK_REROUTE_CACHE_TTL_SECONDS=300`
 - `TOKENPAK_REROUTE_WRITE_HANDOFF=1|0`
+
+---
+
+## Handoff preference
+
+`reroute.handoff_mode` sets what the HTTP `402` of a held request offers besides `yes` and `no`:
+
+| Value | What the `402` adds |
+|-------|---------------------|
+| not set | Nothing. The answer is the same as in earlier versions. |
+| `advise` | The command that previews a handoff to a new session. |
+| `confirm` *(written by a new setup)* | The same. If the forecast for the held request says `reroute`, also the estimated saving, whether the handoff has a task, its size, and the command that confirms the transfer. |
+| `auto` | Not available in this version. It works as `confirm` and says so. |
+
+- `reroute.mode: off` wins over each value: the `402` then adds nothing. `tokenpak reroute transfer` still works when you type it.
+- Each command that makes the first configuration file writes `confirm`: `tokenpak setup`, `init`, `config init`, `home init`, `config set` and `doctor --fix`. An existing file does not get it, also when one of these commands replaces the file. `setup` and `init` then keep the value that it has.
+- A value that is not known is an error in `tokenpak config validate`. The proxy then uses `advise`.
+- `tokenpak reroute status` shows which preference applies and why.
+- The `402` offers nothing for a request without a thread name while a request of a named agent thread of the same session is held. The guard refuses a reply to it until the named one is answered.
+- TokenPak starts no client and sends nothing by itself. The commands name the database and the handoff folder of the proxy, so they do not depend on the folder or the variables of your terminal. On Windows they are for PowerShell: Git Bash and `cmd` read some paths in another way. The one confirmation is the command that you run, see [Move a held request into a new session](#move-a-held-request-into-a-new-session).
+
+The `402` never repeats text of your request. For a held request above 2 MB it has only the preview command, because TokenPak then makes no forecast. The limit covers the forecast only: the hold and the preview still read the whole request. When `reroute.mode: enforce` pauses a request, the answer keeps its own two choices and offers no transfer. If the forecast fails, or if the credential check refuses the handoff, the answer stays as it is without a preference. If your request had `[TPK: reroute=skip]`, TokenPak does not recommend a new session for it.
 
 ---
 
@@ -85,6 +109,38 @@ tokenpak reroute check --request-json request.json --pack
 # Generate and save a validated TIP-1.x Handoff Pak (.pak.json)
 tokenpak reroute pack --request-json request.json --out handoff.pak.json
 ```
+
+---
+
+## Move a held request into a new session
+
+When TokenPakGuard holds a request, you can continue its task in a new session instead of sending the large request. The hold must still be open (10 minutes by default).
+
+```bash
+# 1. List the open holds. The 402 answer also names the hold in `pending_id`
+tokenpak reroute transfer
+
+# 2. Preview the handoff. This sends nothing and changes nothing
+tokenpak reroute transfer --hold-id tpg_0123456789abcdef --destination new-session
+
+# 3. Run the command that the preview prints. It ends with --confirmation-digest ... --confirm
+
+# 4. Show the confirmed handoff again
+tokenpak reroute transfer --hold-id tpg_0123456789abcdef --retrieve
+```
+
+The confirm closes the hold, so the old request can no longer be sent, and prints the handoff. Paste it into a **new session**, or ask the agent there to call `load_pak` with the hold ID. A new conversation in the old session is not enough, because an `allow=15m` or `allow=session` approval counts for the whole session. `--destination` is a name that you choose. TokenPak refuses the ID of the held session, but it cannot check where you paste the text.
+
+- **The digest binds the preview.** It covers the hold, its expiry, the handoff text and the destination. If one of them differs, the confirm is refused and the hold stays as it was.
+- **Decline or cancel.** Without a confirm the hold stays open, and `yes` still sends the request. `--cancel` ends the hold and the approvals of its session.
+- **No task.** If the handoff shows neither a task nor candidates for one, the confirm is refused and the hold stays open.
+- **A failed delivery.** If the file of `--out` cannot be written, the hold is closed, but the handoff is saved. The command prints it, and `--retrieve` shows it again. For a handoff that needs a check of the reader, for example because it leaves out private instructions, `--json` and `--out` need `--reader-capabilities` and `--authorization-record`. The plain output does not.
+- **Approvals.** None move to the new session.
+- **Spending.** The preview shows the recorded cost of the held session. This total stays with the old session. A session limit (`session_block_cost_usd`) starts again in the new session. Rolling limits continue.
+- **The same request again.** If the old session sends the full request again after a transfer, it gets a new hold and a new question. A `yes` to it can repeat work that has moved.
+- **An older version.** It does not send a transferred request either.
+
+A confirmed handoff stays in `transfers` in the folder of the checked handoffs until you delete it. If a confirm stops before it closes the hold, the hold stays open and a file with the handoff text can stay. A later confirm removes that file after the proxy has recorded the end of its hold. It removes only a file that TokenPak made under that exact name, never a copy. If `--transfer-dir` names another folder than the one in your settings, an unfinished file `.tpk-handoff-*.tmp` stays until you delete it.
 
 ---
 

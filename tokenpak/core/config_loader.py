@@ -579,8 +579,12 @@ def _keep(path: Path) -> Path:
     return copy
 
 
+#: The mark of a new setup: each command that makes the first configuration file writes it.
+_NEW_SETUP = (("reroute", "handoff_mode"), "confirm")
+
+
 def replace_file(text: str) -> tuple[Path, Path | None]:
-    """Write *text* as the whole configuration.
+    """Write *text* as the whole configuration, with the mark of a new setup if it is one.
 
     Returns its path and the path of the copy of the file that was in effect.
     """
@@ -596,6 +600,8 @@ def _replace_file(text: str) -> tuple[Path, Path | None]:
         if file.exists() and may_write(file):
             copy = _keep(file)
             copies.append(copy)
+    if copy is None:
+        text = _text_with_value(text, *_NEW_SETUP)
     with _removed_on_error(copies):
         _write(path, text)
     if old != path and old.exists() and may_write(old):
@@ -746,6 +752,7 @@ def _save_settings(
         )
         if not sets_policy_ver:
             effective_changes.insert(0, (("features", "sdk_policy_version"), 2))
+        effective_changes.insert(0, _NEW_SETUP)
     lost = False
     for parts, value in effective_changes:
         data = _with_value(data, parts, value)

@@ -1266,12 +1266,13 @@ def test_a_failed_write_keeps_the_old_file(tmp_path, monkeypatch):
 
 def test_an_old_temporary_file_is_removed(tmp_path):
     config = reroute.RerouteConfig(handoff_dir=str(tmp_path))
-    names = [".tpk-handoff-old.tmp", ".tpk-handoff-new.tmp", "notes.tmp"]
+    names = [".tpk-handoff-old_1234.tmp", ".tpk-handoff-new_1234.tmp", "notes.tmp"]
+    names += [".tpk-handoff-notes.tmp", ".tpk-handoff-old_1234 - Copy.tmp"]
     folder = tmp_path / "checked"
     folder.mkdir()
     for name in names:
         (folder / name).touch()
-    for name in (names[0], names[2]):
+    for name in (names[0], *names[2:]):
         os.utime(folder / name, (1, 1))
     assert reroute.persist_handoff_pak({"a": 1}, "seed", config, "s")
     assert sorted(os.listdir(folder)) == sorted([name_of("s"), *names[1:]])

@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional
 
@@ -68,6 +70,41 @@ def _grant_key(key: str) -> str:
     return key if name == "" else hashlib.sha256(json.dumps([key, name]).encode()).hexdigest()
 
 
+#: Codex sends the session of the lead in ``session-id``, also for a sub-agent, and the
+#: thread of the agent that asks in ``thread-id``. A hold keeps it with its other headers.
+#: ``Turn.conversation`` is something else: the ``conversation`` field in the body.
+THREAD_HEADER = "thread-id"
+#: The keys of a reply and of that reply with its question: for its thread, and without one.
+_Answer = tuple[tuple[str, str], tuple[str, str]]
+_THREAD_RE = re.compile(r"[!-+\--~]{1,256}")  # Printable, without space or comma.
+
+
+def thread_of(headers: Mapping[str, object]) -> Optional[str]:
+    """The thread that these headers name, "" without one, None for a malformed one."""
+    found = {value for name, value in headers.items() if name.lower() == THREAD_HEADER}
+    if not found:
+        return ""
+    value = found.pop()
+    if found or not isinstance(value, str) or not _THREAD_RE.fullmatch(value):
+        return None
+    return value
+
+
+def same_thread(held: Mapping[str, object], request: Mapping[str, object]) -> bool:
+    """Whether a request can answer, or replace, a hold that was stored with ``held``.
+
+    Both name the same thread, or both name none. A malformed id owns nothing.
+    """
+    owner, asking = thread_of(held), thread_of(request)
+    return owner is not None and owner == asking
+
+
+def _in_thread(held: Mapping[str, object], reply: str) -> str:
+    """The identity of a bare answer to a hold. The same words of two threads differ."""
+    thread = thread_of(held)
+    return hashlib.sha256(f"{thread}:{reply}".encode()).hexdigest() if thread else reply
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the approval tables. Runs once per shared writer connection."""
     # The statement text is stored in sqlite_master and pinned by the
@@ -91,8 +128,9 @@ def _parse_strict_headers(raw_hdrs: object) -> dict[str, object] | None:
     """Strictly parse persisted ``raw_request_headers`` JSON.
 
     Returns ``None`` on empty/whitespace strings, malformed JSON, non-dict JSON,
-    non-string keys, or non-string principal-bearing headers (``x-tokenpak-fleet``
-    / ``x-tokenpak-agent``). Valid holds with no headers are stored as ``'{}'``.
+    non-string keys, or non-string headers that name the principal
+    (``x-tokenpak-fleet`` / ``x-tokenpak-agent``) or the thread. Valid holds
+    with no headers are stored as ``'{}'``.
     """
     if not isinstance(raw_hdrs, str) or not raw_hdrs.strip():
         return None
@@ -105,7 +143,7 @@ def _parse_strict_headers(raw_hdrs: object) -> dict[str, object] | None:
     for k, v in parsed.items():
         if not isinstance(k, str):
             return None
-        if k.lower() in _PRINCIPAL_HEADERS and not isinstance(v, str):
+        if k.lower() in (*_PRINCIPAL_HEADERS, THREAD_HEADER) and not isinstance(v, str):
             return None
     return parsed
 
@@ -323,13 +361,20 @@ class ContextApprovals:
             )
 
     def last_question(
-        self, session_key: str, key: str, turn: Turn, session_id: str, body: bytes
+        self,
+        session_key: str,
+        key: str,
+        turn: Turn,
+        session_id: str,
+        body: bytes,
+        request: Optional[dict[str, str]] = None,
     ) -> tuple[int, dict[str, bool]]:
         """The last question in front of the newest part of ``turn``, and its holds.
 
         The result is the number of parts up to its end, and the ids of every hold
         that asked it, each with whether it had the same conversation in front of
         it. Without a question it is ``(0, {})``. Raises :class:`UnreadableHistory`.
+        With the headers of the ``request`` only holds of its thread count.
         """
         find = "SELECT reply_hash FROM expired_approval_uses WHERE scope_key = ? AND "
         for low, high in _UNREADABLE:
@@ -356,6 +401,8 @@ class ContextApprovals:
                     raise UnreadableHistory(pending_id)
                 continue
             if scope_key(session_id, "", headers) != session_key:  # type: ignore[arg-type]
+                continue
+            if request is not None and not same_thread(headers, request):
                 continue
             try:
                 question = _asked(record, status)
@@ -472,7 +519,7 @@ class ContextApprovals:
     def _answered_another(conn: sqlite3.Connection, key: str, answer: tuple[str, str]) -> bool:
         found = conn.execute(
             "SELECT reply_hash FROM expired_approval_uses "
-            "WHERE scope_key = ? AND reply_hash IN (?, ?)",
+            "WHERE scope_key = ? AND reply_hash IN (?, ?) AND used_at > 0",
             (key, *answer),
         ).fetchall()
         return [row[0] for row in found] == [answer[0]]
@@ -487,12 +534,20 @@ class ContextApprovals:
         with self._connect() as conn:
             return self._answered_another(conn, key, answer)
 
-    def _record_answer(self, conn: sqlite3.Connection, key: str, answer: tuple[str, str]) -> None:
-        if self._answered_another(conn, key, answer):
-            raise ReplyClaimLost(answer[0])
+    def _record_answer(self, conn: sqlite3.Connection, key: str, answer: _Answer) -> None:
+        """Record the answer of a thread, and at the time 0 as an earlier version reads it.
+
+        That version knows no thread and reads no time, so after a rollback the reply
+        stays used. This version skips the time 0, so the threads stay apart.
+        """
+        own, plain = answer
+        if self._answered_another(conn, key, own):
+            raise ReplyClaimLost(own[0])
         conn.executemany(
-            "INSERT OR IGNORE INTO expired_approval_uses VALUES (?, ?, ?)",
-            [(key, name, time.time()) for name in answer],
+            "INSERT INTO expired_approval_uses VALUES (?, ?, ?) "
+            "ON CONFLICT(scope_key, reply_hash) "
+            "DO UPDATE SET used_at = max(used_at, excluded.used_at)",
+            [(key, name, 0) for name in plain] + [(key, name, time.time()) for name in own],
         )
 
     def claim_reply(self, key: str, reply_hash: str) -> bool:
@@ -516,7 +571,7 @@ class ContextApprovals:
         risk: RiskEstimate | None = None,
         grant_turn: str = "",
         session_scope_key: str = "",
-        answer: tuple[str, str] | None = None,
+        answer: _Answer | None = None,
     ) -> bool:
         """Consume a live (unexpired) hold, claim ``reply_hash``, and optionally save a grant atomically.
 
@@ -582,7 +637,7 @@ class ContextApprovals:
         tip: TIPDirective | None = None,
         risk: RiskEstimate | None = None,
         session_scope_key: str = "",
-        answer: tuple[str, str] | None = None,
+        answer: _Answer | None = None,
     ) -> bool:
         """Consume an expired hold, its approval(s), and optional persistent grant atomically."""
         from .pending import HoldDataError, _is_finite_ts, _row_to_pending, _transfer_recorded

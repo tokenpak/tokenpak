@@ -425,10 +425,10 @@ TIP Session Reroute: compare continuing a warm/expired/cold cached session again
   - `--authorization-record` — Optional JSON file with host-authenticated authorization scope and history
   - `--json` — Emit JSON output
 - `transfer`
-  - `--hold-id` — Pending hold ID (tpg_...)
-  - `--destination` — Target destination identifier (default: )
+  - `--hold-id` — Pending hold ID (tpg_...). Without it, list the open holds (default: )
+  - `--destination` — Name of the new session, not the held session (default: )
   - `--preview` — Build an ephemeral local preview (default)
-  - `--confirm` — Confirm and commit transfer bound to hold ID, generation, digest, and destination
+  - `--confirm` — Commit the previewed transfer: needs --destination and --confirmation-digest
   - `--decline` — Decline transfer and leave the hold pending
   - `--cancel` — Cancel the held request and end both replay and transfer
   - `--retrieve` — Retrieve the committed seed for an already-transferred hold (plain output prints human-readable seed_prompt; --json/--out enforce export gating)

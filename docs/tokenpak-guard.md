@@ -174,6 +174,40 @@ If [Session Reroute](reroute.md#approving-a-held-request-in-enforce-mode) also
 pauses that request, reply `[TPK: allow=once reroute=skip] continue` to proceed
 once or `no` to cancel. Mandatory limits still apply.
 
+### Continue in a new session
+
+If the held request is too large to be worth its price, move its task instead of sending it. `tokenpak reroute transfer`
+lists the open holds, shows a preview and prints the command that confirms it. The confirm closes the hold and prints
+a short handoff for a new session. No approval moves with it, and the recorded cost stays with the old session.
+See [Move a held request into a new session](reroute.md#move-a-held-request-into-a-new-session).
+
+With `reroute.handoff_mode` set, the `402` itself offers this. Its text names the same three choices as the
+field `actions`, for clients that show only `error.message`:
+
+```json
+"actions": [
+  {"id": "continue_once", "label": "Send this request once", "reply": "yes"},
+  {"id": "cancel", "label": "Cancel this request", "reply": "no"},
+  {"id": "reroute", "label": "Continue in a new session",
+   "preview_command": "tokenpak reroute transfer --hold-id tpg_... --destination new-session --db ... --transfer-dir ...",
+   "command": "tokenpak reroute transfer --hold-id tpg_... --destination new-session --confirmation-digest ... --db ... --transfer-dir ... --confirm"}
+],
+"handoff": {"configured": "confirm", "effective": "confirm", "source": "reroute.handoff_mode",
+            "reason": "set in reroute.handoff_mode", "auto_available": false, "recommended": true,
+            "has_task": true, "messages": 42, "characters": 2310, "savings_usd": 0.41}
+```
+
+`command` is there only with `confirm`, a recommendation and a task. A pause of Session Reroute (`mode: enforce`),
+hard stops, caps and blocks of a subagent have no `actions`. See [Handoff preference](reroute.md#handoff-preference).
+
+#### Implementation notes
+
+- **Mark of a new setup.** A new configuration file has `handoff_mode: confirm` written in it. That value is the
+  mark. `sdk_policy_version` is not used for it, because files of earlier versions can have it too.
+- **No value.** Without a value the answer does not change, not even by the offer that `advise` makes. So an upgrade
+  changes nothing until you write a preference.
+- **One confirmation.** It is a command in a terminal, not a button, because no client has such a button today.
+
 ### Interactive (Yes / No)
 
 After receiving a block response, send a request whose last user-message content is **exactly** one of:
@@ -200,7 +234,7 @@ Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the firs
 | `bypass` | `on` (default if bare) / `off` | Skip the context-percent approval prompt; all caps still apply. |
 | `max` | `$N` (cost USD) / `Nk_tokens` / `Nm_tokens` | Additional approval ceiling; it cannot raise a configured cap. |
 | `estimate` | `on` (default if bare) | Return RiskEstimate JSON, no provider call. |
-| `cancel` | `on` (default if bare) | Discard any pending request for this session. |
+| `cancel` | `on` (default if bare) | Discard any pending request of this agent thread, and end the persistent grants of the session. |
 | `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. |
 | `reason` | `"text"` | Annotation written to the audit log. |
 
@@ -339,6 +373,17 @@ If zero rows: confirm `tokenpak_guard.enabled=true` (`TOKENPAK_GUARD_ENABLED=0` 
 
 **"How do I know what session_id the proxy assigned me?"**
 The proxy resolves session via the `X-Claude-Code-Session-Id` header (Claude Code), `X-TokenPak-Session` (configured clients), or falls back to the model name. To force a specific session id: send `X-TokenPak-Session: my-explicit-id` on every request.
+
+**"Which agent of a session can answer a held request?"**
+Only the thread that caused the hold. A thread is the conversation of one agent in the session. The others go on, and each of their requests is checked on its own. Limits and the `15m` and `session` grants still count for the whole session, and a one-time directive that was used is used for the whole session.
+
+- **Codex:** `session-id` names the session and `thread-id` the thread. A sub-agent with its own `thread-id` has its own holds. A `yes`, `no` or `[TPK: cancel]` with no `thread-id`, or with a malformed one, gets HTTP 402 and changes nothing while a hold of a named thread is open. The same is true for `[TPK: allow=...]` and `[TPK: bypass]`, also in front of a new question. Only a directive that came before that hold still counts for its own tool calls. `[TPK: max=...]` without a `yes` is no answer to a hold: it approves only the request that it is in. First answer `yes` or `no` in the thread of the hold, and then send the message again. The same bare `yes` can answer one hold in each thread. A one-time directive with the same words cannot: change its words in the second thread. Known gap: a `yes` that a lead agent sends to its sub-agent counts as an answer in the thread of that sub-agent, so it can approve a hold there that the user did not see.
+- **Claude Code:** a request with `X-Claude-Code-Agent-Id` is from a sub-agent. It is never held for an answer and cannot answer the hold of the main agent.
+- **Other clients:** without one of these headers, all requests with the same session ID are one thread. To separate two agents, give each its own `X-TokenPak-Session`. Their session limits are then separate too.
+
+Before you go back to version 1.38.0 or earlier, answer or cancel the open holds of all agents. Those versions do not know a thread, so a `yes` of one agent answers the newest hold of the session.
+
+The `conversation` field of a Responses request is a second, separate check. A reply in the right thread also gets HTTP 402 and changes nothing if it names another `conversation` than the held request.
 
 **"My request is blocked because of session-cumulative — but my session has been quiet."**
 The session window reads the proxy's wire-side cost log (every completed request). To find the monitor database it reads, use Python from the TokenPak installation with the same environment and working directory as the proxy:
