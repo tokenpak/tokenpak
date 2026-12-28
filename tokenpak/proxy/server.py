@@ -189,6 +189,7 @@ from .provider_paths import (
     TOKEN_COUNT_SOURCE_HEADER,
     TOKEN_COUNTER_HEADER,
     _fitting_headers,
+    _is_batch_target,
     _is_guarded_target,
     ambiguous_provider_path_error,
     has_explicit_vendor_signal,
@@ -293,7 +294,7 @@ if TYPE_CHECKING:
     from tokenpak.proxy.admission import AgentConcurrencyGate
     from tokenpak.proxy.custom_providers import CustomProvider
 
-    from .tokenpak_guard.contracts import PendingRequest
+    from .tokenpak_guard.contracts import PendingRequest, RiskEstimate
 
 
 def _body_requests_stream(body: bytes) -> bool:
@@ -3022,10 +3023,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self._request_ledger_path = None
             return
         try:
+            from tokenpak.proxy.tokenpak_guard.estimator import _CREATES_BATCH
             from tokenpak.proxy.tokenpak_guard.session_state import using_ledger
 
-            with using_ledger(ledger, ledger_fault_fn):
-                forward()
+            batch = _CREATES_BATCH.set(False)
+            try:
+                with using_ledger(ledger, ledger_fault_fn):
+                    forward()
+            finally:
+                _CREATES_BATCH.reset(batch)
         finally:
             self._request_ledger_path = None
             self._release_request_holds()
@@ -3055,8 +3061,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         target_url: str,
         provider: str,
         *,
+        admitted: RiskEstimate | None,
         status: int,
-        latency_ms: int,
         started_at: float,
     ) -> None:
         """Write the cost row of a batch that the provider took, so that the limits count it.
@@ -3073,10 +3079,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
         ps, accounting = self._ps, self._guard_accounting
         try:
-            risk = estimate(body, model)
-            if risk._whole is None:  # Not a batch, but a new name on its path.
-                return
-            names = {one.model for one in risk._largest}
+            known = getattr(admitted, "_whole", None) is not None
+            risk = admitted if admitted is not None and known else estimate(body, model)
+            names = {one.model for one in risk._largest or (risk,)}
             model = (names.pop() if len(names) == 1 else "") or "unknown"
             tokens = risk.projected_input_tokens - risk.unreadable_input_tokens
             uncounted = (
@@ -3105,7 +3110,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     input_tokens=tokens,
                     output_tokens=0,
                     cost=cost,
-                    latency_ms=latency_ms,
+                    latency_ms=int((time.time() - started_at) * 1000),
                     status_code=status,
                     endpoint=target_url,
                     compilation_mode=ps.compilation_mode,
@@ -3485,6 +3490,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # A batch is a resource request, but it has the spending limits too. The path of a
         # gateway in front of the path that the client sent does not change that.
         _is_guarded = any(_is_guarded_target(method, url) for url in (target_url, self.path))
+        _creates_batch = any(_is_batch_target(method, url) for url in (target_url, self.path))
         # Or a new name below ``/v1/messages/``.
         _is_batch = _is_guarded and not is_model_request
 
@@ -3897,7 +3903,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 from tokenpak.proxy.tokenpak_guard import pending as _sg_pending
                 from tokenpak.proxy.tokenpak_guard.estimator import _CREATES_BATCH
 
-                _CREATES_BATCH.set(_is_batch)
+                _CREATES_BATCH.set(_creates_batch)
                 # Stored with a hold, so that its approval cannot send it elsewhere.
                 _sg_route = held_route.describe(
                     self.path if _named is None else _named.sent,
@@ -5897,6 +5903,30 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(err_body)
             return
 
+        def settle_batch(answer: httpx.Response | None) -> None:
+            """End the holds of a batch once its status is known, before the client gets it.
+
+            So the limits do not depend on the client or on the rest of the answer.
+            """
+            accounting = self._guard_accounting
+            if not _is_batch or not body or answer is None or accounting.batch_settled:
+                return
+            if _retry_policy.status_outcome_unknown(answer.status_code):
+                return
+            accounting.batch_settled = True
+            if answer.status_code >= 300:
+                accounting.release_refused()
+            elif _creates_batch and should_log:
+                self._record_batch(
+                    body,
+                    _sg_admit_model,
+                    target_url,
+                    _usage_parser_provider,
+                    admitted=getattr(_sg_outcome_decision, "risk", None),
+                    status=answer.status_code,
+                    started_at=t0,
+                )
+
         _slot_at = time.perf_counter()
         _last_upstream_attempt = 0
         _send = Send()
@@ -6011,6 +6041,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _ustream_attempt,
                                 stream_started=_stream_wrote_to_client,
                             )
+                            if not _retry_decision.should_retry:
+                                settle_batch(resp)
                             if _retry_decision.should_retry:
                                 # Drain body to release the pooled connection, then retry.
                                 # The provider refused, also when this body breaks off.
@@ -6030,10 +6062,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _preserve_rate_limit = _retry_policy.preserve_rate_limit_response(
                                     resp.status_code
                                 )
-                                if _is_batch and not _retry_policy.status_outcome_unknown(
-                                    resp.status_code
-                                ):
-                                    self._guard_accounting.release_refused()
                                 _new_err_body = (
                                     None
                                     if _preserve_rate_limit
@@ -6361,6 +6389,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 pass
                             time.sleep(_retry_decision.delay_seconds)
                             continue
+                        settle_batch(resp)
                         if response_has_truncated_json(
                             resp.status_code,
                             resp.headers,
@@ -6390,6 +6419,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             answer=_send.answer,
                         )
                         if not _retry_decision.should_retry:
+                            settle_batch(_send.answer)
                             resp = _refusal_before(_send.answer)
                             if resp is None:
                                 raise
@@ -6419,12 +6449,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
                 resp_body = resp.content
                 _is_upstream_error = resp.status_code >= 400
-                if (
-                    _is_batch
-                    and _is_upstream_error
-                    and not _retry_policy.status_outcome_unknown(resp.status_code)
-                ):
-                    self._guard_accounting.release_refused()
                 _new_err_body = None
                 if _is_upstream_error and not _preserve_rate_limit:
                     _new_err_body = replacement_for_error(
@@ -6539,22 +6563,6 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _charge_unknown = _retry_policy.status_outcome_unknown(_final_upstream_status)
             if _charge_unknown:
                 _tip_plan_failure = "upstream_outcome_unknown"
-            if (
-                _is_batch
-                and should_log
-                and body
-                and _final_upstream_status is not None
-                and 200 <= _final_upstream_status < 300
-            ):
-                self._record_batch(
-                    body,
-                    _sg_admit_model,
-                    target_url,
-                    _usage_parser_provider,
-                    status=_final_upstream_status,
-                    latency_ms=latency_ms,
-                    started_at=t0,
-                )
 
             # ── Request logging ───────────────────────────────────────────
             try:

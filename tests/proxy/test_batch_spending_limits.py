@@ -18,7 +18,14 @@ import httpx
 import pytest
 
 from tests.proxy.test_custom_evaluate_final_bytes import _delegate
-from tests.proxy.test_named_provider_routes import _CLAUDE, _configure, _custom, _holds, proxy
+from tests.proxy.test_named_provider_routes import (
+    _CLAUDE,
+    _configure,
+    _custom,
+    _holds,
+    _rows,
+    proxy,
+)
 from tokenpak.proxy import monitor, server
 from tokenpak.proxy.provider_paths import _is_guarded_target, is_model_inference_target
 from tokenpak.proxy.tokenpak_guard import rolling_caps
@@ -145,6 +152,7 @@ def test_the_cost_row_has_the_input_of_all_requests(proxy, tmp_path):
     assert _send(proxy, _batch(_params("word " * 800)))[0] == 200
     # Another name below the messages has no cost row.
     assert _send(proxy, _params("word " * 800), "/v1/messages/a-new-name")[0] == 200
+    assert _send(proxy, SMALL, "/v1/messages/a-new-name")[0] == 200
     # 1,000 tokens at 3 dollars, and 1,000 at 5. The output is not known.
     basis = "local_usage_rate_estimate"
     assert proxy.session["requests"] == 2 and proxy.session["output_tokens"] == 0
@@ -188,7 +196,6 @@ def test_requests_that_fit_alone_are_not_too_large_together(proxy, monkeypatch, 
         "https://api.anthropic.com/v1/x/../messages/batches",
         "https://api.anthropic.com/v1/messages%2Fbatches",
         "https://api.anthropic.com/v1/messages%252Fbatches",
-        "/v1/messages/a-new-name",
     ],
 )
 def test_no_spelling_of_the_path_passes_the_limits(proxy, path):
@@ -260,25 +267,62 @@ def test_the_rolling_cap_counts_a_small_batch_as_1_38_did(proxy, monkeypatch):
     assert _send(proxy, SMALL)[0] == 402
 
 
-@pytest.mark.parametrize("answered", [False, True])
-def test_an_expired_hold_does_not_stop_a_later_batch(proxy, monkeypatch, tmp_path, answered):
-    assert _send(proxy, LARGE)[0] == 402
+def _batches(proxy) -> list[bytes]:
+    return [request.content for request in proxy.received]
+
+
+def _first_hold_expires(proxy, monkeypatch) -> str:
+    status, error = _send(proxy, LARGE)
+    assert status == 402
     assert _send(proxy, SMALL)[0] == 402  # The question waits.
     _later(monkeypatch, 100_000)
-    assert _send(proxy, SMALL)[0] == 200
-    assert [request.content for request in proxy.received] == [SMALL]
-    # The large one asks again.
-    assert _send(proxy, LARGE)[0] == 402
-    if answered:
-        assert _send(proxy, YES)[0] == 200
-        assert proxy.received[-1].content == LARGE
+    return error["pending_id"]
+
+
+def test_an_expired_hold_does_not_stop_a_batch_that_needs_no_question(proxy, monkeypatch):
+    _first_hold_expires(proxy, monkeypatch)
+    for _ in range(2):
+        assert _send(proxy, SMALL)[0] == 200
+    assert _batches(proxy) == [SMALL, SMALL]
+
+
+@pytest.mark.parametrize("before", [(), (MANY,), (SMALL,), (SMALL, MANY)])
+@pytest.mark.parametrize("reply", ["yes", "no"])
+def test_a_late_reply_never_sends_another_batch(proxy, monkeypatch, tmp_path, before, reply):
+    """The user saw one question. The reply to it comes after the batches in *before*."""
+    first = _first_hold_expires(proxy, monkeypatch)
+    for body in before:
+        status, error = _send(proxy, body)
+        # A batch with a question of its own gets the first question again.
+        assert status == 200 if body == SMALL else error["pending_id"] == first
+    sent = [body for body in before if body == SMALL]
+    answer = {"messages": [{"role": "user", "content": reply}]}
+    assert _send(proxy, answer)[0] == 402 and _holds(tmp_path) == ["discarded"]
+    assert _batches(proxy) == sent
+    # The way out: now the other batch has its own question, and a yes sends it.
+    status, error = _send(proxy, MANY)
+    assert status == 402 and error["pending_id"] != first
+    assert _batches(proxy) == sent
+    if reply == "yes":  # A used reply approves nothing more.
+        assert _send(proxy, YES)[0] == 402 and _batches(proxy) == sent
+    assert _send(proxy, {"messages": [{"role": "user", "content": "ok"}]})[0] == 200
+    assert _batches(proxy) == [*sent, MANY]
 
 
 def test_the_path_of_a_gateway_does_not_hide_a_batch(proxy):
     gateway = "https://gw.example.com/v1/batches"
     _configure(proxy, _custom("mine", gateway, wire="anthropic-messages"))
     assert _send(proxy, HUGE, "/p/mine" + BATCHES)[0] == 402 and proxy.received == []
+    address = "https://api.anthropic.com/v1/batches" + BATCHES
+    assert _send(proxy, HUGE, address)[0] == 402 and proxy.received == []
     assert _send(proxy, b"{}", "/p/mine" + BATCHES + "/mb_1/cancel")[0] == 200
+
+
+def test_another_name_below_the_messages_has_the_limits_too(proxy):
+    body = _params("word " * 96_000, 16_000)
+    assert _send(proxy, body, "/v1/messages/a-new-name")[0] == 402
+    assert _send(proxy, YES, "/v1/messages/a-new-name")[0] == 200
+    assert [json.loads(request.content) for request in proxy.received] == [body]
 
 
 def test_only_the_path_makes_a_batch(proxy):
@@ -362,6 +406,50 @@ def test_a_refused_batch_holds_nothing_when_the_client_reads_the_answer(proxy, m
     assert held[:2] == [1, 0]
 
 
+class _Cut(httpx.SyncByteStream):
+    def __iter__(self):
+        yield b'{"id": '
+        raise httpx.ReadError("the connection broke")
+
+
+@pytest.mark.parametrize("path", [BATCHES, BATCHES + "?alt=sse"])
+@pytest.mark.parametrize("fault", ["client", "cut", "broken"])
+def test_an_accepted_batch_counts_whatever_happens_to_the_answer(
+    proxy, monkeypatch, tmp_path, path, fault
+):
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "0")
+    monkeypatch.setenv("TOKENPAK_GUARD_SESSION_BLOCK_COST_USD", "0.7")
+    monkeypatch.setattr(rolling_caps, "_INFLIGHT", {})
+    json_type = {"Content-Type": "application/json"}
+    if fault == "cut":
+        proxy.answer = lambda request: httpx.Response(200, headers=json_type, content=b'{"id": ')
+    if fault == "broken":
+        proxy.answer = lambda request: httpx.Response(200, headers=json_type, stream=_Cut())
+    with monkeypatch.context() as gone:
+        if fault == "client":
+
+            def leave(self, *args):
+                raise BrokenPipeError("the client is gone")
+
+            gone.setattr(server._ProxyHandler, "send_response", leave)
+        try:
+            _send(proxy, LARGE, path)
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+    assert proxy.monitor.flush()
+    assert _send(proxy, LARGE, path)[0] == 402
+    assert len(proxy.received) == 1 and rolling_caps._INFLIGHT == {}
+    assert len(_cost_rows(proxy, tmp_path)) == proxy.session["requests"] == 1
+
+
+@pytest.mark.parametrize("status", [307, 400])
+def test_a_refused_batch_ends_its_reservation(proxy, monkeypatch, tmp_path, status):
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
+    proxy.answer = lambda request: httpx.Response(status, json={})
+    assert _send(proxy, SMALL)[0] == status
+    assert _rows(tmp_path, "SELECT status FROM budget_reservations") == ["released"]
+
+
 @pytest.mark.parametrize("answer", [200, 400])
 def test_a_reservation_counts_all_requests(proxy, monkeypatch, answer):
     monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", "1")
@@ -411,6 +499,8 @@ def test_a_ceiling_of_the_user_counts_the_whole_batch(batch_path):
         ("/v1/messages/count_tokens", False),
         ("/v1/threads/t_1/messages/m_1", False),
         ("/v1/chat/completions/c_1/messages/m", False),
+        ("https://gw.example.com/v1/batches/v1/messages/batches", True),
+        ("https://gw.example.com/v1/batches/v1/messages%2Fbatches%3Fx", True),
         ("/v1/batches", False),
         ("/v1/files", False),
     ],

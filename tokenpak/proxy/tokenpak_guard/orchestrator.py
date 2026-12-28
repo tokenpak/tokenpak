@@ -327,6 +327,8 @@ class InboundGuardContext:
     reply_at: int
     existing_pending_id: str
     expired_to_discard: str = ""
+    #: The hold of an expired question that stays, because a new batch answers no question.
+    unanswered: Optional[PendingRequest] = None
     replay_from_directive: bool = False
     deferred_cancel: bool = False
     #: Ceilings of the other directives in the turn. They stay when an approval is used.
@@ -1145,7 +1147,7 @@ def _resolve_inbound(
     expired = hold.expires_at <= time.time()
     if not reply.typed and not _tip_acts(tip_directive):
         if expired and _CREATES_BATCH.get():  # A new batch never has a typed text.
-            return InboundGuardResult(context=replace(context, expired_to_discard=hold.pending_id))
+            return InboundGuardResult(context=replace(context, unanswered=hold))
         return waiting
     approving = reply.approves and _approves(tip_directive, reply.intent)
     if not _tip_acts(tip_directive) and (
@@ -1179,6 +1181,11 @@ def _resolve_inbound(
         # not pin an expired hold forever either.
         approving = False
         context = replace(context, tip_directive=reply.limits)
+    if approving and expired and _CREATES_BATCH.get():
+        # The reply has no batch in it that could be sent in place of the held one.
+        approvals.remember_reply(approval_key, reply_hash)
+        store.discard(hold.pending_id)
+        return InboundGuardResult(outcome=_expired_hold_response(hold))
     if approving and expired:
         return InboundGuardResult(
             context=replace(context, late_pending=hold, late_reply_hash=reply_hash)
@@ -1698,11 +1705,8 @@ def _admit_final(
     if ctx.expired_to_discard and not estimates:
         store.discard(ctx.expired_to_discard)
     if not subagent and not estimates:
-        keep_id = (
-            scope_replay.pending_id
-            if scope_replay is not None
-            else (late_pending.pending_id if late_pending is not None else "")
-        )
+        kept = scope_replay or late_pending or ctx.unanswered
+        keep_id = kept.pending_id if kept is not None else ""
         store.discard_expired(session_id, keep_id=keep_id, headers=headers)
 
     # Commit directive turn-dedup tracking and enforce final_model approval_key.
@@ -2165,6 +2169,9 @@ def _admit_final(
             # An approval outside this band's scope leaves the original hold
             # available for a one-request approval, without adding another row.
             return _held_response(scope_replay)
+        if ctx.unanswered is not None:
+            # A late yes to the first question must not meet a hold that the user never saw.
+            return _held_response(ctx.unanswered)
         # A hold that nobody can answer would only stop its session.
         if subagent or not session_id or thread_of(headers) is None:
             _audit(

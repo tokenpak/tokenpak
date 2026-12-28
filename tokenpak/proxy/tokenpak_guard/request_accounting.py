@@ -71,6 +71,7 @@ class RequestAccounting:
         self.ref = None
         self.attempts = 0
         self.unreached = 0
+        self.batch_settled = False
         self.admission_ticket = None
         self.workload = None
         self.tokens = None

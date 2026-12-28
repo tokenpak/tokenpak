@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 __all__ = ["RiskEstimate", "estimate"]
 
-# Whether the path is one where a body with ``requests`` is an Anthropic batch.
+# Whether the request creates an Anthropic batch. Its path says so, and not its body.
 _CREATES_BATCH: ContextVar[bool] = ContextVar("tokenpak_guard_creates_batch", default=False)
 
 # char-per-token heuristic. Anthropic tokens are ~3.6 chars on average

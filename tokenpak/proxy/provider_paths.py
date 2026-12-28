@@ -757,6 +757,16 @@ def _is_below_messages(decoded: str) -> bool:
     return False
 
 
+def _all_readings(target_url: str) -> tuple[str, ...]:
+    return (*_path_readings(target_url), _repeatedly_decoded_outbound_path(target_url))
+
+
+def _is_batch_target(method: str, target_url: str) -> bool:
+    """Whether the request creates an Anthropic batch, whatever stands before the path."""
+    tails = ([p for p in path.split("/") if p][-2:] for path in _all_readings(target_url))
+    return method == "POST" and ["messages", "batches"] in tails
+
+
 def _is_guarded_target(method: str, target_url: str) -> bool:
     """Whether TokenPakGuard checks the request before it is sent.
 
@@ -764,12 +774,11 @@ def _is_guarded_target(method: str, target_url: str) -> bool:
     an Anthropic batch costs money for every request in it, and a new name can too.
     To cancel a batch and to count tokens is free.
     """
-    if is_model_inference_target(method, target_url):
+    if is_model_inference_target(method, target_url) or _is_batch_target(method, target_url):
         return True
     if method != "POST" or is_token_count_target(target_url):
         return False
-    readings = (*_path_readings(target_url), _repeatedly_decoded_outbound_path(target_url))
-    return any(_is_below_messages(reading) for reading in readings)
+    return any(_is_below_messages(reading) for reading in _all_readings(target_url))
 
 
 def is_dlp_scanned_target(method: str, target_url: str) -> bool:
