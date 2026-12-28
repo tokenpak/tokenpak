@@ -20,7 +20,7 @@ And even with large-context models, compression = faster inference + less RAM.
 This package is not published. Do not install the name `tokenpak-local` from PyPI. Install it from the root of a checkout of this repository:
 
 ```bash
-pip install --no-deps ./packages/tokenpak-local
+pip install . ./packages/tokenpak-local
 
 # Ollama
 pip install "ollama>=0.2.0"
@@ -28,8 +28,6 @@ pip install "ollama>=0.2.0"
 # LM Studio / OpenAI-compatible
 pip install "openai>=1.0.0"
 ```
-
-`--no-deps` is necessary: the metadata names `tokenpak-sdk`, which is not published either and which the code does not use.
 
 ## Quick Start: Ollama
 

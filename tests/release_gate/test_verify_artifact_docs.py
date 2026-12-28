@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -1310,3 +1311,20 @@ def test_offline_entry_points_cannot_modify_an_empty_home(tmp_path, monkeypatch,
     else:
         with pytest.raises(ValueError, match="offline previews"):
             worker._empty_previews(scripts, tmp_path)
+
+
+def test_no_package_depends_on_an_unpublished_tokenpak_name():
+    """Such an install would run what a stranger publishes under that name."""
+    root = Path(__file__).resolve().parents[2]
+    found = {}
+    for path in [
+        *root.glob("packages/*/pyproject.toml"),
+        *root.glob("tokenpak/sdk/*/pyproject.toml"),
+    ]:
+        text = path.read_text(encoding="utf-8")
+        own = re.search(r'^name = "([^"]+)"', text, re.M).group(1)
+        names = re.findall(r'"([a-z0-9_-]*tokenpak[a-z0-9_-]*)', text)
+        names = {name.replace("_", "-").rstrip("-") for name in names}
+        found[path.parent.name] = names - {"tokenpak", own}
+    assert len(found) >= 12
+    assert not any(found.values()), found
