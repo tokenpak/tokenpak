@@ -1,0 +1,358 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The default scanner mode ``block-keys``.
+
+It refuses a request with a complete key of a provider or a private key block. Every
+other finding gives a warning, and the request goes out as it is.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from tests.proxy.test_custom_evaluate_final_bytes import (
+    _chat,
+    _delegate,
+    _grant,
+    _guard_rows,
+    _hold,
+    _post,
+    bodies,
+    proxy,
+)
+from tests.security.test_dlp import _UPPER, FORMATS, _jwt, _key, _pem
+from tokenpak.core.route_plan import Transform
+from tokenpak.proxy import websocket
+from tokenpak.security import dlp
+from tokenpak.security.dlp import _AWS_EXAMPLES, _FIXED_KEY_RULES, DLPScanner, _refused_findings
+
+_FIXTURES = (bodies, proxy)
+HEADERS = {"x-api-key": "example-api-cred", "anthropic-version": "2023-06-01"}
+AWS_ID, AWS_SECRET = "AKIA" + _key(16, _UPPER), _key(40)
+ANTHROPIC, GITHUB = "sk-ant-" + "api03-" + _key(93), "gh" + "p_" + _key(36)
+EXAMPLE_ID, EXAMPLE_SECRET = _AWS_EXAMPLES
+PASSWORD = "hunter2" + _key(8)
+
+KEYS = [(form.replace("{}", key), key, rule) for form, key, rule in FORMATS] + [
+    (_pem(kind + "PRIVATE KEY", eol), "", "private-key-block")
+    for kind in ("", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED ")
+    for eol in ("\n", "\r\n")
+]
+KEYS = [item for item in KEYS if item[2] in _FIXED_KEY_RULES]
+#: Text, the secret in it, and a rule that reports it.
+ONLY_WARN = {
+    "password": (f"password = '{PASSWORD}'", PASSWORD, "password"),
+    "phone": ("Call 415-555-0134 today", "415-555-0134", "phone"),
+    "ssn": ("SSN 123-45-6789", "123-45-6789", "ssn"),
+    "bearer": (f"Authorization: Bearer {_key(40)}", _key(40), "http-auth-header"),
+    "jwt": (_jwt(), _jwt(), "jwt-token"),
+    "url": (f"postgresql://app:{PASSWORD}@db.example.com/x", PASSWORD, "url-password"),
+    "api-key": (f"api_key={_key(30)}", _key(30), "generic-api-key"),
+    "aws-example-id": (f"AWS_ACCESS_KEY_ID={EXAMPLE_ID}", EXAMPLE_ID, "aws-access-key"),
+    "aws-example-secret": (
+        f"AWS_SECRET_ACCESS_KEY={EXAMPLE_SECRET}\n",
+        EXAMPLE_SECRET,
+        "aws-secret-key",
+    ),
+}
+
+
+@pytest.fixture(autouse=True)
+def the_default(monkeypatch):
+    monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
+    monkeypatch.delenv("TOKENPAK_DLP_ENABLED", raising=False)
+    monkeypatch.setattr(dlp, "_warn_state", type(dlp._warn_state)())  # Each test can warn.
+
+
+def _claude(text: str, **fields) -> dict:
+    messages = [{"role": "user", "content": text}]
+    return {"model": "claude-sonnet-4-6", "max_tokens": 16, "messages": messages, **fields}
+
+
+def _refused(text: str) -> set[str]:
+    """The rules for which the default refuses *text*, as it is and in a JSON body."""
+    scanner = DLPScanner()
+    rules = [
+        {f.rule_id for f in _refused_findings(scanner.mode, scanner.scan_request_text(form))}
+        for form in (text, json.dumps(_claude(text)))
+    ]
+    assert rules[0] == rules[1]
+    return rules[0]
+
+
+@pytest.mark.parametrize("mode", [None, "block-keys", " Block-Keys "])
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_key_is_refused_and_nothing_is_sent(recording_proxy, monkeypatch, caplog, mode, stream):
+    if mode:
+        monkeypatch.setenv("TOKENPAK_DLP_MODE", mode)
+    text = f"use {ANTHROPIC} and password = '{PASSWORD}', or call 415-555-0134"
+    with caplog.at_level(logging.DEBUG):
+        answer = recording_proxy.send("POST", "/v1/messages", _claude(text, stream=stream), HEADERS)
+    error = json.loads(answer.body)["error"]
+    assert (answer.status, error["type"], recording_proxy.received) == (403, "dlp_block", [])
+    # Only the finding that refuses is in the answer, not the ones that would only warn.
+    assert error["rule_ids"] == ["anthropic-api-key"]
+    for part in (
+        "anthropic-api-key",
+        "Nothing was sent",
+        "stays in the conversation",
+        "Remove the key",
+        "start a new conversation",
+        "TOKENPAK_DLP_MODE=redact",
+        "TOKENPAK_DLP_MODE=warn",
+        "security.dlp_mode",
+    ):
+        assert part in error["message"]
+    assert "request blocked" in caplog.text
+    for secret in (ANTHROPIC, ANTHROPIC[-12:], PASSWORD, "415-555-0134"):
+        assert secret not in answer.body.decode() + caplog.text
+
+
+@pytest.mark.parametrize("name", ONLY_WARN)
+def test_every_other_finding_is_sent_with_a_warning(recording_proxy, monkeypatch, caplog, name):
+    text, secret, rule = ONLY_WARN[name]
+    body = json.dumps(_claude(text)).encode()
+    with caplog.at_level(logging.DEBUG):
+        assert recording_proxy.send("POST", "/v1/messages", body, HEADERS).status == 200
+    [request] = recording_proxy.received
+    assert json.loads(request.content)["messages"] == json.loads(body)["messages"]
+    [warning] = [r.getMessage() for r in caplog.records if "secret(s) detected" in r.getMessage()]
+    assert rule in warning and "TOKENPAK_DLP_MODE=block-keys refuses only" in warning
+    assert secret not in caplog.text
+    # ``block`` stays as strict as before.
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    answer = recording_proxy.send("POST", "/v1/messages", body, HEADERS)
+    assert (answer.status, len(recording_proxy.received)) == (403, 1)
+    assert "Remove secrets before retrying" in json.loads(answer.body)["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("url", "payload"),
+    [
+        ("/v1/messages/count_tokens", _claude(ANTHROPIC)),
+        ("/v1/embeddings", {"input": [ANTHROPIC]}),
+        ("/v1beta/models/m:countTokens", {"contents": [{"parts": [{"text": ANTHROPIC}]}]}),
+    ],
+)
+def test_other_requests_get_the_same_answer(recording_proxy, url, payload):
+    # Without this, the proxy counts the tokens itself and sends nothing.
+    headers = {**HEADERS, "X-TokenPak-Count-Mode": "native"}
+    assert recording_proxy.send("POST", url, payload, headers).status == 403
+    assert recording_proxy.received == []
+    payload = json.loads(json.dumps(payload).replace(ANTHROPIC, "SSN 123-45-6789"))
+    assert recording_proxy.send("POST", url, payload, headers).status == 200
+    assert len(recording_proxy.received) == 1
+
+
+@pytest.mark.parametrize(("text", "key", "rule"), KEYS)
+def test_each_complete_key_refuses(text, key, rule):
+    assert rule in _refused(text)
+    assert rule in _refused(f"first line\n{text}\nlast line")
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "Authorization: Bearer {}",
+        "curl -H 'Authorization: token {}' x",
+        "https://user:{}@example.com/x.git",
+        "https://example.com/x?key={}&n=1",
+        "https://example.com/x?next=%3D{}",
+        "api_key={}",
+        'API_KEY = "{}"',
+        "password: {}",
+        "secret={}",
+        "--token {}",
+    ],
+)
+@pytest.mark.parametrize("key", [ANTHROPIC, GITHUB, AWS_ID], ids=["anthropic", "github", "aws"])
+def test_a_key_in_a_header_an_address_or_a_setting_refuses(form, key):
+    """Also when another rule, which only warns, finds the same text."""
+    assert _refused(form.replace("{}", key))
+
+
+def test_a_long_run_after_the_start_of_a_key_is_decided_fast():
+    """The words of a name are only looked for in a text of the length of a name."""
+    for start in ("sk-" + "proj-", "gh" + "p_", "sk-" + "ant-", "xox" + "b-"):
+        assert _refused(start * 20_000)
+    assert _refused("sk-" + "proj-my-name-of-a-file-in-a-folder") == set()
+
+
+@pytest.mark.parametrize("key", [ANTHROPIC, AWS_ID, f"aws_secret_access_key={AWS_SECRET}"])
+def test_an_aws_example_does_not_hide_a_key(recording_proxy, key):
+    text = f"{EXAMPLE_ID}\nAWS_SECRET_ACCESS_KEY={EXAMPLE_SECRET}\n"
+    assert _refused(text) == set()
+    assert _refused(text + key) and _refused(f"{key}\n{text}")
+    answer = recording_proxy.send("POST", "/v1/messages", _claude(text + key), HEADERS)
+    assert (answer.status, recording_proxy.received) == (403, [])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        EXAMPLE_ID[:-1] + "F",
+        "ASIA" + EXAMPLE_ID[4:],
+        f"AWS_SECRET_ACCESS_KEY={EXAMPLE_SECRET[:-1]}Z",
+        f"AWS_SECRET_ACCESS_KEY={EXAMPLE_SECRET.replace('/', '+')}",
+        # The rule takes 40 characters, so what comes after them counts too.
+        f"AWS_SECRET_ACCESS_KEY={EXAMPLE_SECRET}7Q",
+        f"AWS_SECRET_ACCESS_KEY={EXAMPLE_SECRET}=",
+        f'AWS_SECRET_ACCESS_KEY="x{EXAMPLE_SECRET}"',
+    ],
+)
+def test_a_near_copy_of_an_aws_example_is_refused(text):
+    assert _refused(text)
+
+
+@pytest.mark.parametrize("may_redact", [True, False])
+def test_the_scan_after_a_transform(recording_proxy, monkeypatch, caplog, may_redact):
+    if not may_redact:
+        _grant(monkeypatch, Transform.CAPSULE)
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    clean = {"model": "gpt-4o", "messages": [{"role": "user", "content": "clean"}]}
+    openai = {"Authorization": "Bearer sk-" + "synthetic"}
+    for text, status in ((f"password = '{PASSWORD}'", 200), (GITHUB, 403)):
+        changed = _chat(text)
+        recording_proxy.request_hook = lambda body, model, trace, new=changed: (new, 5, 5, 0)
+        answer = recording_proxy.send("POST", "/v1/chat/completions", clean, openai)
+        assert answer.status == status
+    [request] = recording_proxy.received
+    assert PASSWORD in request.content.decode()
+    error = json.loads(answer.body)["error"]
+    assert error["rule_ids"] == ["github-token"] and "Nothing was sent" in error["message"]
+    assert GITHUB not in answer.body.decode() + caplog.text
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_held_request_with_a_key_keeps_its_hold(monkeypatch, bodies, proxy, tmp_path, wrapped):
+    if wrapped:
+        _delegate(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    held = _hold(monkeypatch, proxy, f"key={GITHUB} ")
+    monkeypatch.delenv("TOKENPAK_DLP_MODE")
+    status, answer = _post(proxy, _chat("yes"))
+    assert (status, bodies) == (403, []) and _guard_rows(tmp_path) == (["pending"], 0)
+    assert "github-token" in answer["error"]["message"]
+    assert GITHUB not in json.dumps(answer)
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
+    assert _post(proxy, _chat("yes"))[0] == 200 and bodies == [held]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_held_request_with_a_password_is_sent_unchanged(monkeypatch, bodies, proxy, wrapped):
+    if wrapped:
+        _delegate(monkeypatch)
+    monkeypatch.delenv("TOKENPAK_DLP_MODE")
+    held = _hold(monkeypatch, proxy, f"password = '{PASSWORD}' ")
+    assert _post(proxy, _chat("yes"))[0] == 200 and bodies == [held]
+
+
+def test_a_scan_that_fails_refuses(recording_proxy, monkeypatch):
+    def fail(self, text):
+        raise RuntimeError(text)
+
+    monkeypatch.setattr(DLPScanner, "scan_request_text", fail)
+    answer = recording_proxy.send("POST", "/v1/messages", _claude("clean"), HEADERS)
+    assert (answer.status, recording_proxy.received) == (403, [])
+    assert json.loads(answer.body)["error"]["type"] == "dlp_scan_error"
+
+
+def test_an_empty_mode_is_refused_and_named(recording_proxy, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "")
+    answer = recording_proxy.send("POST", "/v1/messages", _claude("clean"), HEADERS)
+    error = json.loads(answer.body)["error"]
+    assert (answer.status, error["type"], recording_proxy.received) == (403, "dlp_invalid_mode", [])
+    assert "An empty value is not valid" in error["message"] and "block-keys" in error["message"]
+
+
+def _websocket(monkeypatch, text: str) -> tuple[list, list]:
+    """The closes of the socket and the bodies for the provider."""
+    closed: list[tuple[int, str]] = []
+    sent: list[bytes] = []
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, method, path, body=b"", headers=None):
+            sent.append(body)
+            raise OSError("no provider here")
+
+    class Socket:
+        request = SimpleNamespace(path="/ws", headers=dict(HEADERS))
+
+        async def recv(self):
+            return json.dumps(_claude(text))
+
+        async def send(self, _data):
+            raise AssertionError("nothing to send")
+
+        async def close(self, code=1000, reason=""):
+            closed.append((code, reason))
+
+    monkeypatch.setattr(websocket.http.client, "HTTPSConnection", Connection)
+    asyncio.run(websocket._ws_handler(Socket(), lambda body: (body, 0, 0, 0)))
+    return closed, sent
+
+
+def test_websocket(monkeypatch, caplog):
+    for text, _key_text, rule in KEYS:
+        [(code, reason)], sent = _websocket(monkeypatch, text)
+        assert (code, sent) == (1008, []) and rule in reason and "TOKENPAK_DLP_MODE" in reason
+        assert len(reason.encode()) <= 123  # A longer reason breaks the close frame.
+        assert text not in reason
+    for text, secret, rule in ONLY_WARN.values():
+        [(code, _reason)], [body] = _websocket(monkeypatch, text)
+        assert code == 1011 and json.loads(body)["messages"] == _claude(text)["messages"]
+        assert rule in caplog.text and secret not in caplog.text
+
+
+def test_async_server(monkeypatch, caplog):
+    from starlette.requests import Request
+
+    from tokenpak.proxy import server_async
+
+    sent: list[bytes] = []
+
+    class Client:
+        def stream(self, _method, _url, content=b"", **_kwargs):
+            sent.append(content)
+            raise httpx.ConnectError("no provider here")
+
+    monkeypatch.setattr(server_async, "_client", Client)
+    monkeypatch.setattr(server_async, "_record_telemetry", lambda *a, **k: None)
+    monkeypatch.setattr(
+        server_async,
+        "_ps",
+        lambda: SimpleNamespace(
+            request_hook=None, telemetry_events=[], session={}, traces=[], monitor=None
+        ),
+    )
+
+    def post(text):
+        async def receive():
+            return {"type": "http.request", "body": json.dumps(_claude(text)).encode()}
+
+        scope = {"type": "http", "method": "POST", "path": "/v1/messages", "query_string": b""}
+        request = Request({**scope, "headers": [(b"content-type", b"application/json")]}, receive)
+        return asyncio.run(
+            server_async._forward_request(request, "https://api.anthropic.com/v1/messages")
+        )
+
+    answer = post(f"{ANTHROPIC} password = '{PASSWORD}'")
+    error = json.loads(answer.body)["error"]
+    assert (answer.status_code, error["rule_ids"], sent) == (403, ["anthropic-api-key"], [])
+    assert "Nothing was sent" in error["message"]
+    text, secret, rule = ONLY_WARN["password"]
+    try:
+        post(text)
+    except Exception:  # The provider is not there. What it would get is what counts.
+        pass
+    assert len(sent) >= 1 and secret in sent[0].decode()
+    assert "refuses only complete provider keys" in caplog.text
+    assert ANTHROPIC not in caplog.text + answer.body.decode() and secret not in caplog.text

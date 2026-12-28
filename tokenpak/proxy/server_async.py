@@ -129,6 +129,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp
 
+from tokenpak.core._dlp_mode import _INVALID_DLP_MODE
 from tokenpak.core.runtime._proxy_port import selected_port
 
 from . import _compliance_route
@@ -499,8 +500,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                     "error": {
                         "type": "dlp_invalid_mode" if is_invalid else "dlp_scan_error",
                         "message": (
-                            "Request blocked: invalid DLP scanner mode configured "
-                            "(fail-closed). Valid modes: block, redact, warn."
+                            _INVALID_DLP_MODE
                             if is_invalid
                             else "Request blocked: DLP scanner unavailable (fail-closed)."
                         ),
@@ -672,7 +672,13 @@ async def _forward_request(request: Request, target_url: str) -> Response:
     # Outbound DLP scan before forwarding (honors validated config/env mode).
     if dlp_mode is not None and body:
         try:
-            from tokenpak.security.dlp import DLPScanner, _warn_findings
+            from tokenpak.security.dlp import (
+                _NOT_REFUSED,
+                DLPScanner,
+                _key_refusal,
+                _refused_findings,
+                _warn_findings,
+            )
 
             scanner = DLPScanner(mode=dlp_mode)
             try:
@@ -723,7 +729,10 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                     body = redacted.encode("utf-8")
             else:
                 findings = scanner.scan_request_text(decoded)
-                if findings:
+                refused = _refused_findings(dlp_mode, findings)
+                if not refused:
+                    _warn_findings(logging.getLogger(__name__), findings, hint=_NOT_REFUSED)
+                else:
                     _warn_findings(
                         logging.getLogger(__name__),
                         findings,
@@ -734,10 +743,12 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                             "error": {
                                 "type": "dlp_block",
                                 "message": (
-                                    "Request blocked by outbound DLP scanner: secret detected "
-                                    "under TOKENPAK_DLP_MODE=block."
+                                    _key_refusal(refused)
+                                    if dlp_mode == "block-keys"
+                                    else "Request blocked by outbound DLP scanner: secret "
+                                    "detected under TOKENPAK_DLP_MODE=block."
                                 ),
-                                "rule_ids": sorted({f.rule_id for f in findings}),
+                                "rule_ids": sorted({f.rule_id for f in refused}),
                             }
                         },
                         status_code=403,

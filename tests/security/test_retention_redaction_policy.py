@@ -156,6 +156,7 @@ def test_normalize_dlp_mode_rejects_non_string_values(bad_non_str: object) -> No
     [
         ("block", "block"),
         (" BLOCK ", "block"),
+        (" Block-Keys ", "block-keys"),
         ("\tRedact\n", "redact"),
         ("  WaRn", "warn"),
     ],
@@ -169,7 +170,7 @@ def test_valid_dlp_modes_normalize_case_and_whitespace(raw: str, expected: str) 
 def test_the_mode_has_one_place_in_the_settings():
     """`config check` says that a flat name has no effect, and `config show` ignores it."""
     flat = {"security.dlp_mode": "warn"}
-    assert resolve_dlp_mode(env={}, config=flat) == "block"
+    assert resolve_dlp_mode(env={}, config=flat) == "block-keys"
     assert resolve_dlp_mode(env={}, config={"security": {"dlp_mode": "warn"}, **flat}) == "warn"
 
 
@@ -245,7 +246,7 @@ def test_websocket_proxy_rejects_unknown_dlp_mode_fail_closed(monkeypatch, bad_m
     monkeypatch.setattr(websocket.http.client, "HTTPSConnection", _FailConn)
     asyncio.run(websocket._ws_handler(_Socket(), lambda body: (body, 0, 0, 0)))
     assert sent == []
-    assert closed == [(1008, "Invalid DLP mode (fail-closed)")]
+    assert closed == [(1008, "Invalid or empty DLP mode (fail-closed)")]
 
 
 def test_async_proxy_rejects_unknown_dlp_mode_fail_closed(monkeypatch) -> None:
@@ -323,7 +324,7 @@ def test_config_loader_validators_proxy_config_and_cli_reject_unknown_dlp_mode(
 
 
 # ---------------------------------------------------------------------------
-# 2. High-confidence secrets blocked by default; explicit warn/off preserved
+# 2. Complete keys blocked by default; explicit block/warn/off preserved
 # ---------------------------------------------------------------------------
 
 
@@ -337,13 +338,16 @@ def test_config_loader_validators_proxy_config_and_cli_reject_unknown_dlp_mode(
         ("password", "DB_PASSWORD=SuperSecretPass99!"),
     ],
 )
-def test_default_policy_blocks_high_confidence_secrets_over_http(
-    recording_proxy, monkeypatch, label: str, secret: str
+@pytest.mark.parametrize("mode", [None, "block"])
+def test_default_policy_blocks_keys_and_block_every_secret_over_http(
+    recording_proxy, monkeypatch, label: str, secret: str, mode: str | None
 ) -> None:
     monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
     monkeypatch.delenv("TOKENPAK_DLP_ENABLED", raising=False)
-    assert DEFAULT_DLP_MODE == "block"
-    assert DLPScanner().mode == "block"
+    assert DEFAULT_DLP_MODE == "block-keys"
+    assert DLPScanner().mode == "block-keys"
+    if mode:
+        monkeypatch.setenv("TOKENPAK_DLP_MODE", mode)
 
     payload = {
         "model": "claude-sonnet-4-6",
@@ -351,7 +355,10 @@ def test_default_policy_blocks_high_confidence_secrets_over_http(
         "messages": [{"role": "user", "content": f"Use {secret}"}],
     }
     response = recording_proxy.send("POST", "/v1/messages", payload, ANTHROPIC_HEADERS)
-    assert response.status == 403, f"expected default block for {label}"
+    if mode is None and label == "password":
+        assert (response.status, len(recording_proxy.received)) == (200, 1)
+        return
+    assert response.status == 403, f"expected a refusal for {label}"
     assert recording_proxy.received == []
     body = json.loads(response.body)["error"]
     assert body["type"] == "dlp_block"
@@ -421,7 +428,11 @@ def test_default_policy_blocks_high_confidence_secret_over_websocket(monkeypatch
 
     monkeypatch.setattr(websocket.http.client, "HTTPSConnection", _FailConn)
     asyncio.run(websocket._ws_handler(_Socket(), lambda body: (body, 0, 0, 0)))
-    assert closed == [(1008, "Blocked by DLP policy")]
+    [(code, reason)] = closed
+    assert code == 1008 and "aws-access-key" in reason and "nothing sent" in reason
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", "block")
+    asyncio.run(websocket._ws_handler(_Socket(), lambda body: (body, 0, 0, 0)))
+    assert closed[1:] == [(1008, "Blocked by DLP policy")]
 
 
 # ---------------------------------------------------------------------------
@@ -451,8 +462,8 @@ def test_policy_module_and_cli_cover_legacy_homes_retention_removal_and_disclosu
 
     policy = build_retention_redaction_policy()
     assert policy["schema_version"] == POLICY_SCHEMA_VERSION
-    assert policy["redaction"]["mode"] == "block"
-    assert policy["redaction"]["default_mode"] == "block"
+    assert policy["redaction"]["mode"] == "block-keys"
+    assert policy["redaction"]["default_mode"] == "block-keys"
     assert policy["redaction"]["unknown_mode_behavior"] == "fail_closed_reject_before_transfer"
     assert "aws-access-key" in policy["redaction"]["high_confidence_rules"]
 
@@ -780,8 +791,10 @@ def test_policy_legacy_inventory_is_bounded_and_honest(tmp_path, monkeypatch) ->
     # Honest policy descriptions match runtime behavior.
     assert (
         policy["redaction"]["default_block_scope"]
-        == "all_active_rules_including_high_confidence_secrets"
+        == "complete_provider_keys_and_private_key_blocks"
     )
+    shown = format_retention_redaction_policy(policy)
+    assert "personal data only give a warning (TOKENPAK_DLP_MODE=block refuses them)" in shown
     assert "runtime_enforcement" in policy["transfer_and_export_controls"]
     assert "programmatic_policy_helper" in policy["transfer_and_export_controls"]
 
@@ -846,6 +859,30 @@ def test_check_transfer_allowed_fails_closed_on_unknown_class_scope_and_unredact
     )
     assert blocked_artifact.allowed is False
     assert blocked_artifact.action == "block"
+
+
+def test_check_transfer_allowed_in_the_default_mode() -> None:
+    """A provider gets what is no complete key. A file never gets a secret."""
+
+    def check(text: str, scope: str = "external_provider"):
+        return check_transfer_allowed(
+            text,
+            destination="https://api.anthropic.com/v1/messages",
+            recipient_scope=scope,
+            privacy_class="public",
+            env={},
+        )
+
+    mixed = check(f"password=SuperSecretPass99! {SYNTH_AWS_KEY}")
+    assert (mixed.allowed, mixed.mode, mixed.rule_ids) == (
+        False,
+        "block-keys",
+        ("aws-access-key",),
+    )
+    password = check("password=SuperSecretPass99!")
+    assert (password.allowed, password.rule_ids) == (True, ("password",))
+    assert "block-keys" in password.reason
+    assert check("password=SuperSecretPass99!", "export").allowed is False
 
 
 def test_async_proxy_scans_body_and_honors_config_dlp_mode(tmp_path, monkeypatch) -> None:
@@ -923,7 +960,7 @@ def test_async_proxy_scans_body_and_honors_config_dlp_mode(tmp_path, monkeypatch
         "messages": [{"role": "user", "content": f"key={SYNTH_AWS_KEY}"}],
     }
 
-    # 1. Default mode (block) blocks secret before upstream send.
+    # 1. Default mode (block-keys) blocks a key before upstream send.
     cfg = tmp_path / "async_cfg.yaml"
     cfg.write_text("port: 8766\n", encoding="utf-8")
     monkeypatch.setenv("TOKENPAK_CONFIG", str(cfg))

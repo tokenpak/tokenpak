@@ -17,6 +17,7 @@ __all__ = (
 )
 
 
+import contextlib
 import http.client
 import importlib.util
 import json
@@ -1734,6 +1735,20 @@ def run_doctor(
             "Variables           " + " ".join(map(str, without_effect)),
             detail="Nothing uses these variables. Remove them, or correct the name.",
         )
+
+    # The checks of the values name a wrong mode or number, which stops this import too.
+    with contextlib.suppress(ValueError):
+        from tokenpak.proxy.config import get_dlp_mode
+
+        dlp_mode = get_dlp_mode()
+        if os.environ.get("TOKENPAK_DLP_ENABLED", "1") == "0":
+            dlp_mode = "off (TOKENPAK_DLP_ENABLED=0)"
+        elif dlp_mode == "block-keys":
+            dlp_mode += (
+                " — refuses complete provider keys and private keys. Passwords, bearer tokens and"
+                " personal data only give a warning (TOKENPAK_DLP_MODE=block refuses them)"
+            )
+        _record("secret_scan", "pass", f"Secret scan         {dlp_mode}")
 
     if env_issues:
         issues_str = "; ".join(env_issues)

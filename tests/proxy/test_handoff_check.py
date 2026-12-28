@@ -106,7 +106,7 @@ def assert_no_secret(tmp_path: Path, *texts: object) -> None:
 def fresh_memory(monkeypatch):
     # These tests verify Session Reroute handoff credential checks on requests
     # that pass outbound DLP; default to explicit warn mode unless a test sets
-    # another DLP mode (or clears it to test the fail-closed block default).
+    # another DLP mode (or clears it to test the default, which refuses keys).
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "warn")
     server._log_omission.cache_clear()
 

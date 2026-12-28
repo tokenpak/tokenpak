@@ -24,6 +24,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TypedDict, cast
 
+from tokenpak.core._dlp_mode import _DLP_MODES
+
 
 class ConfigError(TypedDict):
     path: str
@@ -81,8 +83,6 @@ _VALID_MODES = {"strict", "hybrid", "aggressive"}
 _VALID_PROVIDERS = {"anthropic", "openai", "google", "gemini", "openrouter"}
 
 _VALID_RETRIEVAL_BACKENDS = {"json_blocks", "sqlite"}
-
-_VALID_DLP_MODES = {"block", "redact", "warn"}
 
 
 def _err(
@@ -324,18 +324,18 @@ def _validate_dict(config: object) -> list[ConfigError]:
                 errors.append(
                     _err(
                         "security.dlp_mode",
-                        f"security.dlp_mode must be one of: {', '.join(sorted(_VALID_DLP_MODES))} (got {raw_dlp!r})",
-                        f"Set security.dlp_mode to one of: {', '.join(sorted(_VALID_DLP_MODES))}",
+                        f"security.dlp_mode must be one of: {', '.join(_DLP_MODES)} (got {raw_dlp!r})",
+                        f"Set security.dlp_mode to one of: {', '.join(_DLP_MODES)}",
                         "type",
                         raw_dlp,
                     )
                 )
-            elif raw_dlp.strip().lower() not in _VALID_DLP_MODES:
+            elif raw_dlp.strip().lower() not in _DLP_MODES:
                 errors.append(
                     _err(
                         "security.dlp_mode",
-                        f"security.dlp_mode must be one of: {', '.join(sorted(_VALID_DLP_MODES))} (got {raw_dlp!r})",
-                        f"Set security.dlp_mode to one of: {', '.join(sorted(_VALID_DLP_MODES))}",
+                        f"security.dlp_mode must be one of: {', '.join(_DLP_MODES)} (got {raw_dlp!r})",
+                        f"Set security.dlp_mode to one of: {', '.join(_DLP_MODES)}",
                         "enum",
                         raw_dlp,
                     )

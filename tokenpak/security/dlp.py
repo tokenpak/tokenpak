@@ -11,15 +11,17 @@ Enterprise (I4).
 
 Modes (configured via TOKENPAK_DLP_MODE env var, security.dlp_mode config,
 or DLPScanner constructor):
-  block  (default)  — refuses transfer / raises DLPBlockError on detected secrets
-  redact            — replaces matches with [REDACTED:rule_id] (blocks on byte-exact routes)
-  warn              — logs findings, permits transfer without modifying text
+  block-keys (default) — refuses transfer on a complete key of a provider or a private key
+                         block; every other finding only gives a warning
+  block                — refuses transfer / raises DLPBlockError on detected secrets
+  redact               — replaces matches with [REDACTED:rule_id] (blocks on byte-exact routes)
+  warn                 — logs findings, permits transfer without modifying text
 
 Unknown scanner modes are rejected fail-closed and never silently fall back to
 ``warn``. Valid mode names are normalized for surrounding whitespace and case.
 
 Email addresses are personal data, not secrets, and are common in prompts, so
-the ``email`` rule is opt-in in ``warn`` and ``block`` mode: pass
+the ``email`` rule is opt-in in the other modes than ``redact``: pass
 ``pii_email=True`` or set ``TOKENPAK_DLP_PII_EMAIL=1``. ``redact`` mode keeps
 it on by default (support bundles rely on it), and ``TOKENPAK_DLP_PII_EMAIL=0``
 or ``pii_email=False`` turns it off there.
@@ -58,7 +60,8 @@ Public API:
   class DLPBlockError(Exception)
 
 Environment variables:
-  TOKENPAK_DLP_MODE      block|redact|warn  (default: block; unknown values fail closed)
+  TOKENPAK_DLP_MODE      block-keys|block|redact|warn
+                         (default: block-keys; unknown and empty values fail closed)
   TOKENPAK_DLP_PII_EMAIL 1|0                (default: on in redact mode only)
 """
 
@@ -80,7 +83,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from tokenpak.core._dlp_mode import (
@@ -153,7 +156,7 @@ def resolve_dlp_mode(
       2. ``TOKENPAK_DLP_MODE`` environment variable (when present)
       3. ``security.dlp_mode`` from *config* (or active config file when
          ``read_config_file=True``)
-      4. :data:`DEFAULT_DLP_MODE` (``"block"``)
+      4. :data:`DEFAULT_DLP_MODE` (``"block-keys"``)
 
     Raises :class:`InvalidDLPModeError` on any unknown or malformed value.
     """
@@ -193,6 +196,8 @@ class DLPMatch:
     start: int
     end: int
     severity: str  # critical | high | medium | low
+    # A complete key of a provider or a private key block, see ``_is_fixed_key``.
+    _is_key: bool = field(default=False, repr=False, compare=False)
 
 
 class DLPBlockError(Exception):
@@ -787,6 +792,83 @@ _RULES: List[_Rule] = [
     ),
 ]
 
+#: Keys with a fixed format. The other high-confidence rules often match an example value.
+_FIXED_KEY_RULES = frozenset(
+    {
+        "anthropic-api-key",
+        "aws-access-key",
+        "aws-secret-key",
+        "github-token",
+        "google-api-key",
+        "openai-api-key",
+        "private-key-block",
+        "sendgrid-key",
+        "service-token",
+        "slack-token",
+        "stripe-secret-key",
+    }
+)
+#: Text that reads like a file name: words and numbers with "-" or "_" between them.
+_NOT_WORDS = (
+    r"(?!(?:(?:[A-Z]?[a-z]+|[A-Z]+|[a-z]*[0-9]+)[_\-]+)*"
+    r"(?:[A-Z]?[a-z]+|[A-Z]+|[a-z]*[0-9]+)?(?![0-9A-Za-z_\-]))"
+)
+#: The complete form of a key, for the rules that also find an ordinary name with the same
+#: start: `SG.validation-messages.json`, `sk-admin-navigation-messages`, `xoxo-…`. The rules
+#: find these too, but in ``block-keys`` mode and for a Pak they give only a warning.
+_KEY_FORMS = {
+    rule: re.compile(form)
+    for rule, form in {
+        "anthropic-api-key": rf"sk-ant-(?:[a-z]+[0-9]+-)?{_NOT_WORDS}[0-9A-Za-z_\-]{{20}}",
+        "aws-secret-key": r"(?=.*[0-9])(?=.*[A-Z])(?=.*[a-z])",
+        "github-token": (
+            r"gh[pousr]_(?:[0-9A-Za-z]{36}|[0-9A-Za-z_]*eyJ[0-9A-Za-z_\-]{10,}\.)"
+            r"|github_pat_[0-9A-Za-z]{22}_[0-9A-Za-z]{59}"
+        ),
+        "openai-api-key": (
+            r"sk-or-v1-[0-9A-Za-z]{64}|sk-[0-9A-Za-z]{32}"
+            rf"|sk-(?:proj|svcacct|admin|live)-{_NOT_WORDS}[0-9A-Za-z_\-]{{20}}"
+        ),
+        # The marks around it are not enough: a text about keys has them too.
+        # In JSON text, "\\n" and "\\/" are part of a block.
+        "private-key-block": r"(?:\\{0,7}[0-9A-Za-z+/=]){40}",
+        # 69 characters in all.
+        "sendgrid-key": r"SG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}(?![0-9A-Za-z_\-])",
+        "service-token": rf"glpat-{_NOT_WORDS}|^(?!glpat-)",
+        "slack-token": rf"(?:xox[a-eprs]|xapp-[0-9])-(?:[0-9]{{8,}}-|{_NOT_WORDS})",
+    }.items()
+}
+
+
+#: The example values that AWS publishes. They are in very many texts and open nothing.
+#: The first one is split, so that a secret scan of this file does not stop at it.
+_AWS_EXAMPLES = ("AKIA" + "IOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+#: No name has this length, and the look for words is slow in a longer text.
+_LONGEST_NAME_LIKE_A_KEY = 2048
+
+
+def _is_fixed_key(rule_id: str, text: str, after: str = "") -> bool:
+    """Whether *text*, which the rule found, is a complete key and not only its start.
+
+    *after* is what follows it: an AWS example with one more character is no example.
+    """
+    if rule_id not in _FIXED_KEY_RULES:
+        return False
+    if text in _AWS_EXAMPLES and not (
+        rule_id == "aws-secret-key" and re.match(r"[0-9A-Za-z/+=]", after)
+    ):
+        return False
+    form = _KEY_FORMS.get(rule_id)
+    if form is None:
+        return True
+    if len(text) > _LONGEST_NAME_LIKE_A_KEY and rule_id not in (
+        "private-key-block",
+        "sendgrid-key",
+    ):
+        return True
+    return form.search(text) is not None
+
+
 # Maps every ASCII digit to "0" and every other byte to "x".
 _DIGIT_MAP = bytes(48 if 48 <= b <= 57 else 120 for b in range(256))
 
@@ -949,6 +1031,35 @@ def _warn_findings(
     return True
 
 
+def _refused_findings(mode: str, findings: List[DLPMatch]) -> List[DLPMatch]:
+    """The findings for which *mode* refuses a request that it does not redact."""
+    if mode == "warn":
+        return []
+    if mode == "block-keys":
+        return [finding for finding in findings if finding._is_key]
+    return findings
+
+
+def _key_refusal(refused: List[DLPMatch]) -> str:
+    """The answer to a request that ``block-keys`` refuses, without the key."""
+    rules = ", ".join(sorted({finding.rule_id for finding in refused}))
+    return (
+        f"Request blocked by DLP scanner: it holds a key ({rules}). Nothing was sent. The text "
+        "stays in the conversation, so the next request is refused too. Remove the key "
+        "(rewind or edit the message) or start a new conversation. Or choose another mode: "
+        "TOKENPAK_DLP_MODE=redact replaces secrets where the route permits it, and "
+        "TOKENPAK_DLP_MODE=warn sends them. Set the variable for the proxy and restart it, or "
+        "use the setting security.dlp_mode."
+    )
+
+
+#: Added to the warning when ``block-keys`` sends a request with other findings.
+_NOT_REFUSED = (
+    " (sent: TOKENPAK_DLP_MODE=block-keys refuses only complete provider keys and private"
+    " keys; block refuses these findings too, redact replaces them)"
+)
+
+
 # ---------------------------------------------------------------------------
 # DLPScanner
 # ---------------------------------------------------------------------------
@@ -990,8 +1101,8 @@ class DLPScanner:
     Parameters
     ----------
     mode : str, optional
-        ``block`` (default), ``redact``, or ``warn``.
-        Falls back to ``TOKENPAK_DLP_MODE`` env var, then ``block``.
+        ``block-keys`` (default), ``block``, ``redact``, or ``warn``.
+        Falls back to ``TOKENPAK_DLP_MODE`` env var, then ``block-keys``.
         Unknown or empty mode values raise :class:`InvalidDLPModeError`
         (subclass of :class:`ValueError`) fail-closed.
     pii_email : bool, optional
@@ -1042,6 +1153,7 @@ class DLPScanner:
                     start=start,
                     end=end,
                     severity=rule.severity,
+                    _is_key=_is_fixed_key(rule.rule_id, text[start:end], text[end : end + 1]),
                 )
             )
         return found
@@ -1070,7 +1182,7 @@ class DLPScanner:
             return findings
         if not isinstance(parsed, (_JsonObjectPairs, list)):
             return findings
-        seen = {(f.rule_id, f.match_text) for f in findings}
+        seen = {(f.rule_id, f.match_text, f._is_key) for f in findings}
         servers: Set[int] = set()
         if isinstance(parsed, _JsonObjectPairs):
             for k, entries in parsed:
@@ -1101,7 +1213,7 @@ class DLPScanner:
                     if not matches:
                         clean.add(value)
                     for match in matches:
-                        sig = (match.rule_id, match.match_text)
+                        sig = (match.rule_id, match.match_text, match._is_key)
                         if sig not in seen:
                             seen.add(sig)
                             findings.append(match)
@@ -1215,6 +1327,7 @@ class DLPScanner:
     def block_check(self, text: str) -> bool:
         """Return ``True`` if *text* is clean (no secrets), ``False`` otherwise.
 
-        Call this in block mode to determine whether to reject the request.
+        Call this in block mode to determine whether to reject the request. Every
+        finding counts, in each mode: ``block-keys`` refuses for keys alone.
         """
         return next(self._matches(text), None) is None

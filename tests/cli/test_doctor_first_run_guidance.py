@@ -63,6 +63,26 @@ def _find_check(payload: dict, name: str) -> dict:
     raise AssertionError(f"{name} check missing")
 
 
+@pytest.mark.parametrize(
+    ("mode", "enabled", "shown"),
+    [
+        (None, "1", "block-keys — refuses complete provider keys and private keys"),
+        ("block", "1", "Secret scan         block"),
+        (None, "0", "off (TOKENPAK_DLP_ENABLED=0)"),
+    ],
+)
+def test_doctor_names_what_the_secret_scan_refuses(monkeypatch, tmp_path, mode, enabled, shown):
+    monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
+    if mode:
+        monkeypatch.setenv("TOKENPAK_DLP_MODE", mode)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", enabled)
+    summary = json.dumps(
+        _find_check(_doctor_json(monkeypatch, tmp_path), "secret_scan"), ensure_ascii=False
+    )
+    assert shown in summary
+    assert ("only give a warning" in summary) == ("block-keys" in shown)
+
+
 def _parser_verbs() -> set[str]:
     """Every subcommand the shipped parser exposes."""
     from tokenpak._cli_core import build_parser

@@ -27,6 +27,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, NamedTuple
 
+from tokenpak.core._dlp_mode import _DLP_MODES
 from tokenpak.core._handoff_mode import HANDOFF_MODES, HANDOFF_VARIABLE, resolve_handoff_mode
 from tokenpak.core._reroute_mode import REROUTE_VARIABLE, resolve_reroute_mode
 from tokenpak.core.config_loader import GUARD_SECTIONS, _deep_get
@@ -183,7 +184,7 @@ _CHECKED_FIELDS = (
 _WORDS = {
     "mode": ("strict", "safe", "hybrid", "aggressive", "transparent"),
     "reroute.handoff_mode": HANDOFF_MODES,
-    "security.dlp_mode": ("block", "redact", "warn"),
+    "security.dlp_mode": _DLP_MODES,
     "validation.mode": ("off", "false", "warn", "strict"),
     "vault.retrieval_backend": ("json_blocks", "sqlite"),
 }
@@ -440,7 +441,11 @@ def check_variables(environ: Mapping[str, str], *, names: bool = True) -> list[P
             normalize_dlp_mode(environ["TOKENPAK_DLP_MODE"], source="TOKENPAK_DLP_MODE")
         except InvalidDLPModeError:
             problems.append(
-                Problem(True, "TOKENPAK_DLP_MODE", "must be one of: block, redact, warn.")
+                Problem(
+                    True,
+                    "TOKENPAK_DLP_MODE",
+                    f"must be one of: {', '.join(_DLP_MODES)}. An empty value is not valid.",
+                )
             )
     if not resolve_handoff_mode({}, environ).valid:
         words = ", ".join(HANDOFF_MODES)

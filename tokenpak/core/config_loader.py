@@ -32,6 +32,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, TypeVar, cast, overload
 
+from tokenpak.core._dlp_mode import DEFAULT_DLP_MODE
 from tokenpak.core.validation_gate import _configured_validation_gate_cap
 
 ConfigDict = dict[str, object]
@@ -986,7 +987,9 @@ def _all_settings(get: Callable[..., Any]) -> ConfigDict:
     )
 
     # Security / DLP
-    result["security.dlp_mode"] = get("security.dlp_mode", "block", "TOKENPAK_DLP_MODE", str)
+    result["security.dlp_mode"] = get(
+        "security.dlp_mode", DEFAULT_DLP_MODE, "TOKENPAK_DLP_MODE", str
+    )
 
     # Plugins (merged from legacy config.json)
     result["plugins.enabled"] = get("plugins.enabled", [], None, list)
