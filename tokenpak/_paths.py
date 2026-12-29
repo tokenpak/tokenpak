@@ -1468,7 +1468,9 @@ def monitor_db_candidates() -> list[dict[str, Any]]:
                 selected_path is not None and candidate.resolve() == selected_path.resolve()
             )
             try:
-                conn = sqlite3.connect(str(candidate.resolve()), timeout=2)
+                # An ordinary connection could move the -wal into the database at its close.
+                uri = f"{candidate.resolve().as_uri()}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=2)
                 cur = conn.execute(f"SELECT COUNT(*) FROM {_MONITOR_TABLE}")
                 entry["rows"] = cur.fetchone()[0]
                 conn.close()
