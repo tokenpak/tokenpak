@@ -246,17 +246,19 @@ def render_watch_frame(
     reqs_24h = int(summary.get("requests") or 0)
     hit_role = "ok" if hit_rate >= 0.75 else ("warn" if hit_rate >= 0.4 else "danger")
 
-    spent = econ.get("spent") or {}
-    guard = econ.get("guard") or {}
-    sess_usd = float(spent.get("cost_usd") or 0.0)
-    sess_turns = int(spent.get("turns") or 0)
-    guard_state = str(guard.get("state") or "ok").upper()
+    cost = (econ.get("facts") or {}).get("cost_usd") or {}
+    sess_usd = cost.get("value")  # None: not known, which is not a zero.
+    sess_turns = int((econ.get("session") or {}).get("turns_observed") or 0)
+    guard_state = str((econ.get("runway") or {}).get("guard_state") or "unknown").upper()
     guard_role = (
         "ok"
-        if guard_state in ("OK", "ALLOW", "ACTIVE")
-        else ("warn" if "WARN" in guard_state else "danger")
+        if guard_state == "ALLOW"
+        else {"AMBER": "warn", "UNKNOWN": "dim"}.get(guard_state, "danger")
     )
-    session_text = f"session {fmt_usd(sess_usd)} ({sess_turns} turns)"
+    cost_text = "cost unknown" if sess_usd is None else fmt_usd(sess_usd)
+    if cost.get("state") == "estimated":
+        cost_text = f"~{cost_text} est"
+    session_text = f"session {cost_text} ({sess_turns} turns)"
     if answer is None:  # The proxy is busy or slow. No answer is not a zero.
         guard_state, guard_role, session_text = "UNKNOWN", "dim", "session unavailable"
 

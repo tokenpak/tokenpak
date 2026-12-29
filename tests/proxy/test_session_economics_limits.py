@@ -12,6 +12,7 @@ import time
 from types import SimpleNamespace
 from urllib.error import HTTPError
 
+import httpx
 import pytest
 
 from tokenpak.cli import _ui
@@ -291,3 +292,34 @@ def test_the_footer_does_not_wait_for_a_stopping_proxy(stopping, tmp_path, monke
     monkeypatch.setattr(worker, "current_session", lambda: "one")
     assert snapshot.fetch_snapshot("one", stopping[0]).busy is False
     assert worker.refresh(tmp_path, stopping[0], "unknown") is True
+
+
+def test_the_watch_view_shows_the_numbers_of_the_proxy(ask, recording_proxy, capsys):
+    """With a real answer: the cost, the turns and the guard come from its own fields."""
+    message = {
+        "id": "m",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5",
+        "content": [],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 200_000, "output_tokens": 3_000},
+    }
+    recording_proxy.answer = lambda _request: httpx.Response(200, json=message)
+    body = {"model": "claude-sonnet-4-5", "max_tokens": 5, "messages": []}
+    body["messages"].append({"role": "user", "content": "hello"})
+    headers = {"X-Claude-Code-Session-Id": "one", "x-api-key": "test"}
+    url = "https://api.anthropic.com/v1/messages"
+    for _ in range(2):
+        assert recording_proxy.send("POST", url, body, headers).status == 200
+    _wait_for(lambda: ask()[2]["session"]["turns_observed"] == 2)
+
+    answer = ask()[2]
+    cost = answer["facts"]["cost_usd"]["value"]
+    assert cost > 0 and answer["runway"]["guard_state"] == "unknown"
+    _ui.run_status_watch(f"http://127.0.0.1:{ask.port}", session_id="one", once=True)
+    shown = capsys.readouterr().out
+    assert f"[UNKNOWN]  session ~${cost:.2f} est (2 turns)" in shown
+
+    _ui.run_status_watch(f"http://127.0.0.1:{ask.port}", session_id="other", once=True)
+    assert "[UNKNOWN]  session cost unknown (0 turns)" in capsys.readouterr().out
