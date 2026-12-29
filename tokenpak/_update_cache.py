@@ -12,6 +12,9 @@ from typing import Any, Optional, Tuple, cast
 
 JsonObject = dict[str, object]
 
+#: The field with the ``Requires-Python`` of the cached version. Empty means any Python.
+LATEST_REQUIRES = "latest_requires_python"
+
 _UPDATE_NUDGE_OPTOUT_ENV = "TOKENPAK_NO_UPDATE_CHECK"
 
 
@@ -129,8 +132,25 @@ def _read_update_cache() -> Tuple[float, Optional[str]]:
     """Return ``(checked_at_epoch, cached_latest_version)``.
 
     Reads the cached result only — never issues a network probe. Returns
-    ``(0.0, None)`` on any failure (no cache yet, unreadable, malformed).
+    ``(0.0, None)`` on any failure (no cache yet, unreadable, malformed). The
+    version is None if this Python cannot install it, or if that is not known.
     """
     data = _read_update_cache_state()
     latest = data.get("latest")
-    return _as_float(data.get("checked_at")), latest if isinstance(latest, str) else None
+    if not isinstance(latest, str) or not _cached_version_fits(data):
+        latest = None
+    return _as_float(data.get("checked_at")), latest
+
+
+def _cached_version_fits(state: JsonObject) -> Optional[bool]:
+    """Tell if this Python can install the cached version. None: the entry does not say.
+
+    Installations of TokenPak for different Pythons can share this cache, also with a
+    TokenPak that does not write the field.
+    """
+    requires = state.get(LATEST_REQUIRES)
+    if not isinstance(requires, str):
+        return None
+    from tokenpak.core._update_check import runs_on_this_python
+
+    return runs_on_this_python(requires)

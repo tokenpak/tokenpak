@@ -21,8 +21,10 @@ class LatestVersion(str):
 
     ``newer`` is the newest release of all, if it needs another Python, and
     ``needs`` is the Python that PyPI names for it. Both are empty if there is none.
+    ``requires`` is the Python that PyPI names for this version, or empty for any.
     """
 
+    requires: str = ""
     newer: str = ""
     needs: str = ""
 
@@ -32,6 +34,10 @@ class LatestVersion(str):
         if not self.newer:
             return ""
         return _needs_another_python(self.newer, self.needs)
+
+
+class NoReleaseForThisPython(ValueError):
+    """PyPI answered, but it has no release that this Python can install."""
 
 
 def _needs_another_python(version: str, needs: str) -> str:
@@ -60,7 +66,7 @@ class _RejectRedirects(urllib.request.HTTPRedirectHandler):
         )
 
 
-def _runs_on_this_python(requires: object) -> bool:
+def runs_on_this_python(requires: object) -> bool:
     """Tell if *requires*, the ``Requires-Python`` of a release, allows this Python."""
     if not isinstance(requires, str):
         return True
@@ -71,10 +77,10 @@ def _runs_on_this_python(requires: object) -> bool:
         return True
 
 
-def _latest_for_this_python(payload: dict[str, Any]) -> str | None:
+def _latest_for_this_python(payload: dict[str, Any]) -> LatestVersion | None:
     """Return the version that pip keeps when the newest release needs another Python."""
     releases = payload.get("releases")
-    found: list[Version] = []
+    found: dict[Version, str] = {}
     for text, files in releases.items() if isinstance(releases, dict) else ():
         try:
             version = Version(text)
@@ -82,14 +88,17 @@ def _latest_for_this_python(payload: dict[str, Any]) -> str | None:
             continue
         if version.is_prerelease or not isinstance(files, list):
             continue
-        if any(
-            isinstance(file, dict)
-            and not file.get("yanked")
-            and _runs_on_this_python(file.get("requires_python"))
-            for file in files
-        ):
-            found.append(version)
-    return str(max(found)) if found else None
+        for file in files:
+            if not isinstance(file, dict) or file.get("yanked"):
+                continue
+            requires = file.get("requires_python")
+            if runs_on_this_python(requires):
+                found[version] = requires if isinstance(requires, str) else ""
+    if not found:
+        return None
+    latest = LatestVersion(max(found))
+    latest.requires = found[max(found)]
+    return latest
 
 
 def fetch_latest_pypi_version(timeout: float = 5.0) -> LatestVersion:
@@ -128,12 +137,13 @@ def fetch_latest_pypi_version(timeout: float = 5.0) -> LatestVersion:
     except InvalidVersion as exc:
         raise ValueError("PyPI update metadata has an invalid version") from exc
     requires = info.get("requires_python")
-    if _runs_on_this_python(requires):
-        return LatestVersion(newest)
+    if runs_on_this_python(requires):
+        latest = LatestVersion(newest)
+        latest.requires = requires if isinstance(requires, str) else ""
+        return latest
     needs = str(SpecifierSet(requires))
     installable = _latest_for_this_python(payload)
     if installable is None:
-        raise ValueError(_needs_another_python(newest, needs))
-    latest = LatestVersion(installable)
-    latest.newer, latest.needs = newest, needs
-    return latest
+        raise NoReleaseForThisPython(_needs_another_python(newest, needs))
+    installable.newer, installable.needs = newest, needs
+    return installable

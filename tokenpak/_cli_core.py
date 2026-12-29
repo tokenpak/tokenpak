@@ -42,6 +42,8 @@ from tokenpak._formatting import symbols as FS
 from tokenpak._interactive import _interactive_menu_allowed, _no_tui
 from tokenpak._proxy_url import proxy_base_url as _proxy_base_url
 from tokenpak._update_cache import (
+    LATEST_REQUIRES,
+    _cached_version_fits,
     _read_update_cache,
     _read_update_cache_state,
     _update_cache_lock,
@@ -6632,6 +6634,21 @@ def _update_nudge_suppressed(args: CommandArgs) -> bool:
     return getattr(args, "trigger_cmd", None) in {"watch", "daemon"}
 
 
+def _python_for_cached_version(latest: Optional[str], previous: JsonObject) -> Optional[str]:
+    """The ``Requires-Python`` to store with *latest*. None if nobody knows it."""
+    from tokenpak.core._update_check import LatestVersion
+
+    if latest is None:
+        return None
+    if isinstance(latest, LatestVersion):
+        return latest.requires
+    if previous.get("latest") == latest:
+        known = previous.get(LATEST_REQUIRES)
+        return known if isinstance(known, str) else None
+    # The caller has it for this Python. Nothing is known about another one.
+    return "==" + ".".join(str(part) for part in sys.version_info[:3])
+
+
 def _write_update_cache_unlocked(
     path: Path,
     latest: Optional[str],
@@ -6647,6 +6664,9 @@ def _write_update_cache_unlocked(
         "checked_at": float(time.time() if checked_at is None else checked_at),
         "latest": latest,
     }
+    requires = _python_for_cached_version(latest, previous)
+    if requires is not None:
+        payload[LATEST_REQUIRES] = requires
     if automatic_checks is _KEEP_AUTOMATIC_CHECKS:
         automatic_checks = previous.get("automatic_checks")
     if isinstance(automatic_checks, bool):
@@ -6768,8 +6788,10 @@ def _latest_for_update_nudge(
             latest_value = state.get("latest")
             latest = latest_value if isinstance(latest_value, str) else None
             age = now - checked_at
-            if checked_at > 0 and 0 <= age < _UPDATE_NUDGE_TTL_SECONDS:
-                return latest, state
+            fits = _cached_version_fits(state) if latest else False
+            # An entry that does not name its Python counts as no check.
+            if checked_at > 0 and 0 <= age < _UPDATE_NUDGE_TTL_SECONDS and fits is not None:
+                return latest if fits else None, state
 
             # Record before the request: failures and crashes are cached too.
             _write_update_cache_unlocked(path, None, checked_at=now)
@@ -6954,10 +6976,15 @@ def _installed_version() -> Optional[str]:
 
     from packaging.version import InvalidVersion, Version
 
-    code = "from importlib.metadata import version; print(version('tokenpak'))"
+    # The start or the end of Python can also write to stdout, so the version has a mark.
+    mark = "tokenpak-installed-version="
+    code = f"from importlib.metadata import version; print('\\n{mark}' + version('tokenpak'))"
     try:
-        done = _sp.run(python_code_command(code), capture_output=True, text=True, timeout=60)
-        return str(Version(done.stdout.strip())) if done.returncode == 0 else None
+        done = _sp.run(
+            python_code_command(code), capture_output=True, text=True, errors="replace", timeout=60
+        )
+        found = [line for line in done.stdout.splitlines() if line.startswith(mark)]
+        return str(Version(found[-1][len(mark) :])) if found and done.returncode == 0 else None
     except (OSError, _sp.SubprocessError, InvalidVersion):
         return None
 
@@ -7025,9 +7052,15 @@ def cmd_update(args: CommandArgs) -> int | None:
         print("🔍 Dry run — showing what would change (no changes applied)\n")
 
     # Check latest version from PyPI
+    from tokenpak.core._update_check import NoReleaseForThisPython
+
     print("Checking for updates...")
     try:
         latest = _fetch_latest_pypi_version(timeout=5)
+    except NoReleaseForThisPython as e:
+        print(f"  ✗ {e}")
+        print("    PyPI has no TokenPak release for this Python, so there is nothing to install.")
+        return None if check_only or dry_run else 1
     except Exception as e:
         print(f"  ✗ Could not reach PyPI: {e}")
         latest = None
@@ -7081,6 +7114,7 @@ def cmd_update(args: CommandArgs) -> int | None:
     print("\nUpdating TokenPak...")
     ok, method, detail = _pip_upgrade_tokenpak(upgrade)
     installed = current_ver
+    unchanged = missed = False
     if ok:
         # A package manager also ends without an error when it changes nothing.
         found = _installed_version()
@@ -7092,23 +7126,26 @@ def cmd_update(args: CommandArgs) -> int | None:
             return 1
         installed = found
         unchanged = _PV(installed) == _PV(current_ver)
-        if latest and _PV(installed) < _PV(latest) and _PV(installed) <= _PV(current_ver):
+        missed = bool(
+            latest and _PV(installed) < _PV(latest) and _PV(installed) <= _PV(current_ver)
+        )
+        if missed:
             print(
                 f"  ✗ Not updated: {method} ended without an error, but TokenPak {installed} "
                 f"is installed, not {latest}."
             )
-            return 1
-        if unchanged and not latest:
+            print(f"    To see why, run: {upgrade.text}")
+        elif unchanged:
             print(f"  No change: TokenPak {installed} is still installed.")
-            return None
-        if unchanged:
-            print(f"  ✓ tokenpak {installed} is installed, as before")
         elif method == "pip-bsp":
             print(f"  ✓ tokenpak updated (user site, --break-system-packages) to {installed}")
         elif method != "pip":
             print(f"  ✓ tokenpak updated with {method} to {installed}")
         else:
             print(f"  ✓ tokenpak updated to {installed}")
+        # With --force, the restart is also wanted without a new version.
+        if (missed or unchanged) and not (unchanged and force):
+            return 1 if missed else None
     elif method not in ("pip", "pip-bsp"):
         print(f"  ✗ {method} upgrade failed: {detail or 'unknown error'}")
         print(f"    {upgrade.first}Retry with: {upgrade.text}")
@@ -7127,6 +7164,7 @@ def cmd_update(args: CommandArgs) -> int | None:
     _write_update_cache(latest or installed, skipped_version=None)
 
     # Restart proxy if it was running
+    restarted = False
     if proxy_running and not core_only:
         print("\nRestarting proxy...")
         try:
@@ -7135,6 +7173,7 @@ def cmd_update(args: CommandArgs) -> int | None:
                 stdout=_sp.DEVNULL,
                 stderr=_sp.DEVNULL,
             )
+            restarted = True
             print("  ✓ Proxy restart initiated")
         except Exception as e:
             print(f"  ⚠ Could not restart proxy: {e}")
@@ -7157,6 +7196,10 @@ def cmd_update(args: CommandArgs) -> int | None:
     except Exception as e:
         print(f"  ⚠ Could not update lock file: {e}")
 
+    if unchanged:
+        proxy = "The proxy is restarting." if restarted else "The proxy was not restarted."
+        print(f"\nTokenPak {installed} is still installed. {proxy}")
+        return 1 if missed else None
     print("\n✓ Update complete.")
     return None
 
