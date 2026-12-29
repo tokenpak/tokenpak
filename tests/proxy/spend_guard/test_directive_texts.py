@@ -179,7 +179,7 @@ def test_no_shown_text_suggests_the_earlier_form():
     for path in package:
         if path.suffix == ".py":
             source = path.read_text(encoding="utf-8")
-            if EARLIER in source.upper():
+            if "[TIP" in source.upper():  # The rest of the text can be in a second string.
                 for line, value in _shown_strings(source):
                     if EARLIER in value.upper():
                         add(path, line)

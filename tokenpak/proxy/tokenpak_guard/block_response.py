@@ -210,7 +210,7 @@ def block_subagent(
         "An answer in the subagent cannot approve it. "
     )
     if decision.reason == "projected_exceeds_tip_ceiling":
-        message += "It is above the 'max' limit of the [TPK: ...] directive in its prompt."
+        message += "It is above the 'max' limit of the directive in its prompt."
     elif decision.reason == "tip_dollar_limit_unavailable":
         message += (
             "The directive in its prompt has a limit in dollars, and this setup counts only"

@@ -156,10 +156,13 @@ def test_the_text_names_the_files_of_unknown_size(ask):
     assert "allowance" not in text(ask(LARGE, subagent=True))
 
 
-def test_the_text_for_a_limit_in_the_prompt_of_the_subagent(ask):
-    message = text(ask("[TIP: max=1k_tokens] " + "x" * 8_000, subagent=True))
+@pytest.mark.parametrize("name", ["TIP", "TPK"])
+def test_the_text_for_a_limit_in_the_prompt_of_the_subagent(ask, name):
+    message = text(ask(f"[{name}: max=1k_tokens] " + "x" * 8_000, subagent=True))
     assert "'max' limit" in message and "settings" not in message
+    # The prompt can have either form, so the text names neither.
+    assert "[TIP:" not in message and "[TPK:" not in message
     ask.config.accounting_basis = "provider_tokens"
-    message = text(ask("[TIP: max=$5] question", subagent=True))
+    message = text(ask(f"[{name}: max=$5] question", subagent=True))
     assert "max=Nk_tokens." in message and "settings" not in message
     assert "'yes'" not in message
