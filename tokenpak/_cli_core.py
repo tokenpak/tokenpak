@@ -9,6 +9,7 @@ Entry points (pyproject.toml) resolve through ``cli/__init__.py`` -> here.
 from __future__ import annotations
 
 import argparse
+import atexit
 import difflib
 import hashlib
 import json
@@ -2349,7 +2350,7 @@ def cmd_serve(args: CommandArgs) -> int | None:
     # Default (single-worker): start the TokenPak proxy server
     shutdown_timeout = getattr(args, "shutdown_timeout", None)
     try:
-        from tokenpak.proxy.server import start_proxy
+        from tokenpak.proxy.server import _limit_exit_time, _owns_process, start_proxy
 
         start_proxy(
             host=os.environ.get("TOKENPAK_BIND_ADDRESS") or "127.0.0.1",
@@ -2357,6 +2358,8 @@ def cmd_serve(args: CommandArgs) -> int | None:
             blocking=True,
             shutdown_timeout=shutdown_timeout,
         )
+        if _owns_process():
+            atexit.register(_limit_exit_time)  # It runs first of the exit handlers.
     except Exception as e:
         print(f"Serve mode unavailable: {e}")
         print("Run the existing proxy directly if needed.")

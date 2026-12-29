@@ -11,7 +11,9 @@ from tokenpak.proxy.config import apply_profile_to_environ
 
 apply_profile_to_environ()
 
-from tokenpak.proxy.server import main  # noqa: E402
+from tokenpak.proxy.server import _limit_exit_time, _owns_process, main  # noqa: E402
 
 if __name__ == "__main__":
     main()
+    if _owns_process():
+        _limit_exit_time()

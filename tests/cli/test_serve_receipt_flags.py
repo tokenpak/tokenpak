@@ -34,6 +34,8 @@ def _fake_proxy_module(monkeypatch, observed: dict[str, object]) -> None:
         observed["kwargs"] = kwargs
 
     module.start_proxy = start_proxy  # type: ignore[attr-defined]
+    module._limit_exit_time = lambda: None  # type: ignore[attr-defined]
+    module._owns_process = lambda: False  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "tokenpak.proxy.server", module)
     monkeypatch.setattr(
         "tokenpak._cli_core._maybe_show_compression_notice",

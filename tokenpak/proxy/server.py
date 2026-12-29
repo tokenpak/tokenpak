@@ -89,7 +89,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -9941,5 +9941,69 @@ def main() -> None:
             print("[tokenpak] PID file removed — clean exit.", flush=True)
 
 
+#: Seconds that Python may take to end after the proxy has stopped. Of the exit handlers
+#: that write queued rows, the guard audit needs at most 2 and the cache writer 4 seconds.
+_EXIT_LIMIT_S = 10
+
+
+def _owns_process() -> bool:
+    """Whether the program that Python started is TokenPak, not a host that runs its code.
+
+    The outermost frame shows it. ``sys.modules["__main__"]`` does not, because
+    ``runpy.run_module(..., alter_sys=True)`` in a host replaces it for a time.
+    """
+    frame: FrameType | None = sys._getframe()
+    program: dict[str, Any] = {}
+    while frame is not None:
+        if frame.f_globals.get("__name__") != "runpy":  # Python itself uses it for ``-m``.
+            program = frame.f_globals
+        frame = frame.f_back
+    if program.get("__name__") != "__main__":
+        return False
+    spec, file = program.get("__spec__"), program.get("__file__")
+    if spec is not None and spec.name.startswith("tokenpak."):
+        return True
+    if file:  # The console script, on Windows a zip file: ``tokenpak.exe/__main__.py``.
+        script = Path(file).parent if Path(file).name == "__main__.py" else Path(file)
+        return script.name.lower().removesuffix(".exe") in {"tokenpak", "tokenpak-main"}
+    from tokenpak._python_spawn import python_module_command
+
+    # Our own start command for a Python without ``-P``.
+    return any(
+        python_module_command(module, version_info=(3, 10))[-1] in sys.orig_argv
+        for module in ("tokenpak", "tokenpak.proxy", "tokenpak.proxy.server")
+    )
+
+
+def _limit_exit_time() -> None:
+    """End this process soon, also when the exit of Python hangs. This never raises.
+
+    Call it only in a process of TokenPak (``_owns_process``) that has nothing else to do.
+    At its exit, Python freezes the daemon threads. If one of them holds a lock that the
+    exit needs, it never ends. After the limit, ``faulthandler`` writes the stack of each
+    thread to stderr and ends the process with code 1. It needs no lock of Python, but it
+    is off for the last steps of the exit. There, ``SIGALRM`` ends the process (POSIX only).
+    """
+    with suppress(Exception):
+        import faulthandler
+
+        try:
+            faulthandler.dump_traceback_later(_EXIT_LIMIT_S, exit=True)
+        except Exception:
+            # No stderr, or one without a file descriptor. ``faulthandler`` keeps this file open.
+            faulthandler.dump_traceback_later(
+                _EXIT_LIMIT_S, exit=True, file=open(os.devnull, "w", encoding="utf-8")
+            )
+    with suppress(Exception):
+        if (
+            hasattr(signal, "alarm")
+            and signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+            and signal.getitimer(signal.ITIMER_REAL)[0] == 0
+        ):
+            signal.alarm(_EXIT_LIMIT_S + 5)
+
+
 if __name__ == "__main__":
     main()
+    if _owns_process():
+        _limit_exit_time()
