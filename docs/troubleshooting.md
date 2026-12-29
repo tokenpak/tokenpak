@@ -1197,8 +1197,8 @@ python3 -c "import tokenpak; print('✅ Import works')"
 
 **Fix:**
 ```bash
-cd ~/tokenpak && git pull origin master
-python3 -c "from tokenpak.agent.semantic.term_card_resolver import TermCardResolver; print('✅ Updated')"
+cd ~/tokenpak && git pull
+python3 -c "from tokenpak.vault.semantic.term_card_resolver import TermCardResolver; print('✅ Updated')"
 ```
 
 ---

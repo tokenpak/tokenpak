@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib
 import re
 import runpy
 import shlex
@@ -40,11 +41,26 @@ def test_commands_are_accepted(page):
     assert checked
 
 
-@pytest.mark.parametrize("page", ["index.md", "cache.md", "MIGRATION_GUIDE.md"])
+@pytest.mark.parametrize(
+    "page",
+    [
+        "index.md",
+        "cache.md",
+        "MIGRATION_GUIDE.md",
+        "compression.md",
+        "recipe-sdk.md",
+        "guides/recipe-sdk.md",
+    ],
+)
 def test_python_examples_run(page, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
-    snippets = list(_fences(page, "python"))
+    # A block without a TokenPak import shows data or a signature, not a program.
+    snippets = [
+        body
+        for body in _fences(page, "python")
+        if re.search(r"^(from|import) tokenpak", body, re.M)
+    ]
     assert snippets
     for number, body in enumerate(snippets):
         script = tmp_path / f"example_{number}.py"
@@ -52,9 +68,44 @@ def test_python_examples_run(page, tmp_path, monkeypatch):
         runpy.run_path(str(script))
 
 
-def test_install_check_imports_exist():
-    text = "\n".join(_fences("install-guide.md", "bash"))
-    imports = re.findall(r"^from (tokenpak[\w.]*) import (\w+)$", text, re.M)
-    assert imports
-    for module, name in imports:
-        assert hasattr(__import__(module, fromlist=[name]), name), f"{module}.{name}"
+# The API reference is generated, and release logs describe old versions.
+_IMPORT_PAGES = sorted(
+    page.relative_to(DOCS).as_posix()
+    for page in DOCS.rglob("*.md")
+    if page.name != "API_REFERENCE.md" and "release-log" not in page.parts
+)
+_IMPORT = re.compile(
+    r"\bfrom (tokenpak[\w.]*) import (\([^)]*\)|[\w ,]+)|(?:^\s*|[;\"'] ?)import (tokenpak[\w.]*)",
+    re.M,
+)
+
+
+def _imports(page):
+    """Each ``tokenpak`` import in a code block, also in shell commands."""
+    source = (DOCS / page).read_text(encoding="utf-8")
+    for match in re.finditer(r"^ *```[^\n]*\n(.*?)^ *``` *$", source, re.M | re.S):
+        body = re.sub(r"#[^\n]*", "", textwrap.dedent(match[1]))
+        body = re.sub(r"^ *(>>>|\.\.\.) ", "", body, flags=re.M)
+        for found in _IMPORT.finditer(body):
+            if found[3]:
+                yield found[3], None
+                continue
+            for name in found[2].strip("()").split(","):
+                if name.strip():
+                    yield found[1], name.split()[0]
+
+
+def test_every_tokenpak_import_in_the_docs_exists():
+    missing = []
+    checked = 0
+    for page in _IMPORT_PAGES:
+        for module, name in _imports(page):
+            checked += 1
+            try:
+                loaded = importlib.import_module(module)
+                if name and not hasattr(loaded, name):
+                    importlib.import_module(f"{module}.{name}")
+            except ImportError:
+                missing.append(f"{page}: {module} {name or ''}")
+    assert checked
+    assert not missing, "\n".join(missing)

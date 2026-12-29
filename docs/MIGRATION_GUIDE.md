@@ -1,5 +1,7 @@
 # TokenPak v0.1 → v1.0 Migration Guide
 
+This page is for an upgrade from TokenPak 0.1 to 1.0.
+
 **TL;DR:** Use the top-level public API. Some module paths from v0.1 no longer exist, see [Import Changes](#import-changes).
 
 ---
@@ -26,16 +28,11 @@ from tokenpak import (
 
 ### New Features
 - **Prompt caching** — Automatic Anthropic cache_control markers
-- **Tool schema freezing** — 6-7K tokens saved per request on tool schemas
+- **Tool schema freezing** — Keeps tool schemas stable between requests
 - **CANON deduplication** — Cross-turn content block deduplication
 - **Cost/budget CLI** — `tokenpak cost`, `tokenpak budget` commands
 - **Doctor command** — `tokenpak doctor` diagnoses issues
 - **Replay system** — `tokenpak replay` to diff past requests
-
-### Performance Improvements
-- 27% average token reduction (production measured)
-- 71.8% cache hit rate
-- 25x tokenization speedup (LRU cache)
 
 ---
 

@@ -158,21 +158,23 @@ LLMLingua activates automatically when installed. It runs locally — no API cal
 
 ## Custom Hooks
 
-Add your own compression logic via the pipeline hook API:
+In your own program, you can add a step to the pipeline with a hook. A hook gets the list of messages and returns a list of messages.
 
 ```python
-from tokenpak.agent.compression.pipeline import CompressionPipeline
+from tokenpak.compression.pipeline import CompressionPipeline
 
 def my_hook(messages):
- # Remove messages older than 10 turns
- return messages[-10:]
+    # Keep the last 10 messages
+    return messages[-10:]
 
 pipeline = CompressionPipeline()
 pipeline.add_hook(my_hook)
+messages = [{"role": "user", "content": f"Question {number}"} for number in range(20)]
 result = pipeline.run(messages)
+print(len(result.messages))
 ```
 
-Hooks run after the standard stages in insertion order.
+Hooks run in the order in which you add them, after the deduplication, alias and instruction table stages and before the directive stage.
 
 ---
 
