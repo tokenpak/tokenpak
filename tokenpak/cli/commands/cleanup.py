@@ -662,9 +662,9 @@ def _select_guard_records(
             ]
             if relevant_unverifiable:
                 stores = ", ".join(f"{u.path}: {u.reason}" for u in relevant_unverifiable)
-                return (
+                refused.append(
                     f"Guard record {req_id!r} could not be verified because store(s) could not "
-                    f"be verified ({stores}). Nothing was changed."
+                    f"be verified ({stores})."
                 )
             scope = f" in {req_store}" if req_store is not None else ""
             reasons = [
@@ -673,6 +673,8 @@ def _select_guard_records(
                 if req_id in item.reasons
                 and (req_store is None or _same_path(item.path, req_store))
             ]
+            if relevant_unverifiable and not reasons:
+                continue
             why = "; ".join(dict.fromkeys(reasons)) or (
                 "no record with this ID has stored content (the ID is wrong, or the content is "
                 "already removed)"
@@ -681,25 +683,36 @@ def _select_guard_records(
             continue
         if len(matches) > 1:
             stores = ", ".join(str(m.path) for m in matches)
-            return (
+            refused.append(
                 f"Guard record {req_id!r} matches multiple stores ({stores}). "
-                f"Specify --guard-store=<path> or --guard-record={req_id}@<path>. "
-                "Nothing was changed."
+                f"Specify --guard-store=<path> or --guard-record={req_id}@<path>."
             )
+            continue
         if req_store is None and unverifiable:
             stores = ", ".join(f"{u.path}: {u.reason}" for u in unverifiable)
             chosen_path = _quote_cli(str(matches[0].path))
             chosen_spec = _quote_cli(f"{req_id}@{matches[0].path}")
-            return (
+            refused.append(
                 f"Guard record {req_id!r} matched {matches[0].path}, but another candidate "
                 f"store could not be verified ({stores}). Specify --guard-store={chosen_path} "
-                f"or --guard-record={chosen_spec}. Nothing was changed."
+                f"or --guard-record={chosen_spec}."
             )
+            continue
         chosen = matches[0]
         tkey = (chosen.pending_id, _norm_path(chosen.path))
         if tkey not in seen_targets:
             seen_targets.add(tkey)
             selected.append(chosen)
+    by_store: dict[str, list[str]] = {}
+    for item in selected:
+        if isinstance(item, _GuardRecord):
+            by_store.setdefault(str(item.path), []).append(item.pending_id)
+    if len(by_store) > 1:  # Each store commits alone, so a stop between two leaves half.
+        stores = "; ".join(f"{path}: {', '.join(ids)}" for path, ids in by_store.items())
+        refused.append(
+            f"The selected Guard records are in more than one store ({stores}). "
+            "Select the records of one store in each run."
+        )
     if refused:  # All or nothing, so name each record that stops the selection.
         return "\n".join([*refused, "Nothing was changed."])
     return selected

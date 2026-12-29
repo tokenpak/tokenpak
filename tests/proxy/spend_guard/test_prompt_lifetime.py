@@ -364,7 +364,18 @@ def test_old_schema_selected_only_and_late_reply_survives_restart(store):
     stale = hold(store, session="awaiting-expiry", ttl=-1)
     reset_schema_cache_for_testing()
     with closing(sqlite3.connect(store.path)) as db, db:
-        db.execute("ALTER TABLE pending_requests DROP COLUMN expired_question")
+        # SQLite 3.34 has no DROP COLUMN, so make the older table again.
+        (made,) = db.execute(
+            "SELECT sql FROM sqlite_master WHERE name='pending_requests'"
+        ).fetchone()
+        older = made.replace(", expired_question TEXT", "")
+        assert older != made
+        names = [c[1] for c in db.execute("PRAGMA table_info(pending_requests)")]
+        kept = ", ".join(name for name in names if name != "expired_question")
+        db.execute("ALTER TABLE pending_requests RENAME TO newer")
+        db.execute(older)
+        db.execute(f"INSERT INTO pending_requests({kept}) SELECT {kept} FROM newer")
+        db.execute("DROP TABLE newer")
     plan = _historical.preview(store.path)
     assert set(plan) == {key}
     assert _historical.dispose(store.path, plan, confirmed=True) == 1

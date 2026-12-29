@@ -353,6 +353,58 @@ def test_a_selection_names_each_record_that_stops_it(db_path, capsys):
     assert stored(db_path) == before
 
 
+def test_a_selection_from_two_stores_is_refused(db_path, tmp_path, capsys):
+    """Each store commits alone. A stop between two would leave half of the selection."""
+    second = tmp_path / "second.db"
+    one, two = old_record(db_path, "one"), old_record(second, "two")
+    before = stored(db_path), stored(second)
+    specs = [f"{one}@{db_path}", f"{two}@{second}"]
+    for options in ({}, {"apply": False}):
+        code, out, err = run(capsys, guard_records=specs, **options)
+        assert (code, out) == (2, "")
+        assert "more than one store" in err and "one store in each run" in err
+        assert all(text in err for text in (one, two, str(db_path), str(second)))
+    assert (stored(db_path), stored(second)) == before
+    for spec in specs:
+        assert run(capsys, guard_records=[spec])[0] == 0
+    assert stored(db_path) == {one: 0} and stored(second) == {two: 0}
+
+
+def test_no_refusal_hides_another_one(db_path, tmp_path, capsys):
+    """A store that cannot be checked and an ID in two stores come after a waiting record."""
+    blocked, copy = tmp_path / "blocked.db", tmp_path / "copy.db"
+    waiting, twice = old_record(db_path, "waiting"), old_record(db_path, "twice")
+    change(db_path, "UPDATE pending_requests SET status='pending' WHERE pending_id=?", waiting)
+    copy.write_bytes(db_path.read_bytes())
+    good, behind = old_record(db_path, "good"), old_record(blocked, "behind")
+    fine = old_record(copy, "fine")
+    change(blocked, GRANTS)
+    change(blocked, GRANT_ROW, SECRET, 4e9)
+    before = [stored(path) for path in (db_path, copy, blocked)]
+
+    specs = [f"{waiting}@{db_path}", f"{behind}@{blocked}", twice, good, f"{fine}@{copy}"]
+    code, _, err = run(capsys, guard_records=specs, output_json=True)
+    lines = json.loads(err)["error"].splitlines()
+    assert code == 2 and len(lines) == 5 and lines[-1] == "Nothing was changed."
+    assert waiting in lines[0] and "waits for an answer" in lines[0]
+    assert behind in lines[1] and "session_grants" in lines[1]
+    assert twice in lines[2] and "matches multiple stores" in lines[2]
+    assert good in lines[3] and "another candidate store could not be verified" in lines[3]
+    assert fine not in err and SECRET not in err
+    assert [stored(path) for path in (db_path, copy, blocked)] == before
+
+
+def test_an_unnamed_store_gives_both_reasons(db_path, tmp_path, capsys):
+    """The ID waits in one store, and another store cannot be checked for it."""
+    blocked = tmp_path / "blocked.db"
+    waiting, other = old_record(db_path, "waiting"), old_record(blocked, "other")
+    change(db_path, "UPDATE pending_requests SET status='pending'")
+    change(blocked, GRANTS)
+    change(blocked, GRANT_ROW, "s", 4e9)
+    code, _, err = run(capsys, guard_records=[waiting, f"{other}@{blocked}"])
+    assert code == 2 and "waits for an answer" in err and err.count("has not ended") == 2
+
+
 def test_each_reason_has_a_plain_text():
     source = inspect.getsource(_historical._ineligible_reason)
     codes = set(re.findall(r'return "(\w+)"', source))
