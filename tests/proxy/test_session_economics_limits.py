@@ -164,7 +164,11 @@ def test_a_chunked_body_has_the_same_total_time(ask, slow, monkeypatch, sends):
                 answer = client.recv(4096)
             except TimeoutError:
                 pass
-    assert answer.split()[1:2] == [b"408"]
+            except ConnectionError:  # The end met data on its way, so the answer is lost.
+                assert sends == "steadily"
+                break
+        else:
+            assert answer.split()[1:2] == [b"408"]
     assert slow.most == 0  # The wait takes no place.
     assert ask()[0] == 200
 
