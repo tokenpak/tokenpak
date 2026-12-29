@@ -8,6 +8,7 @@ from datetime import datetime
 from datetime import timezone as _timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 # ``datetime.UTC`` needs Python 3.11. The released module has this name, so keep it.
 UTC = _timezone.utc
@@ -16,6 +17,9 @@ FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
 TAG_LINE_RE = re.compile(r"^tags:\s*\[(.*?)\]\s*$", re.MULTILINE)
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 WIKI_LINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+_MD_TITLE_RE = re.compile(r"""\s+(?:"[^"]*"|'[^']*')$""")
+# Two or more characters, so ``C:/notes/a.md`` stays a local file.
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:")
 
 
 @dataclass
@@ -123,6 +127,7 @@ class TeacherPackBuilder:
                     {
                         "path": str(path),
                         "text": text.lower(),
+                        "digest": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                         "tags": tags,
                         "links": links,
                         "estimated_tokens": estimated_tokens,
@@ -145,9 +150,7 @@ class TeacherPackBuilder:
         h = hashlib.sha256()
         for item in sorted(markdown_files, key=lambda d: d["path"]):
             h.update(item["path"].encode("utf-8"))
-            h.update(str(item["estimated_tokens"]).encode("utf-8"))
-            h.update("|".join(item["tags"]).encode("utf-8"))
-            h.update("|".join(item["links"]).encode("utf-8"))
+            h.update(item["digest"].encode("utf-8"))
         h.update("|".join(intents).encode("utf-8"))
         return h.hexdigest()[:16]
 
@@ -164,9 +167,10 @@ class TeacherPackBuilder:
                     tags.append(token[1:])
         return tags
 
-    def _extract_links(self, text: str) -> list[str]:
-        links = [m.group(1).strip() for m in MD_LINK_RE.finditer(text)]
-        links.extend(m.group(1).strip() for m in WIKI_LINK_RE.finditer(text))
+    def _extract_links(self, text: str) -> list[tuple[str, bool]]:
+        """Links as written, each with True for a ``[[wiki link]]``."""
+        links = [(m.group(1).strip(), False) for m in MD_LINK_RE.finditer(text)]
+        links.extend((m.group(1).strip(), True) for m in WIKI_LINK_RE.finditer(text))
         return links
 
     def _validate(
@@ -195,12 +199,10 @@ class TeacherPackBuilder:
 
         # Also detect markdown links that point to missing local files
         for source in markdown_files:
-            for link in source["links"]:
-                if link.startswith(("http://", "https://", "#")):
-                    continue
-                base = Path(source["path"]).parent
-                target = (base / link).resolve()
-                if not target.exists():
+            base = Path(source["path"]).parent
+            for link, wiki in source["links"]:
+                targets = _local_targets(link, wiki)
+                if targets and not any(_exists(base, target, wiki) for target in targets):
                     stale_refs.append(
                         {"intent": "source-link", "ref": f"{source['path']} -> {link}"}
                     )
@@ -215,6 +217,35 @@ class TeacherPackBuilder:
             "stale_refs": stale_refs,
             "token_budget_warnings": token_budget_warnings,
         }
+
+
+def _local_targets(link: str, wiki: bool) -> list[str]:
+    """Files that a link may name, or an empty list when it names no local file."""
+    if link.startswith(("http://", "https://", "#")):
+        return []
+    if wiki:
+        name = link.partition("|")[0].partition("#")[0].strip()
+        if not name:
+            return []
+        return [name] if name.lower().endswith(".md") else [name, f"{name}.md"]
+    target = _MD_TITLE_RE.sub("", link).strip("<>")
+    if target.lower().startswith("file:"):
+        # Local, but not a path that a reader of the pack can follow.
+        return [target]
+    if target.startswith("//") or _URI_SCHEME_RE.match(target):
+        return []
+    # Split before decoding: an encoded ``%23`` belongs to the file name.
+    path = target.partition("#")[0].partition("?")[0]
+    return [unquote(path)] if path else []
+
+
+def _exists(base: Path, target: str, wiki: bool) -> bool:
+    """A wiki link names a note, so a folder of that name is not its target."""
+    try:
+        path = (base / target).resolve()
+        return path.is_file() if wiki else path.exists()
+    except (OSError, ValueError):
+        return False
 
 
 def build_teacher_pack(
