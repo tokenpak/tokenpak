@@ -1,8 +1,9 @@
-"""Guard decisions for models that had a context window before GPT-5 and GPT-6 got one.
+"""Guard decisions to compare with those before GPT-6 and GPT-5.6 got a context window.
 
 ``python decision_grid.py FILE`` writes the results of the TokenPak on ``PYTHONPATH``.
 The fixture ``tests/fixtures/guard_decisions_c3465925.json`` has those of commit
-c3465925, the last one without these windows.
+c3465925, the last one without these windows: a grid for the models that had a window,
+and a long session for the models without one and for one with a new window.
 """
 
 from __future__ import annotations
@@ -247,11 +248,77 @@ def dollar_limits():
     return found
 
 
+# Every GPT-5 or later model of the catalog that has no window, and names it does not know.
+FIXED_MODELS = tuple(
+    "gpt-5.6-cyber gpt-5.5 gpt-5.5-pro gpt-5.4 gpt-5.4-pro gpt-5.4-mini gpt-5.4-nano gpt-5.3 "
+    "gpt-5.3-chat-latest gpt-5.3-codex gpt-5.3-codex-spark gpt-5.2 gpt-5.2-pro gpt-5.2-codex "
+    "gpt-5.2-chat-latest gpt-5.1 gpt-5.1-chat-latest gpt-5 gpt-5-pro gpt-5-mini gpt-5-nano "
+    "gpt-5-chat-latest gpt-5-codex openai/gpt-5.3-codex gpt-unlisted codex unlisted-model".split()
+)
+NEW_WINDOW = "gpt-6.3-astra"
+# Characters of encrypted reasoning for each token that the provider counts.
+REASONING_SHARES = (0, 0.6, 1.2, 2.4, 4.8)
+SESSION_LIMITS = {"default": {}, "user": {"block_tokens": 200_000, "hard_block_tokens": 300_000}}
+
+
+def session(model, share, configs, *, stop=244_800, step=20_000):
+    """(real tokens, risk, a decision for each config) for each request of a tool loop.
+
+    Each step adds *step* tokens of visible text and *share* times as many characters of
+    encrypted reasoning. The provider's count of each request is its visible text.
+    """
+    from tokenpak.proxy.tokenpak_guard import usage_anchor
+    from tokenpak.proxy.tokenpak_guard._context_window import get_model_max_context
+    from tokenpak.proxy.tokenpak_guard.estimator import estimate
+    from tokenpak.proxy.tokenpak_guard.policy import decide
+
+    usage_anchor.reset_for_testing()
+    window = get_model_max_context(model)
+    items = [{"role": "user", "content": "x" * 60_000}]
+    real, number = 15_000, 0
+    while real < stop:
+        number += 1
+        body = json.dumps({"model": model, "input": items}).encode()
+        risk = estimate(body, model, projection=usage_anchor.project(body, model, "s"))
+        yield real, risk, [decide(risk, c, model_max_context_tokens=window) for c in configs]
+        usage_anchor.record_completed(
+            body, model, "s", {"input_tokens": real}, provider="openai", started_at=float(number)
+        )
+        call = {"type": "function_call", "call_id": f"c{number}", "name": "shell"}
+        output = {"type": "function_call_output", "call_id": f"c{number}"}
+        encrypted = "E" * int(step * share)
+        items += [
+            {"type": "reasoning", "summary": [], "encrypted_content": encrypted},
+            {**call, "arguments": "a" * 600},
+            {**output, "output": "o" * (4 * step - 600)},
+        ]
+        real += step
+    usage_anchor.reset_for_testing()
+
+
+def sessions():
+    """``model, limits, share`` to the decision for each request, with the real tokens."""
+    configs = [_config({"tokenpak_guard": limits}, {}) for limits in SESSION_LIMITS.values()]
+    outcomes, found = {}, {}
+    plans = [(model, {}) for model in FIXED_MODELS]
+    plans += [("gpt-5.3-codex", {"step": 2_000}), (NEW_WINDOW, {"stop": 922_000})]
+    for (model, plan), share in product(plans, REASONING_SHARES):
+        for real, _, verdicts in session(model, share, configs, **plan):
+            for name, verdict in zip(SESSION_LIMITS, verdicts):
+                key = f"{model}, step={plan.get('step', 20_000)}, limits={name}, share={share}"
+                number = outcomes.setdefault(json.dumps(_show(verdict)), len(outcomes))
+                runs = found.setdefault(key, [])
+                if not runs or runs[-1][1] != number:
+                    runs.append([real, number])
+    return {"outcomes": [json.loads(text) for text in outcomes], "first_at": found}
+
+
 def everything():
     return {
         "decisions": decisions(),
         "estimates": estimates(),
         "dollar_limits": dollar_limits(),
+        "sessions": sessions(),
     }
 
 

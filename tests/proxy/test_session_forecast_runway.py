@@ -143,9 +143,9 @@ def test_unknown_model_fallback_uses_total_request_token_growth(
 @pytest.mark.parametrize(
     ("model", "limits", "turns"),
     [
-        ("gpt-5.3-codex", {"user_block_tokens": 350}, 2),
-        ("gpt-5.3-codex", {"user_hard_block_tokens": 350}, 2),
-        ("gpt-5.3-codex", {"block_tokens": 350}, 2_446),  # nobody set it: 244,800
+        ("gpt-6.3-astra", {"user_block_tokens": 350}, 2),
+        ("gpt-6.3-astra", {"user_hard_block_tokens": 350}, 2),
+        ("gpt-6.3-astra", {"block_tokens": 350}, 8_296),  # nobody set it: 829,800
         ("claude-sonnet-4-5", {"user_block_tokens": 350}, 1_798),  # 180,000
     ],
 )

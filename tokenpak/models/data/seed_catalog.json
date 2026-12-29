@@ -350,7 +350,7 @@
       "2026-12-19 refresh: every current Claude row and every row of OpenAI's standard text table was compared with the official pricing pages. Claude 5.5 and 5.2, Claude Opus 4.1 and 4, GPT-6 and the GPT-5 pro models got their own rows; long-prompt bands were added where the provider charges more above a prompt size",
       "Gemini (2026-12-19): rows have Google's standard paid price for text. 'gemini-3.8-flash', 'gemini-3.6-flash' and the names that Google sends to them have the price from 2027-01-01 on; until then Google asks half of it. From 2027-01-12 on, Google also charges cache writes of Gemini 4 models with 1.25 times the input price.",
       "2026-12-21 cache band refresh (PR-C4d): added OpenAI GPT-5.6+ 12h cache-write bands (43200s, 2.5x input; https://developers.openai.com/api/docs/guides/prompt-caching), Gemini 4 dated 2027-01-12T00:00:00Z standard cache-write bands (300s, 1.25x input, batch excluded; https://aistudio.google.com/docs/caching), and refreshed fallback provider_cache_multipliers to current family rates (openai read 0.10 / write 1.25; google read 0.05 / write 1.0).",
-      "2026-12-29 OpenAI windows: a window is the 'Maximum input tokens' of the model's page. A model whose page states only a total context window has no entry: gpt-5.5, gpt-5.4, gpt-5.2, gpt-5.1 and their pro models, gpt-5-pro, the chat-latest models, gpt-5.3 and gpt-5.3-codex-spark. The windows of GPT-5 and later models apply to the listed names and their dated versions only. Prices were not checked on this date."
+      "2026-12-29 OpenAI windows: a window is the 'Maximum input tokens' of the model's page. A model whose page states only a total context window has no entry: gpt-5.5, gpt-5.4, gpt-5.2, gpt-5.1 and their pro models, gpt-5-pro, the chat-latest models, gpt-5.3 and gpt-5.3-codex-spark. The models with a maximum input of 272,000 tokens (gpt-5.6-cyber, gpt-5.4-mini, gpt-5.4-nano, gpt-5.3-codex, gpt-5.2-codex, gpt-5, gpt-5-mini, gpt-5-nano) have no entry yet, because the estimate counts encrypted reasoning too high. The windows of GPT-5 and later models apply to the listed names and their dated versions only. Prices were not checked on this date."
     ]
   },
   "provider_cache_multipliers": {
@@ -426,14 +426,6 @@
     "gpt-5.6-sol": 922000,
     "gpt-5.6-terra": 922000,
     "gpt-5.6-luna": 922000,
-    "gpt-5.6-cyber": 272000,
-    "gpt-5.4-mini": 272000,
-    "gpt-5.4-nano": 272000,
-    "gpt-5.3-codex": 272000,
-    "gpt-5.2-codex": 272000,
-    "gpt-5": 272000,
-    "gpt-5-mini": 272000,
-    "gpt-5-nano": 272000,
     "gpt-4.1": 1047576,
     "gpt-4.1-mini": 1047576,
     "gpt-4.1-nano": 1047576,

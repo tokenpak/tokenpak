@@ -95,7 +95,7 @@ class Route:
 MESSAGES = Route("anthropic_messages", "anthropic", "claude-3-5-sonnet-20241022", "messages")
 CHAT = Route("openai_chat", "openai", "gpt-4o-mini", "messages")
 GENERATE = Route("google_generate", "google", "gemini-2.0-flash", "contents")
-CODEX = Route("codex_responses", "openai-codex", "gpt-5.3-codex", "input", fixed_limits=True)
+CODEX = Route("codex_responses", "openai-codex", "gpt-5.3-codex", "input")
 RESPONSES = Route("astra_responses", "openai", "gpt-6.3-astra", "input", fixed_limits=True)
 DOCUMENTS = Route("sonnet_documents", "anthropic", "claude-sonnet-4-5", "messages")
 ROUTES = (MESSAGES, CHAT, GENERATE, CODEX, RESPONSES, DOCUMENTS)

@@ -157,6 +157,10 @@ class TestAnthropicSeedModelsHaveContextWindows:
 #: own ``context_windows`` entry: without one, TokenPakGuard cannot apply its
 #: percentage limits to the model.
 _ONLY_TOTAL = "its page states a total context window ({}) and no maximum input"
+_REASONING = (
+    "encrypted reasoning is counted too high: with its maximum input of 272,000 tokens, "
+    "a long session would be held far below its real size"
+)
 _NO_WINDOW = {
     "codex": "not a provider model id; its alias codex-mini-latest retired on 2026-02-12",
     "gemini-2-flash": "not a provider model id; its alias gemini-2.0-flash has the window",
@@ -175,14 +179,20 @@ _NO_WINDOW = {
     "gpt-5.1-chat-latest": _ONLY_TOTAL.format("128,000"),
     "gpt-5-pro": _ONLY_TOTAL.format("400,000"),
     "gpt-5-chat-latest": _ONLY_TOTAL.format("128,000"),
+    "gpt-5.6-cyber": _REASONING,
+    "gpt-5.4-mini": _REASONING,
+    "gpt-5.4-nano": _REASONING,
+    "gpt-5.3-codex": _REASONING,
+    "gpt-5.2-codex": _REASONING,
+    "gpt-5": _REASONING,
+    "gpt-5-mini": _REASONING,
+    "gpt-5-nano": _REASONING,
 }
 
 #: "Maximum input tokens" on developers.openai.com/api/docs/models/<model>, 2026-12-29.
 _PUBLISHED_INPUT = {
     922_000: "gpt-6.3-astra gpt-6.2-astra gpt-6-astra gpt-6.2-sol gpt-6.1-sol gpt-6-sol "
     "gpt-6.1-terra gpt-6-luna gpt-5.6 gpt-5.6-sol gpt-5.6-terra gpt-5.6-luna",
-    272_000: "gpt-5.4-mini gpt-5.4-nano gpt-5.3-codex gpt-5.2-codex gpt-5 gpt-5-mini "
-    "gpt-5-nano gpt-5.6-cyber",
 }
 
 
@@ -232,7 +242,8 @@ class TestPricedModelsHaveContextWindows:
         for name in (
             "gpt-5.7 gpt-5.9-codex gpt-5-new gpt-5.6-nova gpt-5.60 gpt-50 gpt-6 gpt-6.3 gpt-7 "
             "gpt-6.3-astra-mini gpt-5.3-codex-max gpt-5.3-codex-latest gpt-5-20269999 "
-            "gpt-5-2026-13-01 gpt-6.3-astra[1m] openai/gpt-5.7 gpt-5.5-2026-04-23"
+            "gpt-5-2026-13-01 gpt-6.3-astra[1m] openai/gpt-5.7 gpt-5.5-2026-04-23 "
+            "gpt-5.3-codex-2026-02-05 openai/gpt-5-mini"
         ).split():
             assert registry.get_max_context(name) is None, name
 

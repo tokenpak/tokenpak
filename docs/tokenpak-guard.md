@@ -61,7 +61,6 @@ directive can release the request.
 |---|---|---|
 | 128,000 | 115,200 | 128,000 |
 | 200,000 | 180,000 | 200,000 |
-| 272,000 | 244,800 | 272,000 |
 | 500,000 | 450,000 | 500,000 |
 | 922,000 | 829,800 | 922,000 |
 | 1,000,000 | 900,000 | 1,000,000 |
@@ -71,26 +70,34 @@ The audit field `threshold_hit` identifies the context check with
 `default_context_window_percent>=90` or `hard_stop_context_window_percent>=100`
 and includes the window size and projected input count.
 
-For GPT-5 and later models, TokenPak has a window only if OpenAI's page of the
-model states a maximum input: 922,000 tokens for the GPT-6 and GPT-5.6 models
-(`gpt-5.6-cyber`: 272,000), and 272,000 for `gpt-5.4-mini`, `gpt-5.4-nano`,
-`gpt-5.3-codex`, `gpt-5.2-codex`, `gpt-5`, `gpt-5-mini` and `gpt-5-nano`. Other
-GPT-5 models, such as `gpt-5.5` and `gpt-5.4`, have only a published total
-of input and output, so the fixed limits below apply to them. A window counts for the exact name
-and its dated versions. A new name that only starts like a known one has none.
+Of the GPT-5 and later models, only the GPT-6 and GPT-5.6 models with a published maximum
+input of 922,000 tokens have a window in TokenPak. It counts for the exact name and its dated
+versions. A new name that only starts like a known one has none. All other GPT-5 models use the
+[fixed token limits](#fixed-token-limits):
+
+- `gpt-5.5`, `gpt-5.4` and others: their pages state only a total of input and output.
+- `gpt-5.6-cyber`, `gpt-5.4-mini`, `gpt-5.4-nano`, `gpt-5.3-codex`, `gpt-5.2-codex`, `gpt-5`,
+ `gpt-5-mini` and `gpt-5-nano`: their maximum input is 272,000 tokens, but encrypted reasoning is
+ counted too high. With this window, TokenPakGuard would hold long sessions too early.
 
 ### Encrypted reasoning
 
 Codex sends the encrypted reasoning of earlier turns back to OpenAI. Its size in
 tokens is not visible, so TokenPakGuard takes one token for each 4 characters. That is
 most often too high. This part of the estimate can hold a request, and you can
-answer `yes`, but it never causes a hard stop by tokens. Limits in dollars, rolling caps and
-the session cap count it. The answer to a held request shows the number in
+answer `yes`, but it never causes a hard stop by tokens, with a window or with fixed limits.
+Limits in dollars, rolling caps and the session cap count it.
+
+It is the `encrypted_content` of each item with `"type": "reasoning"` in the `input` list of a
+Responses request to an OpenAI model (a name that starts with `gpt-`, `chatgpt-`, `codex-`, or `o` and
+a number). Other encrypted items, such as `"type": "compaction"`, count as normal input, also for
+a hard stop.
+
+The answer to a held request shows the number in
 `input_breakdown.encrypted_reasoning_tokens`. Its message says so when the request would stay
-below the limit without this part. On a model with a window of 272,000 tokens, a long session
-with much reasoning can be held at less than half of its window, and then for each request.
-`[TPK: allow=session]` in front of a message approves the window hold for the session. The
-hard stop and all other limits still apply.
+below the limit without this part. A long session with much reasoning can be held before its real
+size needs it, and then for each request. For a model with a window, `[TPK: allow=session]` in front of
+a message approves the window hold for the session. The hard stop and all other limits still apply.
 
 ### Fixed token limits
 
@@ -99,14 +106,19 @@ projected input and output tokens**. By default it holds at 500,000 tokens
 (`block_tokens_fallback>=500000`) and hard-stops at 1,000,000
 (`hard_block_tokens>=1000000`). The hard stop takes precedence.
 
-For GPT-5 and later models **with** a known window, a fixed limit that you set
+A model on fixed limits can have a smaller maximum input than these limits. For example,
+`gpt-5.3-codex` accepts 272,000 tokens. The provider can then refuse a request before the default
+limits hold it. Set a lower `block_tokens` if you want a hold before that point.
+
+For the GPT-6 and GPT-5.6 models **with** a window, a fixed limit that you set
 yourself, in the config file or the environment, applies in addition to the
-window. The stricter one wins. It counts input plus output. Each limit counts on
-its own: if you set only `block_tokens`, the built-in hard stop of 1,000,000 does
+window. It can only make the limits stricter, because the window still counts.
+It counts input plus output. Each limit counts on its own: if you set only `block_tokens`, the built-in hard stop of 1,000,000 does
 not apply, and if you set only `hard_block_tokens`, the built-in hold does not. A
 value counts as set also when it is equal to the default. A `hard_block_tokens`
-below 500,000 counts as you wrote it for these models. For a model without a window,
-the hold raises it.
+below 500,000 counts as you wrote it for these models. It refuses a request only if the
+input without encrypted reasoning and the allowance, plus the output, reaches it; else the request is held.
+For a model without a window, `block_tokens` raises a lower `hard_block_tokens` to its own value.
 
 For all other models with a known window, such as Claude and Gemini, the fixed
 limits do not apply, also when you set them.

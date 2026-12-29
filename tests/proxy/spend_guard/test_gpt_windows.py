@@ -18,11 +18,12 @@ from tokenpak.proxy.tokenpak_guard.policy import TokenPakGuardConfig, decide, lo
 
 from . import decision_grid
 
-SMALL, LARGE = "gpt-5.3-codex", "gpt-6.3-astra"  # 272,000 and 922,000
+SMALL, LARGE = "gpt-5.3-codex", "gpt-6.3-astra"  # fixed limits, and a window of 922,000
 WINDOW_HOLD = "projected_exceeds_context_window_percent"
 WINDOW_STOP = "projected_exceeds_context_window_hard_stop"
 FIXED_HOLD, FIXED_STOP = "projected_tokens_exceeded", "projected_tokens_exceed_hard_block"
 SENT = ("allow", "warn")
+USER_STOP = (300_000, 250_000, FIXED_STOP)
 DOLLAR_STOP = "projected_cost_exceeds_hard_block"
 HEADERS = {"X-TokenPak-Agent": "fixture"}
 FIXTURE = Path(__file__).parents[2] / "fixtures" / "guard_decisions_c3465925.json"
@@ -94,13 +95,17 @@ def counted(request, items, tokens):
 
 @pytest.mark.parametrize("approval", ["yes", "[TPK: allow=once]"])
 @pytest.mark.parametrize(
-    "request_body", [body(SMALL, 90_000, 1_080_000), body(LARGE, 400_000, 2_200_000)]
+    "request_body, reason",
+    [
+        (body(LARGE, 400_000, 2_200_000), WINDOW_HOLD),
+        (body(SMALL, 90_000, 4_400_000), FIXED_HOLD),
+    ],
 )
-def test_encrypted_reasoning_above_the_window_is_a_hold_that_yes_releases(
-    cfg, request_body, approval
+def test_encrypted_reasoning_above_the_hard_stop_is_a_hold_that_yes_releases(
+    cfg, request_body, reason, approval
 ):
     held = run(request_body, cfg)
-    assert (held.kind, held.decision.reason) == ("block", WINDOW_HOLD)
+    assert (held.kind, held.decision.reason) == ("block", reason)
     assert held.decision.requires_approval and held.decision.held_by_encrypted_reasoning
     error = json.loads(held.response_body)["error"]
     tokens = held.decision.risk.encrypted_reasoning_tokens
@@ -120,57 +125,70 @@ def test_encrypted_reasoning_does_not_reach_the_fixed_hard_stop_either(model):
 
 
 def test_an_earlier_provider_count_does_not_turn_the_hold_into_a_refusal():
-    request = body(SMALL, 90_000, 1_080_000)
-    counted(request, 2, 120_000)
+    request = body(LARGE, 400_000, 2_200_000)
+    counted(request, 2, 450_000)
     result = verdict(request)
     assert (result.decision, result.requires_approval) == ("block", True)
-    # The provider has counted this reasoning. Its real size is in the 120,000.
+    # The provider has counted this reasoning. Its real size is in the 450,000.
     known = result.risk.projected_input_tokens - result.risk.encrypted_reasoning_tokens
-    assert 120_000 < known < 120_010
+    assert 450_000 < known < 450_010
 
 
 def test_new_reasoning_behind_a_provider_count_is_uncertain():
-    request = body(SMALL, 200_000, 400_000)
-    counted(request, 1, 200_000)
+    request = body(LARGE, 700_000, 1_000_000)
+    counted(request, 1, 700_000)
     result = verdict(request)
-    assert result.risk.encrypted_reasoning_tokens == 100_000
+    assert result.risk.encrypted_reasoning_tokens == 250_000
     assert (result.decision, result.requires_approval) == ("block", True)
 
 
 def test_reasoning_behind_stored_or_rewritten_history_is_uncertain():
-    counted(body(SMALL, 200_000), 1, 200_000)
-    stored = {**body(SMALL, 10, 400_000), "previous_response_id": "resp_1"}
+    counted(body(LARGE, 700_000), 1, 700_000)
+    stored = {**body(LARGE, 10, 1_000_000), "previous_response_id": "resp_1"}
     result = verdict(stored)
-    assert result.risk.encrypted_reasoning_tokens == 100_000
+    assert result.risk.encrypted_reasoning_tokens == 250_000
     assert (result.decision, result.requires_approval) == ("block", True)
-    other = {**body(SMALL, 20_000, 1_080_000)}  # not a continuation
+    other = body(LARGE, 20_000, 3_720_000)  # not a continuation
     result = verdict(other)
-    assert result.risk.encrypted_reasoning_tokens >= 270_000
+    assert result.risk.encrypted_reasoning_tokens > 0
     assert (result.decision, result.requires_approval) == ("block", True)
 
 
-@pytest.mark.parametrize("model, window", [(SMALL, 272_000), (LARGE, 922_000)])
+@pytest.mark.parametrize(
+    "model, limits, over, below, reason",
+    [
+        (LARGE, {}, 922_000, 921_900, WINDOW_STOP),
+        (SMALL, {}, 1_000_000, 900_000, FIXED_STOP),
+        ("gpt-unlisted", {}, 1_000_000, 900_000, FIXED_STOP),
+        (SMALL, {"block_tokens": 100_000, "hard_block_tokens": 300_000}, *USER_STOP),
+        (LARGE, {"user_block_tokens": 100_000, "user_hard_block_tokens": 300_000}, *USER_STOP),
+        (LARGE, {"user_hard_block_tokens": 300_000}, *USER_STOP),
+    ],
+)
 @pytest.mark.parametrize("encrypted", [0, 400_000])
-def test_a_visible_overrun_is_still_refused(cfg, model, window, encrypted):
-    refused = run(body(model, window, encrypted), cfg)
-    assert (refused.kind, refused.decision.reason) == ("hard_block", WINDOW_STOP)
+def test_a_visible_overrun_is_still_refused(cfg, model, limits, over, below, reason, encrypted):
+    for name, value in limits.items():
+        setattr(cfg, name, value)
+    refused = run(body(model, over, encrypted), cfg)
+    assert (refused.kind, refused.decision.reason) == ("hard_block", reason)
     assert refused.decision.requires_approval is False
     message = json.loads(refused.response_body)["error"]["message"]
     assert ("reaches the hard limit even without them" in message) is bool(encrypted)
     assert run({"model": model, "input": "[TPK: allow=once] go"}, cfg).kind != "replay"
     # Below it, a "yes" can send the request.
-    assert verdict(body(model, window - 100, encrypted)).requires_approval
+    if encrypted or len(limits) != 1:  # without a hold of the user, 200,000 tokens are sent
+        assert verdict(body(model, below, encrypted), cfg).requires_approval
 
 
 def test_a_provider_count_above_the_window_is_refused_whatever_the_reasoning_is():
-    request = body(SMALL, 90_000, 800_000)
-    counted(request, 2, 273_000)
+    request = body(LARGE, 90_000, 800_000)
+    counted(request, 2, 923_000)
     assert verdict(request).reason == WINDOW_STOP
 
 
 def test_the_same_shape_in_a_tool_result_is_text():
-    output = {"type": "function_call_output", "call_id": "c", "output": [reasoning(1_200_000)]}
-    request = {"model": SMALL, "input": [{"role": "user", "content": "go"}, output]}
+    output = {"type": "function_call_output", "call_id": "c", "output": [reasoning(4_000_000)]}
+    request = {"model": LARGE, "input": [{"role": "user", "content": "go"}, output]}
     result = verdict(request)
     assert result.risk.encrypted_reasoning_tokens == 0
     assert result.reason == WINDOW_STOP
@@ -193,13 +211,13 @@ def test_reasoning_counts_in_the_limit_of_a_directive():
 
 
 def test_a_batch_leaves_reasoning_out_of_its_hard_stops_only():
-    requests = [{"params": body(SMALL, 90_000, 1_080_000)}, {"params": body(SMALL, 10)}]
+    requests = [{"params": body(LARGE, 400_000, 2_200_000)}, {"params": body(LARGE, 10)}]
     token = _CREATES_BATCH.set(True)
     try:
         risk = estimate(wire({"requests": requests}), "")
     finally:
         _CREATES_BATCH.reset(token)
-    assert risk.encrypted_reasoning_tokens == 270_000
+    assert risk.encrypted_reasoning_tokens == 550_000
     result = decide(risk, TokenPakGuardConfig(block_tokens=9_000_000, hard_block_tokens=9_000_000))
     assert (result.reason, result.requires_approval) == (WINDOW_HOLD, True)
 
@@ -213,7 +231,8 @@ def test_reasoning_alone_over_the_hard_dollar_limit_is_refused_for_good(cfg, req
     rate = risk.rates["input"]
     without = risk._readable_cost_usd - risk.encrypted_reasoning_tokens * rate / 1_000_000
     cfg.hard_block_cost_usd = (without + risk._readable_cost_usd) / 2
-    assert verdict(request_body).requires_approval  # its tokens alone: a hold
+    # Its tokens alone: a hold for the window, nothing for the fixed limits.
+    assert verdict(request_body).requires_approval is (request_body["model"] == LARGE)
     refused = run(request_body, cfg)
     assert (refused.kind, refused.decision.reason) == ("hard_block", DOLLAR_STOP)
     assert refused.decision.requires_approval is False and refused.pending_id is None
@@ -262,6 +281,86 @@ def test_models_that_had_a_window_get_the_decisions_of_the_last_commit_before(pa
         assert now == before
 
 
+# -- 5c: a long session ------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def sessions():
+    """Before and now: the decision for each request of a session, by its real tokens."""
+    before = json.loads(FIXTURE.read_text(encoding="utf-8"))["sessions"]
+    now = json.loads(json.dumps(decision_grid.sessions()))
+    assert before["first_at"].keys() == now["first_at"].keys()
+    for found in (before, now):
+        for key, runs in found["first_at"].items():
+            found["first_at"][key] = [(real, *found["outcomes"][n]) for real, n in runs]
+    return before["first_at"], now["first_at"]
+
+
+def fixed_keys(sessions, limits, share):
+    end = f"limits={limits}, share={share}"
+    models = (*decision_grid.FIXED_MODELS, SMALL)
+    keys = [k for k in sessions[0] if k.split(",")[0] in models and k.endswith(end)]
+    assert len(keys) == len(models)
+    return keys
+
+
+def test_the_sessions_have_each_gpt_model_of_the_catalog_without_a_window():
+    from tokenpak.models import get_registry
+
+    names = {info.model_id for info in get_registry().all_models()}
+    newer = {name for name in names if name.startswith(("gpt-5", "gpt-6"))}
+    without = {name for name in newer if get_model_max_context(name) is None}
+    assert without and without <= set(decision_grid.FIXED_MODELS)
+    assert not any(get_model_max_context(name) for name in decision_grid.FIXED_MODELS)
+
+
+@pytest.mark.parametrize("share", decision_grid.REASONING_SHARES)
+def test_a_session_on_fixed_limits_has_the_decisions_of_the_last_commit_before(sessions, share):
+    before, now = sessions
+    for key in fixed_keys(sessions, "default", share):
+        assert now[key] == before[key], key
+        assert "hard_block" not in {decision for _, decision, *_ in now[key]}
+
+
+@pytest.mark.parametrize("share", decision_grid.REASONING_SHARES)
+def test_only_a_hard_stop_by_encrypted_reasoning_becomes_a_hold(sessions, share):
+    """With a hold of the user at 200,000 and a hard stop at 300,000 tokens."""
+    before, now = sessions
+    changed = set()
+    for key in fixed_keys(sessions, "user", share):
+        if now[key] == before[key]:
+            continue
+        changed.add(key.split(",")[0])
+        *same, (_, refused, reason, *_) = before[key]
+        assert (refused, reason) == ("hard_block", FIXED_STOP), key
+        # The hold in front of it goes on.
+        assert now[key] == same and same[-1][1:4] == ("block", FIXED_HOLD, True), key
+    openai = set(decision_grid.FIXED_MODELS) - {"codex", "unlisted-model"}
+    assert changed == (openai if share >= 1.2 else set())
+
+
+@pytest.mark.parametrize(
+    "share, before_at, now_at",
+    [
+        (0, 515_000, 835_000),
+        (0.6, 435_000, 735_000),
+        (1.2, 395_000, 655_000),
+        (2.4, 335_000, 535_000),
+        (4.8, 235_000, 395_000),
+    ],
+)
+def test_a_new_window_holds_a_session_later_and_does_not_refuse_it(
+    sessions, share, before_at, now_at
+):
+    key = f"{decision_grid.NEW_WINDOW}, step=20000, limits=default, share={share}"
+    first = [
+        next(real for real, decision, *_ in found[key] if decision not in SENT)
+        for found in sessions
+    ]
+    assert first == [before_at, now_at]
+    assert "hard_block" not in {decision for _, decision, *_ in sessions[1][key]}
+
+
 # -- Point 3: the fixed limits of the user -----------------------------------------------
 
 
@@ -308,11 +407,16 @@ def test_each_fixed_limit_counts_only_if_the_user_set_it(monkeypatch, source):
 
 def test_the_built_in_hold_does_not_raise_a_lower_hard_stop_of_the_user():
     config = load_config({"tokenpak_guard": {"hard_block_tokens": 300_000}})
-    assert verdict(body(LARGE, 310_000), config).reason == FIXED_STOP
+    refused = verdict(body(LARGE, 310_000), config)
+    assert (refused.reason, refused.requires_approval) == (FIXED_STOP, False)
     # Reasoning that reaches it asks.
     result = verdict(body(LARGE, 200_000, 600_000), config)
     assert (result.reason, result.requires_approval) == (FIXED_HOLD, True)
     assert result.threshold_hit.startswith("hard_block_tokens>=300000")
+    assert verdict(body(LARGE, 200_000, 600_000), config, request_soft_approved=True).approved
+    # Without a window, the built-in hold still raises it.
+    assert verdict(body(SMALL, 310_000), config).decision in SENT
+    assert verdict(body(SMALL, 510_000), config).reason == FIXED_STOP
 
 
 @pytest.mark.parametrize("value", ["many", None, "", [], "1.5"])
@@ -341,7 +445,7 @@ def test_other_models_with_a_window_still_ignore_the_fixed_limits(model):
 
 def test_the_stricter_of_window_and_fixed_limit_wins():
     config = load_config({"tokenpak_guard": {"block_tokens": 400_000}})
-    assert verdict(body(SMALL, 250_000), config).reason == WINDOW_HOLD
+    assert verdict(body(LARGE, 900_000), config).reason == WINDOW_HOLD
     assert verdict(body(LARGE, 410_000), config).reason == FIXED_HOLD
     assert verdict(body(LARGE, 922_000), config).reason == WINDOW_STOP
     # A lasting grant is for the window only, as for a model without a window.

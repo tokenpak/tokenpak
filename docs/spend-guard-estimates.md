@@ -143,8 +143,8 @@ encoding, so one token per 19,200 bytes counts as known, and the rest up to one
 token per 125 bytes as an allowance. Audio that is not in the request gets an
 allowance of 200,000 tokens.
 
-Encrypted reasoning in the input of an OpenAI Responses request counts as one token
-for each 4 characters, most often more than its real size. It counts in every hold and every limit in
+Encrypted reasoning (the `encrypted_content` of an item with the type `reasoning`) in the input
+of an OpenAI Responses request counts as one token for each 4 characters, most often more than its real size. It counts in every hold and every limit in
 dollars, but not in a hard stop by tokens. `input_breakdown` shows it as
 `encrypted_reasoning_tokens`. It is a part of `estimated_input_without_allowance`,
 not of the allowance. After an answer, the provider's count has its real size.
@@ -228,7 +228,7 @@ observed input.
 Every approval, including a bare `yes`, re-checks the request against current
 limits before sending. A one-request approval lifts the context-percent soft
 block, the token soft band (used when the model's window is unknown, or when you
-set it for a GPT-5 or later model), and the
+set it for a GPT-6 or GPT-5.6 model with a window), and the
 opt-in `block_cost_usd` soft band. Context and token hard stops,
 `hard_block_cost_usd`, the session cap and rolling caps remain binding. These
 unliftable blocks return `requires_approval: false`, offer no approval prompt
