@@ -393,6 +393,32 @@ def test_a_hidden_name_has_no_click(monkeypatch):
         assert parse_qs(urlsplit(address).query) == {"search": ["t0"]}
 
 
+SORT = r"""
+const [script, clicks] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const icon = {};
+const head = kind => ({ classList: { contains: name => name === kind }, querySelector: () => icon, setAttribute() {} });
+const row = (name, cost) => ({ cells: [{ dataset: {}, textContent: name }, { dataset: { val: cost }, textContent: '$' }] });
+let rows = [row('b', '10'), row('a', '9'), row('c', '100')];
+const heads = [head('col-str'), head('col-num')];
+const body = { querySelectorAll: () => rows, appendChild(r) { rows = [...rows.filter(x => x !== r), r]; } };
+const table = { dataset: {}, querySelector: () => body,
+  querySelectorAll: what => what === 'thead th' ? heads : [] };
+global.window = {};
+global.document = { addEventListener() {}, getElementById: id => id === 'tbl-eng-agent' ? table : null };
+(0, eval)(script);
+console.log(JSON.stringify(clicks.map(column => {
+  window.sortTable('tbl-eng-agent', column);
+  return rows.map(r => r.cells[0].textContent).join('') + icon.textContent;
+})));
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node.js")
+def test_a_click_on_a_head_sorts_the_table():
+    script = (DASHBOARD / "static/js/charts/chart-factory.js").read_text(encoding="utf-8")
+    assert run_node(SORT, script, [1, 1, 0]) == ["abc\u25b2", "cba\u25bc", "abc\u25b2"]
+
+
 RECENT = r"""
 const [script, hiddenFilters] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const kept = {};
@@ -415,14 +441,15 @@ def test_the_browser_does_not_keep_a_hidden_filter():
     assert run_node(RECENT, script, "model ") == [{"days": "30"}] * 2
 
 
-def test_each_page_with_a_csv_button_loads_its_function(client):
-    """The engineering page had the button, but only the FinOps page had the function."""
+@pytest.mark.parametrize("name", ["exportTableCSV", "sortTable"])
+def test_each_page_with_a_table_loads_its_functions(client, name):
+    """The engineering page had the buttons, but only the FinOps page had the functions."""
     for page in ("finops", "engineering"):
         text = client.get(f"/dashboard/{page}").text
-        assert 'onclick="exportTableCSV(' in text
+        assert f'onclick="{name}(' in text
         found = [attrs.get("src", "") for tag, attrs in Page(text).tags if tag == "script"]
         sources = [client.get(src).text for src in found if src]
-        assert any("window.exportTableCSV = " in source for source in [text, *sources]), page
+        assert any(f"window.{name} = " in source for source in [text, *sources]), page
 
 
 EMBED = r"""
