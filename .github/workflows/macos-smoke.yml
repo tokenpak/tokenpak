@@ -231,6 +231,15 @@ jobs:
             tests/companion/test_codex_state_lock.py
             tests/cli/test_maintenance_platform.py
             tests/cli/test_home_migrate.py
+            tests/cli/test_offline_repair.py
+            tests/cli/test_repair_inventory.py
+            tests/cli/test_repair_routes.py
+            tests/cli/test_uninstall_claude_settings.py
+            tests/cli/test_uninstall_mode_chooser.py
+            tests/cli/test_uninstall_sidecars.py
+            tests/cli/test_claude_gateway_choice.py
+            tests/cli/test_gateway_protection_all_clients.py
+            tests/test_cli_uninstall_localhost.py
             tests/proxy/test_locked_ledger.py
             tests/proxy/test_sqlite_connection_cleanup.py
             tests/proxy/spend_guard/test_durable_reservations.py

@@ -95,7 +95,7 @@ EXPECTED = {
                 {
                     "name": "Run platform tests from the checkout",
                     "if": "${{ !cancelled() && steps.guard.outcome == 'success' }}",
-                    "run": "f76ef01807098afa32a5d3f7cdc954b0f8cdffee6439f4ddbe01b6f28ac5d23b",
+                    "run": "63b02b636c2a3dd07a14ec102b144683b97d1f3ff668e243a0fa8811ef46a85c",
                 },
             ],
         }
@@ -158,6 +158,7 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         ('python - "$RUNNER_TEMP/tests.xml" "${tests[@]}"', 'python - "$RUNNER_TEMP/tests.xml"'),
         ("--durations=10", "--durations=10 -k test_paths"),
         ("            tests/companion/test_codex_session_home.py\n", ""),
+        ("            tests/cli/test_offline_repair.py\n", ""),
         ('          "$tokenpak" stop\n', ""),
         ("code=$?\n", "code=0\n"),
         ('  exit "$code"\n', '  code=0\n            exit "$code"\n'),
