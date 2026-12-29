@@ -43,6 +43,7 @@ from fastapi.templating import Jinja2Templates
 from tokenpak import _json_output
 from tokenpak.core._local_http_guard import _file_name_part
 from tokenpak.security.retention_policy import _redact_export_row
+from tokenpak.telemetry._sqlite_uri import connect_readonly
 from tokenpak.telemetry.rollups import RollupEngine
 from tokenpak.telemetry.storage import TelemetryDB
 
@@ -142,7 +143,7 @@ def _detect_cost_spike(storage: object) -> list[Notification]:
     """Check if today's cost is >2x the average of the past 7 days."""
     try:
         db_path = storage._db_path if hasattr(storage, "_db_path") else str(storage)
-        conn = sqlite3.connect(db_path)
+        conn = connect_readonly(db_path)
         conn.row_factory = sqlite3.Row
 
         today = datetime.now().date().isoformat()
@@ -189,7 +190,7 @@ def _check_cache_miss_rate(storage: object) -> list[Notification]:
     """Check if cache miss rate is >80% in recent requests."""
     try:
         db_path = storage._db_path if hasattr(storage, "_db_path") else str(storage)
-        conn = sqlite3.connect(db_path)
+        conn = connect_readonly(db_path)
 
         # Check the last 1000 requests for cache miss rate
         cursor = conn.execute(
@@ -220,7 +221,7 @@ def _check_recent_errors(storage: object) -> list[Notification]:
     """Check if there are any errors (status_code >= 400) in recent requests."""
     try:
         db_path = storage._db_path if hasattr(storage, "_db_path") else str(storage)
-        conn = sqlite3.connect(db_path)
+        conn = connect_readonly(db_path)
 
         # Check the last 10000 requests for errors
         cursor = conn.execute(

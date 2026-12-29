@@ -15,8 +15,15 @@ def readonly_uri(path: str | os.PathLike[str]) -> str:
     reads as a local path, and an unencoded ``file:`` string ends the path at
     ``?`` or ``#``. Percent-encoding every byte of the absolute native path
     leaves nothing for SQLite to parse: it decodes the bytes back to that path.
+
+    ``os.path.abspath()`` removes ``..`` from the text. That is how Windows reads a path.
+    Elsewhere the system follows a linked folder first, so ``link/..`` is another folder.
     """
-    native = os.fsencode(os.path.abspath(os.fspath(path)))
+    native = os.fsencode(path)
+    if os.name == "nt":
+        native = os.path.abspath(native)
+    elif not os.path.isabs(native):  # The current folder can be gone; a full path needs none.
+        native = os.path.join(os.getcwdb(), native)
     return f"file:{quote(native, safe='')}?mode=ro"
 
 
