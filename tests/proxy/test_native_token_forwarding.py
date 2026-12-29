@@ -674,7 +674,10 @@ def test_local_refusal_releases_own_half_open_probe_for_next_request(domain, mon
     assert (health["total_failures"], health["total_successes"]) == (1, 1)
 
 
-def test_client_disconnect_after_attempt_keeps_hold_and_releases_only_probe(domain, monkeypatch):
+@pytest.mark.parametrize("missing_usage", [False, True])
+def test_client_disconnect_after_attempt_settles_known_usage_and_releases_only_probe(
+    domain, monkeypatch, missing_usage
+):
     from tokenpak.proxy.spend_guard.request_accounting import RequestAccounting
 
     from .spend_guard.native_text_fixtures import BETA, native_text_body
@@ -699,6 +702,7 @@ def test_client_disconnect_after_attempt_keeps_hold_and_releases_only_probe(doma
 
     monkeypatch.setattr(RequestAccounting, "finish", finish)
     monkeypatch.setattr(server_module, "log_request", log_request)
+    domain[6]["missing_usage"] = missing_usage
     domain[5].clear()
     raw_body = json.dumps(native_text_body(stream=False, max_tokens=16)).encode()
     request = (
@@ -726,13 +730,20 @@ def test_client_disconnect_after_attempt_keeps_hold_and_releases_only_probe(doma
     owner = object()
     assert registry.allow_request("anthropic", probe_owner=owner)
     assert registry.release_probe("anthropic", owner)
+    assert domain[0].monitor.flush(timeout=3)
+    with sqlite3.connect(domain[0].monitor.db_path) as conn:
+        assert conn.execute(
+            "SELECT status_code, output_tokens, cost_basis, estimated_cost > 0 FROM requests"
+        ).fetchall() == [(200, 2, "provider_usage_rate_estimate", 1)]
+    # The answer arrived whole. Its complete counts end the hold, as for a client
+    # that stayed. Without the count of the cache the hold stays.
     with sqlite3.connect(domain[1]) as conn:
         assert conn.execute(
             "SELECT attempts, state, ended_at IS NOT NULL FROM budget_guard_coverage"
-        ).fetchone() == (1, "awaiting_usage", 1)
-        assert conn.execute(
-            "SELECT status, actual_cost_usd FROM budget_reservations"
-        ).fetchone() == ("active", None)
+        ).fetchall() == [(1, "awaiting_usage" if missing_usage else "recorded", 1)]
+        assert conn.execute("SELECT status, actual_tokens FROM budget_reservations").fetchall() == [
+            ("active", None) if missing_usage else ("settled", 17)
+        ]
 
 
 def test_cancel_pending_token_request_does_not_mark_provider_failure(domain):
