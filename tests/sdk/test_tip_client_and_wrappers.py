@@ -11,7 +11,9 @@ import json
 import socket
 import threading
 import time
+from operator import attrgetter
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -571,6 +573,129 @@ def test_wrappers_report_a_reroute_once_for_each_call(wrap, is_async, call, hook
                 client._client.get("http://proxy.invalid")
             client.create(stream=call == "stream")
     assert len(seen) == 2
+
+
+class _Resource:
+    """A resource of both packages: it keeps ``client.post``, and this calls ``client.request``."""
+
+    def __init__(self, client: Any) -> None:
+        self._post = client.post
+
+    def create(self, stream: bool = False) -> Any:
+        return self._post()
+
+    def parse(self) -> Any:
+        return self._post()
+
+    def stream(self) -> _Stream:
+        return _Stream(self._post)
+
+
+class _ClientWithBeta:
+    """Has ``beta`` and ``parse``. ``beta`` makes its own objects, as in both packages."""
+
+    def __init__(self, vendor: str, is_async: bool, response: httpx.Response) -> None:
+        self.base_url = "https://provider.invalid"
+        self.vendor, self.response = vendor, response
+        self.sent = 0
+        if is_async:
+            self.request = self._async_request  # type: ignore[method-assign]
+        self.messages = self.responses = _Resource(self)
+        self.chat = SimpleNamespace(completions=_Resource(self))
+        self.batches = _Resource(self)
+        self.beta = SimpleNamespace(
+            messages=_Resource(self), chat=SimpleNamespace(completions=_Resource(self))
+        )
+
+    def post(self) -> Any:
+        return self.request()
+
+    def request(self) -> Any:
+        self.sent += 1
+        if self.response.status_code != 200:
+            raise _VendorError(self.response, self.vendor == "openai")
+        return self.response
+
+    async def _async_request(self) -> Any:
+        return _ClientWithBeta.request(self)
+
+
+_BETA_PATHS = {
+    "openai": ["chat.completions", "responses", "beta.chat.completions"],
+    "anthropic": ["messages", "beta.messages", "batches"],
+}
+
+
+@pytest.mark.parametrize("call", ["create", "parse", "stream"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("vendor", "path"), [(vendor, path) for vendor, paths in _BETA_PATHS.items() for path in paths]
+)
+def test_wrappers_cover_parse_and_beta(vendor, path, is_async, call):
+    wrap = wrap_openai if vendor == "openai" else wrap_anthropic
+
+    def answer(response: httpx.Response) -> tuple[Any, Any]:
+        client = wrap(_ClientWithBeta(vendor, is_async, response))
+        method = getattr(attrgetter(path)(client), call)
+
+        async def run() -> Any:
+            if call != "stream":
+                return await method()
+            async with method() as found:
+                return found
+
+        if is_async:
+            return client, asyncio.run(run())
+        if call != "stream":
+            return client, method()
+        with method() as found:
+            return client, found
+
+    ok = httpx.Response(200, json={"id": "1"})
+    client, found = answer(ok)
+    assert found is ok and client.sent == 1
+
+    body = {"error": {"type": "tokenpak_spend_guard_blocked", "message": "Not sent."}}
+    with pytest.raises(SpendGuardBlockedError) as refused:
+        answer(httpx.Response(402, json=body))
+    assert refused.value.raw == body and isinstance(refused.value.__cause__, _VendorError)
+
+    with pytest.raises(_VendorError):  # An error of the provider keeps its type.
+        answer(httpx.Response(402, json={"error": {"type": "insufficient_quota"}}))
+
+
+@pytest.mark.parametrize("hooks", [False, True], ids=["no_hooks", "hooks"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("wrap", [wrap_openai, wrap_anthropic])
+def test_wrapping_again_replaces_the_first_wrapper(wrap, is_async, hooks):
+    response = httpx.Response(200, headers={"X-TokenPak-Reroute": "warn_reroute"})
+    vendor = "openai" if wrap is wrap_openai else "anthropic"
+    client = _ClientWithBeta(vendor, is_async, response)
+    if hooks:
+        kind = httpx.AsyncClient if is_async else httpx.Client
+        client._client = kind(transport=httpx.MockTransport(lambda _: response))
+    first: list[RerouteHeaderSummary] = []
+    second: list[RerouteHeaderSummary] = []
+    send = client.request
+    wrap(client, on_reroute=first.append)
+    wrap(client, on_reroute=second.append)
+    if hooks:
+        assert len(client._client.event_hooks["response"]) == 1
+    assert client.request._tokenpak_wraps == send
+    create = client.responses.create if vendor == "openai" else client.messages.create
+
+    async def run() -> None:
+        if hooks:
+            await client._client.get("http://proxy.invalid")
+        await create()
+
+    if is_async:
+        asyncio.run(run())
+    else:
+        if hooks:
+            client._client.get("http://proxy.invalid")
+        create()
+    assert (len(first), len(second)) == (0, 1)
 
 
 # ---------------------------------------------------------------------------

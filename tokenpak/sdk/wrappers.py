@@ -66,6 +66,11 @@ def _inject_default_headers(client: Any, headers: Mapping[str, str]) -> None:
         default_hdrs.update(headers)
 
 
+def _own(function: Any, name: str, default: Any = None) -> Any:
+    """What a wrapper noted on ``function``. A mock has every other attribute too."""
+    return getattr(function, "__dict__", {}).get(name, default)
+
+
 def _attach_response_hook(
     client: Any,
     on_headers: Callable[[Mapping[str, Any]], None],
@@ -79,7 +84,12 @@ def _attach_response_hook(
     if not isinstance(hooks, dict) or "response" not in hooks:
         return False
 
+    # Wrapped again: the new hook replaces the one of this client.
+    hooks["response"][:] = [
+        hook for hook in hooks["response"] if _own(hook, "_tokenpak_client") is not client
+    ]
     is_async = hasattr(http_client, "aclose")
+    new_hook: Any
     if is_async:
 
         async def _async_hook(response: Any) -> None:
@@ -88,7 +98,7 @@ def _attach_response_hook(
             except Exception:
                 pass
 
-        hooks["response"].append(_async_hook)
+        new_hook = _async_hook
     else:
 
         def _sync_hook(response: Any) -> None:
@@ -97,7 +107,9 @@ def _attach_response_hook(
             except Exception:
                 pass
 
-        hooks["response"].append(_sync_hook)
+        new_hook = _sync_hook
+    new_hook._tokenpak_client = client
+    hooks["response"].append(new_hook)
     return True
 
 
@@ -111,6 +123,7 @@ def _wrap_callable(
     capture_headers: Callable[[Mapping[str, Any]], None],
 ) -> Callable[..., Any]:
     """Wrap a sync or async SDK method to translate HTTP 402s into typed TIP exceptions."""
+    fn = _own(fn, "_tokenpak_wraps", fn)  # Wrapped again: only once around the method.
 
     async def _awaited(pending: Any) -> Any:
         try:
@@ -131,6 +144,7 @@ def _wrap_callable(
         async def _async_wrapped(*args: Any, **kwargs: Any) -> Any:
             return await _awaited(fn(*args, **kwargs))
 
+        _async_wrapped._tokenpak_wraps = fn  # type: ignore[attr-defined]
         return _async_wrapped
 
     def _sync_wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -149,6 +163,7 @@ def _wrap_callable(
             capture_headers(hdrs)
         return result
 
+    _sync_wrapped._tokenpak_wraps = fn  # type: ignore[attr-defined]
     return _sync_wrapped
 
 
@@ -202,6 +217,8 @@ def _wrap_client_common(
             if on_reroute is not None and summary.should_reroute:
                 on_reroute(summary)
 
+    if hasattr(client, "request"):  # Each resource sends with it: ``parse``, ``beta``, ``batches``.
+        client.request = _wrap_callable(client.request, capture_headers=_ignore)
     if _attach_response_hook(client, _capture):
         return _ignore  # The hook sees each response, also one that a method returns.
     return _capture
@@ -216,7 +233,10 @@ def wrap_anthropic(
     auth_token: Optional[str] = None,
     on_reroute: Optional[Callable[[RerouteHeaderSummary], None]] = None,
 ) -> Any:
-    """Wrap an ``anthropic.Anthropic`` or ``anthropic.AsyncAnthropic`` client for TokenPak TIP."""
+    """Wrap an ``anthropic.Anthropic`` or ``anthropic.AsyncAnthropic`` client for TokenPak TIP.
+
+    A refusal has its TokenPak type in every method, also in ``beta`` and in batches.
+    """
     capture = _wrap_client_common(
         client,
         base_url=base_url,
@@ -249,6 +269,7 @@ def wrap_openai(
     """Wrap an ``openai.OpenAI`` or ``openai.AsyncOpenAI`` client for TokenPak TIP.
 
     Supports both ``chat.completions.create`` and OpenAI's ``responses.create``.
+    A refusal has its TokenPak type in every method, also in ``parse`` and in ``beta``.
     """
     capture = _wrap_client_common(
         client,
