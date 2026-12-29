@@ -587,6 +587,44 @@ def test_core_metadata_rejects_redirects_and_invalid_versions(monkeypatch):
         _update_check.fetch_latest_pypi_version()
 
 
+def test_latest_version_is_one_that_this_python_can_install(monkeypatch):
+    """pip keeps an older release when the newest one needs another Python."""
+
+    def files(requires, yanked=False):
+        return [{"requires_python": requires, "yanked": yanked}]
+
+    payload = {
+        "info": {"version": "1.40.0", "requires_python": ">=99"},
+        "releases": {
+            "1.9.3": files(">=3.8"),
+            "1.39.1": files(">=3.8"),
+            "1.39.2rc1": files(">=3.8"),
+            "1.39.3": files(">=3.8", yanked=True),
+            "1.39.4": [],
+            "1.39.5": None,
+            "not a version": files(">=3.8"),
+            "1.40.0": files(">=99"),
+        },
+    }
+
+    class _Opener:
+        def open(self, request, timeout):
+            return _MetadataResponse(payload)
+
+    monkeypatch.setattr(_update_check.urllib.request, "build_opener", lambda *a: _Opener())
+    assert _update_check.fetch_latest_pypi_version() == "1.39.1"
+
+    for allowed in (">=3.8", None, "", "not a specifier"):
+        payload["info"]["requires_python"] = allowed
+        assert _update_check.fetch_latest_pypi_version() == "1.40.0"
+
+    payload["info"]["requires_python"] = ">=99"
+    for releases in ({}, None, [], {"1.40.0": files(">=99")}):
+        payload["releases"] = releases
+        with pytest.raises(ValueError, match="no version"):
+            _update_check.fetch_latest_pypi_version()
+
+
 def test_core_redirect_handler_fails_closed():
     request = _update_check.urllib.request.Request(
         _update_check.PYPI_VERSION_METADATA_URL,
