@@ -311,7 +311,7 @@ first. Python then writes the stack of each thread to the journal and ends. A st
 line numbers and function names, but no request content. It needs systemd 246 or later
 (`systemctl --version`).
 
-The commands use `tokenpak-proxy`, the user service that the installer of TokenPak creates. The
+The commands use `tokenpak-proxy`, the name in TokenPak's own user service file. The
 system service in the example above is named `tokenpak`. If you made your own service, find its name:
 
 ```bash
