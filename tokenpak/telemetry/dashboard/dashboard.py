@@ -43,7 +43,7 @@ from fastapi.templating import Jinja2Templates
 from tokenpak import _json_output
 from tokenpak.core._csv_cells import _csv_row
 from tokenpak.core._local_http_guard import _file_name_part
-from tokenpak.security.retention_policy import _redact_export_row
+from tokenpak.security.retention_policy import _redact_export_row, _redact_export_text
 from tokenpak.telemetry._sqlite_uri import connect_readonly
 from tokenpak.telemetry.rollups import RollupEngine
 from tokenpak.telemetry.storage import TelemetryDB
@@ -267,6 +267,11 @@ def _safe_list_traces(
         return []
 
 
+def _redact_names(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """The rows for a page, without a secret in a name. Equal names stay separate rows."""
+    return [_redact_export_row(row) for row in rows]
+
+
 def _utc_time(seconds: object) -> str:
     """The text for a stored time, or an empty one when it is no time."""
     try:
@@ -408,13 +413,13 @@ def create_dashboard_router(
             cur.execute(
                 "SELECT DISTINCT provider FROM tp_events WHERE provider != '' ORDER BY provider"
             )
-            providers = [str(r[0]) for r in cur.fetchall()]
+            providers = [_redact_export_text(str(r[0])) for r in cur.fetchall()]
             cur.execute("SELECT DISTINCT model FROM tp_events WHERE model != '' ORDER BY model")
-            models = [str(r[0]) for r in cur.fetchall()]
+            models = [_redact_export_text(str(r[0])) for r in cur.fetchall()]
             cur.execute(
                 "SELECT DISTINCT agent_id FROM tp_events WHERE agent_id != '' ORDER BY agent_id"
             )
-            agents = [str(r[0]) for r in cur.fetchall()]
+            agents = [_redact_export_text(str(r[0])) for r in cur.fetchall()]
             return providers, models, agents
         except Exception:
             return [], [], []
@@ -518,9 +523,9 @@ def create_dashboard_router(
             "view": "finops",
             "summary": totals,  # Alias for templates that expect summary.total_*
             "totals": totals,
-            "by_provider": summary.get("by_provider", []),
-            "by_model": summary.get("by_model", []),
-            "by_agent": summary.get("by_agent", []),
+            "by_provider": _redact_names(summary.get("by_provider", [])),
+            "by_model": _redact_names(summary.get("by_model", [])),
+            "by_agent": _redact_names(summary.get("by_agent", [])),
             "cost_timeseries": cost_ts,
             "requests_timeseries": req_ts,
             "savings_timeseries": savings_ts,
@@ -583,15 +588,15 @@ def create_dashboard_router(
             "view": "engineering",
             "summary": totals,  # Alias for templates that expect summary.total_tokens
             "totals": totals,
-            "by_provider": summary.get("by_provider", []),
-            "by_model": summary.get("by_model", []),
-            "by_agent": summary.get("by_agent", []),
+            "by_provider": _redact_names(summary.get("by_provider", [])),
+            "by_model": _redact_names(summary.get("by_model", [])),
+            "by_agent": _redact_names(summary.get("by_agent", [])),
             "token_timeseries": token_ts,
             "request_timeseries": req_ts,
             "latency_timeseries": [],  # Placeholder - latency tracking not yet implemented
             "error_timeseries": [],  # Placeholder - error tracking not yet implemented
             "token_composition": [],  # Placeholder - composition breakdown not yet implemented
-            "top_traces": top_traces,
+            "top_traces": _redact_names(top_traces),
             **_filter_ctx(days, provider, model, agent, status, compression),
         }
 
@@ -767,7 +772,7 @@ def create_dashboard_router(
             "request": request,
             "view": "audit",
             "totals": summary.get("totals", {}),
-            "traces": traces,
+            "traces": _redact_names(traces),
             "trace_count": total_traces,
             "page": page,
             "per_page": per_page,

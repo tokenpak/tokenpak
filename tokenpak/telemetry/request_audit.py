@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional
 
 from tokenpak.core._csv_cells import _csv_row
+from tokenpak.security.retention_policy import _redact_export_text
 from tokenpak.telemetry.pricing_rates import get_rates
 
 # Cache read cost = 10% of input cost (Anthropic standard)
@@ -195,7 +196,7 @@ class RequestAuditor:
                     [
                         r.request_id,
                         r.timestamp,
-                        r.model,
+                        _redact_export_text(str(r.model)),
                         r.input_tokens,
                         r.sent_input_tokens,
                         r.output_tokens,

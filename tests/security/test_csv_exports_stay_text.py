@@ -17,6 +17,7 @@ import subprocess
 import time
 from contextlib import closing
 from datetime import date
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ import pytest
 from tokenpak import _cli_core
 from tokenpak.cli.commands import cost as cost_command
 from tokenpak.cli.commands.telemetry import cmd_telemetry_export
+from tokenpak.dashboard.export_api import ExportAPI
 from tokenpak.telemetry import dashboard as dashboard_package
 from tokenpak.telemetry.budget import BudgetTracker
 from tokenpak.telemetry.models import Cost, TelemetryEvent, Usage
@@ -112,10 +114,10 @@ def requests_db(home, names, amount=0.25):
         )
 
 
-def store(path, names, status="ok"):
+def store(path, names, status="ok", keys=()):
     db = TelemetryDB(path)
     for number, name in enumerate(names):
-        key = f"-{number}+{name}"
+        key = keys[number] if keys else f"-{number}+{name}"
         event = TelemetryEvent(
             trace_id=key,
             request_id=key,
@@ -318,12 +320,92 @@ def test_request_audit_export():
     assert head.startswith("request_id,timestamp,") and line.startswith("r,1.0,m,0,0,0,0,False,")
 
 
-def test_a_secret_is_hidden_before_the_apostrophe(home, capfd):
-    requests_db(home, [f"={AWS}", AWS, f"\t-{AWS}"])
-    out = cost(capfd)
-    assert AWS not in out
-    names = {row["model"].strip("'\t") for row in read(out)}
-    assert names == {f"{sign}[REDACTED:aws-access-key]" for sign in ("=", "", "-")}
+def spend_text(home, name, capfd, monkeypatch, *options):
+    requests_db(home, [name])
+    return cost(capfd, *options)
+
+
+def by_model_text(home, name, capfd, monkeypatch):
+    return spend_text(home, name, capfd, monkeypatch, "--by-model")
+
+
+def other_cost_text(home, name, capfd, monkeypatch):
+    requests_db(home, [name])
+    return cost_command.export_csv_data("today")
+
+
+def telemetry_text(home, name, capfd, monkeypatch):
+    store(str(home / "telemetry.db"), [name], keys=["t"]).close()
+    args = argparse.Namespace(format="csv", since=None, until=None, provider=None)
+    args._db_path = home / "telemetry.db"
+    cmd_telemetry_export(args)
+    return capfd.readouterr().out
+
+
+def budget_text(home, name, capfd, monkeypatch):
+    with closing(BudgetTracker(db_path=str(home / "budget.db"))) as tracker:
+        tracker.record_spend(0.25, model=name, agent=name, request_id="r")
+        return tracker.export_csv()
+
+
+def proxy_text(home, name, capfd, monkeypatch):
+    body, status, _headers = ExportAPI.handle(b"{}", [{"model": name, "status": name}])
+    assert status == 200
+    return body.decode("utf-8")
+
+
+def dashboard_text(home, name, capfd, monkeypatch):
+    pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
+    from tokenpak.telemetry.dashboard.dashboard import _build_csv_export
+
+    text = _build_csv_export([{"model": name, "provider": name, "status": name}], {})
+    return text[text.index("trace_id") :]
+
+
+def entries_text(home, name, capfd, monkeypatch):
+    pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
+    from starlette.testclient import TestClient
+
+    from tokenpak.telemetry.query import api
+
+    monkeypatch.setattr(api, "VAULT_ENTRIES_DIR", home)
+    entry = {"id": "e", "agent": name, "model": name, "provider": name}
+    (home / "2026-01-02.jsonl").write_text(json.dumps(entry), encoding="utf-8")
+    dates = {"start_date": "2026-01-02", "end_date": "2026-01-02"}
+    with TestClient(api.create_query_app()) as client:
+        return client.post("/query/export", json=dates).text
+
+
+def request_audit_text(home, name, capfd, monkeypatch):
+    auditor = RequestAuditor()
+    auditor.record(RequestAudit(request_id="r", model=name, timestamp=1.0))
+    return auditor.to_csv()
+
+
+WRITERS = [
+    spend_text,
+    by_model_text,
+    other_cost_text,
+    telemetry_text,
+    budget_text,
+    proxy_text,
+    dashboard_text,
+    entries_text,
+    request_audit_text,
+]
+HIDDEN = "[REDACTED:aws-access-key]"
+
+
+@pytest.mark.parametrize("write", WRITERS, ids=lambda write: write.__name__)
+def test_a_secret_is_hidden_before_the_apostrophe(home, capfd, monkeypatch, write):
+    text = write(home, f"={AWS}", capfd, monkeypatch)
+    leaked = AWS in text  # A failure must not print the text.
+    assert not leaked
+    (row,) = read(text.split("# summary")[0])
+    fields = {"model", "agent", "agent_id", "provider", "status"} & set(row)
+    if write is entries_text or write is telemetry_text:
+        fields -= {"status"}
+    assert {row[field] for field in fields} == {f"'={HIDDEN}"}
 
 
 # -- Browser writers -----------------------------------------------------------------------
@@ -427,3 +509,70 @@ def test_the_browser_and_python_have_the_same_rule():
     chart = {"data": {"labels": texts, "datasets": []}}
     found = [row[0] if row else "" for row in cells(browser("factory", chart))[1:]]
     assert found == [_csv_cell(text) for text in texts]
+
+
+class Tables(HTMLParser):
+    """The text of the cells of each table with an ID."""
+
+    def __init__(self, text):
+        super().__init__()
+        self.found, self.rows, self.cell = {}, None, None
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.rows = self.found.setdefault(dict(attrs).get("id"), [])
+        elif tag == "tr" and self.rows is not None:
+            self.rows.append([])
+        elif tag in ("td", "th") and self.rows:
+            self.cell = []
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self.cell is not None:
+            self.rows[-1].append("".join(self.cell))
+            self.cell = None
+
+
+@needs_node
+def test_a_secret_is_hidden_in_the_page_and_in_the_exports_of_the_browser():
+    pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
+    from starlette.testclient import TestClient
+
+    from tokenpak.telemetry.server import create_app
+
+    other = "AKIA" + "QZ7RTYLK3MNBV8WY"
+    names = [f"={AWS}", f"={other}", "=1+2"]
+    storage = store(":memory:", names, keys=["a", "b", "c"])
+    with TestClient(create_app(storage=storage)) as client:
+        days = [time.strftime("%Y-%m-%d", time.gmtime(time.time() + n * 86400)) for n in (-1, 1)]
+        params = {"from_date": days[0], "to_date": days[1]}
+        assert client.post("/v1/rollups/rebuild", params=params).status_code == 200
+        pages = {
+            name: client.get(f"/dashboard/{name}{part}").text
+            for name in ("finops", "engineering", "audit")
+            for part in ("?partial=1", "")
+        }
+    leaked = [name for name, text in pages.items() if AWS in text or other in text]
+    assert leaked == []
+    stored = storage._conn.execute(
+        "SELECT COUNT(DISTINCT model) FROM tp_events WHERE model != ?", ("",)
+    )
+    assert stored.fetchone()[0] == 3
+
+    # Two names that look the same after the redaction are still two rows.
+    expected = sorted([f"'={HIDDEN}", f"'={HIDDEN}", "'=1+2"])
+    tables = Tables(pages["finops"]).found | Tables(pages["engineering"]).found
+    for key in ("tbl-provider", "tbl-model", "tbl-agent", "tbl-eng-agent"):
+        rows = cells(browser("table", table=tables[key]))
+        assert sorted(row[0] for row in rows[1:-1]) == expected
+        requests = rows[0].index("Requests")
+        assert [row[requests] for row in rows[1:]] == ["1", "1", "1", "3"]
+    for field, name in (("provider", "byProvider"), ("model", "byModel"), ("agent_id", "byAgent")):
+        (data,) = re.findall(rf"const {name} += (.*);", pages["finops"])
+        labels = [row[field] for row in json.loads(data)]
+        chart = {"data": {"labels": labels, "datasets": []}}
+        assert sorted(row[0] for row in cells(browser("factory", chart))[1:]) == expected
