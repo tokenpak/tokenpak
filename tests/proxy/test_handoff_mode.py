@@ -4,11 +4,16 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import os
 import shlex
 import sqlite3
+import sys
+import threading
 import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import httpx
@@ -27,7 +32,7 @@ from tests.proxy.test_transfer_cli import NO_TASK, ask
 from tokenpak._cli_core import build_parser
 from tokenpak.config import check
 from tokenpak.core._handoff_mode import HANDOFF_VARIABLE, resolve_handoff_mode
-from tokenpak.proxy import held_route, reroute
+from tokenpak.proxy import held_route, reroute, token_cache
 from tokenpak.proxy.tokenpak_guard.contracts import GuardOutcome
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 from tokenpak.sdk.client import parse_control_plane_error
@@ -217,7 +222,9 @@ def test_setup_keeps_a_written_preference(setup):
 
 
 @pytest.fixture
-def proxy(guarded_loopback_proxy, tmp_path):  # noqa: F811
+def proxy(guarded_loopback_proxy, tmp_path, monkeypatch):  # noqa: F811
+    # A test of an offer does not depend on the speed of its machine.
+    monkeypatch.setattr(held_route, "_RECOMMENDATION_SECONDS", 60.0, raising=False)
     server = guarded_loopback_proxy
     path = tmp_path / "config.json"
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -535,6 +542,281 @@ def test_a_failure_keeps_the_answer_of_today(proxy, monkeypatch, failure):
     error, raw = proxy.hold(body, handoff_mode="confirm")
     assert raw == _hold_row(proxy.audit_db, error["pending_id"])["block_response"]
     assert AWS_FAKE.encode() not in raw
+
+
+# ---------------------------------------------------------------------------
+# The time limit of the recommendation
+# ---------------------------------------------------------------------------
+
+LATE = "(No recommendation: the forecast for this request takes too long.)"
+
+
+def records(proxy, hold_id):
+    """All that the guard has stored about a hold and its approvals, and its audit trail."""
+    row = dict(_hold_row(proxy.audit_db, hold_id))
+    with sqlite3.connect(proxy.audit_db) as conn:
+        names = [
+            name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        ]
+        counts = {name: conn.execute(f'SELECT count(*) FROM "{name}"').fetchone() for name in names}
+    return row, counts
+
+
+def check_late(error):
+    """The offer without a recommendation, and why."""
+    assert "command" not in check_choices(error)
+    assert error["handoff"]["recommended"] is False and "savings_usd" not in error["handoff"]
+    assert error["message"].count(LATE) == 1
+
+
+def slow_forecast(monkeypatch, seconds):
+    original = held_route._forecast
+
+    def slow(*args):
+        time.sleep(seconds)
+        return original(*args)
+
+    monkeypatch.setattr(held_route, "_forecast", slow)
+
+
+@pytest.mark.parametrize("reply", ["yes", "no", "transfer"])
+def test_a_slow_forecast_changes_only_the_recommendation(proxy, monkeypatch, capsys, reply):
+    session = f"late-{reply}"  # Its own, because the process keeps what a session has sent.
+    with monkeypatch.context() as patch:
+        patch.setattr(held_route, "_RECOMMENDATION_SECONDS", 0.05, raising=False)
+        slow_forecast(patch, 0.2)
+        error, _raw = proxy.hold(session=session, handoff_mode="confirm")
+        check_late(error)
+    hold_id = error["pending_id"]
+    late = records(proxy, hold_id)
+    assert late[0]["status"] == "pending" and _approval_count(proxy.audit_db) == 0
+
+    # The same request of another session, in time: the same decision and the same records.
+    other, _raw = proxy.hold(session="other")
+    assert other["handoff"]["recommended"] is True
+    row = records(proxy, other["pending_id"])[0]
+    for name in ("status", "projected_tokens", "projected_cost_usd", "request_hash", "model"):
+        assert row[name] == late[0][name]
+    offer = {"actions", "handoff", "message", "pending_id", "expires_at"}
+    assert {k: v for k, v in error.items() if k not in offer} == {
+        k: v for k, v in other.items() if k not in offer
+    }
+
+    # Each answer to the hold still works.
+    if reply == "transfer":
+        shown = run_command(error["actions"][2]["preview_command"], capsys)
+        assert shown.code == 0 and TASK in shown.out
+        assert _hold_row(proxy.audit_db, hold_id)["status"] == "pending"
+    else:
+        assert proxy.say(reply, session).status == 200
+    sent = [request.content for request in proxy.received]
+    assert len(sent) == (reply == "yes") and all(TASK.encode() in body for body in sent)
+    ended = {"yes": "consumed", "no": "discarded", "transfer": "pending"}
+    assert _hold_row(proxy.audit_db, hold_id)["status"] == ended[reply]
+
+
+def ask_directly(hold_id):
+    plain = json.dumps(
+        {"error": {"message": "Reply 'yes' or 'no'.", "requires_approval": True}}
+    ).encode()
+    outcome = GuardOutcome("block", response_body=plain, http_status=402, pending_id=hold_id)
+    return json.loads(held_route._with_handoff(outcome).response_body)["error"]
+
+
+def test_the_limit_stops_the_work_at_each_step(proxy, monkeypatch):
+    error, _raw = proxy.hold(handoff_mode="confirm")
+    hold_id = error["pending_id"]
+    before, steps = records(proxy, hold_id), []
+
+    def ends_at(number):
+        steps.clear()
+
+        def check(limit, share=0.0):
+            step = sys._getframe(1)
+            if step.f_code.co_name == "_check_time":
+                step = step.f_back
+            steps.append(step.f_code.co_name)
+            if limit.reached or len(steps) == number:
+                limit.reached = True
+                raise reroute._OutOfTime
+
+        monkeypatch.setattr(reroute._TimeLimit, "check", check)
+        return ask_directly(hold_id)
+
+    in_time = ends_at(0)
+    assert in_time["handoff"]["recommended"] and LATE not in in_time["message"]
+    assert set(steps) == {
+        "_count_in_time",
+        "_decompose",
+        "_extract_terms_and_files",
+        "_check_request",
+        "evaluate_reroute",
+        "recommend",
+    }
+    late = None
+    for number in range(1, len(steps) + 1):
+        answer = ends_at(number)
+        check_late(answer)
+        assert len(steps) == number  # Nothing went on after the limit.
+        assert late in (None, answer)
+        late = answer
+    assert records(proxy, hold_id) == before and proxy.received == []
+
+
+def test_a_late_answer_keeps_neither_a_thread_nor_the_request(proxy, monkeypatch):
+    error, _raw = proxy.hold(handoff_mode="confirm")
+    original, held = held_route._forecast, []
+
+    def slow(hold, body, cfg):
+        held.append(weakref.ref(hold))
+        time.sleep(0.05)
+        return original(hold, body, cfg)
+
+    monkeypatch.setattr(held_route, "_forecast", slow)
+    monkeypatch.setattr(held_route, "_RECOMMENDATION_SECONDS", 0.01)
+    threads = threading.active_count()
+    check_late(ask_directly(error["pending_id"]))
+    gc.collect()
+    assert held[0]() is None and reroute._TIME_LIMIT.get() is None
+    assert threading.active_count() <= threads
+
+
+def test_two_holds_at_the_same_time_have_their_own_limits(proxy, monkeypatch):
+    proxy.configure(handoff_mode="confirm")
+    monkeypatch.setattr(held_route, "_RECOMMENDATION_SECONDS", 5.0)
+    both = threading.Barrier(2, timeout=30)
+    original = held_route._forecast
+
+    def together(held, *args):
+        both.wait()
+        if held.session_id == "slow":
+            reroute._TIME_LIMIT.get().ends = 0.0
+        return original(held, *args)
+
+    monkeypatch.setattr(held_route, "_forecast", together)
+    with ThreadPoolExecutor(2) as pool:
+        slow, quick = pool.map(lambda name: proxy.hold(session=name)[0], ("slow", "quick"))
+    check_late(slow)
+    assert quick["handoff"]["recommended"] is True and LATE not in quick["message"]
+    assert slow["pending_id"] != quick["pending_id"]
+    # The next question about the same hold can have a recommendation.
+    monkeypatch.setattr(held_route, "_forecast", original)
+    again = json.loads(proxy.say("maybe later", "slow").body)["error"]
+    assert again["pending_id"] == slow["pending_id"] and again["handoff"]["recommended"] is True
+
+
+def test_loading_the_code_takes_no_time_from_the_first_recommendation(proxy, monkeypatch):
+    error, _raw = proxy.hold(handoff_mode="confirm")
+    monkeypatch.setattr(held_route, "_RECOMMENDATION_SECONDS", 2.0)
+    loaded = []
+
+    def load(name):
+        assert reroute._TIME_LIMIT.get() is None
+        loaded.append(name)
+        time.sleep(0.5)
+
+    monkeypatch.setattr(held_route, "import_module", load)
+    assert ask_directly(error["pending_id"])["handoff"]["recommended"] is True
+    assert len(loaded) == 5
+
+
+@pytest.mark.parametrize("kind", ["typed", "client", "tool"])
+def test_only_much_typed_text_gets_no_recommendation(proxy, monkeypatch, kind):
+    """The choice of the task needs over a second for two million typed characters."""
+    long = "ledger entry " * 8_000
+    body = _large_request()
+    if kind == "tool":
+        content = [{"type": "tool_result", "tool_use_id": "t", "content": long}]
+    else:
+        content = long if kind == "typed" else f"<system-reminder>{long}</system-reminder>"
+    body["messages"][0:0] = [
+        {"role": "user", "content": content},
+        {"role": "assistant", "content": "ok"},
+    ]
+    error, _raw = proxy.hold(body, handoff_mode="confirm")
+    if kind == "typed":
+        check_late(error)
+    else:
+        assert error["handoff"]["recommended"] is True and LATE not in error["message"]
+
+
+def test_another_failure_near_the_limit_stays_a_failure(proxy, monkeypatch):
+    error, _raw = proxy.hold(handoff_mode="confirm")
+    monkeypatch.setattr(held_route, "_RECOMMENDATION_SECONDS", 0.0)
+    monkeypatch.setattr(held_route, "_forecast", lambda *_a: 1 / 0)
+    plain = json.dumps({"error": {"message": "m", "requires_approval": True}}).encode()
+    outcome = GuardOutcome("block", plain, http_status=402, pending_id=error["pending_id"])
+    assert held_route._with_handoff(outcome) is outcome
+
+
+def test_a_locked_or_long_ledger_does_not_use_more_than_the_limit(tmp_path, monkeypatch):
+    path = tmp_path / "monitor.db"
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        conn.execute(
+            "CREATE TABLE requests (id INTEGER PRIMARY KEY, timestamp TEXT, model TEXT, "
+            "session_id TEXT, input_tokens INTEGER, output_tokens INTEGER, status_code INTEGER)"
+        )
+        conn.execute("INSERT INTO requests VALUES (1, '2026-12-01T10:00:00', 'm', 's', 9, 9, 200)")
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 200000) "
+            "INSERT INTO requests SELECT i, '2026-12-01T10:00:00', 'm', 'other', 9, 9, 200 FROM n"
+        )
+
+        def read(seconds):
+            limit = reroute._TimeLimit(seconds)
+            token = reroute._TIME_LIMIT.set(limit)
+            started = time.perf_counter()
+            try:
+                found = reroute._read_session_cache_context(path, "s")
+            finally:
+                reroute._TIME_LIMIT.reset(token)
+            return found, time.perf_counter() - started
+
+        nothing = (None,) * 5
+        assert reroute._read_session_cache_context(path, "s")[0] == "cold"
+        assert read(60)[0][0] == "cold"
+        assert read(0)[0] == nothing  # The query stops in the middle of the table.
+        conn.execute("BEGIN EXCLUSIVE")
+        found, seconds = read(0.1)
+        assert found == nothing and seconds < 1.5  # Without a limit it waits two seconds.
+        conn.execute("ROLLBACK")
+
+
+def test_the_forecast_of_a_hold_loads_no_vocabulary(proxy, monkeypatch):
+    """It can need a download, which has no limit."""
+    error, _raw = proxy.hold(handoff_mode="confirm")
+    monkeypatch.setattr(token_cache, "_LOADED", False)
+    monkeypatch.setattr(token_cache, "_encoder", lambda: 1 / 0)
+    assert ask_directly(error["pending_id"])["handoff"]["recommended"] is True
+
+
+def test_the_topic_of_a_held_request_is_compared_once(proxy, monkeypatch):
+    error, _raw = proxy.hold(handoff_mode="confirm")
+    sizes, original = [], reroute._extract_terms_and_files
+
+    def recorded(text):
+        sizes.append(len(text))
+        return original(text)
+
+    monkeypatch.setattr(reroute, "_extract_terms_and_files", recorded)
+    assert ask_directly(error["pending_id"])["handoff"]["recommended"] is True
+    assert sum(size > 100_000 for size in sizes) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "The the THE Foo_bar foo_bar FooBar fooBar foo-bar src/Mod_A.py src/mod_a.py",
+        "Straße İstanbul ǅungla naïve_name K_elvin \ud800 a1_b2 Self self SELF",
+    ],
+)
+def test_the_terms_of_a_text_are_those_of_each_word(text):
+    words, files, names = reroute._extract_terms_and_files(text)
+    found = [match.group(0).lower() for match in reroute._WORD_RE.finditer(text)]
+    assert words == {word for word in found if word not in reroute._STOPWORDS}
+    assert names == {match.group(0).lower() for match in reroute._IDENT_RE.finditer(text)}
+    assert files == {path.lower() for path in reroute._iter_file_paths(text)}
 
 
 def test_the_enforced_pause_of_a_held_request_offers_no_transfer(proxy):
