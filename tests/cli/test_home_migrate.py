@@ -1418,6 +1418,100 @@ def test_dangling_backup_link_retains_partial_apply_and_records_failure(
     assert report["summary"] == {"COPY": 1, "CONFLICT": 1}
 
 
+@pytest.mark.parametrize("apply", [False, True], ids=["plan", "apply"])
+@pytest.mark.parametrize("real", [True, False], ids=["link", "emulated"])
+@pytest.mark.parametrize("kind", ["file", "config", "virtual_db"])
+def test_working_side_copy_link_is_kept(homes, tmp_path, monkeypatch, capsys, kind, real, apply):
+    """The link is the entry of the user. Its target only says what it leads to."""
+    legacy, canonical = homes
+    canonical.mkdir()
+    if kind == "virtual_db":
+        rel = "companion/recall.db"
+        _fts_db(legacy / rel, ["legacy"])
+        _fts_db(canonical / rel, ["canonical"])
+    else:
+        rel = "fleet.yaml" if kind == "file" else "config.yaml"
+        (legacy / rel).write_bytes(b"value: legacy\nextra: present\n")
+        (canonical / rel).write_bytes(b"value: canonical\n")
+    (legacy / "requests.jsonl").write_bytes(b'{"id":1}\n')
+    side = canonical / (rel + ".legacy")
+    target = tmp_path / "mine"
+    target.write_bytes(b"mine")
+    if real:
+        _make_symlink(side, target)
+    else:  # Windows can refuse to create a link; a file that claims to be one is kept too.
+        side.write_bytes(b"mine")
+        is_symlink = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda p: p == side or is_symlink(p))
+    before_legacy = tree_hash(legacy)
+    before_active = (canonical / rel).read_bytes()
+
+    assert run(apply=apply, as_json=True) == (EXIT_FAILURE if apply else 0)
+    [conflict] = json.loads(capsys.readouterr().out)["unresolved"]
+    assert conflict["path"] == rel and conflict["legacy_copy"] is None
+    assert f"{side.name} is a link, kept as it is; nothing copied" in conflict["detail"]
+    if real:
+        assert Path(_readlink(side)) == target
+    assert side.read_bytes() == target.read_bytes() == b"mine"
+    assert tree_hash(legacy) == before_legacy
+    assert (canonical / rel).read_bytes() == before_active
+    assert (canonical / "requests.jsonl").exists() == apply  # The rest still migrates.
+
+
+def _crashed_db(path: Path, journal: str) -> None:
+    """200 committed rows; an open transaction has already changed most of the file."""
+    source = path.with_name("source.db")
+    with contextlib.closing(sqlite3.connect(source, isolation_level=None)) as db:
+        db.execute("CREATE TABLE requests(id INTEGER PRIMARY KEY, body TEXT)")
+        rows = [(f"{n:03}" + "x" * 900,) for n in range(200)]
+        db.executemany("INSERT INTO requests(body) VALUES (?)", rows)
+        if journal == "hot":
+            db.execute("PRAGMA cache_size=1")
+            db.execute("BEGIN")
+            db.execute("UPDATE requests SET body = replace(body, 'x', 'y')")
+            shutil.copyfile(f"{source}-journal", f"{path}-journal")
+        shutil.copyfile(source, path)
+        if journal == "hot":
+            db.execute("ROLLBACK")
+    source.unlink()
+    if journal != "hot":
+        finished = {"empty": b"", "zeroed": bytes(4096), "cold": bytes(28) + b"x" * 4096}
+        Path(f"{path}-journal").write_bytes(finished[journal])
+
+
+@pytest.mark.parametrize("both", [False, True], ids=["copy", "merge"])
+@pytest.mark.parametrize("journal", ["hot", "empty", "zeroed", "cold"])
+def test_only_committed_rows_of_a_crashed_database_arrive(homes, capsys, journal, both):
+    legacy, canonical = homes
+    _crashed_db(legacy / "monitor.db", journal)
+    assert (b"y" * 900 in (legacy / "monitor.db").read_bytes()) == (journal == "hot")
+    if both:
+        canonical.mkdir()
+        ddl = "CREATE TABLE requests(id INTEGER PRIMARY KEY, body TEXT)"
+        make_db(canonical / "monitor.db", ddl)
+    before = tree_hash(legacy)
+    assert run(as_json=True) == 0
+    assert run(apply=True, as_json=True) == 0
+    with contextlib.closing(sqlite3.connect(canonical / "monitor.db")) as db:
+        bodies = [body for (body,) in db.execute("SELECT body FROM requests ORDER BY id")]
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert bodies == [f"{n:03}" + "x" * 900 for n in range(200)]
+    assert tree_hash(legacy) == before
+
+
+def test_database_with_an_unreadable_journal_is_not_published(homes, capsys):
+    legacy, canonical = homes
+    _crashed_db(legacy / "monitor.db", "hot")
+    (legacy / "monitor.db-journal").unlink()
+    (legacy / "monitor.db-journal").mkdir()
+    (legacy / "requests.jsonl").write_bytes(b'{"id":1}\n')
+    assert run(apply=True, as_json=True) == EXIT_FAILURE
+    [conflict] = json.loads(capsys.readouterr().out)["unresolved"]
+    assert conflict["path"] == "monitor.db" and "cannot read its -journal" in conflict["detail"]
+    assert not (canonical / "monitor.db").exists()
+    assert (canonical / "requests.jsonl").exists()
+
+
 @pytest.mark.parametrize("kind", ["file", "config", "virtual_db"])
 def test_dangling_side_copy_link_records_failure_without_writing_through(
     homes, tmp_path, capsys, kind

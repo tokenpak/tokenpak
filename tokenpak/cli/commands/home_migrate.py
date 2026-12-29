@@ -333,9 +333,10 @@ def _is_sqlite(path: Path, *, strict: bool = False) -> bool:
 def _snapshot(src: Path, ctx: _Ctx) -> Path:
     """A consistent private copy of a SQLite database, WAL rows included.
 
-    Copies the database and its ``-wal`` into the scratch directory (never the
-    ``-shm``, which is rebuilt), opens that copy, and backs it up into a clean
-    single file. The source files are only read.
+    Copies the database, its ``-wal`` and its ``-journal`` into the scratch directory
+    (never the ``-shm``, which is rebuilt), opens that copy, and backs it up into a
+    clean single file. SQLite takes back there what a crash left uncommitted, and
+    ignores a journal that is empty or was finished. The source files are only read.
     """
     work = ctx.tmp("-snap")
     work.mkdir()
@@ -343,9 +344,20 @@ def _snapshot(src: Path, ctx: _Ctx) -> Path:
     for _ in range(3):
         before = _sizes(src)
         shutil.copyfile(src, copy)
-        wal = Path(str(src) + "-wal")
-        if wal.exists():
-            shutil.copyfile(wal, Path(str(copy) + "-wal"))
+        for suffix in ("-wal", "-journal"):
+            side, private = Path(f"{src}{suffix}"), Path(f"{copy}{suffix}")
+            private.unlink(missing_ok=True)  # From an attempt before a change.
+            if not side.exists():
+                continue
+            try:
+                shutil.copyfile(side, private)
+            except FileNotFoundError:
+                continue  # Just finished: the sizes differ now.
+            except OSError as error:
+                if suffix == "-wal":
+                    raise
+                # Without it, uncommitted rows would pass for good ones.
+                raise sqlite3.DatabaseError(f"cannot read its {suffix}: {error}") from error
         if before == _sizes(src):
             break
     else:
@@ -363,9 +375,16 @@ def _snapshot(src: Path, ctx: _Ctx) -> Path:
     return out
 
 
-def _sizes(src: Path) -> tuple[int, int]:
+def _sizes(src: Path) -> tuple[int, ...]:
     wal = Path(str(src) + "-wal")
-    return (src.stat().st_size, wal.stat().st_size if wal.exists() else -1)
+    journal = Path(str(src) + "-journal")
+    sizes = (src.stat().st_size, wal.stat().st_size if wal.exists() else -1)
+    try:
+        info = journal.stat()
+    except OSError:
+        return sizes
+    # A database and a journal of two different transactions must not be paired.
+    return (*sizes, info.st_size, info.st_mtime_ns, src.stat().st_mtime_ns)
 
 
 # --------------------------------------------------------------------------
@@ -698,8 +717,8 @@ def _database_beside(snap: Path, dest: Path, rel: str, ctx: _Ctx, reason: str) -
     For a database that is not merged row by row, as for any other file that differs.
     """
     side = dest.with_name(dest.name + _LEGACY_SUFFIX)
-    if _is_special(side):
-        return Item(rel, CONFLICT, f"{reason}; canonical kept, {side.name} {_SPECIAL}")
+    if taken := _side_taken(side):
+        return Item(rel, CONFLICT, f"{reason}; canonical kept, {side.name} {taken}")
     detail = f"{reason}; canonical kept, legacy copy beside it as {side.name}"
     if side.exists() and _is_sqlite_content(side) and _digest_path(side) == _digest_path(snap):
         return Item(rel, CONFLICT, detail, side=side.name)
@@ -951,6 +970,19 @@ def _copy_file(src: Path, dest: Path, ctx: _Ctx, *, force_private: bool = False)
 
 
 _SPECIAL = "is a FIFO, socket or device; nothing copied"
+_LINKED = "is a link, kept as it is; nothing copied"
+
+
+def _side_taken(side: Path) -> str:
+    """Why the place of a ``.legacy`` copy belongs to something else, or ``""``.
+
+    A dangling link is left to :func:`_backup`, which refuses it.
+    """
+    if _is_special(side):
+        return _SPECIAL
+    return _LINKED if side.is_symlink() and side.exists() else ""
+
+
 _BROKEN_LINK = "canonical entry is a broken symbolic link"
 _WINDOWS_LOOP = 1921  # ERROR_CANT_RESOLVE_FILENAME
 _DANGLING_ENTRY = "canonical entry is a dangling junction or link; nothing copied"
@@ -1025,8 +1057,8 @@ def _keep_beside(
     The item stays unresolved: the user decides what, if anything, to carry over.
     """
     side = dest.with_name(dest.name + _LEGACY_SUFFIX)
-    if _is_special(side):
-        return Item(rel, CONFLICT, f"{kept}; {side.name} {_SPECIAL}")
+    if taken := _side_taken(side):
+        return Item(rel, CONFLICT, f"{kept}; {side.name} {taken}")
     detail = f"{kept}; legacy copy beside it as {side.name}"
     if side.exists() and filecmp.cmp(src, side, shallow=False):
         return Item(rel, CONFLICT, detail, side=side.name)
@@ -1413,7 +1445,7 @@ def _merge_settings(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item
             src, dest, rel, ctx, kept=f"{count} not added: canonical is a link, kept as it is"
         )
     side = dest.with_name(dest.name + _LEGACY_SUFFIX)
-    if differ and _is_special(side):
+    if differ and _side_taken(side):
         return _keep_beside(src, dest, rel, ctx)
     merged, rewrite = _merged_text(text, new, old, missing)
     if merged is None:
