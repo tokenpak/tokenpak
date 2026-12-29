@@ -169,8 +169,10 @@ def check_swap_pressure(
         )
         return False  # Rate-limited
 
+    from tokenpak.security.retention_policy import _redact_export_value
+
     _last_alert_time = now
-    msg = (
+    msg = _redact_export_value(
         f"⚠️ <b>Swap alert — {HOSTNAME}</b>\n"
         f"Swap: {used_mb:.0f}MB / {total_mb:.0f}MB ({pct:.0f}%)\n"
         f"Threshold: {threshold}MB — investigate memory pressure"

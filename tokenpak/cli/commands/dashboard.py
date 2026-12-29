@@ -26,9 +26,10 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from tokenpak import _paths
+from tokenpak import _json_output, _paths
 from tokenpak._proxy_url import proxy_base_url
 from tokenpak.core._usage_facts import measurement as _measurement
 from tokenpak.platform.capabilities import _detect_dashboard_capabilities
@@ -107,7 +108,7 @@ def _http_get(path: str, port: int | None = None, timeout: float = 3.0) -> Optio
 def _http_post(
     path: str, body: Dict[str, Any], port: int | None = None, timeout: float = 3.0
 ) -> Optional[Dict[str, Any]]:
-    """POST JSON to a proxy endpoint. Returns the JSON object or None."""
+    """POST JSON to a proxy endpoint. Returns the JSON object, ``proxy_busy`` or None."""
     try:
         url = f"{_base(port)}{path}"
         req = urllib.request.Request(
@@ -121,6 +122,11 @@ def _http_post(
             if isinstance(payload, dict):
                 return payload
             return None
+    except HTTPError as exc:
+        from tokenpak.status.snapshot import is_busy
+
+        with exc:
+            return {"proxy_busy": True} if is_busy(exc) else None
     except Exception:
         return None
 
@@ -136,6 +142,8 @@ def _collect_session_economics(port: int) -> Dict[str, Any]:
     payload = _http_post("/v1/messages/session-economics", {}, port=port)
     if payload is None:
         return {"unavailable": True, "reason": "proxy not reachable"}
+    if payload.get("proxy_busy") is True:
+        return {"unavailable": True, "reason": "proxy is busy, try again later"}
     try:
         from tokenpak.core.contracts.session_economics import SessionEconomics
 
@@ -1131,7 +1139,7 @@ def run_dashboard(fleet: bool = False, json_export: bool = False, layout: str = 
     layout = _normalize_layout(layout)
     if json_export:
         data = collect_dashboard_snapshot(layout=layout)
-        print(json.dumps(data, indent=2, sort_keys=True))
+        print(_json_output.dumps(data, indent=2, sort_keys=True))
         return
 
     if fleet:

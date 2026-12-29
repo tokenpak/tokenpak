@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from typing import Any, Iterable
+
+from tokenpak import _json_output
 
 from .colors import Color, paint, supports_color
 from .modes import OutputMode
@@ -63,4 +64,4 @@ class OutputFormatter:
         return " | ".join(str(c) for c in cells)
 
     def raw(self, payload: dict[str, Any]) -> str:
-        return json.dumps(payload, indent=2, sort_keys=True)
+        return _json_output.dumps(payload, indent=2, sort_keys=True)

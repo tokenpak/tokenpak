@@ -364,7 +364,18 @@ def test_old_schema_selected_only_and_late_reply_survives_restart(store):
     stale = hold(store, session="awaiting-expiry", ttl=-1)
     reset_schema_cache_for_testing()
     with closing(sqlite3.connect(store.path)) as db, db:
-        db.execute("ALTER TABLE pending_requests DROP COLUMN expired_question")
+        # SQLite 3.34 has no DROP COLUMN, so make the older table again.
+        (made,) = db.execute(
+            "SELECT sql FROM sqlite_master WHERE name='pending_requests'"
+        ).fetchone()
+        older = made.replace(", expired_question TEXT", "")
+        assert older != made
+        names = [c[1] for c in db.execute("PRAGMA table_info(pending_requests)")]
+        kept = ", ".join(name for name in names if name != "expired_question")
+        db.execute("ALTER TABLE pending_requests RENAME TO newer")
+        db.execute(older)
+        db.execute(f"INSERT INTO pending_requests({kept}) SELECT {kept} FROM newer")
+        db.execute("DROP TABLE newer")
     plan = _historical.preview(store.path)
     assert set(plan) == {key}
     assert _historical.dispose(store.path, plan, confirmed=True) == 1
@@ -552,7 +563,7 @@ def test_compressed_expansion_limit_and_unscoped_reservation_block_disposal(stor
     legacy(store)
     plan = _historical.preview(store.path)
     with monkeypatch.context() as limited:
-        limited.setattr(_historical, "_LIMIT", len(question()) - 1)
+        limited.setattr(pending, "_MAX_HASHED_BODY_BYTES", len(question()) - 1)
         assert not _historical.preview(store.path)
         with pytest.raises(ValueError):
             _historical.dispose(store.path, plan, confirmed=True)
@@ -1691,7 +1702,7 @@ def test_scrub_guard_rejects_unrelated_db_and_preserves_rowid_with_nonzero_exit(
 
 
 def test_historical_inspect_does_not_materialize_oversized_blob(tmp_path):
-    """P2: inspect() checks blob length in SQL so >16 MiB blobs never materialize in Python RAM."""
+    """P2: inspect() checks blob length in SQL so blobs above its limit never materialize in Python RAM."""
     import tracemalloc
 
     db_path = tmp_path / "oversized_guard.db"

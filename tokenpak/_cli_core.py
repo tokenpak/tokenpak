@@ -9,6 +9,7 @@ Entry points (pyproject.toml) resolve through ``cli/__init__.py`` -> here.
 from __future__ import annotations
 
 import argparse
+import atexit
 import difflib
 import hashlib
 import json
@@ -2349,7 +2350,7 @@ def cmd_serve(args: CommandArgs) -> int | None:
     # Default (single-worker): start the TokenPak proxy server
     shutdown_timeout = getattr(args, "shutdown_timeout", None)
     try:
-        from tokenpak.proxy.server import start_proxy
+        from tokenpak.proxy.server import _limit_exit_time, _owns_process, start_proxy
 
         start_proxy(
             host=os.environ.get("TOKENPAK_BIND_ADDRESS") or "127.0.0.1",
@@ -2357,6 +2358,8 @@ def cmd_serve(args: CommandArgs) -> int | None:
             blocking=True,
             shutdown_timeout=shutdown_timeout,
         )
+        if _owns_process():
+            atexit.register(_limit_exit_time)  # It runs first of the exit handlers.
     except Exception as e:
         print(f"Serve mode unavailable: {e}")
         print("Run the existing proxy directly if needed.")
@@ -2442,6 +2445,13 @@ def cmd_requests(args: CommandArgs) -> int | None:
         )
 
 
+def _format_saved_cost(value: float | int, places: int) -> str:
+    # The float format would round or overflow on a very large integer.
+    if isinstance(value, int):
+        return f"${value}." + "0" * places
+    return f"${value:.{places}f}"
+
+
 def _request_report(args: CommandArgs) -> int | None:
     import json as _json
     import time as _time
@@ -2519,11 +2529,7 @@ def _request_report(args: CommandArgs) -> int | None:
             for row in rows:
                 view = to_view(row)
                 cache = f"{cache_pct(view):>5.0f}%"
-                saved = (
-                    f"${view.saved_cost:.2f}"
-                    if view.saved_cost >= 0.01
-                    else f"${view.saved_cost:.4f}"
-                )
+                saved = _format_saved_cost(view.saved_cost, 2 if view.saved_cost >= 0.01 else 4)
                 _report_text(
                     f"{view.request_id[:8]:<10} {view.model:<17} {view.input_tokens:>6}  {view.output_tokens:>6}  {cache:>6}  {saved:>7}  {status_label(view):<8} {age_label(view.timestamp):>4}"
                 )
@@ -2580,7 +2586,7 @@ def _request_report(args: CommandArgs) -> int | None:
     print(f"  Output:  {view.output_tokens:,}")
     if view.cache_read:
         print(f"  Cache:   {view.cache_read:,} (read)")
-    print(f"  Saved:   ${view.saved_cost:.4f}")
+    print(f"  Saved:   {_format_saved_cost(view.saved_cost, 4)}")
     return None
 
 
@@ -5858,8 +5864,11 @@ def cmd_report(args: CommandArgs) -> None:
 def cmd_check_alerts(args: CommandArgs) -> None:
     """Evaluate alert rules and return exit code 1 if any fired."""
     from .alerts import check_alerts
+    from .alerts.channels import _wait
+    from .proxy._retention_policy import _redact_export_value
 
-    fired = check_alerts()
+    deliveries: list = []
+    fired = check_alerts(_deliveries=deliveries)
 
     if not fired:
         print("✅ All alert rules clear")
@@ -5870,9 +5879,11 @@ def cmd_check_alerts(args: CommandArgs) -> None:
         msg = rule.message
         if value is not None and "{value" in msg:
             msg = msg.format(value=value)
-        print(f"⚠️ {msg}")
+        print(f"⚠️ {_redact_export_value(msg)}")
 
-    print(f"\n{len(fired)} alert(s) fired.")
+    print(f"\n{len(fired)} alert(s) fired.", flush=True)
+    for failed in _wait(deliveries):
+        print(f"Alert not sent by {failed}", file=sys.stderr)
     sys.exit(1)
 
 
@@ -8929,20 +8940,23 @@ def cmd_goals_update(args: CommandArgs) -> None:
 
 
 def cmd_goals_export(args: CommandArgs) -> None:
-    """Export goals to JSON."""
+    """Export goals to JSON, without a secret in a name, a description or another text."""
     import json
     from pathlib import Path
 
     from tokenpak._console import console_text
+    from tokenpak.proxy._retention_policy import _redact_export_value
 
     manager = _get_goal_manager()
     goals_list = manager.list_goals()
 
-    export = {
-        "goals": [g.to_dict() for g in goals_list],
-        "progress": {gid: p.to_dict() for gid, p in manager.progress.items()},
-        "summary": manager.get_summary_stats(),
-    }
+    export = _redact_export_value(
+        {
+            "goals": [g.to_dict() for g in goals_list],
+            "progress": {gid: p.to_dict() for gid, p in manager.progress.items()},
+            "summary": manager.get_summary_stats(),
+        }
+    )
 
     if args.output:
         path = Path(args.output)
@@ -10379,8 +10393,11 @@ def cmd_demo(args: CommandArgs) -> None:
 
         result = seed_demo_data(count=args.seed_count, hours=args.seed_hours)
         print(f"✅ Seeded {result['events']} demo events")
+        if result["events"] < args.seed_count:
+            print("   Stopped at the size limit. Run `tokenpak demo --clear` to start again.")
         print(f"   Cache hit rate: {result['cache_hit_rate'] * 100:.1f}%")
-        print(f"   Total events now: {result['total_events']}")
+        if result["total_events"] is not None:
+            print(f"   Total events now: {result['total_events']}")
         print(f"   Total cache-read: {result['cache_read_total']:,}")
         print()
         print("Dashboard should now show demo data with realistic patterns.")
@@ -10392,7 +10409,15 @@ def cmd_demo(args: CommandArgs) -> None:
 
         result = clear_demo_data()
         print(f"✅ Cleared {result['deleted_events']} demo events")
-        print(f"   Remaining events: {result['remaining_events']}")
+        if result["remaining_events"] is None:
+            print("   The compression log is at its size limit and was not counted")
+        else:
+            print(f"   Remaining events: {result['remaining_events']}")
+        if result["old_demo_events"]:
+            print(
+                f"   {result['old_demo_events']} demo events of an older version stay in the "
+                "compression log and are left out"
+            )
         if result["remaining_events"] == 0:
             print("   Dashboard is now empty (ready for real traffic)")
         return
@@ -10455,18 +10480,22 @@ def cmd_recipe_list(args: CommandArgs) -> None:
 
 def cmd_recipe_create(args: CommandArgs) -> None:
     """Scaffold a new custom recipe file."""
-    from tokenpak.compression.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError
 
     sdk = RecipeSDK()
-    out = sdk.create(
-        args.name,
-        output_dir=args.output_dir,
-        category=args.category or "general",
-        description=args.description or "",
-        match_mode=args.match_mode or "extension",
-        ext=args.ext or "txt",
-        domain_example=args.domain_example,
-    )
+    try:
+        out = sdk.create(
+            args.name,
+            output_dir=args.output_dir,
+            category=args.category or "general",
+            description=args.description or "",
+            match_mode=args.match_mode or "extension",
+            ext=args.ext or "txt",
+            domain_example=args.domain_example,
+        )
+    except RecipeValidationError as exc:
+        print(f"❌ Recipe not created: {exc}")
+        raise SystemExit(1)
     print(f"✅ Recipe scaffolded: {out}")
     print(f"   Next: tokenpak recipe validate {out}")
     print(f"         tokenpak recipe test {out}")
@@ -10539,14 +10568,19 @@ def cmd_recipe_benchmark(args: CommandArgs) -> None:
     if args.samples_file:
         import json as _json
 
-        raw = open(args.samples_file).read()
+        try:
+            raw = Path(args.samples_file).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError as exc:
+            print(f"❌ Cannot read samples file: {exc}")
+            raise SystemExit(1)
         try:
             loaded = _json.loads(raw)
-            if isinstance(loaded, list):
-                samples = [str(s) for s in loaded]
-            else:
-                samples = [raw]
-        except Exception:
+            # The SDK refuses an empty list and entries that are not strings.
+            samples = loaded if isinstance(loaded, list) else [raw]
+        except (ValueError, RecursionError) as exc:
+            if args.samples_file.lower().endswith(".json"):
+                print(f"❌ Invalid JSON in samples file: {exc}")
+                raise SystemExit(1)
             samples = [raw]
 
     try:

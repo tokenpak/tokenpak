@@ -45,7 +45,7 @@ from typing import Any, Callable, Optional
 
 from tokenpak import _paths
 
-from .contracts import PreflightDecision, RiskEstimate, TIPDirective
+from .contracts import PreflightDecision, RiskEstimate, TIPDirective, _micros, _readable_micros
 
 # The helpers that merge the old and new setting names stay out of the public API.
 __all__ = [
@@ -1098,7 +1098,7 @@ def decide(
         return replace(strictest, risk=estimate) if sent else strictest
     one = _one or estimate
 
-    cost = estimate.projected_cost_usd
+    cost = _micros(estimate.projected_cost_usd)
     total_tokens = estimate.projected_input_tokens + estimate.projected_output_tokens
     tokens = one.projected_input_tokens + one.projected_output_tokens
     # Context-window-% denominator is the projected INPUT (the request
@@ -1106,7 +1106,6 @@ def decide(
     # produced by the model and don't push past the context window.
     input_tokens = one.projected_input_tokens
     allowance = one.unreadable_input_tokens
-    allowance_cost = estimate.unreadable_input_tokens * estimate.rates.get("input", 0.0) / 1_000_000
 
     # Resolve the effective LEGACY block-tokens band (advisory fallback for
     # the case where the model's max context window is unknown).
@@ -1155,9 +1154,9 @@ def decide(
 
     # 2. Legacy hard-block bands. Dollar plane only engages when the
     #    operator explicitly configured it (>= 0.0 is the disabled state).
-    #    The rounding removes only the error of the binary fractions.
-    counted = round(cost - allowance_cost, 9)
-    if cfg.hard_block_cost_usd > 0 and counted >= cfg.hard_block_cost_usd:
+    if cfg.hard_block_cost_usd > 0 and _readable_micros(estimate) >= _micros(
+        cfg.hard_block_cost_usd
+    ):
         return PreflightDecision(
             decision="hard_block",
             reason="projected_cost_exceeds_hard_block",
@@ -1187,8 +1186,8 @@ def decide(
 
     # 5a. Session-cumulative dollar defense (legacy; opt-in by default).
     if cfg.session_block_cost_usd > 0:
-        session_total_after = session_running_cost_usd + cost
-        if session_total_after >= cfg.session_block_cost_usd:
+        session_total_after = _micros(session_running_cost_usd) + cost
+        if session_total_after >= _micros(cfg.session_block_cost_usd):
             return PreflightDecision(
                 decision="block",
                 reason="session_cumulative_cost_exceeded",
@@ -1208,7 +1207,7 @@ def decide(
     if context_scope:
         # A token-only domain has no price to compare with a dollar limit.
         priced = cfg.accounting_basis != "provider_tokens"
-        cost_ok = tip.max_cost_usd is None or (priced and cost <= tip.max_cost_usd)
+        cost_ok = tip.max_cost_usd is None or (priced and cost <= _micros(tip.max_cost_usd))
         tokens_ok = tip.max_tokens is None or total_tokens <= tip.max_tokens
         if not cost_ok or not tokens_ok:
             return PreflightDecision(
@@ -1249,7 +1248,7 @@ def decide(
         )
 
     # 5a'. The hard dollar stop, reached only with the allowance.
-    over = cfg.hard_block_cost_usd > 0 and cost >= cfg.hard_block_cost_usd
+    over = cfg.hard_block_cost_usd > 0 and cost >= _micros(cfg.hard_block_cost_usd)
     approved = approved or over
     if over and not request_soft_approved:
         return PreflightDecision(
@@ -1261,7 +1260,7 @@ def decide(
         )
 
     # 5b. Legacy dollar block band (opt-in).
-    over = cfg.block_cost_usd > 0 and cost >= cfg.block_cost_usd
+    over = cfg.block_cost_usd > 0 and cost >= _micros(cfg.block_cost_usd)
     approved = approved or over
     if over and not request_soft_approved:
         return PreflightDecision(
@@ -1300,9 +1299,9 @@ def decide(
         )
 
     # 6. Warn band — advisory only.
-    if (cfg.warn_cost_usd > 0 and cost >= cfg.warn_cost_usd) or tokens >= _effective_warn_tokens(
-        cfg, model_max_context_tokens
-    ):
+    if (
+        cfg.warn_cost_usd > 0 and cost >= _micros(cfg.warn_cost_usd)
+    ) or tokens >= _effective_warn_tokens(cfg, model_max_context_tokens):
         return PreflightDecision(
             decision="warn",
             reason="projected_in_warn_band",

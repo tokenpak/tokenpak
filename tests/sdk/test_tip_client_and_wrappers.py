@@ -7,11 +7,15 @@ proxy read endpoints (/v1/cache-audit, /v1/paks/handoffs).
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import socket
 import threading
 import time
+import types
+from operator import attrgetter
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -244,6 +248,17 @@ def test_parse_control_plane_errors_and_headers():
     assert summary.savings_pct == pytest.approx(62.5)
     assert summary.drift_label == "0.82:topic_pivot"
     assert summary.handoff_pak_path == "/tmp/h.pak.json"
+
+
+@pytest.mark.parametrize("sent", ["false", "true", 1, 0, "", [], {}, None])
+def test_only_true_is_a_promise_that_the_request_can_pass(sent):
+    """The TypeScript SDK reads the field in the same way."""
+    for error_type in ("tokenpak_spend_guard_blocked", "tokenpak_spend_guard_rolling_cap_blocked"):
+        body = {"error": {"type": error_type, "message": "Not sent.", "retryable": sent}}
+        found = parse_control_plane_error(402, body)
+        assert isinstance(found, SpendGuardBlockedError)
+        assert found.retryable is False and found.is_hard_stop
+        assert SpendGuardBlockPayload.from_dict(body).retryable is False
 
 
 def test_tip_directive_formatting_and_reroute_registration():
@@ -571,6 +586,294 @@ def test_wrappers_report_a_reroute_once_for_each_call(wrap, is_async, call, hook
                 client._client.get("http://proxy.invalid")
             client.create(stream=call == "stream")
     assert len(seen) == 2
+
+
+class _Resource:
+    """A resource of both packages: it keeps ``client.post``, and this calls ``client.request``."""
+
+    def __init__(self, client: Any) -> None:
+        self._post = client.post
+
+    def create(self, stream: bool = False) -> Any:
+        return self._post()
+
+    def parse(self) -> Any:
+        return self._post()
+
+    def stream(self) -> _Stream:
+        return _Stream(self._post)
+
+
+class _ClientWithBeta:
+    """Has ``beta`` and ``parse``. ``beta`` makes its own objects, as in both packages."""
+
+    def __init__(self, vendor: str, is_async: bool, response: httpx.Response) -> None:
+        self.base_url = "https://provider.invalid"
+        self.vendor, self.response = vendor, response
+        self.sent = 0
+        if is_async:
+            self.request = self._async_request  # type: ignore[method-assign]
+        self.messages = self.responses = _Resource(self)
+        self.chat = SimpleNamespace(completions=_Resource(self))
+        self.batches = _Resource(self)
+        self.beta = SimpleNamespace(
+            messages=_Resource(self), chat=SimpleNamespace(completions=_Resource(self))
+        )
+
+    def post(self) -> Any:
+        return self.request()
+
+    def request(self) -> Any:
+        self.sent += 1
+        if self.response.status_code != 200:
+            raise _VendorError(self.response, self.vendor == "openai")
+        return self.response
+
+    async def _async_request(self) -> Any:
+        return _ClientWithBeta.request(self)
+
+
+_BETA_PATHS = {
+    "openai": ["chat.completions", "responses", "beta.chat.completions"],
+    "anthropic": ["messages", "beta.messages", "batches"],
+}
+
+
+@pytest.mark.parametrize("call", ["create", "parse", "stream"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("vendor", "path"), [(vendor, path) for vendor, paths in _BETA_PATHS.items() for path in paths]
+)
+def test_wrappers_cover_parse_and_beta(vendor, path, is_async, call):
+    wrap = wrap_openai if vendor == "openai" else wrap_anthropic
+
+    def answer(response: httpx.Response) -> tuple[Any, Any]:
+        client = wrap(_ClientWithBeta(vendor, is_async, response))
+        method = getattr(attrgetter(path)(client), call)
+
+        async def run() -> Any:
+            if call != "stream":
+                return await method()
+            async with method() as found:
+                return found
+
+        if is_async:
+            return client, asyncio.run(run())
+        if call != "stream":
+            return client, method()
+        with method() as found:
+            return client, found
+
+    ok = httpx.Response(200, json={"id": "1"})
+    client, found = answer(ok)
+    assert found is ok and client.sent == 1
+
+    body = {"error": {"type": "tokenpak_spend_guard_blocked", "message": "Not sent."}}
+    with pytest.raises(SpendGuardBlockedError) as refused:
+        answer(httpx.Response(402, json=body))
+    assert refused.value.raw == body and isinstance(refused.value.__cause__, _VendorError)
+
+    with pytest.raises(_VendorError):  # An error of the provider keeps its type.
+        answer(httpx.Response(402, json={"error": {"type": "insufficient_quota"}}))
+
+
+@pytest.mark.parametrize("hooks", [False, True], ids=["no_hooks", "hooks"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("wrap", [wrap_openai, wrap_anthropic])
+def test_wrapping_again_replaces_the_first_wrapper(wrap, is_async, hooks):
+    response = httpx.Response(200, headers={"X-TokenPak-Reroute": "warn_reroute"})
+    vendor = "openai" if wrap is wrap_openai else "anthropic"
+    client = _ClientWithBeta(vendor, is_async, response)
+    if hooks:
+        kind = httpx.AsyncClient if is_async else httpx.Client
+        client._client = kind(transport=httpx.MockTransport(lambda _: response))
+    first: list[RerouteHeaderSummary] = []
+    second: list[RerouteHeaderSummary] = []
+    send = client.request
+    wrap(client, on_reroute=first.append)
+    wrap(client, on_reroute=second.append)
+    if hooks:
+        assert len(client._client.event_hooks["response"]) == 1
+    assert client.request._tokenpak_wraps == send
+    create = client.responses.create if vendor == "openai" else client.messages.create
+
+    async def run() -> None:
+        if hooks:
+            await client._client.get("http://proxy.invalid")
+        await create()
+
+    if is_async:
+        asyncio.run(run())
+    else:
+        if hooks:
+            client._client.get("http://proxy.invalid")
+        create()
+    assert (len(first), len(second)) == (0, 1)
+
+
+def _client_with_headers(headers: dict[str, str], **http: Any) -> Any:
+    """Keeps default headers in both places of the official packages."""
+    return SimpleNamespace(
+        base_url="https://provider.invalid",
+        _custom_headers=dict(headers),
+        _client=httpx.Client(headers=headers, **http),
+    )
+
+
+def _sent_headers(client: Any) -> dict[str, str]:
+    """The own headers of a request, built as the official packages do it."""
+    request = client._client.build_request(
+        "POST", "http://proxy.invalid", headers=client._custom_headers
+    )
+    return {key: value for key, value in request.headers.items() if key.startswith("x-")}
+
+
+@pytest.mark.parametrize("copied", [False, True], ids=["same_client", "copy"])
+@pytest.mark.parametrize("wrap", [wrap_anthropic, wrap_openai])
+def test_wrapping_again_removes_the_headers_of_the_first_wrapper(wrap, copied):
+    client = _client_with_headers({"X-Trace": "mine", "X-TokenPak-Agent": "my-agent"})
+    wrap(
+        client,
+        base_url="http://first.invalid",
+        session_id="first",
+        agent_id="first-agent",
+        auth_token="first-token",
+    )
+    assert _sent_headers(client) == {
+        "x-trace": "mine",
+        "x-tokenpak-session": "first",
+        "x-tokenpak-agent": "first-agent",
+        "x-tokenpak-auth": "first-token",
+    }
+    if copied:  # with_options() of both packages: the same headers and HTTP client.
+        client = SimpleNamespace(
+            base_url=client.base_url,
+            _custom_headers=client._custom_headers,
+            _client=client._client,
+        )
+    wrap(client, base_url="http://second.invalid", session_id="second")
+    assert _sent_headers(client) == {
+        "x-trace": "mine",
+        "x-tokenpak-session": "second",
+        "x-tokenpak-agent": "my-agent",
+    }
+    wrap(client, base_url="http://third.invalid")
+    assert _sent_headers(client) == {"x-trace": "mine", "x-tokenpak-agent": "my-agent"}
+
+
+@pytest.mark.parametrize("wrap", [wrap_anthropic, wrap_openai])
+def test_wrapping_again_keeps_a_header_that_the_user_changed(wrap):
+    client = _client_with_headers({})
+    wrap(client, session_id="first", auth_token="first-token")
+    for store in (client._custom_headers, client._client.headers):
+        store["X-TokenPak-Session"] = "mine"
+    wrap(client)
+    assert _sent_headers(client) == {"x-tokenpak-session": "mine"}
+
+
+class _Copyable:
+    """Shares its headers and its HTTP client with a copy, as both packages do."""
+
+    def __init__(self, http: Any, headers: dict[str, str], base_url: str) -> None:
+        self.base_url, self._custom_headers, self._client = base_url, headers or {}, http
+
+    def with_options(self) -> Any:
+        return _Copyable(self._client, self._custom_headers, self.base_url)
+
+    def post(self, path: str, **_: Any) -> Any:
+        return self._client.post(self.base_url + path, headers=self._custom_headers)
+
+
+@pytest.mark.parametrize("own", [{}, {"X-Trace": "mine"}], ids=["no_headers", "own_headers"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("real", [False, True], ids=["model", "package"])
+@pytest.mark.parametrize("vendor", ["anthropic", "openai"])
+def test_only_the_wrapped_copy_sends_the_tokenpak_headers(vendor, real, is_async, own):
+    package = pytest.importorskip(vendor) if real else None
+    web: Any = httpx
+    if real:  # New versions of the packages use httpx2.
+        base = importlib.import_module(vendor + "._base_client")
+        web = getattr(base, "httpx2", None) or base.httpx
+    sent: list[tuple[str, dict[str, str]]] = []
+
+    def respond(request: Any) -> Any:
+        found = {k: v for k, v in request.headers.items() if k.startswith(("x-tokenpak", "x-tr"))}
+        sent.append((request.url.host, found))
+        return web.Response(200, json={})
+
+    http = (web.AsyncClient if is_async else web.Client)(transport=web.MockTransport(respond))
+    address, given = "http://provider.invalid", dict(own)
+    if real:
+        kind = {"anthropic": "Anthropic", "openai": "OpenAI"}[vendor]
+        original = getattr(package, "Async" * is_async + kind)(
+            api_key="fixture", base_url=address, default_headers=given, http_client=http
+        )
+    else:
+        original = _Copyable(http, given, address)
+    wrap = wrap_openai if vendor == "openai" else wrap_anthropic
+
+    async def send(*clients: Any) -> list[tuple[str, dict[str, str]]]:
+        sent.clear()
+        for client in clients:
+            pending = client.post("/x", cast_to=object, body={})
+            if is_async:
+                await pending
+        return list(sent)
+
+    async def run() -> None:
+        direct = ("provider.invalid", {k.lower(): v for k, v in own.items()})
+        first = wrap(
+            original.with_options(),
+            base_url="http://first.invalid",
+            session_id="first",
+            agent_id="agent",
+            auth_token="first-token",
+        )
+        wrapped = {
+            "x-tokenpak-session": "first",
+            "x-tokenpak-agent": "agent",
+            "x-tokenpak-auth": "first-token",
+        }
+        via_first = ("first.invalid", {**direct[1], **wrapped})
+        assert await send(original, first, original.with_options()) == [direct, via_first, direct]
+
+        second = wrap(first.with_options(), base_url="http://second.invalid", session_id="second")
+        via_second = ("second.invalid", {**direct[1], "x-tokenpak-session": "second"})
+        assert await send(original, first, second) == [direct, via_first, via_second]
+
+        wrap(first, base_url="http://third.invalid")
+        assert await send(original, first, second) == [
+            direct,
+            ("third.invalid", direct[1]),
+            via_second,
+        ]
+        assert given == own  # Also the dictionary of the user stays as it was.
+        assert not [name for name in http.headers if name.lower().startswith("x-")]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("wrap", [wrap_anthropic, wrap_openai])
+@pytest.mark.parametrize("kind", [dict, httpx.Headers, types.MappingProxyType])
+def test_headers_of_the_user_can_be_any_mapping(wrap, kind):
+    given = kind({"x-trace": "mine", "x-tokenpak-session": "user"})
+    client = _Copyable(httpx.Client(), given, "http://provider.invalid")
+    wrap(client, session_id="first", auth_token="token")
+    assert client._custom_headers == {
+        "x-trace": "mine",
+        "X-TokenPak-Session": "first",
+        "X-TokenPak-Auth": "token",
+    }
+    wrap(client)
+    assert httpx.Headers(client._custom_headers) == httpx.Headers(dict(given))
+    assert dict(given) == {"x-trace": "mine", "x-tokenpak-session": "user"}
+
+
+@pytest.mark.parametrize("follow", [False, True])
+@pytest.mark.parametrize("wrap", [wrap_anthropic, wrap_openai])
+def test_a_wrapped_client_keeps_its_redirect_setting(wrap, follow):
+    client = wrap(_client_with_headers({}, follow_redirects=follow))
+    assert client._client.follow_redirects is follow
 
 
 # ---------------------------------------------------------------------------

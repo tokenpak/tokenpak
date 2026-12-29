@@ -164,7 +164,7 @@ tokenpak recipe create my-medical --domain-example medical
 ## Programmatic Usage
 
 ```python
-from tokenpak.agent.recipe_sdk import RecipeSDK
+from tokenpak.compression.recipe_sdk import RecipeSDK
 
 sdk = RecipeSDK()
 

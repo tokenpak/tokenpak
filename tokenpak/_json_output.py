@@ -7,14 +7,36 @@ from typing import Any, TextIO
 
 
 def finite_or_none(value: object) -> object:
-    """Copy JSON containers, replacing non-finite float values with None."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, dict):
-        return {key: finite_or_none(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [finite_or_none(item) for item in value]
-    return value
+    """Copy JSON containers, replacing non-finite float values with None.
+
+    The copy does not recurse, so it accepts the nesting that the encoder accepts
+    and leaves the report of a circular reference to the encoder.
+    """
+    pending: list[tuple[Any, Any]] = []
+    copies: dict[int, tuple[Any, Any]] = {}
+
+    def copy_value(item: Any) -> object:
+        if isinstance(item, float) and not math.isfinite(item):
+            return None
+        if not isinstance(item, (dict, list, tuple)):
+            return item
+        key = id(item)
+        if key not in copies:
+            target: Any = {} if isinstance(item, dict) else []
+            # Keep the source beside its copy, so that its id is not used again.
+            copies[key] = (item, target)
+            pending.append((item, target))
+        return copies[key][1]
+
+    result = copy_value(value)
+    while pending:
+        source, target = pending.pop()
+        if isinstance(source, dict):
+            for name, item in source.items():
+                target[name] = copy_value(item)
+        else:
+            target.extend(copy_value(item) for item in source)
+    return result
 
 
 def dumps(value: object, **kwargs: Any) -> str:

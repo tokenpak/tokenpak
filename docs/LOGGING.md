@@ -1,6 +1,7 @@
 # TokenPak Logging & Audit Trail
 
-Structured request logging and audit trails for the TokenPak proxy.
+Structured request logging and audit trails that you can add to your own program.
+The TokenPak proxy does not call these classes, so they do not log its requests.
 
 ## Overview
 
@@ -9,13 +10,13 @@ The logging system provides:
 - **Request Logging**: Timestamp, request ID, latency, compression ratio, status code
 - **Audit Trails**: Detailed decision records for what was removed and why
 - **Multiple Destinations**: File (daily rotation), stdout, syslog
-- **Async I/O**: Non-blocking logging for minimal performance impact
+- **Async I/O**: Logging does not block the request
 - **Structured Format**: JSON for easy log aggregation, text for human readability
 
 ## Quick Start
 
 ```python
-from tokenpak.middleware import LoggingConfig, init_logger
+from tokenpak.proxy.middleware import LoggingConfig, init_logger
 
 # Initialize logger
 config = LoggingConfig(
@@ -37,6 +38,9 @@ logger.log_request(
  compression_ratio=0.6,
  message="Compilation successful",
 )
+
+# Records are buffered. Write them before the program ends.
+logger.stop()
 ```
 
 ## Configuration
@@ -52,7 +56,7 @@ class LoggingConfig:
  retention_days: int = 30 # Log file retention
  include_request_body: bool = False # Not used: the log has only the size
  include_response_body: bool = False # Not used: the log has only the size
- log_dir: Optional[str] = None # Default: ~/.tokenpak/logs
+ log_dir: Optional[str] = None # Default: logs/ in the TokenPak home
  async_buffer_size: int = 1000 # Buffer size before flush
  flush_interval_sec: int = 5 # Async flush interval
 ```
@@ -61,7 +65,9 @@ class LoggingConfig:
 
 #### File (default)
 
-Logs written to `~/.tokenpak/logs/proxy-YYYY-MM-DD.log` with daily rotation.
+Logs are written to `logs/proxy-YYYY-MM-DD.log` in the TokenPak home, with daily
+rotation. The home of a new installation is `~/.tpk`. An existing installation can
+use `~/.tokenpak`.
 
 ```python
 config = LoggingConfig(destination="file", log_dir="/var/log/tokenpak")
@@ -171,7 +177,16 @@ logger.log_request(
 ### Compilation Audit
 
 ```python
-from tokenpak.middleware import create_compile_audit, BlockType
+from tokenpak.proxy.middleware import (
+ BlockType,
+ LoggingConfig,
+ LoggingMiddleware,
+ RequestLogger,
+ create_compile_audit,
+)
+
+logger = RequestLogger(LoggingConfig(destination="stdout"))
+middleware = LoggingMiddleware(logger)
 
 audit = create_compile_audit(
  request_id="550e8400-e29b-41d4-a716-446655440000",
@@ -205,7 +220,7 @@ middleware.log_compile_audit(audit)
 ### Cache Audit
 
 ```python
-from tokenpak.middleware import create_cache_audit
+from tokenpak.proxy.middleware import create_cache_audit
 
 audit = create_cache_audit(
  request_id="550e8400-e29b-41d4-a716-446655440000",
@@ -221,7 +236,7 @@ middleware.log_cache_audit(audit)
 ### Metrics Audit
 
 ```python
-from tokenpak.middleware import create_metrics_audit
+from tokenpak.proxy.middleware import create_metrics_audit
 
 audit = create_metrics_audit(
  request_id="550e8400-e29b-41d4-a716-446655440000",
@@ -231,15 +246,18 @@ audit.data_points_returned = 1440
 audit.metrics_included = ["compression_ratio", "latency", "blocks_removed"]
 
 middleware.log_metrics_audit(audit)
+logger.stop()
 ```
 
 ## Middleware Integration
 
 ### Flask Integration
 
+`wrap_request` is for handlers that are not `async`.
+
 ```python
 from flask import Flask, request
-from tokenpak.middleware import LoggingConfig, RequestLogger, LoggingMiddleware
+from tokenpak.proxy.middleware import LoggingConfig, LoggingMiddleware, RequestLogger
 
 app = Flask(__name__)
 
@@ -251,28 +269,7 @@ middleware = LoggingMiddleware(logger)
 @middleware.wrap_request("/compile", "POST")
 def compile_blocks():
  body = request.get_json()
- result = compress(body)
- return {"result": result}, 200
-```
-
-### Starlette/FastAPI Integration
-
-```python
-from fastapi import FastAPI, Request
-from tokenpak.middleware import LoggingConfig, RequestLogger, LoggingMiddleware
-
-app = FastAPI()
-
-config = LoggingConfig(destination="file")
-logger = RequestLogger(config)
-middleware = LoggingMiddleware(logger)
-
-@app.post("/compile")
-@middleware.wrap_request("/compile", "POST")
-async def compile_blocks(request: Request):
- body = await request.json()
- result = compress(body)
- return {"result": result}
+ return {"result": body}, 200
 ```
 
 ## Log Analysis
@@ -280,46 +277,43 @@ async def compile_blocks(request: Request):
 ### Search by Request ID
 
 ```bash
-grep "550e8400-e29b-41d4-a716-446655440000" ~/.tokenpak/logs/proxy-*.log
+grep "550e8400-e29b-41d4-a716-446655440000" ~/.tpk/logs/proxy-*.log
 ```
 
 ### Filter by Status Code
 
 ```bash
-grep '"status_code": 500' ~/.tokenpak/logs/proxy-*.log
+grep '"status_code": 500' ~/.tpk/logs/proxy-*.log
 ```
 
 ### Find Slow Requests (>100ms)
 
 ```bash
-jq 'select(.latency_ms > 100)' ~/.tokenpak/logs/proxy-*.log
+jq 'select(.latency_ms > 100)' ~/.tpk/logs/proxy-*.log
 ```
 
 ### Compression Ratio Analysis
 
 ```bash
-jq '.compression_ratio' ~/.tokenpak/logs/proxy-*.log | sort -n | tail -20
+jq '.compression_ratio' ~/.tpk/logs/proxy-*.log | sort -n | tail -20
 ```
 
 ### Group by Endpoint
 
 ```bash
-jq -s 'group_by(.endpoint) | map({endpoint: .[0].endpoint, count: length})' ~/.tokenpak/logs/proxy-*.log
+jq -s 'group_by(.endpoint) | map({endpoint: .[0].endpoint, count: length})' ~/.tpk/logs/proxy-*.log
 ```
 
 ## Performance
 
-- **Latency Overhead**: <5ms per request (target met)
-- **Log Size**: ~500 bytes per request
 - **Async I/O**: Non-blocking with 1000-record buffer
-- **Throughput**: Handles 1000+ requests/sec
 
 ## Troubleshooting
 
 ### Logs not appearing
 
 - Check `enabled: true` in config
-- Verify log directory is writable: `touch ~/.tokenpak/logs/test.txt`
+- Verify log directory is writable: `touch ~/.tpk/logs/test.txt`
 - Check log level: `level: "debug"` includes all messages
 
 ### Slow logging
@@ -340,7 +334,7 @@ jq -s 'group_by(.endpoint) | map({endpoint: .[0].endpoint, count: length})' ~/.t
 
 - Logs rotate daily by default
 - Adjust `retention_days` (default: 30) to change cleanup
-- Filter old logs: `find ~/.tokenpak/logs -name "*.log" -mtime +30 -delete`
+- Filter old logs: `find ~/.tpk/logs -name "*.log" -mtime +30 -delete`
 
 ## Best Practices
 

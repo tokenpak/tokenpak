@@ -266,6 +266,11 @@ def _handle_session_economics(state: CompanionState, args: dict[str, Any]) -> st
     status, resp = _proxy_post("/v1/messages/session-economics", body)
     if status == 0:
         return json.dumps(_proxy_transport_error(resp))
+    error = resp.get("error") if status == 503 and isinstance(resp, dict) else None
+    if isinstance(error, dict) and error.get("type") == "session_economics_busy":
+        return json.dumps(
+            {"unavailable": True, "reason": "The proxy is busy. Do not ask again at once."}
+        )
     if status >= 400:
         return json.dumps(resp)
     try:

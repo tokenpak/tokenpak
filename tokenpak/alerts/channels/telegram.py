@@ -17,6 +17,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from tokenpak.alerts.channels import _failure
+
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 5
@@ -33,7 +35,9 @@ _SEVERITY_EMOJI: dict[str, str] = {
 
 def _build_text(event: str, severity: str, message: str) -> str:
     emoji = _SEVERITY_EMOJI.get(severity, "📢")
-    return f"{emoji} [{event}] {message}"
+    from tokenpak.proxy._retention_policy import _redact_export_value
+
+    return str(_redact_export_value(f"{emoji} [{event}] {message}"))
 
 
 def deliver(
@@ -72,7 +76,7 @@ def deliver(
                 logger.error(
                     "Telegram delivery failed after %d attempts: %s",
                     _MAX_RETRIES,
-                    exc,
+                    _failure(exc),
                 )
     return False
 

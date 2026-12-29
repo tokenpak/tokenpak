@@ -5,7 +5,7 @@ TokenPak Fingerprint Privacy — control how much structural detail is shared.
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 
 class PrivacyLevel(str, Enum):
@@ -19,8 +19,11 @@ def apply_privacy(fingerprint_dict: dict[str, Any], level: PrivacyLevel) -> dict
     Strip or blur fingerprint fields according to the given privacy level.
     Returns a new dict safe to transmit.
     """
+    # The role of a message and the model hint come from the caller.
+    from tokenpak.security.retention_policy import _redact_export_value
+
     if level == PrivacyLevel.FULL:
-        return dict(fingerprint_dict)
+        return cast(dict[str, Any], _redact_export_value(fingerprint_dict))
 
     out = {
         "fingerprint_id": fingerprint_dict.get("fingerprint_id"),
@@ -41,4 +44,4 @@ def apply_privacy(fingerprint_dict: dict[str, Any], level: PrivacyLevel) -> dict
         out["avg_segment_tokens"] = fingerprint_dict.get("total_tokens", 0) // max(len(segments), 1)
 
     # MINIMAL: just counts/total already set above
-    return {k: v for k, v in out.items() if v is not None}
+    return {k: v for k, v in _redact_export_value(out).items() if v is not None}

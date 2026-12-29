@@ -30,6 +30,8 @@ from tokenpak.core._ledger_time import local_cutoff
 from tokenpak.core.reasoning import REASONING_EFFORTS
 from tokenpak.telemetry._sqlite_uri import readonly_uri
 
+from .contracts import _usd
+
 _log = logging.getLogger(__name__)
 
 # How long the session cap waits for a program that locks the ledger.
@@ -218,6 +220,17 @@ def _is_new_ledger(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
 
 
+#: The recorded costs in whole micro-dollars, each rounded as :func:`.contracts._micros`
+#: does. In SQL, because the caps read up to 100,000 rows in a limited time. 5e-13
+#: dollars is a half of the 12th decimal. An amount above a million dollars, which no
+#: request costs, stays a float: the largest integer of SQLite is too small for some.
+_MICROS_SUM = (
+    "COALESCE(SUM(CASE WHEN estimated_cost BETWEEN 0 AND 1e6 "
+    "THEN MAX(CAST(estimated_cost * 1e6 + 0.5000005 AS INTEGER), estimated_cost >= 5e-13) "
+    "ELSE estimated_cost * 1e6 END), 0) AS tokenpak_micros"
+)
+
+
 def session_cumulative_cost(
     session_id: str,
     *,
@@ -258,7 +271,7 @@ def session_cumulative_cost(
             # "+" keeps the search on the timestamp index: the window is short
             # and a session can be long.
             row = conn.execute(
-                """SELECT COALESCE(SUM(estimated_cost), 0.0)
+                f"""SELECT {_MICROS_SUM}
                    FROM requests
                    WHERE +session_id = ?
                      AND timestamp >= ?""",
@@ -270,7 +283,7 @@ def session_cumulative_cost(
             raise
         finally:
             conn.close()
-        return float(row[0] or 0.0)
+        return _usd(row[0])
     except sqlite3.Error as e:
         _log.warning("spend_guard: the usage database %s cannot be read: %s", p, e)
         raise

@@ -14,6 +14,15 @@ Prompt caching reduces repeated prefix reads by up to 90%, so continuing a warm 
 
 ---
 
+## Reroute and `/compact`
+
+`/compact` and automatic compaction are features of your client. They shorten the history inside the session that you are in. Session Reroute does not run them and does not shorten your history. Its forecast compares two choices only: continue the session as it is, or start a new session with a Handoff Pak. It does not estimate what compaction would cost or save.
+
+- Stay in the session, and compact it if your client offers that, when you are still on the same task and need more than a handoff keeps.
+- Start a new session with a Handoff Pak when the task has changed or the forecast says `reroute`. A handoff is a selection of your conversation, not all of it: see [What a Handoff Pak holds](#what-a-handoff-pak-holds).
+
+---
+
 ## Modes (mirrors TIP Spend Guard)
 
 | Mode | Behavior |

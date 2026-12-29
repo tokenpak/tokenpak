@@ -13,8 +13,9 @@ action:
     pattern: \*{3,}
     replacement: '**'
   - type: regex_replace
-    pattern: '#{1,6}(?!\s)'
-    replacement_fn: add_space_after_hash
+    # A fence after the match can be the end of a code block, so leave the text.
+    pattern: '(?m)^(#{1,6})(?=[A-Z])(?![\s\S]*(?:```|~~~))'
+    replacement: '\1 '
   - type: regex_replace
     pattern: \n(#{1,6} .+)\n(?!\n)
     replacement: '

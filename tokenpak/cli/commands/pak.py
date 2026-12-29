@@ -1639,8 +1639,10 @@ def _query_paks(db: Path, *, limit: int) -> list[dict[str, object]]:
     """
     if not db.exists():
         return []
+    from tokenpak.telemetry._sqlite_uri import connect_readonly
+
     try:
-        conn = sqlite3.connect(str(db))
+        conn = connect_readonly(db)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
         return []

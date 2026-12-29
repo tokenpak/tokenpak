@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import faulthandler
 import http.client
 import json
 import os
+import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -19,13 +22,15 @@ from pathlib import Path
 import pytest
 
 from tests._loopback_server import ThreadingLoopbackHTTPServer
-from tests.proxy._proxy_subprocess import ProxyProc
+from tests.proxy._proxy_subprocess import REPO_ROOT, ProxyProc
 from tokenpak import _cli_core as cli
+from tokenpak._python_spawn import python_module_command
 from tokenpak.cli.commands import menu, uninstall
 from tokenpak.cli.exit_codes import EXIT_BUSY
 from tokenpak.core.config_validator import ConfigValidator
 from tokenpak.core.runtime import lifecycle
 from tokenpak.platform import process
+from tokenpak.proxy import server as proxy_server
 
 WORDS = 10
 
@@ -310,6 +315,284 @@ def test_a_proxy_stops_after_the_program_that_read_its_output(tmp_path, monkeypa
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+def test_open_connections_do_not_keep_a_stopped_proxy_alive(tmp_path, monkeypatch):
+    """A handler thread waits in a read for each of them when the main thread ends."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setenv("TOKENPAK_PORT", str(port))
+    env = {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+    env |= {"PYTHONFAULTHANDLER": "1", "TOKENPAK_COMPANION_JOURNAL_DIR": str(tmp_path / "journal")}
+    env["TOKENPAK_SHUTDOWN_TIMEOUT"] = "2"
+    log = tmp_path / "said.txt"
+    with log.open("wb") as said:
+        command = [sys.executable, "-m", "tokenpak.proxy"]
+        proc = process.start_background(command, env=env, stdout=said, stderr=said)
+    # Nothing, a part of a request line, and a part of a body. The last one is in flight.
+    head = b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+    parts = (b"", b"GET /hea", head + b"Content-Length: 9\r\n\r\n{")
+    clients: list[socket.socket] = []
+    try:
+        started = lifecycle.await_start(proc, port, timeout=30)
+        assert started.running, log.read_text(encoding="utf-8", errors="replace")
+        for part in parts:
+            clients.append(socket.create_connection(("127.0.0.1", port), timeout=30))
+            clients[-1].sendall(part)
+        time.sleep(1)  # Each handler thread is now in its read.
+
+        assert process.request_stop(started.health_payload["pid"])
+        try:
+            code = proc.wait(20)
+        except subprocess.TimeoutExpired:
+            if os.name != "nt":  # Python then writes the stack of each thread.
+                os.kill(started.health_payload["pid"], signal.SIGABRT)
+                proc.wait(10)
+            pytest.fail(log.read_text(encoding="utf-8", errors="replace"))
+        text = log.read_text(encoding="utf-8", errors="replace")
+        assert code == 0, text
+        assert "(1 request(s) still active" in text
+        assert "PID file removed" in text
+    finally:
+        for client in clients:
+            client.close()
+        if proc.poll() is None:
+            proc.kill()
+
+
+# The proxy looks for an optional module ``db_migrations`` when it is imported, and finds
+# this one. A daemon thread holds a lock. Python freezes the thread at the exit and then
+# deletes the contents of ``sys``, so ``__del__`` waits for ever. The limits are short here,
+# except for the kind "real". (``tests/_no_live_proxy`` has the name ``sitecustomize``.)
+_HANGS_AT_EXIT = """
+import faulthandler, os, signal, sys, threading
+
+kind = os.environ["TEST_EXIT_KIND"]
+lock = threading.Lock()
+
+def hold():
+    with lock:
+        threading.Event().wait()
+
+class Late:
+    def __del__(self, lock=lock):
+        lock.acquire()
+
+if kind != "normal":
+    threading.Thread(target=hold, name="holder", daemon=True).start()
+    sys.late = Late()
+later, alarm = faulthandler.dump_traceback_later, getattr(signal, "alarm", None)
+if kind == "late":  # As in the last steps of the exit, where it is off.
+    faulthandler.dump_traceback_later = lambda *_, **__: None
+elif kind != "real":
+    faulthandler.dump_traceback_later = lambda seconds, **more: later(2, **more)
+if alarm and kind == "late":
+    signal.alarm = lambda seconds: alarm(3)
+if kind == "no stderr":
+    sys.stderr = None
+raise ImportError("only a test")
+"""
+
+
+def _proxy_env(tmp_path: Path, monkeypatch) -> tuple[int, dict[str, str]]:
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setenv("TOKENPAK_PORT", str(port))
+    env = {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+    env |= {"TOKENPAK_COMPANION_JOURNAL_DIR": str(tmp_path / "journal"), "PYTHONUTF8": "1"}
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    return port, env
+
+
+def _end(tmp_path: Path, monkeypatch, kind: str, command: list[str]) -> tuple[int, float, str]:
+    """Stop a real proxy. Its exit code, its seconds after the last message, its stderr."""
+    port, env = _proxy_env(tmp_path, monkeypatch)
+    start = tmp_path / "start"
+    start.mkdir()
+    (start / "db_migrations.py").write_text(_HANGS_AT_EXIT, encoding="utf-8")
+    env |= {"PYTHONPATH": f"{start}{os.pathsep}{REPO_ROOT}", "TEST_EXIT_KIND": kind}
+    out, err = tmp_path / "out.txt", tmp_path / "err.txt"
+    with out.open("wb") as said, err.open("wb") as errors:
+        proc = process.start_background(command, env=env, stdout=said, stderr=errors)
+    pid = None
+    try:
+        started = lifecycle.await_start(proc, port, timeout=30)
+        assert started.running, err.read_text(encoding="utf-8", errors="replace")
+        pid = started.health_payload["pid"]  # ``tokenpak.exe`` starts a second process.
+        assert process.request_stop(pid)
+        deadline = time.monotonic() + 15
+        while b"graceful shutdown complete" not in out.read_bytes():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        stopped = time.monotonic()
+        try:
+            code = proc.wait(25)
+        except subprocess.TimeoutExpired:
+            pytest.fail("the process did not end")
+        return code, time.monotonic() - stopped, err.read_text(encoding="utf-8", errors="replace")
+    finally:
+        if proc.poll() is None:
+            if pid is not None and pid != proc.pid:
+                os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+            proc.kill()
+            proc.wait(10)
+
+
+def _program(name: str, tmp_path: Path) -> list[str]:
+    if name == "script":  # As pip writes it on POSIX.
+        script = tmp_path / "tokenpak"
+        script.write_text(
+            "import sys\nfrom tokenpak.cli import main\n"
+            'if __name__ == "__main__":\n    sys.exit(main())\n'
+        )
+        return [sys.executable, str(script), "serve"]
+    if name == "installed":
+        installed = shutil.which("tokenpak", path=str(Path(sys.executable).parent))
+        if installed is None:
+            pytest.skip("TokenPak is not installed beside this Python")
+        return [installed, "serve"]
+    if name == "python 3.10":  # The start command of ``tokenpak start`` there.
+        return python_module_command("tokenpak.proxy.server", version_info=(3, 10))
+    return [sys.executable, "-m", *name.split()]
+
+
+_PROGRAMS = pytest.mark.parametrize(
+    "name",
+    ["tokenpak.proxy", "tokenpak.proxy.server", "tokenpak serve"]
+    + ["script", "installed", "python 3.10"],
+)
+
+
+@_PROGRAMS
+def test_an_exit_that_hangs_ends_and_shows_why(tmp_path, monkeypatch, name):
+    code, seconds, said = _end(tmp_path, monkeypatch, "hang", _program(name, tmp_path))
+    assert code == 1
+    assert seconds < 15
+    assert "Timeout (" in said
+    assert "in __del__" in said
+
+
+def test_the_real_limit(tmp_path, monkeypatch):
+    code, seconds, said = _end(tmp_path, monkeypatch, "real", _program("tokenpak.proxy", tmp_path))
+    assert (code, "Timeout (0:00:10)" in said) == (1, True)
+    assert 8 < seconds < 20
+
+
+@_PROGRAMS
+def test_a_normal_exit_is_quick_and_says_nothing(tmp_path, monkeypatch, name):
+    code, seconds, said = _end(tmp_path, monkeypatch, "normal", _program(name, tmp_path))
+    assert code == 0
+    assert seconds < 8
+    assert "Timeout (" not in said
+    assert "most recent call first" not in said
+
+
+def test_an_exit_that_hangs_ends_without_stderr(tmp_path, monkeypatch):
+    command = _program("tokenpak.proxy", tmp_path)
+    code, _, said = _end(tmp_path, monkeypatch, "no stderr", command)
+    assert (code, said) == (1, "")
+
+
+@pytest.mark.skipif(not hasattr(signal, "alarm"), reason="Windows has no SIGALRM")
+def test_a_hang_that_faulthandler_misses_ends_too(tmp_path, monkeypatch):
+    code, seconds, _ = _end(tmp_path, monkeypatch, "late", _program("tokenpak.proxy", tmp_path))
+    assert code == -signal.SIGALRM
+    assert seconds < 15
+
+
+# A program that runs TokenPak code and then goes on, with a slow exit handler of its own.
+_HOST = """
+import atexit, faulthandler, os, runpy, sys, threading, time
+
+def end():
+    time.sleep(3)
+    print("HOST ENDED", flush=True)
+
+atexit.register(end)
+later = faulthandler.dump_traceback_later
+faulthandler.dump_traceback_later = lambda seconds, **more: later(1, **more)
+
+from tokenpak.core.runtime import lifecycle
+from tokenpak.platform import process
+
+def stop():
+    while not lifecycle.probe_health(int(os.environ["TOKENPAK_PORT"]))[0]:
+        time.sleep(0.1)
+    process.request_stop(os.getpid())
+
+how, *sys.argv = sys.argv[1:]
+if "--help" not in sys.argv:
+    threading.Thread(target=stop, daemon=True).start()
+try:
+    if how == "cli":
+        from tokenpak.cli import main
+        main()
+    else:
+        runpy.run_module(sys.argv[0], run_name="__main__", alter_sys=how == "alter")
+except SystemExit:
+    pass
+time.sleep(2)
+print("HOST GOES ON", flush=True)
+"""
+
+
+@pytest.mark.parametrize(
+    "how, words",
+    [
+        ("run", ["tokenpak.proxy", "--help"]),
+        ("run", ["tokenpak.proxy.server", "--help"]),
+        ("run", ["tokenpak.proxy"]),
+        ("alter", ["tokenpak.proxy"]),
+        ("alter", ["tokenpak.proxy.server"]),
+        ("cli", ["tokenpak", "serve"]),
+    ],
+)
+def test_a_host_that_goes_on_has_no_limit(tmp_path, monkeypatch, how, words):
+    _, env = _proxy_env(tmp_path, monkeypatch)
+    host = tmp_path / "host.py"
+    host.write_text(_HOST, encoding="utf-8")
+    ended = subprocess.run(
+        [sys.executable, str(host), how, *words],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert ended.returncode == 0, ended.stderr
+    assert "HOST GOES ON" in ended.stdout
+    assert "HOST ENDED" in ended.stdout
+    if "--help" not in words:
+        assert "graceful shutdown complete" in ended.stdout
+
+
+def test_the_limit_never_raises(monkeypatch):
+    def broken(*_, **__):
+        raise RuntimeError("no more threads")
+
+    monkeypatch.setattr(faulthandler, "dump_traceback_later", broken)
+    monkeypatch.setattr(signal, "alarm", broken, raising=False)
+    proxy_server._limit_exit_time()
+
+
+@pytest.mark.skipif(not hasattr(signal, "alarm"), reason="Windows has no SIGALRM")
+def test_the_alarm_of_somebody_else_stays(monkeypatch):
+    monkeypatch.setattr(faulthandler, "dump_traceback_later", lambda *_, **__: None)
+    monkeypatch.setattr(signal, "alarm", lambda _: pytest.fail("replaced"))
+    before = signal.signal(signal.SIGALRM, lambda *_: None)
+    try:
+        proxy_server._limit_exit_time()
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.setitimer(signal.ITIMER_REAL, 60)
+        proxy_server._limit_exit_time()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
 
 
 def test_a_proxy_without_a_pid_file_does_not_start(tmp_path, monkeypatch):

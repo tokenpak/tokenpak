@@ -254,6 +254,27 @@ describe('TIP Control-Plane TypeScript SDK', () => {
     expect(parseControlPlaneError(status, own)).toBeNull();
   });
 
+  test('only true is a promise that the request can pass', () => {
+    const read = (type: string, retryable: unknown) =>
+      parseControlPlaneError(402, { error: { type, retryable } }) as SpendGuardBlockedError;
+    for (const sent of [null, 'false', 'true', 1, 0, '', [], {}]) {
+      expect(read('tokenpak_spend_guard_blocked', sent).retryable).toBe(false);
+      expect(read('tokenpak_spend_guard_blocked', sent).isHardStop).toBe(true);
+    }
+    expect(read('tokenpak_spend_guard_blocked', undefined).retryable).toBe(true);
+    expect(read('tokenpak_spend_guard_rolling_cap_blocked', undefined).retryable).toBe(false);
+  });
+
+  test.each([0, 1e-7, 0.004, 0.009, 1.999, 2.5, 100])('sends the cost limit %d as it is', (cost) => {
+    const sent = /^\[TIP: max=\$(\S+)\]$/.exec(tipDirective({ maxCostUsd: cost }));
+    expect(Number(sent?.[1])).toBe(cost);
+  });
+
+  test.each([NaN, Infinity, -Infinity])('refuses the limit %d', (limit) => {
+    expect(() => tipDirective({ maxCostUsd: limit })).toThrow('finite');
+    expect(() => tipDirective({ maxTokens: limit })).toThrow('finite');
+  });
+
   test('parseRerouteHeaders & tipDirective helpers work cleanly', () => {
     const summary = parseRerouteHeaders({
       'X-TokenPak-Reroute': 'warn_reroute',

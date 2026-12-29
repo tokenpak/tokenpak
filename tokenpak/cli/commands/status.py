@@ -44,8 +44,9 @@ from contextlib import closing
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, cast
+from urllib.error import HTTPError
 
-from tokenpak import _paths
+from tokenpak import _json_output, _paths
 from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_time import requests_since
 
@@ -254,6 +255,12 @@ def _fetch_session_economics(proxy_base: str) -> tuple[Optional["SessionEconomic
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             payload = json.loads(r.read())
+    except HTTPError as exc:
+        from tokenpak.status.snapshot import is_busy
+
+        with exc:
+            busy = is_busy(exc)
+        return None, "proxy is busy, try again later" if busy else "proxy not reachable"
     except Exception:
         return None, "proxy not reachable"
     if not isinstance(payload, dict):
@@ -361,7 +368,9 @@ def _connect_db(db_path: Optional[str] = None) -> Optional[sqlite3.Connection]:
     path = db_path or _get_db_path()
     if not Path(path).exists():
         return None
-    conn = sqlite3.connect(path)
+    from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+    conn = connect_readonly(path)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -833,7 +842,9 @@ def _query_companion_enrichment(days: int = 0, hours: int = 0) -> Optional[tuple
 
     tokens = 0
     usd = 0.0
-    conn = sqlite3.connect(str(journal_path))
+    from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+    conn = connect_readonly(journal_path)
     try:
         for (metadata_json,) in conn.execute(
             f"SELECT metadata_json FROM entries {where}",
@@ -1309,7 +1320,9 @@ def run(
         _companion_db = companion_file("journal.db")
         if _companion_db is not None and session.get("start_time"):
             _since = float(session["start_time"])
-            _c = sqlite3.connect(str(_companion_db))
+            from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+            _c = connect_readonly(_companion_db)
             try:
                 _rows = _c.execute(
                     "SELECT metadata_json FROM entries "
@@ -1714,7 +1727,7 @@ def _run_json(
         "session_economics": _session_economics_json(proxy_base),
         "meme_lines": MEME_LINES,
     }
-    print(json.dumps(output, indent=2, default=str))
+    print(_json_output.dumps(output, indent=2, default=str))
 
 
 # ---------------------------------------------------------------------------
@@ -1766,7 +1779,9 @@ def run_full(
         # Fetch everything and dump
         session = _fetch(f"{proxy_base}/stats/session")
         deg = _fetch(f"{proxy_base}/degradation")
-        print(json.dumps({"health": health, "session": session, "degradation": deg}, indent=2))
+        print(
+            _json_output.dumps({"health": health, "session": session, "degradation": deg}, indent=2)
+        )
         return
 
     # --- Fetch session stats ---

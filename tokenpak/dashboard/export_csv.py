@@ -184,4 +184,7 @@ class CSVExporter:
             "stages_summary": stages_summary,
         }
 
+        from tokenpak.proxy._retention_policy import _redact_export_row
+
+        mapping = _redact_export_row(mapping)
         return [mapping[col] for col in columns]

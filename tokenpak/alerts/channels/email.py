@@ -20,6 +20,8 @@ import time
 from email.mime.text import MIMEText
 from typing import Any
 
+from tokenpak.alerts.channels import _failure
+
 logger = logging.getLogger(__name__)
 
 _MAX_RETRIES = 3
@@ -34,11 +36,16 @@ _SEVERITY_EMOJI: dict[str, str] = {
 
 def _build_subject(event: str, severity: str) -> str:
     emoji = _SEVERITY_EMOJI.get(severity, "📢")
-    return f"{emoji} TokenPak Alert: [{severity.upper()}] {event}"
+    from tokenpak.proxy._retention_policy import _redact_export_value
+
+    redact = _redact_export_value  # Before upper(), which would hide a key from it.
+    return f"{emoji} TokenPak Alert: [{redact(severity).upper()}] {redact(event)}"
 
 
 def _build_body(event: str, severity: str, message: str) -> str:
-    return f"Event: {event}\nSeverity: {severity}\n\n{message}"
+    from tokenpak.proxy._retention_policy import _redact_export_value
+
+    return str(_redact_export_value(f"Event: {event}\nSeverity: {severity}\n\n{message}"))
 
 
 def deliver(
@@ -98,7 +105,7 @@ def deliver(
                 logger.error(
                     "Email delivery failed after %d attempts: %s",
                     _MAX_RETRIES,
-                    exc,
+                    _failure(exc),
                 )
     return False
 

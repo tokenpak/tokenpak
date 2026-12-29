@@ -2,8 +2,11 @@
 """Migration through real directory symlinks and NTFS junctions."""
 
 import argparse
+import contextlib
+import errno
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -394,3 +397,147 @@ def test_apply_writes_through_working_directory_link(homes, directory_symlink, m
     assert (source / "sentinel").read_bytes() == data
     assert (canonical / "config.json").read_bytes() == canonical_sentinel
     assert (legacy / "config.json").read_bytes() == canonical_sentinel
+
+
+def _apply(capsys, *, apply=True):
+    code = cmd_home_migrate(argparse.Namespace(apply=apply, as_json=True))
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.fixture(params=["copy", "sqlite", "side-copy", "yaml", "virtual"])
+def staged(request, homes):
+    """One item of each kind that is written to a temporary name first."""
+    legacy, canonical = homes
+    canonical.mkdir()
+    kind = request.param
+    name = {"sqlite": "telemetry.db", "virtual": "telemetry.db", "yaml": "config.yaml"}.get(
+        kind, "alert_state.json"
+    )
+    ddl = {
+        "sqlite": "CREATE TABLE records (value)",
+        "virtual": "CREATE VIRTUAL TABLE records USING fts5(value)",
+    }
+    for home in (legacy, canonical):
+        if home is canonical and kind in ("copy", "sqlite"):
+            continue
+        if kind in ddl:
+            with contextlib.closing(sqlite3.connect(home / name)) as db, db:
+                db.execute(ddl[kind])
+                db.execute("INSERT INTO records VALUES (?)", (home.name,))
+        elif kind == "yaml":
+            (home / name).write_text("a: 1\n" + ("b: 2\n" if home is legacy else ""))
+        else:
+            (home / name).write_text(json.dumps({"home": home.name}))
+    written = name + (".legacy" if kind in ("side-copy", "virtual") else "")
+    code = EXIT_FAILURE if written != name else 0
+    return canonical / written, canonical / f".{written}.migrate-tmp", code
+
+
+@pytest.mark.parametrize("occupant", ["file", "directory", "file-link", "dangling-link"])
+def test_occupied_temporary_name_is_left_alone(staged, tmp_path, capsys, occupant):
+    written, stage, expected = staged
+    outside = tmp_path / "outside"
+    if occupant == "directory":
+        stage.mkdir()
+        (stage / "keep").write_bytes(b"mine")
+    elif occupant == "file":
+        stage.write_bytes(b"mine")
+    else:
+        if occupant == "file-link":
+            outside.write_bytes(b"mine")
+        try:
+            stage.symlink_to(outside)
+        except OSError:
+            pytest.skip("symbolic links are not available")
+    before = stage.lstat().st_ino
+    code, _ = _apply(capsys)
+    assert not outside.exists() or outside.read_bytes() == b"mine"
+    assert outside.exists() == (occupant == "file-link")
+    assert stage.lstat().st_ino == before
+    if occupant == "file":
+        assert stage.read_bytes() == b"mine"
+    elif occupant == "directory":
+        assert (stage / "keep").read_bytes() == b"mine"
+    assert code == expected
+    assert written.is_file() and not written.is_symlink()
+    assert list(written.parent.glob(".*.migrate-tmp")) == [stage]
+
+
+def test_failed_write_leaves_no_temporary_file(staged, monkeypatch, capsys):
+    written, stage, _ = staged
+    before = written.read_bytes() if written.exists() else None
+    real = os.replace
+
+    def full(source, target):
+        if Path(target) == written:
+            raise OSError(errno.ENOSPC, "disk full", str(target))
+        return real(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", full)
+        code, report = _apply(capsys)
+    assert code == EXIT_FAILURE and "disk full" in report["unresolved"][0]["detail"]
+    assert (written.read_bytes() if written.exists() else None) == before
+    assert list(written.parent.glob(".*.migrate-tmp")) == []
+
+
+@pytest.mark.parametrize("location", ["canonical-home", "legacy-home", "canonical-entry"])
+def test_link_loop_is_reported_and_kept(homes, directory_link, capsys, location):
+    legacy, canonical = homes
+    source = legacy / "alert_state.json"
+    if location == "canonical-home":
+        link = canonical
+        source.write_text("{}")
+    elif location == "legacy-home":
+        legacy.rmdir()
+        link = legacy
+    else:
+        canonical.mkdir()
+        link = canonical / source.name
+        source.write_text("{}")
+    directory_link(link, link)
+    before = os.readlink(link)
+    for apply in (False, True):
+        code, report = _apply(capsys, apply=apply)
+        assert os.readlink(link) == before
+        assert code == (EXIT_FAILURE if apply else 0)
+        [conflict] = report["unresolved"]
+        assert conflict["path"] == (source.name if "entry" in location else ".")
+    if location != "legacy-home":
+        assert source.read_text() == "{}"
+
+
+def test_dangling_legacy_home_is_not_an_absent_home(homes, directory_link, tmp_path, capsys):
+    legacy, canonical = homes
+    target = tmp_path / "unmounted"
+    legacy.rename(target)
+    directory_link(legacy, target)
+    target.rename(tmp_path / "elsewhere")
+    code, report = _apply(capsys)
+    assert code == EXIT_FAILURE and report["receipt"] is None
+    assert report["unresolved"][0]["detail"] == "legacy home is a dangling link or junction"
+    assert not canonical.exists() and os.path.lexists(legacy)
+    assert cmd_home_migrate(argparse.Namespace(apply=True, as_json=False)) == EXIT_FAILURE
+    assert f"CONFLICT  {legacy}  legacy home" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS junctions require Windows")
+@pytest.mark.parametrize("target", ["outside", "itself"])
+def test_legacy_junction_is_not_followed(homes, tmp_path, capsys, target):
+    """A junction can lead out of the home, or back up into it without end."""
+    legacy, canonical = homes
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "private.txt").write_text("not TokenPak data")
+    (legacy / "companion").mkdir()
+    (legacy / "companion" / "a.txt").write_text("state")
+    junction = legacy / "companion" / "j"
+    make_junction(junction, outside if target == "outside" else legacy / "companion")
+    for _ in range(2):  # A second run is safe and says the same.
+        code, report = _apply(capsys)
+        assert code == EXIT_FAILURE
+        [conflict] = report["unresolved"]
+        assert conflict["path"] == "companion/j" and "not followed" in conflict["detail"]
+        assert [p.name for p in (canonical / "companion").iterdir()] == ["a.txt"]
+    assert junction.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    assert (outside / "private.txt").read_text() == "not TokenPak data"

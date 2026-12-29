@@ -68,7 +68,7 @@ if FASTAPI_AVAILABLE:
     @router.get("/health")
     def api_health():
         """Health check: return service status and DB stats."""
-        import sqlite3
+        from tokenpak.telemetry._sqlite_uri import connect_readonly
 
         db = _get_db_path()
         exists = db.exists()
@@ -76,7 +76,7 @@ if FASTAPI_AVAILABLE:
         if exists:
             sz = db.stat().st_size / 1024 / 1024
             try:
-                c = sqlite3.connect(str(db))
+                c = connect_readonly(db)
                 cur = c.cursor()
                 cur.execute("SELECT COUNT(*) FROM tp_events")
                 ev = cur.fetchone()[0]

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 __all__: list[str] = []
 
+import errno
 import os
 import threading
 import time
@@ -70,7 +71,10 @@ def _open_files() -> float:
         # milliseconds, and /health asks each time.
         count = os.stat("/proc/self/fd").st_size or len(os.listdir("/proc/self/fd"))
         return count / limit
-    except (ImportError, OSError):
+    except OSError as exc:
+        # Without a free file the names cannot be read, which is the answer itself.
+        return 1.0 if exc.errno in (errno.EMFILE, errno.ENFILE) else 0.0
+    except ImportError:
         return 0.0
 
 

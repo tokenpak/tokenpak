@@ -16,12 +16,12 @@ Usage (from proxy handler)::
 from __future__ import annotations
 
 import math
-import sqlite3
 import time
 from typing import Any
 
 from tokenpak.core._ledger_rows import ANSWERED, answered_only
 from tokenpak.core._usage_facts import removed_sql
+from tokenpak.telemetry._sqlite_uri import connect_readonly
 
 __all__ = ["build_metrics_text", "PrometheusRegistry"]
 
@@ -111,7 +111,7 @@ class PrometheusRegistry:
             return []
         try:
             db_path = self._monitor.db_path
-            conn = sqlite3.connect(db_path)
+            conn = connect_readonly(db_path)
             rows = conn.execute(f"""
                 SELECT model,
                        CASE WHEN {ANSWERED} THEN 'success' ELSE 'error' END AS status,
@@ -134,7 +134,7 @@ class PrometheusRegistry:
             return [(b, 0) for b in self.DURATION_BUCKETS_S], 0, 0.0
         try:
             db_path = self._monitor.db_path
-            conn = sqlite3.connect(db_path)
+            conn = connect_readonly(db_path)
             rows = conn.execute(
                 "SELECT latency_ms FROM requests WHERE latency_ms IS NOT NULL"
             ).fetchall()
@@ -161,7 +161,7 @@ class PrometheusRegistry:
             return []
         try:
             db_path = self._monitor.db_path
-            conn = sqlite3.connect(db_path)
+            conn = connect_readonly(db_path)
             columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
             rows = conn.execute(f"""
                 SELECT model,

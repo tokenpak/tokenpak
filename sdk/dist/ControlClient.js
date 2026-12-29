@@ -144,7 +144,10 @@ function parseControlPlaneError(statusCode, body) {
             projectedCostUsd: typeof err.projected_cost_usd === 'number' ? err.projected_cost_usd : null,
             pendingId: typeof err.pending_id === 'string' ? err.pending_id : null,
             approvalPrompt: typeof err.approval_prompt === 'string' ? err.approval_prompt : null,
-            retryable: Boolean(err.retryable ?? !HARD_STOPS.includes(errType)),
+            // Only `true` promises that the request can pass. Some answers do not have the field.
+            retryable: err.retryable === undefined
+                ? !HARD_STOPS.includes(errType)
+                : err.retryable === true,
             raw: body,
         });
         return Object.assign(found, { statusCode });
@@ -197,8 +200,14 @@ function tipDirective(options) {
     if (options.bypass) {
         parts.push('bypass=on');
     }
+    for (const limit of [options.maxCostUsd, options.maxTokens]) {
+        if (limit !== undefined && !Number.isFinite(limit)) {
+            // The guard would find no request above it.
+            throw new Error('tipDirective() requires a finite number as a limit.');
+        }
+    }
     if (options.maxCostUsd !== undefined) {
-        parts.push(`max=$${options.maxCostUsd.toFixed(2).replace(/\.?0+$/, '')}`);
+        parts.push(`max=$${options.maxCostUsd}`);
     }
     if (options.maxTokens !== undefined) {
         parts.push(`max=${Math.trunc(options.maxTokens)}_tokens`);
@@ -228,14 +237,6 @@ function prependTipDirective(text, options) {
     const prefix = tipDirective(options);
     return text ? `${prefix} ${text}` : prefix;
 }
-function isSameOrigin(requestUrl, redirectUrl) {
-    try {
-        return new URL(requestUrl).origin === new URL(redirectUrl).origin;
-    }
-    catch {
-        return false;
-    }
-}
 class TokenPakControlClient {
     constructor(config = {}) {
         this.baseUrl = (config.baseUrl ?? exports.DEFAULT_PROXY_URL).replace(/\/+$/, '');
@@ -250,29 +251,23 @@ class TokenPakControlClient {
             ...config.headers,
         };
         this.http = axios_1.default.create({
+            // Only the Node HTTP adapter obeys maxRedirects. A redirect is an error:
+            // another address must not get the credentials or the message.
             adapter: 'http',
+            maxRedirects: 0,
             baseURL: this.baseUrl,
             timeout: this.timeoutMs,
             headers,
-        });
-        // Strip Authorization header on cross-origin redirects.
-        this.http.interceptors.request.use((request) => {
-            const requestUrl = this.http.getUri(request);
-            request.beforeRedirect = (options) => {
-                if (!isSameOrigin(requestUrl, options.href)) {
-                    for (const name of Object.keys(options.headers)) {
-                        if (name.toLowerCase() === 'authorization') {
-                            delete options.headers[name];
-                        }
-                    }
-                }
-            };
-            return request;
         });
     }
     wrapError(err) {
         if (axios_1.default.isAxiosError(err)) {
             const axiosErr = err;
+            const status = axiosErr.response?.status ?? 0;
+            if (status >= 300 && status < 400) {
+                // Without the cause: it holds the target of the redirect.
+                return new types_1.TokenPakError(axiosErr.message, status);
+            }
             if (axiosErr.code === 'ECONNREFUSED' || axiosErr.code === 'ENOTFOUND') {
                 return new types_1.TokenPakConnectionError(this.baseUrl, err);
             }

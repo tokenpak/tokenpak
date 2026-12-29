@@ -62,7 +62,6 @@ __all__ = [
     "test_frontmatter",
     "test_goals",
     "test_integrations_litellm",
-    "test_integrations_mcp_server",
     "test_intelligence_auth",
     "test_intelligence_deep_health",
     "test_intelligence_server",

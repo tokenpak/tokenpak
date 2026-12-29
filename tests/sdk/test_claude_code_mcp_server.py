@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from tokenpak.sdk.integrations.claude_code.mcp_server import (
     HANDLERS,
@@ -81,6 +87,20 @@ class TestResolveVaultRoot:
         result = _resolve_vault_root()
         assert result == str(vault_dir)
 
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+    def test_plugin_config_is_utf8(self, monkeypatch, tmp_path, encoding):
+        plugin_root = tmp_path / "a" / "b" / "c"
+        plugin_root.mkdir(parents=True)
+        vault_dir = tmp_path / "caf\u00e9"
+        vault_dir.mkdir()
+        config = {"pluginConfigs": {"tokenpak-claude-code": {"vault_root": str(vault_dir)}}}
+        (tmp_path / "settings.json").write_text(
+            json.dumps(config, ensure_ascii=False), encoding=encoding
+        )
+        monkeypatch.delenv("TOKENPAK_VAULT_ROOT", raising=False)
+        monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(plugin_root))
+        assert _resolve_vault_root() == str(vault_dir)
+
     def test_plugin_config_invalid_vault_path(self, monkeypatch, tmp_path):
         plugin_root = tmp_path / "a" / "b" / "c"
         plugin_root.mkdir(parents=True)
@@ -126,6 +146,109 @@ class TestSharedIndexLock:
         """Should not raise even if dir doesn't exist."""
         with _shared_index_lock("/nonexistent/path/abc"):
             pass  # must not raise
+
+    def test_yields_once_without_fcntl(self, monkeypatch, tmp_path):
+        """Windows has no fcntl. The reader goes on without a lock and makes no lock file."""
+        monkeypatch.setitem(sys.modules, "fcntl", None)
+        with _shared_index_lock(str(tmp_path)):
+            pass
+        assert not (tmp_path / ".index.lock").exists()
+        with pytest.raises(OSError, match="reader failed"):
+            with _shared_index_lock(str(tmp_path)):
+                raise OSError("reader failed")
+
+    @pytest.mark.parametrize("acquired", [True, False])
+    def test_reader_error_comes_out(self, monkeypatch, tmp_path, acquired):
+        """Only an error of the lock itself leads to a read without a lock."""
+        fcntl = MagicMock(LOCK_SH=1, LOCK_UN=8)
+        if not acquired:
+            fcntl.flock.side_effect = OSError("no locks here")
+        monkeypatch.setitem(sys.modules, "fcntl", fcntl)
+        with pytest.raises(OSError, match="reader failed"):
+            with _shared_index_lock(str(tmp_path)):
+                raise OSError("reader failed")
+        calls = [call.args for call in fcntl.flock.call_args_list]
+        assert [how for _, how in calls] == ([1, 8] if acquired else [1])
+        assert calls[0][0].closed
+
+
+def _serve(tmp_path, lines, **extra):
+    """Send *lines* (bytes) to a real server process and return its replies."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("TOKENPAK_", "CLAUDE_"))}
+    env.pop("PYTHONUTF8", None)
+    env.update(
+        PYTHONPATH=str(Path(__file__).resolve().parents[2]),
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+        TOKENPAK_HOME=str(tmp_path / "home"),
+        TOKENPAK_COMPANION_JOURNAL_DIR=str(tmp_path / "journal"),
+        **extra,
+    )
+    done = subprocess.run(
+        [sys.executable, "-m", "tokenpak.sdk.integrations.claude_code.mcp_server"],
+        input=b"".join(line + b"\n" for line in lines),
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    return [json.loads(line) for line in done.stdout.decode("utf-8").splitlines()]
+
+
+def test_requests_are_utf8_whatever_the_code_page(tmp_path):
+    query = "caf\u00e9 \u201cquoted\u201d \U0001f4da"
+    call = {"name": "search_corpus", "arguments": {"query": query}}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call}
+    replies = _serve(
+        tmp_path,
+        [json.dumps(request, ensure_ascii=False).encode("utf-8"), b"\xff", b'{"id": 2}'],
+        PYTHONIOENCODING="cp1252:surrogateescape",
+        TOKENPAK_VAULT_ROOT=str(tmp_path),
+    )
+    assert json.loads(replies[0]["result"]["content"][0]["text"])["query"] == query
+    assert replies[1]["error"]["code"] == -32700  # A wrong line does not end the server.
+    assert replies[2]["id"] == 2
+
+
+def test_notifications_get_no_reply(tmp_path):
+    replies = _serve(
+        tmp_path,
+        [
+            b'{"jsonrpc": "2.0", "method": "notifications/initialized"}',
+            b'{"jsonrpc": "2.0", "method": "no/such/method"}',
+            b'{"jsonrpc": "2.0", "id": 7, "method": "tools/list"}',
+        ],
+    )
+    assert [reply["id"] for reply in replies] == [7]
+
+
+def test_stdio_server_searches_the_vault(tmp_path):
+    """A real server process, on every system: it starts, lists, searches and ends."""
+    vault = tmp_path / "vault"
+    blocks = vault / ".tokenpak" / "blocks"
+    blocks.mkdir(parents=True)
+    texts = {"one": "Gateway status is green", "two": "Billing ledger", "three": "Sprint plan"}
+    for name, text in texts.items():
+        (blocks / f"{name}.txt").write_text(text, encoding="utf-8")
+    manifest = {name: {"block_id": name, "source_path": f"{name}.md"} for name in texts}
+    (vault / ".tokenpak" / "index.json").write_text(
+        json.dumps({"blocks": manifest}), encoding="utf-8"
+    )
+    call = {"name": "search_corpus", "arguments": {"query": "gateway status green"}}
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": call},
+    ]
+    lines = [json.dumps(request).encode() for request in requests]
+    started, listed, found = _serve(tmp_path, lines, TOKENPAK_VAULT_ROOT=str(vault))
+    assert started["result"]["serverInfo"]["name"] == "tokenpak-claude-code"
+    assert len(listed["result"]["tools"]) == 5
+    assert "error" not in found, found
+    result = json.loads(found["result"]["content"][0]["text"])
+    assert result["status"] == "ok"
+    assert result["results"][0]["source_path"] == "one.md"
 
 
 # ---------------------------------------------------------------------------

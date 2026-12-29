@@ -75,6 +75,8 @@ from tokenpak.services.providers._registry import (
 )
 from tokenpak.telemetry._sqlite_uri import readonly_uri
 
+from .contracts import _micros, _usd
+
 _log = logging.getLogger(__name__)
 
 
@@ -211,6 +213,11 @@ def get_admitted_projection(ticket: Optional[str]) -> Optional[dict[str, object]
     }
 
 
+def _add_usd(one: float, other: float) -> float:
+    """The sum of two amounts in whole micro-dollars."""
+    return _usd(_micros(one) + _micros(other))
+
+
 def _pending_spend_totals(agent_id: str) -> RollingUsage:
     """Sum non-expired in-flight spend for ``agent_id`` and the fleet.
 
@@ -233,11 +240,11 @@ def _pending_spend_totals(agent_id: str) -> RollingUsage:
                 # expire so it cannot permanently inflate the counter.
                 _INFLIGHT.pop(ticket, None)
                 continue
-            totals["fleet_cost_usd"] += cost
+            totals["fleet_cost_usd"] = _add_usd(totals["fleet_cost_usd"], cost)
             totals["fleet_tokens_total"] += tokens
             totals["fleet_cache_read_tokens"] += cache_read
             if agent_key and aid == agent_key:
-                totals["agent_cost_usd"] += cost
+                totals["agent_cost_usd"] = _add_usd(totals["agent_cost_usd"], cost)
                 totals["agent_tokens_total"] += tokens
                 totals["agent_cache_read_tokens"] += cache_read
     return totals
@@ -435,16 +442,18 @@ def _query_recorded_usage(
     Token totals leave cache reads out. The reservation store asks for
     ``all_input``, because its projections hold the whole input.
     """
+    from .session_state import _MICROS_SUM
+
     input_sql = _all_input_sql(conn) if all_input else _new_input_sql(conn)
     columns = (
-        "COALESCE(SUM(estimated_cost), 0.0), "
+        f"{_MICROS_SUM}, "
         f"COALESCE(SUM({input_sql}), 0) + COALESCE(SUM(output_tokens), 0), "
         "COALESCE(SUM(cache_read_tokens), 0)"
     )
     fleet = conn.execute(
         f"SELECT {columns} FROM requests WHERE timestamp >= ?", (cutoff_iso,)
     ).fetchone()
-    agent = (0.0, 0, 0)
+    agent = (0, 0, 0)
     if agent_id is not None:
         agent = conn.execute(
             f"SELECT {columns} FROM requests WHERE timestamp >= ? AND lower(agent_id)=?",
@@ -458,10 +467,10 @@ def _query_recorded_usage(
             (cutoff_iso, *sessions),
         ).fetchone()
     return {
-        "agent_cost_usd": float(agent[0]),
+        "agent_cost_usd": _usd(agent[0]),
         "agent_tokens_total": int(agent[1]),
         "agent_cache_read_tokens": int(agent[2]),
-        "fleet_cost_usd": float(fleet[0]),
+        "fleet_cost_usd": _usd(fleet[0]),
         "fleet_tokens_total": int(fleet[1]),
         "fleet_cache_read_tokens": int(fleet[2]),
     }
@@ -644,7 +653,7 @@ def _capture_rolling_snapshot(
             for scope in ("fleet", "agent"):
                 if scope == "agent" and (not agent_id or aid != agent_id):
                     continue
-                pending[f"{scope}_cost_usd"] += cost
+                pending[f"{scope}_cost_usd"] = _add_usd(pending[f"{scope}_cost_usd"], cost)
                 pending[f"{scope}_tokens_total"] += tokens
                 pending[f"{scope}_cache_read_tokens"] += cache_read
         if expired:
@@ -841,10 +850,10 @@ def _check_rolling_caps(
     ):
         # Never fold in-flight usage into the cached DB-only baseline.
         usage = usage.copy()
-        usage["agent_cost_usd"] += pending["agent_cost_usd"]
+        usage["agent_cost_usd"] = _add_usd(usage["agent_cost_usd"], pending["agent_cost_usd"])
         usage["agent_tokens_total"] += pending["agent_tokens_total"]
         usage["agent_cache_read_tokens"] += pending["agent_cache_read_tokens"]
-        usage["fleet_cost_usd"] += pending["fleet_cost_usd"]
+        usage["fleet_cost_usd"] = _add_usd(usage["fleet_cost_usd"], pending["fleet_cost_usd"])
         usage["fleet_tokens_total"] += pending["fleet_tokens_total"]
         usage["fleet_cache_read_tokens"] += pending["fleet_cache_read_tokens"]
     # tokens_total = input + output only (cache_read EXCLUDED
@@ -861,10 +870,9 @@ def _check_rolling_caps(
     # Per-agent — only when agent_id is known
     if agent_id:
         a_cost = usage["agent_cost_usd"]
-        if (
-            config.per_agent_max_cost_usd > 0
-            and a_cost + projected_cost_usd > config.per_agent_max_cost_usd
-        ):
+        if config.per_agent_max_cost_usd > 0 and _micros(a_cost) + _micros(
+            projected_cost_usd
+        ) > _micros(config.per_agent_max_cost_usd):
             return CapBreach(
                 cap_dimension="per_agent_cost_usd",
                 agent_id=agent_id,
@@ -905,10 +913,9 @@ def _check_rolling_caps(
 
     # Per-fleet — applies whether or not agent is known
     f_cost = usage["fleet_cost_usd"]
-    if (
-        config.per_fleet_max_cost_usd > 0
-        and f_cost + projected_cost_usd > config.per_fleet_max_cost_usd
-    ):
+    if config.per_fleet_max_cost_usd > 0 and _micros(f_cost) + _micros(
+        projected_cost_usd
+    ) > _micros(config.per_fleet_max_cost_usd):
         return CapBreach(
             cap_dimension="per_fleet_cost_usd",
             agent_id=agent_id or "unknown",

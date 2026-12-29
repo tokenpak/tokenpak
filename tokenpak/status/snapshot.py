@@ -7,6 +7,7 @@ import ipaddress
 import json
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -39,6 +40,16 @@ def local_url(base: str) -> str:
     return f"http://{parsed.netloc}/v1/messages/session-economics"
 
 
+def is_busy(answer: HTTPError) -> bool:
+    """The proxy has no free place. Another 503, as from a proxy that stops, is not this."""
+    if answer.code != 503:
+        return False
+    try:
+        return json.loads(answer.read(MAX_BYTES))["error"]["type"] == "session_economics_busy"
+    except Exception:
+        return False
+
+
 @dataclass(frozen=True)
 class StatusSnapshot:
     session_id: str
@@ -49,6 +60,9 @@ class StatusSnapshot:
     #: The proxy took the request and did not answer in time, so it is still
     #: working on it. Not part of the published snapshot.
     timed_out: bool = False
+    #: The proxy works on too many of these requests (see ``is_busy``). It asked to try later.
+    #: Not part of the published snapshot.
+    busy: bool = False
 
     def to_dict(self) -> dict:
         observed = self.economics
@@ -112,5 +126,8 @@ def fetch_snapshot(
     except TimeoutError:
         # urllib wraps connection errors in URLError, which is not a TimeoutError.
         return replace(missing, timed_out=True)
+    except HTTPError as exc:
+        with exc:
+            return replace(missing, busy=is_busy(exc))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return missing

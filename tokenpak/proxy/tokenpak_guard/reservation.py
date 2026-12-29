@@ -28,7 +28,14 @@ from pathlib import Path
 
 from tokenpak import _paths
 
-from .rolling_caps import CapBreach, RollingCapsConfig, RollingUsage, _query_recorded_usage
+from .contracts import _micros
+from .rolling_caps import (
+    CapBreach,
+    RollingCapsConfig,
+    RollingUsage,
+    _add_usd,
+    _query_recorded_usage,
+)
 
 _DIMENSIONS = (
     ("agent_cost_usd", "per_agent_max_cost_usd", "cost_usd"),
@@ -573,7 +580,9 @@ class ReservationStore:
             )
             for key, _, field in _DIMENSIONS:
                 if key in result and (key.startswith("fleet_") or row["agent_id"] == agent_id):
-                    result[key] += getattr(projection, field)
+                    add = getattr(projection, field)
+                    usd = field == "cost_usd"
+                    result[key] = _add_usd(result[key], add) if usd else result[key] + add
                     _number(result[key], key)
         return result
 
@@ -655,13 +664,19 @@ class ReservationStore:
                         if cap <= 0 or (key.startswith("agent_") and not agent_id):
                             continue
                         add = getattr(projection, add_field)
-                        if recorded[key] + active[key] + add > cap:
+                        if add_field == "cost_usd":
+                            used = _add_usd(recorded[key], active[key])
+                            over = _micros(used) + _micros(add) > _micros(cap)
+                        else:
+                            used = recorded[key] + active[key]
+                            over = used + add > cap
+                        if over:
                             conn.rollback()
                             return None, ReservationBreach(
                                 cap_dimension=field.replace("_max", ""),
                                 agent_id=agent_id or "unknown",
                                 window_seconds=caps.window_seconds,
-                                used=recorded[key] + active[key],
+                                used=used,
                                 cap=cap,
                                 projected_add=add,
                                 retry_after_seconds=min(ttl_seconds, 60),

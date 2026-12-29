@@ -25,6 +25,7 @@ import os
 import re
 import warnings
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Mapping, Optional, Sequence
 
 import httpx
@@ -36,6 +37,7 @@ from tokenpak.protocol.control_plane_contract import _HARD_STOPS
 from tokenpak.sdk.base import (
     TokenPakAdapterError,
     TokenPakAuthError,
+    TokenPakConfigError,
     TokenPakTimeoutError,
 )
 
@@ -48,7 +50,22 @@ DEFAULT_PROXY_URL = "http://127.0.0.1:8766"
 
 
 class SpendGuardBlockedError(TokenPakAdapterError):
-    """Raised when TIP Spend Guard pauses or hard-blocks a request (HTTP 402)."""
+    """Raised when TokenPakGuard pauses or hard-blocks a request (HTTP 402).
+
+    With HTTP 503 the guard could not check the request, for example because it is busy.
+
+    ``retryable`` says whether the same request can still pass: after an answer of the
+    user (``approval_prompt``), or when it is sent again later. It does not allow a
+    program to send it again by itself after HTTP 402. If it is false, the same
+    submission cannot simply be repeated: the message names what must change first. A
+    request that is still held can be answered on its own route (model, provider and
+    endpoint). ``is_hard_stop`` is then true.
+
+    ``tokenpak_spend_guard_reservation_blocked`` is retryable without an answer: other
+    requests that still run hold a part of the cap. The seconds to wait are in
+    ``raw["error"]["retry_after_seconds"]``. When the recorded usage alone reaches the
+    cap, the type is ``tokenpak_spend_guard_rolling_cap_blocked``, a hard stop.
+    """
 
     def __init__(
         self,
@@ -202,6 +219,11 @@ def _safe_mapping(value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("expected mapping field")
     return dict(value)
+
+
+def _read_retryable(err: Mapping[str, Any], err_type: str) -> bool:
+    """Only ``true`` promises that the request can pass. Some answers do not have the field."""
+    return err["retryable"] is True if "retryable" in err else err_type not in _HARD_STOPS
 
 
 def _classify_contract_version(raw: Any) -> tuple[str, str]:
@@ -364,7 +386,7 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
         projected_cost_usd=projected_cost_usd,
         pending_id=_safe_optional_text(err.get("pending_id")),
         approval_prompt=_safe_optional_text(err.get("approval_prompt")),
-        retryable=bool(err.get("retryable", err_type not in _HARD_STOPS)),
+        retryable=_read_retryable(err, err_type),
         raw=body,
     )
     result.status_code = status_code
@@ -399,23 +421,18 @@ class RerouteHeaderSummary:
 
 
 def parse_reroute_headers(headers: Mapping[str, Any]) -> Optional[RerouteHeaderSummary]:
-    """Parse ``X-TokenPak-Reroute*`` headers from an HTTP response mapping."""
+    """Parse ``X-TokenPak-Reroute*`` headers. ``None`` when they have no recommendation."""
     low = {str(k).lower(): str(v) for k, v in headers.items()}
     action = low.get("x-tokenpak-reroute", "").strip()
     if not action:
         return None
-    savings_usd: Optional[float] = None
-    if "x-tokenpak-reroute-savings-usd" in low:
+    savings: list[Optional[float]] = []
+    for unit in ("usd", "pct"):
         try:
-            savings_usd = float(low["x-tokenpak-reroute-savings-usd"])
+            savings.append(_safe_float(low.get(f"x-tokenpak-reroute-savings-{unit}"), default=None))
         except ValueError:
-            pass
-    savings_pct: Optional[float] = None
-    if "x-tokenpak-reroute-savings-pct" in low:
-        try:
-            savings_pct = float(low["x-tokenpak-reroute-savings-pct"])
-        except ValueError:
-            pass
+            savings.append(None)
+    savings_usd, savings_pct = savings
     break_even: Optional[int] = None
     if "x-tokenpak-reroute-break-even-turns" in low:
         try:
@@ -444,6 +461,18 @@ def parse_reroute_headers(headers: Mapping[str, Any]) -> Optional[RerouteHeaderS
     )
 
 
+def _cost_text(limit: float) -> str:
+    """Two decimals, or more when these would change the limit: 0.004 is not 0.00."""
+    try:
+        cost = float(limit)
+    except OverflowError:
+        cost = math.inf
+    if not math.isfinite(cost):  # The guard would find no request above it.
+        raise TokenPakConfigError("The cost limit of a directive must be a finite number.")
+    text = f"{cost:.2f}"
+    return text if float(text) == cost else format(Decimal(repr(cost)), "f")
+
+
 def tip_directive(
     *,
     allow: Optional[str] = None,
@@ -469,7 +498,7 @@ def tip_directive(
         parts.append(f"bypass={'on' if bypass else 'off'}")
     cost_cap = max_cost if max_cost is not None else max_cost_usd
     if cost_cap is not None:
-        parts.append(f"max=${float(cost_cap):.2f}")
+        parts.append(f"max=${_cost_text(cost_cap)}")
     elif max_tokens is not None:
         parts.append(f"max={int(max_tokens)}")
     if reroute:
@@ -525,6 +554,20 @@ def _resolve_proxy_url(base_url: Optional[str]) -> str:
     return url.rstrip("/")
 
 
+def _addresses(base_url: Optional[str], http_client: Any) -> tuple[str, str]:
+    """The address of the proxy, and what to put in front of a path.
+
+    The address of a client that the caller passed wins: its credentials belong there.
+    """
+    if http_client is None:
+        return _resolve_proxy_url(base_url), ""
+    own = str(http_client.base_url).rstrip("/")
+    if own:
+        return own, ""
+    resolved = _resolve_proxy_url(base_url)
+    return resolved, resolved
+
+
 def _base_headers(
     *,
     auth_token: Optional[str],
@@ -562,7 +605,7 @@ def _handle_http_response(resp: httpx.Response) -> dict[str, Any]:
     typed = parse_control_plane_error(resp.status_code, payload)
     if typed is not None:
         raise typed
-    if resp.status_code >= 400:
+    if resp.status_code >= 300:  # A redirect is no answer either. It is never followed.
         raise TokenPakAdapterError(
             f"TokenPak proxy returned HTTP {resp.status_code}.",
             status_code=resp.status_code,
@@ -586,7 +629,7 @@ class TokenPakClient:
         timeout_s: float = 30.0,
         http_client: Optional[httpx.Client] = None,
     ) -> None:
-        self.base_url = _resolve_proxy_url(base_url)
+        self.base_url, self._prefix = _addresses(base_url, http_client)
         self.auth_token = auth_token
         self.session_id = session_id
         self.agent_id = agent_id
@@ -612,16 +655,19 @@ class TokenPakClient:
         params: Optional[Mapping[str, Any]] = None,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None  # Without an answer, nothing of the previous one stays.
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = self._client.get(path, params=params, headers=hdrs)
+            resp = self._client.get(
+                self._prefix + path, params=params, headers=hdrs, follow_redirects=False
+            )
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"GET {path} timed out after {self.timeout_s}s.") from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise TokenPakAdapterError(f"GET {path} failed: {exc}") from exc
         self.last_reroute = parse_reroute_headers(resp.headers)
         return _handle_http_response(resp)
@@ -633,16 +679,19 @@ class TokenPakClient:
         *,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None  # Without an answer, nothing of the previous one stays.
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = self._client.post(path, json=dict(body), headers=hdrs)
+            resp = self._client.post(
+                self._prefix + path, json=dict(body), headers=hdrs, follow_redirects=False
+            )
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"POST {path} timed out after {self.timeout_s}s.") from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise TokenPakAdapterError(f"POST {path} failed: {exc}") from exc
         self.last_reroute = parse_reroute_headers(resp.headers)
         return _handle_http_response(resp)
@@ -776,7 +825,7 @@ class AsyncTokenPakClient:
         timeout_s: float = 30.0,
         http_client: Optional[httpx.AsyncClient] = None,
     ) -> None:
-        self.base_url = _resolve_proxy_url(base_url)
+        self.base_url, self._prefix = _addresses(base_url, http_client)
         self.auth_token = auth_token
         self.session_id = session_id
         self.agent_id = agent_id
@@ -802,16 +851,19 @@ class AsyncTokenPakClient:
         params: Optional[Mapping[str, Any]] = None,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None  # Without an answer, nothing of the previous one stays.
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = await self._client.get(path, params=params, headers=hdrs)
+            resp = await self._client.get(
+                self._prefix + path, params=params, headers=hdrs, follow_redirects=False
+            )
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"GET {path} timed out after {self.timeout_s}s.") from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise TokenPakAdapterError(f"GET {path} failed: {exc}") from exc
         self.last_reroute = parse_reroute_headers(resp.headers)
         return _handle_http_response(resp)
@@ -823,16 +875,19 @@ class AsyncTokenPakClient:
         *,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None  # Without an answer, nothing of the previous one stays.
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = await self._client.post(path, json=dict(body), headers=hdrs)
+            resp = await self._client.post(
+                self._prefix + path, json=dict(body), headers=hdrs, follow_redirects=False
+            )
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"POST {path} timed out after {self.timeout_s}s.") from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise TokenPakAdapterError(f"POST {path} failed: {exc}") from exc
         self.last_reroute = parse_reroute_headers(resp.headers)
         return _handle_http_response(resp)

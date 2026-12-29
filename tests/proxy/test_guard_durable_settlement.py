@@ -229,6 +229,9 @@ def test_stale_concurrent_reader_cannot_repopulate_invalidated_cache(tmp_path, m
         def execute(self, *args):
             return self.conn.execute(*args)
 
+        def create_function(self, *args, **kwargs):
+            return self.conn.create_function(*args, **kwargs)
+
         def close(self):
             entered.set()  # the SELECT already observed the old empty ledger
             assert release.wait(5)

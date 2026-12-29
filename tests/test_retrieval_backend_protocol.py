@@ -517,3 +517,16 @@ class TestEdgeCases:
     def test_load_scorer_empty_dotted_path(self):
         with pytest.raises(ValueError):
             load_custom_scorer("custom:")
+
+
+def test_default_compile_injection_measures_the_framed_text():
+    from tokenpak.vault.search import _default_counter
+
+    class NeedleBackend(MinimalBackend):
+        def search(self, query, top_k=5, min_score=2.0):
+            return [(_make_block("needle", "needle " * 3999, 0), 9.0)]
+
+    text, used, refs = NeedleBackend().compile_injection("needle", budget=4000)
+    assert refs == ["docs/needle.md"] and text.endswith("…")
+    assert used == _default_counter()(text) <= 4000
+    assert NeedleBackend().compile_injection("needle", budget=0) == ("", 0, [])

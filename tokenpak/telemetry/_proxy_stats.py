@@ -480,6 +480,18 @@ def default_log_path() -> "_pathlib.Path":
     return found if found is not None else _paths.write_home() / "compression_events.jsonl"
 
 
+def _default_demo_path() -> "_pathlib.Path":
+    """File of the `tokenpak demo --seed` records.
+
+    They have a file of their own so that clearing them never touches the
+    compression log, which a running proxy appends to.
+    """
+    from tokenpak import _paths
+
+    # Only the active home: a file of the same name in another home is not ours to clear.
+    return _paths.write_home() / "demo_events.jsonl"
+
+
 MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB
 ROLLING_WINDOW = 1000  # last N events for rolling stats
 

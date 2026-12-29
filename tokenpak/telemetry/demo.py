@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pathlib as _pathlib
 import random
 from datetime import datetime, timedelta
 from typing import Any, Optional
@@ -46,15 +47,16 @@ def print_demo(request_id: Optional[str] = None) -> None:
 def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
     """Generate realistic demo telemetry events for dashboard population.
 
-    Writes `count` compression events spread across `hours` time window to
-    ~/.tokenpak/compression_events.jsonl with:
+    Appends up to `count` events spread across `hours` time window to
+    demo_events.jsonl in the TokenPak home, never to the compression log, with:
     - Time distribution favoring business hours (9-17)
     - Multiple models (haiku, sonnet, gpt-4, gpt-3.5, opus)
     - ~70% cache hit rate
     - Realistic token counts and latencies
     - Demo marker in payload
 
-    Uses the real telemetry storage backend (CompressionStats JSONL format).
+    Uses the record format of the compression log. Writing stops when the file
+    reaches MAX_LOG_BYTES.
 
     Args:
         count: Number of demo events to generate (default 500)
@@ -64,23 +66,34 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
         Dict with:
         - events: number of events written
         - cache_hit_rate: calculated hit rate (float 0-1)
-        - total_events: total now in the file (including demo)
+        - total_events: real events in the compression log plus all demo events,
+          None if the log was not counted
         - cache_read_total: total cache-read tokens across demo set
     """
     from datetime import timezone
 
-    from tokenpak.telemetry._proxy_stats import get_compression_stats
+    from tokenpak.telemetry._proxy_stats import (
+        MAX_LOG_BYTES,
+        _default_demo_path,
+    )
 
     models = ["claude-haiku-3-5", "claude-sonnet-4", "gpt-4", "gpt-3.5-turbo", "claude-opus-4"]
 
-    stats = get_compression_stats()
+    events = 0
     cache_hits = 0
     total_cache_read = 0
 
     now = datetime.now(tz=timezone.utc)
     start_time = now - timedelta(hours=hours)
 
+    demo_path = _default_demo_path()
+    demo_path.parent.mkdir(parents=True, exist_ok=True)
+
     for i in range(count):
+        # The same limit as the compression log. There is no backup to rotate into.
+        if demo_path.exists() and demo_path.stat().st_size >= MAX_LOG_BYTES:
+            break
+
         # Spread requests across the time window, favoring business hours (9-17)
         # Total seconds in the window
         total_seconds = hours * 3600
@@ -127,8 +140,6 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
         output_tokens = random.randint(100, 2000)
         latency_ms = random.randint(500, 5000)
 
-        # Write using the real stats backend
-        # This appends to ~/.tokenpak/compression_events.jsonl
         event_dict = {
             "ts": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "model": model,
@@ -142,31 +153,18 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
             "input_tokens_sent": input_tokens_sent,
         }
 
-        # Write directly to JSONL file
-
-        from tokenpak.telemetry._proxy_stats import default_log_path
-
-        # The same sink the proxy writes and the dashboard reads. Hardcoding
-        # the legacy home here meant demo data landed where nothing looked.
-        log_path = default_log_path()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-
-        with log_path.open("a", encoding="utf-8") as fh:
+        with demo_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(event_dict) + "\n")
+        events += 1
 
-    cache_hit_rate = cache_hits / count if count > 0 else 0
+    cache_hit_rate = cache_hits / events if events > 0 else 0
 
-    # Count total events in file
-    total_events = 0
-    from tokenpak.telemetry._proxy_stats import default_log_path
-
-    log_path = default_log_path()
-    if log_path.exists():
-        with log_path.open("r", encoding="utf-8") as fh:
-            total_events = sum(1 for _ in fh if _.strip())
+    # Demo records of an older version in the compression log are not shown, so not counted.
+    log_counts = _count_log()
+    total_events = None if log_counts is None else log_counts[1] + sum(_count_events(demo_path))
 
     return {
-        "events": count,
+        "events": events,
         "cache_hit_rate": cache_hit_rate,
         "total_events": total_events,
         "cache_read_total": total_cache_read,
@@ -174,60 +172,64 @@ def seed_demo_data(count: int = 500, hours: int = 24) -> dict[str, Any]:
 
 
 def clear_demo_data() -> dict[str, Any]:
-    """Remove all demo data from telemetry storage.
+    """Remove the demo data by deleting its own file.
 
-    Reads ~/.tokenpak/compression_events.jsonl, filters out records with
-    is_demo=true, and rewrites the file with only non-demo records.
+    The compression log holds real records and a running proxy can append to it
+    at any time, so it is only read here, never rewritten. Demo records that an
+    older version wrote into it stay there; :class:`ModelAnalyzer` leaves them out.
 
     Returns:
-        Dict with deletion counts:
+        Dict with counts:
         - deleted_events: number of demo events deleted
-        - remaining_events: number of non-demo events kept
+        - remaining_events: number of non-demo events in the compression log
+        - old_demo_events: demo events of an older version that stay in the
+          compression log
+        The last two are None if the log was not counted.
     """
-    from tokenpak.telemetry._proxy_stats import default_log_path
+    from tokenpak.telemetry._proxy_stats import _default_demo_path
+
+    demo_path = _default_demo_path()
+    deleted = sum(_count_events(demo_path))
+    demo_path.unlink(missing_ok=True)
+
+    old_demo, remaining = _count_log() or (None, None)
+    return {
+        "deleted_events": deleted,
+        "remaining_events": remaining,
+        "old_demo_events": old_demo,
+    }
+
+
+def _count_log() -> Optional[tuple[int, int]]:
+    """Count old demo records and all other lines of the compression log.
+
+    Returns None for a log at its size limit. A stopping proxy rotates such a log,
+    and on Windows it cannot do so, and drops its record, while we read it.
+    """
+    from tokenpak.telemetry._proxy_stats import MAX_LOG_BYTES, default_log_path
 
     log_path = default_log_path()
+    if log_path.exists() and log_path.stat().st_size >= MAX_LOG_BYTES:
+        return None
+    return _count_events(log_path)
 
-    if not log_path.exists():
-        return {
-            "deleted_events": 0,
-            "remaining_events": 0,
-        }
 
-    # Read all events
-    all_events = []
-    deleted_count = 0
-
+def _count_events(path: _pathlib.Path) -> tuple[int, int]:
+    """Count the demo records and all other lines of an events file."""
     try:
-        with log_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                    if event.get("is_demo"):
-                        deleted_count += 1
-                    else:
-                        all_events.append(event)
-                except json.JSONDecodeError:
-                    # Keep malformed lines as-is
-                    all_events.append(line)
-    except Exception:
-        pass  # File may not exist or be readable yet
-
-    # Write back only non-demo events
-    try:
-        with log_path.open("w", encoding="utf-8") as fh:
-            for event in all_events:
-                if isinstance(event, dict):
-                    fh.write(json.dumps(event) + "\n")
-                else:
-                    fh.write(event + "\n")
-    except Exception:
-        pass
-
-    return {
-        "deleted_events": deleted_count,
-        "remaining_events": len(all_events),
-    }
+        lines = path.read_bytes().splitlines()
+    except FileNotFoundError:
+        return 0, 0
+    demo = other = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            event = None
+        if isinstance(event, dict) and event.get("is_demo") is True:
+            demo += 1
+        else:
+            other += 1
+    return demo, other

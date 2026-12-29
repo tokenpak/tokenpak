@@ -11,7 +11,7 @@ from typing import Any
 from tokenpak.core import shared_json
 from tokenpak.proxy._failed_send import was_not_processed as _was_not_processed
 
-from .contracts import GuardOutcome
+from .contracts import GuardOutcome, _cost, _micros, _usd
 from .reservation import (
     Projection,
     ReservationStore,
@@ -261,7 +261,7 @@ class RequestAccounting:
             # a maximum actual token count. The cost stays only a projection.
             reserved_input = context
         projection = Projection(
-            (reserved_input * input_rate + output * output_rate) / 1_000_000,
+            _usd(_micros(_cost((reserved_input, input_rate), (output, output_rate)))),
             reserved_input,
             output,
             reserved_input,

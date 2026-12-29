@@ -23,7 +23,7 @@ import time
 import zlib
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from tokenpak import _paths
@@ -60,18 +60,59 @@ class InspectionReport:
 
     eligible: dict[str, str]
     ineligible_counts: dict[str, int]
+    ineligible_reasons: dict[str, str] = field(default_factory=dict)  # Recognized IDs only.
 
+
+class GuardStoreError(OSError):
+    """The store cannot be verified. ``reason`` is constant text, never database content."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"{_UNVERIFIABLE}: {reason}.")
+        self.reason = reason
+
+
+class SelectionChanged(ValueError):
+    """Selected records are not as in the preview. ``reason`` has their IDs only."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"{_CHANGED} ({reason}). Preview again.")
+        self.reason = reason
+
+
+#: Why a record with stored content stays, in plain words.
+INELIGIBLE_REASONS = {
+    "active_pending": "it still waits for an answer",
+    "unrecognized_id": "its ID is not one that TokenPak writes",
+    "protected_unsettled_session": "its session has a spending reservation that is not settled",
+    "invalid_status": "its status is unknown, or it is marked as expired before its time",
+    "malformed_record": "its fields or its stored request are damaged or incomplete",
+    "oversized_blob": "its stored request is larger than any that TokenPakGuard stores (64 MiB)",
+    "oversized_text": (
+        "its request text is over 16 MiB with a question record that only parsing could check, "
+        "or over 1 GiB"
+    ),
+    "hash_mismatch": "its stored request does not match its own checksum",
+    "already_processed": "its question record does not match its stored request",
+}
 
 _ID = re.compile(r"tpg_[0-9a-f]{16}")
 _TOKEN = re.compile(r"[0-9a-f]{64}")
-_LIMIT = 16 * 1024 * 1024
+# The most compressed bytes of one record that are read: what the Guard itself stores, and
+# the little that gzip adds to a text that does not pack. A replay reads as much.
+_LIMIT = pending._MAX_RAW_REQUEST_BYTES + 1024 * 1024
+# The most text that is kept and parsed. A longer one is only hashed, in steps.
+_TEXT_LIMIT = 16 * 1024 * 1024
+_STEP = 1024 * 1024
 _COLUMNS = frozenset(
     "pending_id session_id created_at expires_at request_hash provider model projected_tokens "
     "projected_cost_usd raw_request_blob raw_request_headers target_url status "
     "projected_input_tokens block_response held_route".split()
 )
-_UNVERIFIABLE = "Cannot verify the historical Guard store."
-_CHANGED = "The selected Guard records changed or cannot be verified. Preview again."
+_UNVERIFIABLE = "Cannot verify the historical Guard store"
+_CHANGED = "The selected Guard records changed or cannot be verified"
+_FILE_CHANGED = "the database file was replaced or changed during the check"
+_UNKNOWN_LAYOUT = "it has a table, a column or a trigger that this version does not know"
+_NOT_GUARD = "it has no table of held requests"
 _Identity = tuple[str, int, int]
 
 
@@ -87,7 +128,7 @@ def _identity(path: Path, *, writing: bool = False) -> _Identity:
         or is_link(path)
         or any(is_link(p) for p in path.parents)
     ):
-        raise OSError(_UNVERIFIABLE)
+        raise GuardStoreError("its path is a link, has a link in it, or is not a plain local path")
     for suffix in ("-wal", "-shm", "-journal", ""):
         entry = path.with_name(path.name + suffix)
         try:
@@ -101,15 +142,31 @@ def _identity(path: Path, *, writing: bool = False) -> _Identity:
             or info.st_nlink != 1
             or (hasattr(os, "getuid") and info.st_uid != os.getuid())
             or is_link(entry)
-            or (not writing and suffix == "-journal" and info.st_size)
         ):
-            raise OSError(_UNVERIFIABLE)
+            raise GuardStoreError(
+                "one of its files is a link, has a second name, or belongs to another user"
+            )
+        if not writing and suffix == "-journal" and info.st_size:
+            raise GuardStoreError("a change to it was interrupted (its -journal file is not empty)")
     return raw_path, info.st_dev, info.st_ino
 
 
 def _is_transient_lock(exc: sqlite3.Error) -> bool:
     msg = str(exc).lower()
     return isinstance(exc, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg)
+
+
+def _store_error(exc: Exception) -> GuardStoreError:
+    """Name the kind of the error only: its text can have names, paths or stored text."""
+    if isinstance(exc, GuardStoreError):
+        return exc
+    if isinstance(exc, FileNotFoundError):
+        return GuardStoreError("the file does not exist")
+    if isinstance(exc, sqlite3.Error):
+        if _is_transient_lock(exc):
+            return GuardStoreError("another program uses it now")
+        return GuardStoreError(f"SQLite cannot read or change it ({type(exc).__name__})")
+    return GuardStoreError(f"it cannot be read ({type(exc).__name__})")
 
 
 def _scrub_after_commit(db: sqlite3.Connection) -> ScrubResult:
@@ -167,7 +224,7 @@ def _store(
             wal_exists = wal_path.exists()
             wal_size = wal_path.stat().st_size if wal_exists else 0
             if wal_exists and not path.with_name(path.name + "-shm").exists():
-                raise OSError(_UNVERIFIABLE)
+                raise GuardStoreError("it has a -wal file without its -shm file")
             if not wal_exists or wal_size == 0:
                 uri = path.as_uri() + "?mode=ro&immutable=1"
                 with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
@@ -176,17 +233,19 @@ def _store(
                     with db:
                         db.execute("BEGIN")
                         if _identity(path) != identity:
-                            raise OSError(_UNVERIFIABLE)
+                            raise GuardStoreError(_FILE_CHANGED)
                         yield db, identity
                         if _identity(path, writing=False) != identity:
-                            raise OSError(_UNVERIFIABLE)
+                            raise GuardStoreError(_FILE_CHANGED)
                 return
             if path.stat().st_size + wal_size > _MAX_STAGED_PREVIEW_BYTES:
-                raise OSError(_UNVERIFIABLE)
+                raise GuardStoreError(
+                    "it has changes in its -wal file and is over 128 MiB, too large for a copy"
+                )
 
             def _verify_copied_identity() -> None:
                 if _identity(path) != identity:
-                    raise OSError(_UNVERIFIABLE)
+                    raise GuardStoreError(_FILE_CHANGED)
 
             # Only stage when uncheckpointed WAL frames exist; pin & zero-wipe all staged fds on close.
             with _paths._staged_sqlite_readonly(
@@ -202,7 +261,7 @@ def _store(
                     db.execute("BEGIN")
                     yield db, identity
                     if _identity(path, writing=False) != identity:
-                        raise OSError(_UNVERIFIABLE)
+                        raise GuardStoreError(_FILE_CHANGED)
             return
 
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)) as db:
@@ -213,16 +272,15 @@ def _store(
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 if _identity(path) != identity:
-                    raise OSError(_UNVERIFIABLE)
+                    raise GuardStoreError(_FILE_CHANGED)
                 yield db, identity
                 if _identity(path, writing=True) != identity:
-                    raise OSError(_UNVERIFIABLE)
+                    raise GuardStoreError(_FILE_CHANGED)
             result = _scrub_after_commit(db)
             if scrub_out is not None:
                 scrub_out.append(result)
-    except (OSError, sqlite3.Error, UnicodeError):
-        # SQLite errors can include names, paths or text from the database.
-        raise OSError(_UNVERIFIABLE) from None
+    except (OSError, sqlite3.Error, UnicodeError) as exc:
+        raise _store_error(exc) from None
 
 
 def _layout(db: sqlite3.Connection) -> set[str]:
@@ -241,7 +299,23 @@ def _layout(db: sqlite3.Connection) -> set[str]:
                 "AND tbl_name='pending_requests' COLLATE NOCASE"
             ).fetchone()
         ):
-            raise OSError(_UNVERIFIABLE)
+            raise GuardStoreError(_UNKNOWN_LAYOUT)
+        # An earlier version kept approvals here. An ended one has no effect and stays as
+        # it is. One that can still be used, or has no usable end, stops the operation.
+        if (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='session_grants' COLLATE NOCASE"
+            ).fetchone()
+            and db.execute(
+                "SELECT 1 FROM session_grants WHERE typeof(expires_at) NOT IN ('integer','real') "
+                "OR expires_at > ? LIMIT 1",
+                (time.time(),),
+            ).fetchone()
+        ):
+            raise GuardStoreError(
+                "an approval of an earlier version (table session_grants) has not ended or has no valid end"
+            )
     return names
 
 
@@ -253,7 +327,7 @@ def _unsettled(db: sqlite3.Connection) -> set[str]:
             "SELECT 1 FROM sqlite_master WHERE name COLLATE NOCASE IN "
             "('budget_guard_coverage','budget_reservation_generation')"
         ).fetchone():
-            raise OSError(_UNVERIFIABLE)
+            raise GuardStoreError("its table of spending reservations is missing")
         return set()
     if (
         not {"session_id", "status"} <= columns
@@ -261,7 +335,7 @@ def _unsettled(db: sqlite3.Connection) -> set[str]:
             "SELECT 1 FROM sqlite_master WHERE name='budget_reservations' AND type='table'"
         ).fetchone()
     ):
-        raise OSError(_UNVERIFIABLE)
+        raise GuardStoreError(_UNKNOWN_LAYOUT)
     query = (
         "SELECT session_id FROM budget_reservations "
         "WHERE status IS NULL OR status COLLATE BINARY NOT IN ('settled','released')"
@@ -277,7 +351,7 @@ def _unsettled(db: sqlite3.Connection) -> set[str]:
     sessions = set()
     for (session,) in db.execute(query):
         if not isinstance(session, str) or not session or session != session.strip():
-            raise OSError(_UNVERIFIABLE)
+            raise GuardStoreError("a spending reservation that is not settled names no session")
         sessions.add(session)
     return sessions
 
@@ -287,6 +361,37 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     if len(pairs) != len({name.lower() for name in result}):
         raise ValueError("Ambiguous headers")
     return result
+
+
+def _checked_text(blob: bytes, model: str) -> tuple[str, bytes | None] | None:
+    """The request hash of one complete gzip member, and its text up to ``_TEXT_LIMIT``.
+
+    None: *blob* is empty or something else. A longer text is hashed in steps and is
+    not kept, so ``None`` stands for it. Raise ``OverflowError`` above the limit that the
+    Guard itself has for a stored text.
+    """
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    digest = hashlib.blake2b(model.encode() + b"\x00", digest_size=16)
+    text, size, end = bytearray(), 0, 0
+    while end < len(blob) and not decoder.eof:
+        rest = blob[end : end + _STEP]
+        end += len(rest)
+        while True:
+            part = decoder.decompress(rest, _STEP)
+            rest = decoder.unconsumed_tail
+            size += len(part)
+            if size > pending._MAX_HASHED_BODY_BYTES:
+                raise OverflowError
+            digest.update(part)
+            if size <= _TEXT_LIMIT:
+                text += part
+            else:
+                text.clear()
+            if decoder.eof or (not rest and len(part) < _STEP):
+                break  # All of this piece is unpacked.
+    if not size or not decoder.eof or decoder.unused_data or end < len(blob):
+        return None
+    return digest.hexdigest(), bytes(text) if size <= _TEXT_LIMIT else None
 
 
 def _ineligible_reason(row: sqlite3.Row, protected: set[str]) -> str | None:
@@ -332,23 +437,27 @@ def _ineligible_reason(row: sqlite3.Row, protected: set[str]) -> str | None:
             name.encode("utf-8")
             value.encode("utf-8")
         # One gzip member, within a bounded expansion, matching the held bytes.
-        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        body = decoder.decompress(row["raw_request_blob"], _LIMIT + 1)
-        if len(body) > _LIMIT:
-            return "oversized_blob"
-        if not (bool(body) and decoder.eof and not decoder.unused_data):
+        checked = _checked_text(row["raw_request_blob"], row["model"])
+        if checked is None:
             return "malformed_record"
-        if row["request_hash"] != pending.hash_request(body, row["model"]):
+        request_hash, body = checked
+        if row["request_hash"] != request_hash:
             return "hash_mismatch"
         # A hold has the digest of its question since it was stored. An earlier version
         # can settle it and leave both. Any other value is not of a known writer.
+        # Its digest is of the parsed messages. Nothing else shows that it belongs to this
+        # text, so a long text with a digest stays.
         digest = row["expired_question"] if "expired_question" in keys else None
+        if digest is not None and body is None:
+            return "oversized_text"
         if digest is not None and digest not in (
             pending._settled_record(pending._question_record(body, pending._asked(digest))),
             pending._question_record(body, pending._asked(digest)),
         ):
             return "already_processed"
         return None
+    except OverflowError:
+        return "oversized_text"
     except (ValueError, RecursionError, zlib.error):
         return "malformed_record"
 
@@ -428,13 +537,17 @@ def inspect(path: Path) -> InspectionReport:
         )
         eligible: dict[str, str] = {}
         ineligible: dict[str, int] = {}
+        reasons: dict[str, str] = {}
         for row in db.execute(sql, (_LIMIT,)):
             reason = _ineligible_reason(row, protected)
             if reason is None:
                 eligible[row["pending_id"]] = _fingerprint(identity, row)
             else:
                 ineligible[reason] = ineligible.get(reason, 0) + 1
-        return InspectionReport(eligible, ineligible)
+                key = row["pending_id"]
+                if isinstance(key, str) and _ID.fullmatch(key):
+                    reasons[key] = reason
+        return InspectionReport(eligible, ineligible, reasons)
 
 
 def preview(path: Path) -> dict[str, str]:
@@ -453,14 +566,18 @@ def dispose_with_status(
         type(key) is str and _ID.fullmatch(key) and type(value) is str and _TOKEN.fullmatch(value)
         for key, value in selection.items()
     ):
-        raise ValueError(_CHANGED)
+        raise ValueError(f"{_CHANGED}. Preview again.")
     scrub_out: list[ScrubResult] = []
     with _store(path, write=True, scrub_out=scrub_out) as store:
         if store is None:
-            raise OSError(_UNVERIFIABLE)
+            raise FileNotFoundError
         db, identity = store
-        if _records(db, identity, selection) != selection:
-            raise ValueError(_CHANGED)
+        found = _records(db, identity, selection)
+        if found != selection:
+            changed = [key for key in selection if found.get(key) != selection[key]]
+            raise SelectionChanged(
+                f"changed or not eligible any more since the list: {', '.join(changed)}"
+            )
         if "expired_question" not in _layout(db):
             # A pre-upgrade store needs the same additive field as PendingStore
             # to keep recognizing late replies. Never run the startup sweep here.
@@ -484,10 +601,10 @@ def verify_store(path: Path) -> _Identity:
     """Verify file identity and Guard ``pending_requests`` layout read-only."""
     with _store(path, write=False) as store:
         if store is None:
-            raise OSError(_UNVERIFIABLE)
+            raise FileNotFoundError
         db, identity = store
         if not _layout(db):
-            raise OSError(_UNVERIFIABLE)
+            raise GuardStoreError(_NOT_GUARD)
         return identity
 
 
@@ -496,7 +613,7 @@ def scrub(path: Path, *, expected_identity: _Identity | None = None) -> ScrubRes
     try:
         identity = _identity(path)
         if expected_identity is not None and identity != expected_identity:
-            raise OSError(_UNVERIFIABLE)
+            raise GuardStoreError(_FILE_CHANGED)
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA trusted_schema=OFF")
@@ -504,10 +621,12 @@ def scrub(path: Path, *, expected_identity: _Identity | None = None) -> ScrubRes
             # Validate exact TokenPakGuard schema layout and file identity BEFORE any VACUUM.
             with db:
                 db.execute("BEGIN")
-                if _identity(path) != identity or not _layout(db):
-                    raise OSError(_UNVERIFIABLE)
+                if _identity(path) != identity:
+                    raise GuardStoreError(_FILE_CHANGED)
+                if not _layout(db):
+                    raise GuardStoreError(_NOT_GUARD)
             if _identity(path, writing=True) != identity:
-                raise OSError(_UNVERIFIABLE)
+                raise GuardStoreError(_FILE_CHANGED)
             return _scrub_after_commit(db)
-    except (OSError, sqlite3.Error, UnicodeError):
-        raise OSError(_UNVERIFIABLE) from None
+    except (OSError, sqlite3.Error, UnicodeError) as exc:
+        raise _store_error(exc) from None

@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import TypedDict, cast
 
-from tokenpak.sdk.base import TokenPakAdapter
+from tokenpak.sdk.base import TokenPakAdapter, TokenPakAdapterError
 
 
 class _ModelConfig(TypedDict, total=False):
@@ -75,7 +75,13 @@ class OpenClawAdapter(TokenPakAdapter):
             json=prepared_request,
             headers=headers,
             timeout=120.0,
+            follow_redirects=False,  # Another address must not get the request.
         )
+        if 300 <= resp.status_code < 400:
+            raise TokenPakAdapterError(
+                f"OpenClawAdapter.send: gateway returned HTTP {resp.status_code}.",
+                status_code=resp.status_code,
+            )
         return cast(dict[str, object], resp.json())
 
 

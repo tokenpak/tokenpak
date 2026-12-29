@@ -20,6 +20,7 @@ from __future__ import annotations
 __all__: list[str] = []
 
 import os
+import re
 from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -53,6 +54,11 @@ _EXTERNAL_SCOPES = frozenset(
 _ARTIFACT_SCOPES = frozenset({"export", "external_export", "backup", "backup_export", "handoff"})
 #: Fields of an exported row that hold a free name. ``agent_id`` is such a name, not a key.
 _EXPORT_NAME_FIELDS = frozenset({"provider", "model", "agent", "agent_id", "status"})
+#: The IDs of a stored trace. An export keeps them: two records with one redacted ID could
+#: not be told apart.
+_EXPORT_ID_FIELDS = frozenset(
+    {"trace_id", "request_id", "session_id", "span_id", "node_id", "segment_id"}
+)
 _VALID_RECIPIENT_SCOPES = (
     frozenset({"external_provider", "local_workspace", "workspace", "team_shared"})
     | _EXTERNAL_SCOPES
@@ -445,7 +451,8 @@ def managed_stores(
                 "(or `<pending_id>@<store>` / `--guard-store=<path>` when multiple stores exist) "
                 "for legacy terminal holds; rerun `tokenpak cleanup --scrub-guard --apply` if "
                 "physical scrub was deferred while readers were active. Ineligible rows (such as "
-                "oversized, malformed, or hash-mismatched records) cannot be selectively disposed; "
+                "malformed or hash-mismatched records, or a stored request over 64 MiB) cannot be "
+                "selectively disposed; "
                 "if full removal is required after settling active holds, stop the proxy and "
                 "delete spend_guard.db."
             ),
@@ -668,7 +675,11 @@ def build_retention_redaction_policy(
             ),
             "command_exports": (
                 "`telemetry export` and the CSV export of `cost` replace a high-confidence secret "
-                "in the provider, model, agent and status fields, in every scanner mode. `pak "
+                "in the provider, model, agent and status fields, in every scanner mode. So do "
+                "the CSV and JSON exports of the dashboard and the CSV exports of the budget and of "
+                "the usage entries. `goals export`, the export of a trace (except its IDs) and "
+                "the alerts replace it in every text. The fingerprint sync replaces it in a message role "
+                "and in the model hint. `pak "
                 "create` and `pak export` refuse a provider key, a cloud key or a private key, "
                 "unless `--allow-secrets` is given, and warn of the others."
             ),
@@ -701,9 +712,161 @@ def _high_confidence_scanner() -> DLPScanner:
     return scanner
 
 
+#: The escapes of JSON, also those of a JSON text inside another one: ``\\n``, ``\\\\u0041``.
+_ESCAPES = re.compile(r"(?<!\\)\\+(?:u([0-9a-fA-F]{4})|([nrtbf\"/]))")
+_ESCAPED = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
+
+
+def _without_escapes(text: str) -> str:
+    for _ in range(4):  # An escape can give the backslash of the next one.
+        plain = _ESCAPES.sub(
+            lambda m: chr(int(m[1], 16)) if m[1] else _ESCAPED.get(m[2], m[2]), text
+        )
+        if plain == text:
+            break
+        text = plain
+    return text
+
+
+#: A name that makes its value a secret, and ``name: [`` or ``"name": [`` in a text, also
+#: with the escapes of JSON inside JSON, or with a list that is a text itself. A
+#: placeholder after a name is no list. Also ``name: "``, for a value with escapes.
+_SECRET_NAME = re.compile(
+    r"(?ai)(?:key|secret(?:_base)?|pass(?:word|wd|phrase)?|pwd|token|authorization)\Z"
+)
+_LIST_START = (
+    r"(?<![\w.\-])(?P<name>[\w.\-]{1,128})(?:\\{0,31}['\"])?\s{0,32}(?:=>|:=|[=:])"
+    r"(?:\s|\\{1,31}[nrt]){0,32}"
+    r"(?:(?:\\{0,31}['\"]\s{0,32})?\[(?!REDACTED:)|(?P<single>\\{0,31}['\"]))"
+)
+_NAMED_LIST = re.compile(_LIST_START)
+#: The parts of such a list: another name with a list, a bracket, a quote, a plain value.
+_LIST_PART = re.compile(
+    r"(?:\\{0,31}['\"])?" + _LIST_START + r"|(?P<bracket>[\[\]{}])|(?P<quote>\\{0,31}['\"])"
+    r"|(?P<plain>[^\s,\[\]{}'\"\\][^\s,\[\]{}\"\\]*)|\\+[nrt]?|[\s,]+"
+)
+#: No rule finds a shorter value.
+_SHORTEST_SECRET = 8
+_PLAIN_NUMBER = re.compile(r"[+\-]?[0-9.]+(?:[eE][+\-]?[0-9]+)?")
+
+
+def _end_of_text(text: str, start: int, quote: str) -> int:
+    """Where the text that began before *start* with *quote* has its closing quote, or -1.
+
+    ``\\"`` closes a text of JSON inside JSON; a quote in that text has more backslashes.
+    """
+    slashes = len(quote) - 1
+    for found in re.compile(r"(?<!\\)\\*" + quote[-1]).finditer(text, start):
+        more = len(found[0]) - 1 - slashes
+        if more >= 0 and more % (2 * slashes + 2) == 0:
+            return found.end() - len(quote)
+    return -1
+
+
+def _redact_named(scanner: DLPScanner, name: str, text: str) -> str:
+    """*text* without what is a secret because it is the value of *name*."""
+    if "\\" in text and _SECRET_NAME.search(name):
+        plain = _without_escapes(text)
+        for before, after in ((f"{name}: ", ""), (f'"{name}": "', '"')):
+            for found in scanner.scan(before + plain + after):
+                if plain != text and found.end > len(before):
+                    return f"[REDACTED:{found.rule_id}]"  # Its place in *text* is not known.
+    spans = []
+    for before, after in ((f"{name}: ", ""), (f'"{name}": "', '"')):
+        for found in scanner.scan(before + text + after):
+            first, last = found.start - len(before), found.end - len(before)
+            if last > 0:
+                spans.append((max(first, 0), min(last, len(text)), found.rule_id))
+    parts, done = [], 0
+    for first, last, rule in sorted(spans, key=lambda span: span[0]):
+        if last > done:
+            if first >= done:
+                parts += [text[done:first], f"[REDACTED:{rule}]"]
+            done = last
+    return "".join([*parts, text[done:]])
+
+
+def _redact_lists(scanner: DLPScanner, text: str, name: str = "") -> str:
+    """*text* without a secret in a list after its name: ``"x-api-key": ["..."]``.
+
+    It goes through the text once and does not need complete JSON. *name* is the name of
+    the whole text.
+    """
+    whole = name if _SECRET_NAME.search(name) else ""
+    parts, done, at = [], 0, 0
+    around: list[tuple[str, str]] = []  # Each open bracket, with the name of its values.
+    not_closed: set[str] = set()
+    while at < len(text):
+        if around or whole:
+            found = _LIST_PART.match(text, at)
+        else:
+            found = _NAMED_LIST.search(text, at)
+            if found is None:
+                break
+        if found is None:
+            at += 1
+            continue
+        at = found.end()
+        part = found.groupdict()
+        current = around[-1][1] if around else whole
+        if part["single"]:
+            current = part["name"] if _SECRET_NAME.search(part["name"]) else ""
+            if not (around or whole or current):
+                continue
+        if part["name"] and not part["single"]:
+            around.append(("[", part["name"] if _SECRET_NAME.search(part["name"]) else ""))
+            if not whole and not around[0][1]:
+                around.clear()  # Not in a list with the name of a secret.
+        elif bracket := part.get("bracket"):
+            if bracket in "[{":
+                around.append((bracket, current if bracket == "[" else ""))
+            elif around and around[-1][0] == {"]": "[", "}": "{"}[bracket]:
+                around.pop()
+        elif part["single"] or part.get("quote") or part.get("plain"):
+            first, last = found.span()
+            if quote := part["single"] or part.get("quote"):
+                first = last
+                last = -1 if quote in not_closed else _end_of_text(text, first, quote)
+                if last < 0:
+                    not_closed.add(quote)
+                    continue  # What follows counts as a plain value.
+                at = last + len(quote)
+            elif _PLAIN_NUMBER.fullmatch(part["plain"]):
+                continue
+            if last - first < _SHORTEST_SECRET:
+                continue
+            value = new = text[first:last]
+            if current and ("\\" in value or not part["single"]):
+                new = _redact_named(scanner, current, value)
+            if "[" in value or "\\" in value:
+                new = _redact_lists(scanner, new, current if "[" in value else "")
+            if new != value:
+                parts += [text[done:first], new]
+                done = last
+    return "".join([*parts, text[done:]])
+
+
+def _redact_text(scanner: DLPScanner, text: str, name: str = "") -> str:
+    """*text* without a secret. Only the places found change; JSON is not written again.
+
+    With *name*, a value that is a secret only because of its name counts too:
+    ``api_key``, ``Authorization``.
+    """
+    text = scanner.redact(text)
+    if name:
+        text = _redact_named(scanner, name, text)
+    if "[" in text or "\\" in text:
+        text = _redact_lists(scanner, text, name if "[" in text else "")
+    if "\\" in text:
+        for found in scanner.scan(_without_escapes(text)):
+            if found._is_key:  # Its place in *text* is not known.
+                return f"[REDACTED:{found.rule_id}]"
+    return text
+
+
 @lru_cache(maxsize=256)  # An export repeats a few names in very many rows.
 def _redact_export_text(text: str) -> str:
-    return _high_confidence_scanner().redact(text)
+    return _redact_text(_high_confidence_scanner(), text)
 
 
 def _redact_export_row(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -714,6 +877,35 @@ def _redact_export_row(row: Mapping[str, Any]) -> dict[str, Any]:
         else value
         for key, value in row.items()
     }
+
+
+def _redact_export_value(value: Any, *, keep: Collection[str] = ()) -> Any:
+    """*value* without a secret in any text or name, also in lists and objects.
+
+    This is the one rule for data that leaves TokenPak. It leaves out nothing, only the
+    fields *keep* of the object itself stay as they are.
+    """
+    scanner = _high_confidence_scanner()
+
+    def clean(item: Any, name: str = "", keep: Collection[str] = ()) -> Any:
+        if isinstance(item, str):
+            return _redact_text(scanner, item, name)
+        if isinstance(item, (list, tuple)):
+            return [clean(entry, name) for entry in item]
+        if not isinstance(item, dict):
+            return item
+        out: dict[Any, Any] = {}
+        numbers: dict[Any, int] = {}
+        for key, entry in item.items():
+            named = key if isinstance(key, str) else ""
+            new = first = _redact_text(scanner, key) if named else key
+            while new in out:  # Two secrets can have the same placeholder.
+                numbers[first] = numbers.get(first, 1) + 1
+                new = f"{first} ({numbers[first]})"
+            out[new] = entry if key in keep else clean(entry, named)
+        return out
+
+    return clean(value, keep=keep)
 
 
 def check_transfer_allowed(

@@ -112,5 +112,7 @@ def test_session_cost_searches_the_time_window(tmp_path, monkeypatch):
     monkeypatch.setattr(session_state.sqlite3, "connect", traced)
     assert session_state.session_cumulative_cost("s1", monitor_db_path=str(db)) == 1.0
     monkeypatch.undo()
-    query = next(s for s in statements if "SUM(estimated_cost)" in s)
+    # Another connection does not know the function. It changes no query plan.
+    query = next(s for s in statements if "tokenpak_micros" in s)
+    query = query.replace("tokenpak_micros(estimated_cost)", "estimated_cost")
     assert "idx_ts" in _plan(db, query)

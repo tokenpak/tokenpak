@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, cast
 
 from tokenpak.core.config_loader import get as _cfg
+from tokenpak.vault.backend_protocol import _MEASURED_COMPILERS, _measured_compiler
 from tokenpak.vault.walker import MAX_FILE_SIZE as _VAULT_BLOCK_MAX_BYTES
 from tokenpak.vault.walker import _secret_entry
 
@@ -1192,72 +1193,28 @@ class VaultIndex:
         Search vault and compile injection text within budget.
         Returns (injection_text, tokens_used, source_refs).
         """
-        results = self._search(
-            query,
-            top_k=top_k,
-            min_score=min_score,
-            include_internal=True,
-        )
-        if not results:
-            return "", 0, []
+        return _compile_measured(self, query, budget, top_k, min_score, count_tokens)
 
-        injection_parts: list[str] = []
-        tokens_used = 0
-        source_refs: list[str] = []
-        header = "\n\n## Retrieved Context\n"  # fixed header for cache stability
 
-        for block, score in results:
-            content_value = block["content"]
-            content = content_value if isinstance(content_value, str) else ""
-            if not content and block.get("content_truncated"):
-                continue
-            source_value = block["source_path"]
-            source_path = source_value if isinstance(source_value, str) else ""
-            part_prefix = f"--- [{source_path}] (relevance: {score:.1f}) ---\n"
+def _compile_measured(
+    index: VaultIndex,
+    query: str,
+    budget: int,
+    top_k: int,
+    min_score: float,
+    count: Callable[[str], int],
+) -> tuple[str, int, list[str]]:
+    """Compile with *count*, which gives the cost of a text where it is sent."""
+    from tokenpak.vault.search import _render_injection
 
-            # Budget check
-            remaining = budget - tokens_used
-            if remaining <= 100:
-                break
+    if budget <= 0 or top_k <= 0:
+        return "", 0, []
+    results = index._search(query, top_k=top_k, min_score=min_score, include_internal=True)
 
-            complete_parts = injection_parts + [part_prefix + content]
-            complete_tokens = count_tokens(header + "\n\n".join(complete_parts))
-            if complete_tokens <= budget:
-                injection_parts = complete_parts
-                tokens_used = complete_tokens
-                source_refs.append(source_path)
-                continue
+    return _render_injection(results, budget, count)
 
-            # The complete next result does not fit. Find the largest content
-            # prefix whose fully rendered injection, including fixed headers
-            # and separators, stays within the hard token budget.
-            low = 0
-            high = len(content)
-            best = 0
-            while low <= high:
-                midpoint = (low + high) // 2
-                candidate_parts = injection_parts + [part_prefix + content[:midpoint]]
-                candidate_tokens = count_tokens(header + "\n\n".join(candidate_parts))
-                if candidate_tokens <= budget:
-                    best = midpoint
-                    low = midpoint + 1
-                else:
-                    high = midpoint - 1
-            if best == 0:
-                break
-            injection_parts.append(part_prefix + content[:best])
-            tokens_used = count_tokens(header + "\n\n".join(injection_parts))
-            source_refs.append(source_path)
-            break
 
-        if not injection_parts:
-            return "", 0, []
-
-        injection_text = header + "\n\n".join(injection_parts)
-        # Recount with header
-        tokens_used = count_tokens(injection_text)
-
-        return injection_text, tokens_used, source_refs
+_MEASURED_COMPILERS[VaultIndex.compile_injection] = _compile_measured
 
 
 # ---------------------------------------------------------------------------
@@ -1560,6 +1517,29 @@ CAPSULE_BUILDER = _LazyAlias(get_capsule_builder)
 # ---------------------------------------------------------------------------
 
 
+def _text_before_injection(adapter: FormatAdapter, body: bytes) -> tuple[str, str]:
+    """The end of the system text that the adapter extends, and its separator.
+
+    Only the shared adapter method joins the two in one string. Each other
+    method sends the injection as a block of its own.
+    """
+    from tokenpak.proxy.adapters.base import FormatAdapter as _FormatAdapter
+
+    target = getattr(adapter, "_delegate", adapter)
+    method = getattr(type(target), "inject_system_context", None)
+    if method is not _FormatAdapter.inject_system_context:
+        return "", ""
+    try:
+        system = target.normalize(body).system
+    except Exception:
+        return "", ""
+    if not isinstance(system, str) or not system:
+        return "", ""
+    # A tokenizer looks at the text near the join only. The same length modulo
+    # four keeps the rounding of the character estimate.
+    return system[-(64 + len(system) % 4) :], "\n\n"
+
+
 def _retrieve_vault_context_with_text(
     body_bytes: bytes,
     adapter: FormatAdapter | None = None,
@@ -1608,24 +1588,33 @@ def _retrieve_vault_context_with_text(
 
     term_resolver = get_term_resolver()
 
+    system_end, separator = _text_before_injection(active_adapter, body_bytes)
+    system_tokens = count_tokens(system_end) if system_end else 0
+
+    def _cost(text: str) -> int:
+        """Tokens that the request gains when the adapter adds *text*."""
+        if not system_end:
+            return count_tokens(text)
+        return count_tokens(system_end + separator + text) - system_tokens
+
     # Resolve glossary terms (optional, feature-flagged)
     glossary_injection = ""
-    glossary_tokens = 0
+    room_for_retrieval = True
+    if INJECT_BUDGET <= 0:
+        return body_bytes, 0, [], ""
     _t2 = time.perf_counter()
     if term_resolver is not None and TERM_RESOLVER_ENABLED:
         try:
             resolution = term_resolver.resolve_terms(query)
             if resolution.injection_text and resolution.canonical_ids:
-                glossary_injection = resolution.injection_text
-                glossary_tokens = resolution.tokens_estimate
-                # Adjust vault budget to account for glossary tokens
-                remaining_budget = max(1000, INJECT_BUDGET - glossary_tokens)
-            else:
-                remaining_budget = INJECT_BUDGET
+                # The resolver's estimate may use a different tokenizer. Keep a
+                # definition whole, or leave it out.
+                glossary = resolution.injection_text
+                if _cost(glossary) <= INJECT_BUDGET:
+                    room_for_retrieval = _cost(glossary + "\n\n") < INJECT_BUDGET
+                    glossary_injection = glossary
         except Exception:
-            remaining_budget = INJECT_BUDGET
-    else:
-        remaining_budget = INJECT_BUDGET
+            pass  # The glossary is optional; retrieval goes on without it.
     _t_resolver_ms = (time.perf_counter() - _t2) * 1000
 
     _t3 = time.perf_counter()
@@ -1639,12 +1628,17 @@ def _retrieve_vault_context_with_text(
     except Exception:
         pass
 
-    # Augment mode: if a semantic scorer is configured, fuse BM25 + semantic scores
-    if semantic_scorer is not None:
+    # Augment mode: if a semantic scorer is configured, fuse BM25 + semantic scores.
+    # An index with its own compiler can filter the text there, so its raw search
+    # results are never rendered here. The scorer does not apply to it.
+    measured = _measured_compiler(vault_idx)
+    rescored: list[tuple[dict[str, object], float]] | None = None
+    if room_for_retrieval and semantic_scorer is not None and measured is not None:
         try:
             bm25_results = vault_idx.search(
                 query, top_k=INJECT_TOP_K * 2, min_score=INJECT_MIN_SCORE
             )
+            rescored = []
             if bm25_results:
                 block_ids = [
                     block_id
@@ -1658,46 +1652,69 @@ def _retrieve_vault_context_with_text(
                     query=query,
                     semantic_scores=semantic_scores,
                 )[:INJECT_TOP_K]
-                # Build injection from rescored results
-                injection_text, tokens_used, source_refs = _compile_from_results(
-                    rescored, remaining_budget
-                )
-            else:
-                injection_text, tokens_used, source_refs = "", 0, []
         except Exception as _sem_err:
             logging.warning("Semantic scorer failed, falling back to BM25: %s", _sem_err)
-            injection_text, tokens_used, source_refs = vault_idx.compile_injection(
-                query, budget=remaining_budget, top_k=INJECT_TOP_K, min_score=INJECT_MIN_SCORE
+            rescored = None
+
+    def _combined(text: str) -> str:
+        return "\n\n".join(part for part in (glossary_injection, text) if part)
+
+    def _combined_cost(text: str) -> int:
+        return _cost(_combined(text))
+
+    def _compile() -> tuple[str, list[str]]:
+        """Return the retrieval text that fits beside the glossary, measured together."""
+        if not room_for_retrieval:
+            return "", []
+        if rescored is not None:
+            # Build injection from rescored results
+            text, _, refs = _compile_from_results(rescored, INJECT_BUDGET, _combined_cost)
+            return text, refs
+        if measured is not None:
+            text, _, refs = measured(
+                vault_idx, query, INJECT_BUDGET, INJECT_TOP_K, INJECT_MIN_SCORE, _combined_cost
             )
-    else:
-        injection_text, tokens_used, source_refs = vault_idx.compile_injection(
-            query, budget=remaining_budget, top_k=INJECT_TOP_K, min_score=INJECT_MIN_SCORE
-        )
+            return text, refs
+
+        # Another compiler measures its own text only, so give it all that the
+        # glossary leaves. If the joined text is over the budget, ask once more
+        # with that much less.
+        def _ask(room: int) -> tuple[str, list[str]]:
+            text, _, refs = vault_idx.compile_injection(
+                query, budget=room, top_k=INJECT_TOP_K, min_score=INJECT_MIN_SCORE
+            )
+            return text, refs
+
+        room = INJECT_BUDGET - (_cost(glossary_injection) if glossary_injection else 0)
+        first = _ask(room)
+        excess = _combined_cost(first[0]) - INJECT_BUDGET if first[0] else 0
+        if excess <= 0:
+            return first
+        if room > excess:
+            second = _ask(room - excess)
+            if second[0] and _combined_cost(second[0]) <= INJECT_BUDGET:
+                return second
+        # The caller sends the ranked sources without the glossary.
+        return first if _cost(first[0]) <= INJECT_BUDGET else ("", [])
+
+    injection_text, source_refs = _compile()
     _t_bm25_ms = (time.perf_counter() - _t3) * 1000
 
-    # Combine glossary + vault injection if both present
-    combined_injection = ""
-    combined_tokens = 0
-    if glossary_injection and injection_text:
-        combined_injection = glossary_injection + "\n\n" + injection_text
-        combined_tokens = glossary_tokens + tokens_used
-    elif glossary_injection:
-        combined_injection = glossary_injection
-        combined_tokens = glossary_tokens
-    elif injection_text:
+    combined_injection = _combined(injection_text)
+    if injection_text and _cost(combined_injection) > INJECT_BUDGET:
+        # The backend did not leave room for the definition. Keep its ranked sources.
         combined_injection = injection_text
-        combined_tokens = tokens_used
-
     if not combined_injection:
         return body_bytes, 0, [], ""
+    combined_tokens = _cost(combined_injection)
 
-    # Apply skeleton extraction to code blocks in injection text (code-body
-    # elision when the extractor is available). No fixed savings percentage is
-    # asserted here — any such claim must be backed by a committed benchmark.
     _t4 = time.perf_counter()
     if SKELETON_ENABLED:
-        combined_injection = _inject_skeleton_into_blocks(combined_injection)
-        combined_tokens = count_tokens(combined_injection)
+        skeleton = _inject_skeleton_into_blocks(combined_injection)
+        skeleton_tokens = _cost(skeleton)
+        if skeleton and skeleton_tokens <= combined_tokens:
+            combined_injection = skeleton
+            combined_tokens = skeleton_tokens
     _t_skeleton_ms = (time.perf_counter() - _t4) * 1000
 
     _t5 = time.perf_counter()

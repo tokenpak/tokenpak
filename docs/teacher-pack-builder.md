@@ -30,6 +30,13 @@ Validation report includes:
 - stale/missing refs (`stale_refs`)
 - token budget warnings (`token_budget_warnings`)
 
+Both files carry the same `source_fingerprint`. It covers the text of each note
+and the command names, so any edit of the text changes it. Line-end
+style does not count. Regenerate older
+reports once before you compare fingerprints. The link check reads
+`[text](path)` and `[[Note#Heading|label]]` links to local files. It does not
+check web addresses or headings.
+
 ## Governance / review workflow
 
 1. Regenerate when vault structure, frontmatter conventions, or command intents change.

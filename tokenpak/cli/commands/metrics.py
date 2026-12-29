@@ -9,7 +9,7 @@ Usage:
 
 from __future__ import annotations
 
-import json
+from tokenpak import _json_output
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -108,7 +108,7 @@ def cmd_history(args=None) -> None:
     summary = store.daily_summary(days=days)
 
     if raw:
-        print(json.dumps(summary, indent=2))
+        print(_json_output.dumps(summary, indent=2))
         return
 
     print(f"TOKENPAK  |  Metrics History (last {days} days)\n{SEP}\n")

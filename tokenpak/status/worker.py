@@ -421,12 +421,14 @@ def _snapshot_with_merged_ttl(snapshot, merged: dict):
 
 
 def refresh(directory: Path, proxy: str, routing_mode: str) -> bool:
-    """Write the current session's status files; False when the proxy timed out."""
+    """Write the current session's status files; False when the proxy timed out or is busy."""
     global _last_written
     session = current_session()
     if not session:
         return True
     snapshot = fetch_snapshot(session, proxy, routing_mode=routing_mode)
+    if snapshot.busy:
+        return False  # The last values stay until they expire.
     pending = pending_version()
     # Cache key is validated by current_session before it reaches any path.
     cache = directory / "status"

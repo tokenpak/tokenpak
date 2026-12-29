@@ -8,7 +8,9 @@ contexts that don't import the full proxy stack (e.g. unit tests, the
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Literal, Optional
 
@@ -44,6 +46,56 @@ class RiskEstimate:
     _largest: tuple[RiskEstimate, ...] = field(default=(), repr=False, compare=False)
     # Of a batch: the body as one request, without a look into the requests.
     _whole: RiskEstimate | None = field(default=None, repr=False, compare=False)
+    # The cost without the allowance for unreadable input. Only a hard limit compares it.
+    _readable_cost_usd: float | None = field(default=None, repr=False, compare=False)
+
+
+# ---------------------------------------------------------------------------
+# Money
+#
+# An amount becomes a whole number of micro-dollars once. All sums, differences and
+# comparisons with a dollar limit use these integers, so their order does not matter.
+# Stored and shown amounts are the same integers as dollars, with at most 6 decimals.
+# ---------------------------------------------------------------------------
+
+
+def _micros(usd: float | Decimal) -> int | float:
+    """The nearest whole micro-dollar, read from the decimal text of a float.
+
+    A half goes up. What comes after 12 decimals is the error of binary fractions: a
+    recorded 0.00006749999999999999 is 67.5 micro-dollars, as in the estimate. An amount
+    above zero is at least 1, so that nothing is free. An infinite amount and one that
+    is not a number stay as they are.
+    """
+    if not math.isfinite(usd):
+        return float(usd)
+    exact = usd if isinstance(usd, Decimal) else Decimal(repr(float(usd)))
+    exact = exact.scaleb(12).to_integral_value(ROUND_HALF_UP).scaleb(-6)  # In micro-dollars.
+    whole = int(exact.to_integral_value(ROUND_HALF_UP))
+    return max(whole, 1) if exact > 0 else whole
+
+
+def _usd(micros: int | float) -> float:
+    """Whole micro-dollars as dollars. :func:`_micros` gives the same number back."""
+    return micros / 1_000_000
+
+
+def _cost(*parts: tuple[int, float]) -> Decimal:
+    """The exact cost in dollars of (tokens, dollars for a million tokens)."""
+    return (
+        sum((tokens * Decimal(repr(float(rate))) for tokens, rate in parts), Decimal()) / 1_000_000
+    )
+
+
+def _readable_micros(estimate: RiskEstimate) -> int | float:
+    """The cost of an estimate without its allowance for unreadable input."""
+    if not estimate.unreadable_input_tokens:
+        return _micros(estimate.projected_cost_usd)
+    known = getattr(estimate, "_readable_cost_usd", None)
+    if known is not None:
+        return _micros(known)
+    allowance = _cost((estimate.unreadable_input_tokens, estimate.rates.get("input", 0.0)))
+    return _micros(Decimal(repr(float(estimate.projected_cost_usd))) - allowance)
 
 
 # ---------------------------------------------------------------------------

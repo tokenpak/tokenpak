@@ -89,7 +89,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1920,7 +1920,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if codings:
                 if lengths or codings != ["chunked"]:
                     raise ValueError("Send the body with Content-Length, or in chunks only.")
+                path = getattr(self, "path", "").split("?")[0]
+                timed = path == "/v1/messages/session-economics"
+                if timed:
+                    self._client.deadline = time.perf_counter() + self._economics_body_seconds
                 body = read_chunked(self.rfile, body_limit())
+                # Kept after an error: the answer below reads it, and the connection ends.
+                if timed:
+                    self._client.deadline = None
                 del headers["Transfer-Encoding"]
                 headers["Content-Length"] = str(len(body))
                 self.rfile.close()
@@ -1930,6 +1937,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     raise ValueError("Content-Length is not one number.")
                 if int(length) > MOST_DECLARED:
                     raise BodyTooLarge(MOST_DECLARED)
+        except _ClientStalled:
+            if self._client.deadline is None or time.perf_counter() < self._client.deadline:
+                raise  # The general limit for clients has its own answer.
+            self._send_policy_refusal(
+                408, "request_timeout", "The request body did not arrive in time."
+            )
+            return False
         except BodyTooLarge as exc:
             self._send_policy_refusal(413, "request_too_large", str(exc))
             return False
@@ -7798,6 +7812,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(resp_body)
 
+    #: Each evaluation reads the ledger. Callers that gave up and asked again would pile up.
+    _economics_slots = threading.BoundedSemaphore(2)
+    _economics_body_seconds = 5.0
+
     def _handle_session_economics(self) -> None:
         """Serve deterministic completed-session economics without upstream I/O."""
         from tokenpak._paths import monitor_db
@@ -7812,6 +7830,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             *,
             status: int = 400,
             error_type: str = "invalid_request_error",
+            retry_after: int | None = None,
         ) -> None:
             body = json.dumps(
                 {"error": {"type": error_type, "message": message}},
@@ -7820,6 +7839,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if retry_after is not None:
+                self.send_header("Retry-After", str(retry_after))
             self.end_headers()
             self.wfile.write(body)
 
@@ -7828,7 +7849,28 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             _send_err("Content-Length must be an integer")
             return
-        raw_body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+        raw_body = bytearray() if content_length > 0 else bytearray(b"{}")
+        deadline = time.monotonic() + self._economics_body_seconds
+        before = self.connection.gettimeout()
+        try:
+            while len(raw_body) < content_length:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise _ClientStalled
+                self.connection.settimeout(left)
+                piece = self.rfile.read1(min(content_length - len(raw_body), 65536))
+                if not piece:
+                    break
+                raw_body += piece
+        except _ClientStalled:
+            if time.monotonic() < deadline:
+                raise  # The general limit for clients has its own answer.
+            self._send_policy_refusal(
+                408, "request_timeout", "The request body did not arrive in time."
+            )
+            return
+        finally:
+            self.connection.settimeout(before)
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
@@ -7874,28 +7916,39 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _send_err("now must include a timezone")
                 return
 
-        db_path = monitor_db(mode="read")
-        selection_note = ""
-        if not session_id:
-            # Proxy-owned default: latest completed non-empty ledger session.
-            session_id, selection_note = resolve_default_session_id(db_path)
-
-        try:
-            economics = _build_session_economics_response(
-                session_id,
-                db_path,
-                model_hint=model_hint,
-                now=frozen_now,
-            )
-            response_body = economics.to_json().encode()
-        except Exception:
-            logger.exception("session-economics local ledger evaluation failed")
+        if not self._economics_slots.acquire(blocking=False):
             _send_err(
-                "Session economics could not be computed from the local ledger",
-                status=500,
-                error_type="api_error",
+                "Other session-economics requests are still being computed. Try again later.",
+                status=503,
+                error_type="session_economics_busy",
+                retry_after=5,
             )
             return
+        try:
+            db_path = monitor_db(mode="read")
+            selection_note = ""
+            if not session_id:
+                # Proxy-owned default: latest completed non-empty ledger session.
+                session_id, selection_note = resolve_default_session_id(db_path)
+
+            try:
+                economics = _build_session_economics_response(
+                    session_id,
+                    db_path,
+                    model_hint=model_hint,
+                    now=frozen_now,
+                )
+                response_body = economics.to_json().encode()
+            except Exception:
+                logger.exception("session-economics local ledger evaluation failed")
+                _send_err(
+                    "Session economics could not be computed from the local ledger",
+                    status=500,
+                    error_type="api_error",
+                )
+                return
+        finally:
+            self._economics_slots.release()
 
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -9902,5 +9955,69 @@ def main() -> None:
             print("[tokenpak] PID file removed — clean exit.", flush=True)
 
 
+#: Seconds that Python may take to end after the proxy has stopped. Of the exit handlers
+#: that write queued rows, the guard audit needs at most 2 and the cache writer 4 seconds.
+_EXIT_LIMIT_S = 10
+
+
+def _owns_process() -> bool:
+    """Whether the program that Python started is TokenPak, not a host that runs its code.
+
+    The outermost frame shows it. ``sys.modules["__main__"]`` does not, because
+    ``runpy.run_module(..., alter_sys=True)`` in a host replaces it for a time.
+    """
+    frame: FrameType | None = sys._getframe()
+    program: dict[str, Any] = {}
+    while frame is not None:
+        if frame.f_globals.get("__name__") != "runpy":  # Python itself uses it for ``-m``.
+            program = frame.f_globals
+        frame = frame.f_back
+    if program.get("__name__") != "__main__":
+        return False
+    spec, file = program.get("__spec__"), program.get("__file__")
+    if spec is not None and spec.name.startswith("tokenpak."):
+        return True
+    if file:  # The console script, on Windows a zip file: ``tokenpak.exe/__main__.py``.
+        script = Path(file).parent if Path(file).name == "__main__.py" else Path(file)
+        return script.name.lower().removesuffix(".exe") in {"tokenpak", "tokenpak-main"}
+    from tokenpak._python_spawn import python_module_command
+
+    # Our own start command for a Python without ``-P``.
+    return any(
+        python_module_command(module, version_info=(3, 10))[-1] in sys.orig_argv
+        for module in ("tokenpak", "tokenpak.proxy", "tokenpak.proxy.server")
+    )
+
+
+def _limit_exit_time() -> None:
+    """End this process soon, also when the exit of Python hangs. This never raises.
+
+    Call it only in a process of TokenPak (``_owns_process``) that has nothing else to do.
+    At its exit, Python freezes the daemon threads. If one of them holds a lock that the
+    exit needs, it never ends. After the limit, ``faulthandler`` writes the stack of each
+    thread to stderr and ends the process with code 1. It needs no lock of Python, but it
+    is off for the last steps of the exit. There, ``SIGALRM`` ends the process (POSIX only).
+    """
+    with suppress(Exception):
+        import faulthandler
+
+        try:
+            faulthandler.dump_traceback_later(_EXIT_LIMIT_S, exit=True)
+        except Exception:
+            # No stderr, or one without a file descriptor. ``faulthandler`` keeps this file open.
+            faulthandler.dump_traceback_later(
+                _EXIT_LIMIT_S, exit=True, file=open(os.devnull, "w", encoding="utf-8")
+            )
+    with suppress(Exception):
+        if (
+            hasattr(signal, "alarm")
+            and signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+            and signal.getitimer(signal.ITIMER_REAL)[0] == 0
+        ):
+            signal.alarm(_EXIT_LIMIT_S + 5)
+
+
 if __name__ == "__main__":
     main()
+    if _owns_process():
+        _limit_exit_time()

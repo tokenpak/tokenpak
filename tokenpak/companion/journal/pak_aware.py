@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from tokenpak.telemetry._sqlite_uri import connect_readonly
 from tokenpak.tip.pak import (
     Pak,
     PakAuthority,
@@ -160,7 +161,7 @@ def list_promotion_candidates(
     this surface for diagnostic/status output (``tokenpak pak status``);
     no automatic promotion happens in OSS.
     """
-    conn = _connect(db_path)
+    conn = connect_readonly(db_path)
     conn.row_factory = sqlite3.Row
     try:
         # SQLite has no JSON1 guarantee across distros, so we filter via
@@ -202,7 +203,7 @@ def count_promotion_candidates(db_path: Path, *, session_id: Optional[str] = Non
     Cheap status-line query — used by ``tokenpak pak status``. No row
     materialization. Filters by session when supplied.
     """
-    conn = _connect(db_path)
+    conn = connect_readonly(db_path)
     try:
         like_pattern = '%"is_promotion_candidate": true%'
         if session_id is None:

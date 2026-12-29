@@ -105,6 +105,13 @@ export declare class SpendGuardBlockedError extends TokenPakError {
     readonly projectedCostUsd: number | null;
     readonly pendingId: string | null;
     readonly approvalPrompt: string | null;
+    /**
+     * Whether the same request can still pass: after an answer of the user (`approvalPrompt`),
+     * or when it is sent again later. It does not allow a program to send it again by itself
+     * after HTTP 402. If it is false, the same submission cannot simply be repeated: the
+     * message names what must change first. A request that is still held can be answered on
+     * its own route (model, provider and endpoint).
+     */
     readonly retryable: boolean;
     constructor(message: string, details: SpendGuardErrorDetails);
     get isHardStop(): boolean;

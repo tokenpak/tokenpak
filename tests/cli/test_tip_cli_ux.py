@@ -67,7 +67,11 @@ def test_render_watch_frame_offline_and_live():
         if url.endswith("/health"):
             return {"status": "ok", "in_flight_requests": 1}
         if "/session-economics" in url:
-            return {"spent": {"cost_usd": 1.25, "turns": 7}, "guard": {"state": "ok"}}
+            return {
+                "facts": {"cost_usd": {"state": "observed", "value": 1.25}},
+                "session": {"turns_observed": 7},
+                "runway": {"guard_state": "allow"},
+            }
         if "/cache-audit" in url:
             return {
                 "summary": {
@@ -85,7 +89,7 @@ def test_render_watch_frame_offline_and_live():
     with patch("tokenpak.cli._ui._fetch_json", side_effect=_fake_fetch):
         live = render_watch_frame("http://127.0.0.1:8766", use_color=False)
     assert "[OK]" in live
-    assert "$1.25" in live
+    assert "[ALLOW]  session $1.25 (7 turns)" in live
     assert "92.5% hit" in live
     assert "64.0% input reused" in live
     assert "$14.50 net saved" in live

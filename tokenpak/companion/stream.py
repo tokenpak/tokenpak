@@ -443,7 +443,9 @@ def read_provider_errors(
     if not resolved:
         return []
     try:
-        conn = sqlite3.connect(str(resolved), timeout=5)
+        from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+        conn = connect_readonly(resolved, timeout=5)
         conn.row_factory = sqlite3.Row
         try:
             cur = conn.execute(

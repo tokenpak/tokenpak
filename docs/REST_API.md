@@ -198,6 +198,11 @@ missing counters are never treated as zero. These are partial measurements
 when coverage is incomplete, not full-session totals or inputs to burn,
 runway, or calibration. Older v1 consumers may ignore this object.
 
+The proxy computes two of these requests at a time. Another one gets HTTP 503
+with the type `session_economics_busy` and `Retry-After`. Keep the last value
+and ask again later. A request body that takes longer than 5 seconds gets HTTP
+408.
+
 Supply the stable session identity in `X-Claude-Code-Session-Id` or as
 `session_id` in the JSON body. If both are present, they must match. `model` is
 an optional hint when the ledger does not identify a model unambiguously.

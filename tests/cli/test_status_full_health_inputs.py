@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.json_strict import loads_strict
 from tokenpak.cli.commands import savings, status
 
 MISSING = object()
@@ -236,8 +237,8 @@ def test_raw_preserves_payload(serve, capsys):
     health = {"status": ["\ud800"], "uptime_seconds": float("inf"), "agent_concurrency": [1]}
     serve(health)
     status.run_full(raw=True)
-    assert json.loads(capsys.readouterr().out) == {
-        "health": health,
+    assert loads_strict(capsys.readouterr().out) == {
+        "health": {**health, "uptime_seconds": None},
         "session": {"errors": 0},
         "degradation": None,
     }

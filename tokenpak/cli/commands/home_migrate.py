@@ -14,7 +14,9 @@ Rules, in one place:
   private temporary directory first, so a database with un-checkpointed WAL
   rows is read completely and no ``-wal``/``-shm`` file is touched in place.
 * Symbolic links are never followed or copied through; they are recreated as
-  links with the same target.
+  links with the same target. A junction in the legacy home is reported instead.
+* New content is written to a new, private file beside the target and then moved
+  there, so nothing that already has a temporary-looking name is used or replaced.
 * Nothing is copied byte-for-byte onto a live database. A missing database is
   created from a snapshot through the SQLite backup API; an existing one gets
   rows merged in a transaction. Two request ledgers of different versions get the
@@ -23,8 +25,10 @@ Rules, in one place:
   stores are never mixed. A store that continues the other one is kept or taken as a
   whole. Two stores with different histories are a conflict.
 * Every target file is backed up under ``<canonical>/backups/home-migrate-<utc>/``
-  immediately before it is first modified.
-* The default is a dry run. ``--apply`` writes, and only while TokenPak is idle.
+  immediately before it is first modified. A backup never replaces an earlier one:
+  when the place is taken, the run goes on in a new ``home-migrate-<utc>-<random>/``.
+* The default is a dry run. ``--apply`` writes, and only while TokenPak is idle and
+  no other ``--apply`` runs (:func:`_apply_lock`).
 * Only a clean apply is a finished migration. Any conflict (or a merge that kept
   differing canonical values) leaves the run incomplete: it exits non-zero, says
   which legacy data was not carried over, and records that in the receipt.
@@ -46,10 +50,11 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from codecs import BOM_UTF8
-from contextlib import closing, redirect_stdout, suppress
+from contextlib import closing, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass, field
 from os import fstat
 from pathlib import Path
@@ -95,6 +100,142 @@ class _ApplyStopped(Exception):
     """An item failed during apply and was recorded in the plan."""
 
 
+#: How a file system says that it has no locks at all.
+_NO_LOCKS = {errno.ENOLCK, errno.ENOTSUP, errno.EOPNOTSUPP}
+_NO_NEW_FILES = {errno.EACCES, errno.EPERM, errno.EROFS}
+_LOCK_NAME = ".home-migrate.lock"
+
+
+def _lock_file(fd: int) -> None:
+    """Lock *fd* until it is closed, or raise :class:`OSError` when another holds it."""
+    try:
+        import fcntl
+    except ImportError:
+        try:
+            import msvcrt
+        except ImportError:
+            raise OSError(errno.ENOTSUP, "this platform has no file locks") from None
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _note_no_lock(reason: str) -> None:
+    _emit(
+        f"Note: {reason}, so nothing stops a second home migration. Do not start one now.",
+        file=sys.stderr,
+    )
+
+
+def _open_lock(path: Path) -> int:
+    """Open and lock *path*, which an earlier run may be removing right now."""
+    for _ in range(10):
+        _write_stat(path)  # Do not create the target of a dangling link.
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0), 0o600)
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode):
+                raise OSError(errno.EINVAL, "the lock must be a regular file", str(path))
+            try:
+                _lock_file(fd)
+            except OSError as error:
+                if error.errno in (errno.EACCES, errno.EAGAIN):
+                    raise _Busy("another home migration is running") from error
+                if error.errno not in _NO_LOCKS:
+                    raise
+                _note_no_lock("this file system has no locks")
+            # Windows does not remove an open file. Elsewhere the last holder may
+            # have removed this one, and then the lock keeps nobody out.
+            with suppress(FileNotFoundError):
+                if os.name == "nt" or os.path.samestat(opened, os.stat(path)):
+                    return fd
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+    raise _Busy("another home migration is running")
+
+
+_apply_mutex = threading.RLock()
+_apply_locked = False  # only read and written by the thread that holds _apply_mutex
+
+
+@contextmanager
+def _apply_lock(home: Path) -> Iterator[None]:
+    """Let one ``--apply`` at a time write to the canonical *home*; else :class:`_Busy`.
+
+    Two applies would both read the canonical records before either appended to
+    them. The empty lock file is in the home, and goes when the apply ends. So does
+    a home that was made for it and is still empty, because an existing home
+    changes where other code looks for an install. The system releases the lock of
+    a process that dies; the file it leaves is used again. ``run`` and the
+    ``build`` it calls share one lock.
+    """
+    global _apply_locked
+
+    if not _apply_mutex.acquire(blocking=False):
+        raise _Busy("another home migration is running")
+    try:
+        if _apply_locked or (os.path.lexists(home) and not home.is_dir()):
+            yield  # Nothing can be written below a file or a dangling link.
+            return
+        path = home / _LOCK_NAME
+        made = False
+        fd = None
+        try:
+            for attempt in range(10):
+                try:
+                    if _write_stat(home) is None:
+                        _mkdirs(home)
+                        made = True
+                    fd = _open_lock(path)
+                    break
+                except (FileExistsError, FileNotFoundError):
+                    # Another run made or removed the home in between.
+                    if attempt == 9 or os.path.lexists(path):
+                        raise
+                except OSError as error:
+                    if error.errno not in _NO_NEW_FILES or os.path.lexists(path):
+                        raise
+                    # The run may still reach its folders, and reports what it cannot write.
+                    _note_no_lock(f"{home} takes no new files")
+                    break
+        except (OSError, _Busy) as error:
+            if made:
+                with suppress(OSError):
+                    home.rmdir()
+            if isinstance(error, _Busy):
+                raise
+            raise _Busy(f"could not take the migration lock {path} ({error})") from error
+        _apply_locked = True
+        try:
+            yield
+        finally:
+            _apply_locked = False
+            if fd is not None:
+                _remove_lock(path, fd)
+            if made:
+                with suppress(OSError):
+                    home.rmdir()  # Fails unless it is still empty.
+    finally:
+        _apply_mutex.release()
+
+
+def _remove_lock(path: Path, fd: int) -> None:
+    """Remove the lock file and release the lock."""
+    empty = os.fstat(fd).st_size == 0  # Anything else is not from this command.
+    if os.name == "nt":
+        os.close(fd)  # An open file cannot be removed, also not by the next run.
+    try:
+        if empty:
+            with suppress(OSError):
+                path.unlink()
+    finally:
+        if os.name != "nt":
+            os.close(fd)
+
+
 @dataclass
 class Item:
     """One line of the plan."""
@@ -126,10 +267,14 @@ class _Ctx:
     stamp: str
     items: list[Item] = field(default_factory=list)
     backed_up: set[Path] = field(default_factory=set)
+    #: Archives this run wrote to. The last one takes the next backup.
+    archives: list[Path] = field(default_factory=list)
     counter: int = 0
 
     @property
     def backup_root(self) -> Path:
+        if self.archives:
+            return self.archives[-1]
         return self.canonical / "backups" / f"home-migrate-{self.stamp}"
 
     def tmp(self, suffix: str = "") -> Path:
@@ -160,6 +305,15 @@ def _write_stat(path: Path) -> Optional[os.stat_result]:
         return None
 
 
+def _is_special(path: Path) -> bool:
+    """A FIFO, socket or device, also behind a link. Opening one can block for good."""
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        return False  # The caller meets the same error and reports it.
+    return not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))
+
+
 def _mkdirs(path: Path) -> None:
     """Create *path* and any missing parents with mode 0700."""
     todo: list[Path] = []
@@ -179,9 +333,10 @@ def _is_sqlite(path: Path, *, strict: bool = False) -> bool:
 def _snapshot(src: Path, ctx: _Ctx) -> Path:
     """A consistent private copy of a SQLite database, WAL rows included.
 
-    Copies the database and its ``-wal`` into the scratch directory (never the
-    ``-shm``, which is rebuilt), opens that copy, and backs it up into a clean
-    single file. The source files are only read.
+    Copies the database, its ``-wal`` and its ``-journal`` into the scratch directory
+    (never the ``-shm``, which is rebuilt), opens that copy, and backs it up into a
+    clean single file. SQLite takes back there what a crash left uncommitted, and
+    ignores a journal that is empty or was finished. The source files are only read.
     """
     work = ctx.tmp("-snap")
     work.mkdir()
@@ -189,9 +344,20 @@ def _snapshot(src: Path, ctx: _Ctx) -> Path:
     for _ in range(3):
         before = _sizes(src)
         shutil.copyfile(src, copy)
-        wal = Path(str(src) + "-wal")
-        if wal.exists():
-            shutil.copyfile(wal, Path(str(copy) + "-wal"))
+        for suffix in ("-wal", "-journal"):
+            side, private = Path(f"{src}{suffix}"), Path(f"{copy}{suffix}")
+            private.unlink(missing_ok=True)  # From an attempt before a change.
+            if not side.exists():
+                continue
+            try:
+                shutil.copyfile(side, private)
+            except FileNotFoundError:
+                continue  # Just finished: the sizes differ now.
+            except OSError as error:
+                if suffix == "-wal":
+                    raise
+                # Without it, uncommitted rows would pass for good ones.
+                raise sqlite3.DatabaseError(f"cannot read its {suffix}: {error}") from error
         if before == _sizes(src):
             break
     else:
@@ -209,9 +375,16 @@ def _snapshot(src: Path, ctx: _Ctx) -> Path:
     return out
 
 
-def _sizes(src: Path) -> tuple[int, int]:
+def _sizes(src: Path) -> tuple[int, ...]:
     wal = Path(str(src) + "-wal")
-    return (src.stat().st_size, wal.stat().st_size if wal.exists() else -1)
+    journal = Path(str(src) + "-journal")
+    sizes = (src.stat().st_size, wal.stat().st_size if wal.exists() else -1)
+    try:
+        info = journal.stat()
+    except OSError:
+        return sizes
+    # A database and a journal of two different transactions must not be paired.
+    return (*sizes, info.st_size, info.st_mtime_ns, src.stat().st_mtime_ns)
 
 
 # --------------------------------------------------------------------------
@@ -219,16 +392,42 @@ def _sizes(src: Path) -> tuple[int, int]:
 # --------------------------------------------------------------------------
 
 
+@contextmanager
+def _staged(dest: Path) -> Iterator[Path]:
+    """A new file (0600) beside *dest* that replaces it when the block succeeds.
+
+    A fixed name could already belong to a link, and a write would go through it.
+    """
+    fd, name = tempfile.mkstemp(
+        prefix=f".{dest.name[:60]}.", suffix=".migrate-tmp", dir=dest.parent
+    )
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        yield tmp
+        os.replace(tmp, dest)
+    except BaseException:
+        with suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def _backup(dest: Path, ctx: _Ctx) -> None:
     """Back up *dest* (once) before it is modified. Apply mode only."""
     if not ctx.apply or dest in ctx.backed_up or _write_stat(dest) is None:
         return
     rel = dest.relative_to(ctx.canonical)
-    target = ctx.backup_root / rel
+    root = ctx.backup_root
+    target = root / rel
     _mkdirs(target.parent)
     existing = _write_stat(target)
-    if existing is not None and not stat.S_ISREG(existing.st_mode):
-        raise OSError(errno.EINVAL, "backup destination must be a regular file", str(target))
+    if existing is not None:
+        if not stat.S_ISREG(existing.st_mode):
+            raise OSError(errno.EINVAL, "backup destination must be a regular file", str(target))
+        # A run in the same second, or a link, put a file here. Keep it.
+        root = Path(tempfile.mkdtemp(prefix=f"{root.name}-", dir=root.parent))
+        target = root / rel
+        _mkdirs(target.parent)
     if _is_sqlite(dest):
         src = sqlite3.connect(str(dest), timeout=1.0)
         try:
@@ -243,6 +442,8 @@ def _backup(dest: Path, ctx: _Ctx) -> None:
         shutil.copy2(dest, target)
     os.chmod(target, _private_mode(dest) or 0o600)
     ctx.backed_up.add(dest)
+    if root not in ctx.archives:
+        ctx.archives.append(root)
 
 
 # --------------------------------------------------------------------------
@@ -505,29 +706,26 @@ def _digest_path(path: Path) -> dict[str, tuple[Any, ...]]:
         conn.close()
 
 
+def _write_db(snap: Path, tmp: Path) -> None:
+    with closing(sqlite3.connect(str(snap))) as reader, closing(sqlite3.connect(str(tmp))) as out:
+        reader.backup(out)
+
+
 def _database_beside(snap: Path, dest: Path, rel: str, ctx: _Ctx, reason: str) -> Item:
     """Keep the canonical database and save the legacy one beside it.
 
     For a database that is not merged row by row, as for any other file that differs.
     """
     side = dest.with_name(dest.name + _LEGACY_SUFFIX)
+    if taken := _side_taken(side):
+        return Item(rel, CONFLICT, f"{reason}; canonical kept, {side.name} {taken}")
     detail = f"{reason}; canonical kept, legacy copy beside it as {side.name}"
     if side.exists() and _is_sqlite_content(side) and _digest_path(side) == _digest_path(snap):
         return Item(rel, CONFLICT, detail, side=side.name)
     if ctx.apply:
         _backup(side, ctx)
-        reader = sqlite3.connect(str(snap))
-        try:
-            tmp = side.with_name(f".{side.name}.migrate-tmp")
-            writer = sqlite3.connect(str(tmp))
-            try:
-                reader.backup(writer)
-            finally:
-                writer.close()
-        finally:
-            reader.close()
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, side)
+        with _staged(side) as tmp:
+            _write_db(snap, tmp)
     return Item(rel, CONFLICT, detail, side=side.name)
 
 
@@ -694,18 +892,9 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     if not dest.exists():
         if ctx.apply:
             _mkdirs(dest.parent)
-            tmp = dest.with_name(f".{dest.name}.migrate-tmp")
-            reader = sqlite3.connect(str(snap))
-            try:
-                writer = sqlite3.connect(str(tmp))
-                try:
-                    reader.backup(writer)
-                finally:
-                    writer.close()
-            finally:
-                reader.close()
-            os.chmod(tmp, _private_mode(src))
-            os.replace(tmp, dest)
+            with _staged(dest) as tmp:
+                _write_db(snap, tmp)
+                os.chmod(tmp, _private_mode(src))
         count = _count_rows(snap)
         return Item(rel, COPY, f"{count} {_plural(count, 'row')}", count)
     if not _is_sqlite(dest):
@@ -767,7 +956,7 @@ def _json_equal(a: Path, b: Path) -> bool:
         return json.loads(a.read_text(encoding="utf-8")) == json.loads(
             b.read_text(encoding="utf-8")
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
 
 
@@ -775,26 +964,49 @@ def _copy_file(src: Path, dest: Path, ctx: _Ctx, *, force_private: bool = False)
     if not ctx.apply:
         return
     _mkdirs(dest.parent)
-    tmp = dest.with_name(f".{dest.name}.migrate-tmp")
-    shutil.copyfile(src, tmp)
-    os.chmod(tmp, 0o600 if force_private else _private_mode(src))
-    os.replace(tmp, dest)
+    with _staged(dest) as tmp:
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o600 if force_private else _private_mode(src))
+
+
+_SPECIAL = "is a FIFO, socket or device; nothing copied"
+_LINKED = "is a link, kept as it is; nothing copied"
+
+
+def _side_taken(side: Path) -> str:
+    """Why the place of a ``.legacy`` copy belongs to something else, or ``""``.
+
+    A dangling link is left to :func:`_backup`, which refuses it.
+    """
+    if _is_special(side):
+        return _SPECIAL
+    return _LINKED if side.is_symlink() and side.exists() else ""
 
 
 _BROKEN_LINK = "canonical entry is a broken symbolic link"
+_WINDOWS_LOOP = 1921  # ERROR_CANT_RESOLVE_FILENAME
 _DANGLING_ENTRY = "canonical entry is a dangling junction or link; nothing copied"
 
 
 def _is_dangling(path: Path) -> bool:
-    """Detect an existing directory entry whose target is missing."""
+    """Detect an existing directory entry whose target is missing or a link loop."""
     try:
         path.stat()
     except (FileNotFoundError, NotADirectoryError):
         return os.path.lexists(path)
-    except OSError:
+    except OSError as error:
         # Let the normal migration path handle errors other than a missing target.
-        pass
+        return error.errno == errno.ELOOP or getattr(error, "winerror", None) == _WINDOWS_LOOP
     return False
+
+
+def _is_junction(path: Path) -> bool:
+    """An NTFS junction or mounted folder, which Python does not report as a link."""
+    try:
+        tag = getattr(path.lstat(), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return bool(tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None))
 
 
 def _process_file(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
@@ -803,6 +1015,9 @@ def _process_file(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     name = src.name
     if name.endswith(".log"):
         return Item(rel, SKIP_LOG, "logs are not carried over")
+    for path, which in ((src, "legacy"), (dest, "canonical")):
+        if _is_special(path):
+            return Item(rel, CONFLICT, f"{which} entry {_SPECIAL}")
     if _is_dangling(src):
         return Item(rel, CONFLICT, "legacy entry is a dangling junction or link")
     if _is_dangling(dest):
@@ -842,6 +1057,8 @@ def _keep_beside(
     The item stays unresolved: the user decides what, if anything, to carry over.
     """
     side = dest.with_name(dest.name + _LEGACY_SUFFIX)
+    if taken := _side_taken(side):
+        return Item(rel, CONFLICT, f"{kept}; {side.name} {taken}")
     detail = f"{kept}; legacy copy beside it as {side.name}"
     if side.exists() and filecmp.cmp(src, side, shallow=False):
         return Item(rel, CONFLICT, detail, side=side.name)
@@ -885,20 +1102,62 @@ def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
 # --------------------------------------------------------------------------
 
 
+#: YAML aliases let a small file describe an endless or exponential amount of
+#: settings. Work on one document, or on one pair of them, stops at these limits.
+_YAML_WORK = 100_000
+_YAML_DEPTH = 64
+
+
+class _YamlLimit(Exception):
+    def __init__(self) -> None:
+        super().__init__("too many or too deeply nested YAML settings to compare")
+
+
+class _YamlWork:
+    """Counts the entries visited and refuses to go on past the limit."""
+
+    def __init__(self) -> None:
+        self.left = _YAML_WORK
+
+    def charge(self, entries: int) -> None:
+        self.left -= entries
+        if self.left < 0:
+            raise _YamlLimit()
+
+
 def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
     """The settings in one YAML document, or ``None`` when *text* is not exactly that.
 
     An empty, comment-only or null document holds no settings. Anything else
     that is not a single mapping (a list, a scalar, several documents, invalid
     YAML), or has distinct key types that Python dictionaries conflate, is
-    ``None``.
+    ``None``. Raises :class:`_YamlLimit` for a document past the limits.
     """
     try:
         import yaml
     except ImportError:
         return None
 
+    composed, merged = _YamlWork(), _YamlWork()
+
     class _SettingsLoader(yaml.SafeLoader):
+        depth = 0
+
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            composed.charge(1)
+            if self.depth >= _YAML_DEPTH:
+                raise _YamlLimit()
+            self.depth += 1
+            try:
+                return super().compose_node(parent, index)
+            finally:
+                self.depth -= 1
+
+        def flatten_mapping(self, node: Any) -> None:
+            # Runs for each source of a merge key, before its entries are copied.
+            super().flatten_mapping(node)
+            merged.charge(len(node.value))
+
         def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
             mapping = super().construct_mapping(node, deep=deep)
             key_types: dict[Any, type] = {}
@@ -917,6 +1176,8 @@ def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
             data = loader.get_single_data()
         finally:
             loader.dispose()
+    except RecursionError as error:
+        raise _YamlLimit() from error
     except (ValueError, yaml.YAMLError, AttributeError, LookupError, TypeError):
         return None  # The last three come from a value that does not fit its tag.
     if data is None:
@@ -933,27 +1194,45 @@ def _load_mapping(path: Path) -> Optional[dict[Any, Any]]:
     return _parse_mapping(text)
 
 
-def _same(a: Any, b: Any, seen: Optional[set[tuple[int, int]]] = None) -> bool:
+def _same(a: Any, b: Any, work: Optional[_YamlWork] = None) -> bool:
     """Equal values of the same types: ``1`` is not ``True`` or ``1.0`` here.
 
     A setting is carried over only when its own value arrives, not one that
     merely compares equal. Mappings and lists YAML anchors share are compared
-    once per pair.
+    once per pair. Aliases can nest without end in a flat text, so no recursion.
     """
-    if type(a) is not type(b):
-        return False
-    if not isinstance(a, (dict, list)):
-        return bool(a == b)
-    seen = set() if seen is None else seen
-    pair = (id(a), id(b))
-    if pair in seen:
-        return True
-    seen.add(pair)
-    if isinstance(a, list):
-        return len(a) == len(b) and all(_same(x, y, seen) for x, y in zip(a, b))
-    if {(type(k), k) for k in a} != {(type(k), k) for k in b}:
-        return False
-    return all(_same(value, b[key], seen) for key, value in a.items())
+    work = _YamlWork() if work is None else work
+    seen: set[tuple[int, int]] = set()
+    pending = [(a, b)]
+    while pending:
+        a, b = pending.pop()
+        if type(a) is not type(b):
+            return False
+        if not isinstance(a, (dict, list, tuple)):
+            work.charge(1 + _size(a) + _size(b))
+            if a != b:
+                return False
+            continue
+        work.charge(1 + len(a) + len(b))
+        if (id(a), id(b)) in seen:
+            continue
+        seen.add((id(a), id(b)))
+        if len(a) != len(b):
+            return False
+        if isinstance(a, (list, tuple)):  # ``!!omap`` and ``!!pairs`` give tuples.
+            pending += zip(a, b)
+        elif {(type(k), k) for k in a} != {(type(k), k) for k in b}:
+            return False
+        else:
+            pending += [(value, b[key]) for key, value in a.items()]
+    return True
+
+
+def _size(value: Any) -> int:
+    """Work that one scalar or set adds: aliases can repeat a long text many times."""
+    if isinstance(value, (str, bytes)):
+        return len(value) // 64
+    return len(value) if isinstance(value, (set, frozenset)) else 0
 
 
 def _compare_settings(
@@ -961,6 +1240,7 @@ def _compare_settings(
     legacy: dict[Any, Any],
     prefix: str = "",
     ancestors: Optional[set[tuple[int, int]]] = None,
+    work: Optional[_YamlWork] = None,
 ) -> tuple[list[str], list[str]]:
     """Dotted names of settings only in *legacy*, and of those set differently.
 
@@ -971,19 +1251,24 @@ def _compare_settings(
     ancestors = set() if ancestors is None else ancestors
     if pair in ancestors:
         return [], []
+    if len(ancestors) >= _YAML_DEPTH:
+        raise _YamlLimit()
+    work = _YamlWork() if work is None else work
+    work.charge(1 + len(canonical) + len(legacy))
     ancestors = ancestors | {pair}
     keys = {(type(k), k) for k in canonical}
     missing: list[str] = []
     differ: list[str] = []
     for key, value in legacy.items():
         name = f"{prefix}{key}"
+        work.charge(_size(name))
         if (type(key), key) not in keys:
             missing.append(name)
         elif isinstance(canonical[key], dict) and isinstance(value, dict):
-            more, other = _compare_settings(canonical[key], value, name + ".", ancestors)
+            more, other = _compare_settings(canonical[key], value, name + ".", ancestors, work)
             missing += more
             differ += other
-        elif not _same(canonical[key], value):
+        elif not _same(canonical[key], value, work):
             differ.append(name)
     return missing, differ
 
@@ -992,6 +1277,7 @@ def _with_missing(
     canonical: dict[Any, Any],
     legacy: dict[Any, Any],
     ancestors: Optional[dict[tuple[int, int], dict[Any, Any]]] = None,
+    work: Optional[_YamlWork] = None,
 ) -> dict[Any, Any]:
     """*canonical* plus the settings only *legacy* has, canonical values winning.
 
@@ -1005,6 +1291,10 @@ def _with_missing(
     ancestors = {} if ancestors is None else ancestors
     if pair in ancestors:
         return ancestors[pair]
+    if len(ancestors) >= _YAML_DEPTH:
+        raise _YamlLimit()
+    work = _YamlWork() if work is None else work
+    work.charge(1 + len(canonical) + len(legacy))
     out = dict(canonical)
     ancestors = {**ancestors, pair: out}
     keys = {(type(k), k) for k in canonical}
@@ -1014,7 +1304,7 @@ def _with_missing(
                 raise ValueError("distinct YAML key types collide")
             out[key] = value
         elif isinstance(canonical[key], dict) and isinstance(value, dict):
-            out[key] = _with_missing(canonical[key], value, ancestors)
+            out[key] = _with_missing(canonical[key], value, ancestors, work)
     return out
 
 
@@ -1051,6 +1341,17 @@ def _merged_text(
     """
     import yaml
 
+    work = _YamlWork()
+
+    class _SettingsDumper(yaml.SafeDumper):
+        def represent_data(self, data: Any) -> Any:
+            # Shared mappings and lists become aliases; shared texts are written out.
+            work.charge(1 + _size(data))
+            return super().represent_data(data)
+
+    def dump(data: dict[Any, Any]) -> str:
+        return str(yaml.dump(data, Dumper=_SettingsDumper, sort_keys=False, line_break=newline))
+
     try:
         expected = _with_missing(canonical, legacy)
     except ValueError:
@@ -1063,10 +1364,10 @@ def _merged_text(
     try:
         if len(top) == len(missing):
             head = text if not text or text.endswith(("\r", "\n")) else text + newline
-            chunk = yaml.safe_dump({k: legacy[k] for k in top}, sort_keys=False, line_break=newline)
+            chunk = dump({k: legacy[k] for k in top})
             tries.append((head + chunk, False))
         if not _uses_references(text):
-            tries.append((yaml.safe_dump(expected, sort_keys=False, line_break=newline), True))
+            tries.append((dump(expected), True))
     except yaml.YAMLError:
         pass  # a value safe_dump cannot write: nothing written is tried
     for candidate, rewrite in tries:
@@ -1080,7 +1381,8 @@ def shadowed_settings(legacy: Path, canonical: Path) -> list[str]:
     """Settings in the legacy ``config.yaml`` that the canonical one lacks.
 
     Only the canonical file is read once both exist, so these are ignored.
-    Empty when either file is missing or does not parse.
+    Empty when either file is missing or does not parse. Raises :class:`_YamlLimit`
+    when the two files are past the limits of a comparison.
     """
     from tokenpak import _paths
 
@@ -1089,7 +1391,10 @@ def shadowed_settings(legacy: Path, canonical: Path) -> list[str]:
     new = _load_mapping(canonical / name) if (canonical / name).is_file() else None
     if old is None or new is None:
         return []
-    return _compare_settings(new, old)[0]
+    try:
+        return _compare_settings(new, old)[0]
+    except RecursionError as error:
+        raise _YamlLimit() from error
 
 
 def _preview(names: list[str], limit: int = 3) -> str:
@@ -1112,7 +1417,15 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     but values differ, so the caller keeps the legacy copy beside the canonical one.
     A canonical file that is a link, or whose settings no write would keep exactly,
     is kept as it is with the legacy copy beside it, and the item stays unresolved.
+    So are two files past the limits of a comparison.
     """
+    try:
+        return _merge_settings(src, dest, rel, ctx)
+    except (_YamlLimit, RecursionError):  # Only raised before the first write.
+        return _keep_beside(src, dest, rel, ctx, kept=f"{_YamlLimit()}; canonical kept")
+
+
+def _merge_settings(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     old = _load_mapping(src)
     try:
         text = dest.read_bytes().decode("utf-8")
@@ -1131,6 +1444,9 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
         return _keep_beside(
             src, dest, rel, ctx, kept=f"{count} not added: canonical is a link, kept as it is"
         )
+    side = dest.with_name(dest.name + _LEGACY_SUFFIX)
+    if differ and _side_taken(side):
+        return _keep_beside(src, dest, rel, ctx)
     merged, rewrite = _merged_text(text, new, old, missing)
     if merged is None:
         return _keep_beside(
@@ -1148,7 +1464,6 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
         detail += " (file rewritten as plain YAML; comments are not kept)"
     side_name = ""
     if differ:
-        side = dest.with_name(dest.name + _LEGACY_SUFFIX)
         side_name = side.name
         detail += f"; canonical kept for {_preview(differ)}, legacy copy beside it as {side.name}"
         if ctx.apply and not (side.exists() and filecmp.cmp(src, side, shallow=False)):
@@ -1156,10 +1471,9 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
             _copy_file(src, side, ctx)
     if ctx.apply:
         _backup(dest, ctx)
-        tmp = dest.with_name(f".{dest.name}.migrate-tmp")
-        tmp.write_bytes(merged.encode("utf-8"))
-        os.chmod(tmp, _private_mode(dest))
-        os.replace(tmp, dest)
+        with _staged(dest) as tmp:
+            tmp.write_bytes(merged.encode("utf-8"))
+            os.chmod(tmp, _private_mode(dest))
     return Item(rel, MERGE, detail, len(missing), side=side_name, unresolved=bool(differ))
 
 
@@ -1211,6 +1525,12 @@ def _process_entry(src: Path, dest: Path, rel: str, ctx: _Ctx) -> None:
     if src.is_symlink():
         ctx.items.append(_process_link(src, dest, rel, ctx))
         return
+    if _is_junction(src):
+        detail = "legacy entry is a dangling junction or link"
+        if not _is_dangling(src):
+            detail = f"legacy entry is a junction -> {os.readlink(src)}; not followed"
+        ctx.items.append(Item(rel, CONFLICT, detail))
+        return
     if src.is_dir():
         if _is_dangling(dest):
             detail = f"{_BROKEN_LINK}; nothing copied" if dest.is_symlink() else _DANGLING_ENTRY
@@ -1256,6 +1576,96 @@ def _open_by_others(roots: list[Path]) -> list[str]:
     return sorted(held)
 
 
+def _written_ports(text: str) -> list[int]:
+    """Values of ``port`` and ``proxy.port`` in *text*, without building its settings."""
+    from tokenpak.core.runtime._proxy_port import SavedPortError, checked_port
+
+    try:
+        import yaml
+    except ImportError:
+        return []
+    ports: list[int] = []
+    open_maps: list[Optional[list[Any]]] = []  # [key, whether a key is next]; None: a list
+    try:
+        for event in yaml.parse(text, Loader=yaml.SafeLoader):
+            if isinstance(event, yaml.CollectionEndEvent):
+                open_maps.pop()
+                continue
+            if not isinstance(event, yaml.NodeEvent):
+                continue
+            value = event.value if isinstance(event, yaml.ScalarEvent) else None
+            top = open_maps[-1] if open_maps else None
+            if top is not None and top[1]:
+                top[:] = [value, False]
+            elif top is not None:
+                names = [m and m[0] for m in open_maps] if len(open_maps) < 3 else []
+                if value is not None and names in (["port"], ["proxy", "port"]):
+                    with suppress(SavedPortError):
+                        ports.append(checked_port(value, "port"))
+                top[1] = True
+            if isinstance(event, yaml.MappingStartEvent):
+                open_maps.append([None, True])
+            elif isinstance(event, yaml.SequenceStartEvent):
+                open_maps.append(None)
+    except (ValueError, yaml.YAMLError):
+        pass  # What was found before the damage is still worth asking.
+    return ports
+
+
+def _ports_to_ask() -> Optional[list[int]]:
+    """Where the proxy may listen when the saved port cannot be looked up safely.
+
+    The lookup reads each settings file that may hold the port. A special file
+    would block it for good, and a file past the YAML limits can keep it busy
+    without end. Then every port the other files name is asked, and the default.
+    ``None`` when the normal lookup is safe.
+    """
+    from tokenpak import _paths
+    from tokenpak.core import config_loader
+    from tokenpak.core.runtime._proxy_port import DEFAULT_PORT
+
+    if os.environ.get("TOKENPAK_PORT", "").strip():
+        return None  # Decides alone; no file is read.
+    override = _paths._config_override()
+    names = (_paths.CONFIG_CANONICAL, *_paths.CONFIG_COMPAT)
+    files = [override] if override else [b / n for b in _paths.read_candidates() for n in names]
+    safe = not any(_is_special(path) for path in files)
+    texts = []
+    for path in files:
+        if path.is_file():
+            with suppress(OSError, ValueError):  # The lookup handles the same error.
+                texts.append(config_loader._decoded(config_loader._content(path)))
+    if safe:
+        try:
+            for text in texts:
+                _parse_mapping(text)
+            return None
+        except _YamlLimit:
+            pass
+    ports = [port for text in texts for port in _written_ports(text)]
+    return list(dict.fromkeys([*ports, DEFAULT_PORT]))
+
+
+def _proxy_reason(*, wait: bool) -> Optional[str]:
+    """Why the proxy is in use, or ``None``."""
+    from tokenpak.cli.commands import update_apply
+    from tokenpak.licensing.daemon_probe import sock_info_path
+
+    if _is_special(sock_info_path()):
+        raise OSError(errno.EINVAL, "is a FIFO, socket or device", str(sock_info_path()))
+    ports = _ports_to_ask()
+    if ports is None:
+        return update_apply.idle_gate()[0] if wait else update_apply.busy_reason()
+
+    def observe() -> dict[str, Any]:
+        first, *others = [update_apply.sample(port) for port in ports]
+        return {**first, "also": others}
+
+    if wait:
+        return update_apply.idle_gate(observe=observe)[0]
+    return update_apply._sample_busy(observe())
+
+
 def busy_reasons(
     legacy: Path, canonical: Path, *, wait: bool = True, read_only: bool = False
 ) -> list[str]:
@@ -1264,12 +1674,10 @@ def busy_reasons(
     With ``read_only``, database locks are read without opening a SQLite
     connection (:func:`_check_no_writer`), so the check changes no file.
     """
-    from tokenpak.cli.commands import update_apply
-
     reasons: list[str] = []
     errors: list[str] = []
     try:
-        reason = update_apply.idle_gate()[0] if wait else update_apply.busy_reason()
+        reason = _proxy_reason(wait=wait)
         if reason:
             reasons.append(f"the proxy is in use ({reason})")
     except OSError as error:
@@ -1356,6 +1764,13 @@ def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Op
 
     Returns the plan and the backup directory used (``None`` if nothing needed one).
     """
+    if apply:
+        with _apply_lock(canonical):
+            return _build(legacy, canonical, apply=True)
+    return _build(legacy, canonical, apply=False)
+
+
+def _build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Optional[Path]]:
     from tokenpak import _paths
 
     state = _paths.product_state_names()
@@ -1372,7 +1787,9 @@ def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Op
                 continue
             else:
                 ctx.items.append(Item(entry.name, KEEP_LEGACY, "not TokenPak state; left in place"))
-        built = ctx.backup_root if ctx.backed_up else None
+        built = ctx.backup_root if ctx.archives else None
+        if len(ctx.archives) > 1:
+            built = canonical / "backups"
         return ctx.items, built
 
 
@@ -1475,6 +1892,28 @@ def run(args: Any) -> int:
     """Entry point for ``tokenpak home migrate``."""
     from tokenpak import _paths
 
+    if (
+        not getattr(args, "apply", False)
+        or os.environ.get(_paths.ENV_VAR, "").strip()
+        or not _paths.legacy_home().is_dir()
+    ):
+        return _run(args)  # Nothing is written, so nothing needs the lock.
+    try:
+        with _apply_lock(_paths.canonical_home()):
+            return _run(args)
+    except _Busy as error:
+        _emit(
+            f"✗ tokenpak home migrate - {error}. Nothing was changed.\n\n"
+            "  Run it again when the other migration has finished and the lock can be taken:\n"
+            "  tokenpak home migrate --apply",
+            file=sys.stderr,
+        )
+        return EXIT_BUSY
+
+
+def _run(args: Any) -> int:
+    from tokenpak import _paths
+
     apply = bool(getattr(args, "apply", False))
     as_json = bool(getattr(args, "as_json", False))
     legacy = _paths.legacy_home()
@@ -1490,7 +1929,10 @@ def run(args: Any) -> int:
         )
         return EXIT_FAILURE
 
-    if not legacy.is_dir():
+    # An entry that leads nowhere is not an absent home: its data may be elsewhere.
+    blocked_root = next((home for home in (legacy, canonical) if _is_dangling(home)), None)
+
+    if not legacy.is_dir() and blocked_root != legacy:
         if as_json:
             print(json.dumps({"applied": False, "items": [], "message": "nothing to migrate"}))
         else:
@@ -1500,9 +1942,9 @@ def run(args: Any) -> int:
     notes: list[str] = []
     idle_check_error = None
     probe_error = None
-    blocked_root = _is_dangling(canonical)
-    if blocked_root:
-        items = [Item(".", CONFLICT, "canonical home is a dangling link or junction")]
+    if blocked_root is not None:
+        which = "legacy" if blocked_root == legacy else "canonical"
+        items = [Item(".", CONFLICT, f"{which} home is a dangling link or junction")]
         backup_dir = None
     elif apply:
         try:
@@ -1545,7 +1987,7 @@ def run(args: Any) -> int:
     if probe_error is not None:
         items = [Item(".", CONFLICT, f"the idle check could not complete: {probe_error}")]
         backup_dir = None
-    elif not blocked_root:
+    elif blocked_root is None:
         try:
             items, backup_dir = build(legacy, canonical, apply=apply)
         except _Busy as error:
@@ -1567,7 +2009,7 @@ def run(args: Any) -> int:
     receipt_error = ""
     receipt = None
     if apply:
-        if not blocked_root:
+        if blocked_root is None:
             try:
                 _write_receipt(legacy, canonical, counts, unresolved)
             except OSError as error:
@@ -1604,8 +2046,8 @@ def run(args: Any) -> int:
         print(json.dumps(_shown_tree(report), indent=2))
         return code
 
-    if blocked_root:
-        _emit(f"CONFLICT  {canonical}  {items[0].detail}. Nothing was changed.")
+    if blocked_root is not None:
+        _emit(f"CONFLICT  {blocked_root}  {items[0].detail}. Nothing was changed.")
         _emit("Restore the target or repair the link before retrying.")
         return code
 
@@ -1752,8 +2194,9 @@ def _write_receipt(
             except FileExistsError:
                 pass
             except PermissionError:
-                # Windows can report EACCES for an existing directory with O_EXCL.
-                if os.name != "nt" or not os.path.isdir(affected):
+                # Windows can report EACCES with O_EXCL for an existing directory or
+                # for a junction whose target is gone.
+                if os.name != "nt" or not os.path.lexists(affected):
                     raise
             else:
                 tmp = affected

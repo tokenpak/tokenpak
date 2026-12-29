@@ -125,7 +125,9 @@ class RecommendationsEngine:
             return conn
         if not Path(self._db_path).exists():
             return None
-        conn = sqlite3.connect(self._db_path)
+        from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+        conn = connect_readonly(self._db_path)
         conn.row_factory = sqlite3.Row
         return conn
 

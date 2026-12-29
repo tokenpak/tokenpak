@@ -25,6 +25,7 @@ from pydantic import model_validator as _model_validator
 
 from tokenpak import _json_output
 from tokenpak.core._local_http_guard import _file_name_part, _LocalHttpGuard
+from tokenpak.security.retention_policy import _EXPORT_ID_FIELDS, _redact_export_value
 
 
 def _require_utf8(value: str) -> str:
@@ -622,10 +623,23 @@ def create_app(
 
     @app.get("/v1/exports/trace/{trace_id}")
     async def export_trace(trace_id: str) -> Response:
-        """Export full trace as downloadable JSON bundle."""
+        """Export full trace as downloadable JSON bundle, without a secret in its texts."""
+
+        def without_secrets(record: Any) -> Any:
+            return _redact_export_value(record, keep=_EXPORT_ID_FIELDS)
+
+        def load() -> dict[str, Any]:
+            stored = _storage.get_trace(trace_id)
+            return {
+                "event": without_secrets(stored.get("event")),
+                "usage": without_secrets(stored.get("usage")),
+                "cost": without_secrets(stored.get("cost")),
+                "segments": [without_secrets(row) for row in stored.get("segments", [])],
+            }
+
         try:
             loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(_executor, lambda: _storage.get_trace(trace_id))
+            result = await loop.run_in_executor(_executor, load)
             if not result.get("event"):
                 raise HTTPException(status_code=404, detail=f"Trace not found: {trace_id}")
             import time as _time
@@ -1026,9 +1040,9 @@ def create_app(
 
         def _query() -> tuple[list[str], list[str], list[str]]:
             try:
-                import sqlite3 as _sqlite3
+                from ._sqlite_uri import connect_readonly
 
-                conn = _sqlite3.connect(db_path)
+                conn = connect_readonly(db_path)
                 cur = conn.cursor()
                 cur.execute(
                     "SELECT DISTINCT provider FROM tp_events WHERE provider != '' ORDER BY provider"

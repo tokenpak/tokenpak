@@ -311,8 +311,10 @@ def _ledger_costs(
 
 def _model_costs(db_path: str, windows: Sequence[int | None]) -> list[dict[str, _ModelCost]]:
     """:func:`_ledger_costs` of a file. One that cannot be read has no requests."""
+    from tokenpak.telemetry._sqlite_uri import connect_readonly
+
     try:
-        with closing(sqlite3.connect(db_path)) as conn:
+        with closing(connect_readonly(db_path)) as conn:
             return _ledger_costs(conn, windows)
     except (sqlite3.Error, TypeError, ValueError):
         return [{} for _ in windows]

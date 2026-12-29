@@ -156,12 +156,12 @@ tokenpak demo # Offline fixture demo
 tokenpak debug list # View recent request traces
 
 # Vault
-tokenpak index # Index directory
-tokenpak vault search # Semantic search
-tokenpak calibrate # Auto-tune performance
+tokenpak index notes # Index a folder
+tokenpak search "checkerboard" # Keyword search in the index
+tokenpak calibrate notes # Measure worker counts
 
 # Routing
-tokenpak route add # Add routing rule
+tokenpak route add --model "claude-3*" --target anthropic/claude-3-haiku-20240307 # Add routing rule
 tokenpak route list # List rules
 ```
 
@@ -208,9 +208,6 @@ pytest
 |--------|-------|
 | Average token reduction | **measure on your workload with `tokenpak savings`** |
 | Local operations | **status, search, cost, and route checks read local state** |
-| Indexing throughput | **2,700+ files/sec** |
-| Search latency | **~23ms** |
-| Cold start overhead | **< 100ms** |
 
 See [ARCHITECTURE.md](architecture.md) for benchmarks.
 

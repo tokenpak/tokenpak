@@ -17,6 +17,8 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any
 
+from tokenpak.alerts.channels import _failure
+
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 5
@@ -33,7 +35,9 @@ def _build_payload(event: str, severity: str, message: str, **kwargs: Any) -> by
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     payload.update(kwargs)
-    return json.dumps(payload).encode()
+    from tokenpak.proxy._retention_policy import _redact_export_value
+
+    return json.dumps(_redact_export_value(payload)).encode()
 
 
 def deliver(url: str, event: str, severity: str, message: str, **kwargs: Any) -> bool:
@@ -62,7 +66,7 @@ def deliver(url: str, event: str, severity: str, message: str, **kwargs: Any) ->
                 logger.error(
                     "Webhook delivery failed after %d attempts: %s",
                     _MAX_RETRIES,
-                    exc,
+                    _failure(exc),
                 )
     return False
 

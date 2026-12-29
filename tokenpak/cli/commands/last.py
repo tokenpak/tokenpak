@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from tokenpak import _paths
+from tokenpak import _json_output, _paths
 from tokenpak.cli._ui import console_text, fmt_usd
 from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_NO_DATA, EXIT_OK
 from tokenpak.proxy._monitor_usage import (
@@ -201,7 +201,7 @@ def run(
     session = data.get("session", {})
 
     if json_output:
-        print(json.dumps(data, indent=2))
+        print(_json_output.dumps(data, indent=2))
         return
 
     if not request:

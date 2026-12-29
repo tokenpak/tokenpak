@@ -23,7 +23,6 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import time
 import urllib.error
 import urllib.request
@@ -485,7 +484,9 @@ def _check_telemetry_visible() -> CheckResult:
     # Secondary: query monitor.db directly
     if _monitor_db_path().exists():
         try:
-            conn = sqlite3.connect(str(_monitor_db_path()))
+            from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+            conn = connect_readonly(_monitor_db_path())
             cur = conn.cursor()
             # Try requests table — use created_at or id as a proxy for recency
             cur.execute(

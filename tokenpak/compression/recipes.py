@@ -308,8 +308,13 @@ class CompressionRecipeEngine:
         recipe_files = sorted(list(root.glob("*.yaml")) + list(root.glob("*.yml")))
         loaded = 0
         for recipe_file in recipe_files:
-            with recipe_file.open("r", encoding="utf-8") as fh:
-                data = yaml.safe_load(fh)
+            try:
+                with recipe_file.open("r", encoding="utf-8") as fh:
+                    data = yaml.safe_load(fh)
+            except (OSError, ValueError, RecursionError, yaml.YAMLError) as exc:
+                # One unreadable file must not take every other recipe down.
+                logger.error("Failed to read recipe %s: %s", recipe_file, exc)
+                continue
             if data is None:
                 logger.warning("Empty recipe file: %s", recipe_file)
                 continue

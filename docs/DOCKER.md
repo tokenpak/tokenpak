@@ -230,20 +230,28 @@ curl http://localhost:8766/health
 
 ### Health Check Response
 
-```json
+The answer has more fields than this example shows. `...` marks the fields that are left out.
+
+```text
 {
- "status": "healthy",
- "version": "1.39.0",
- "uptime_seconds": 3600,
- "request_count": 15000,
- "last_request": "2026-03-10T06:30:00Z"
+  "status": "ok",
+  "version": "1.39.0",
+  "uptime_seconds": 3600,
+  "requests_total": 42,
+  "requests_errors": 0,
+  "is_degraded": false,
+  "is_shutting_down": false,
+  "in_flight_requests": 0,
+  ...
 }
 ```
+
+`status` is `ok`, `degraded` or `shutting_down`. The HTTP status is 200 for each of the three.
 
 ### Kubernetes Liveness Probe
 
 Use a TCP liveness probe so Kubernetes keeps the proxy running while it is
-listening, including when descriptor pressure makes `/health` return HTTP 503.
+listening.
 Use an HTTP readiness probe on `/ready` so Kubernetes can take the unhealthy
 proxy out of Service traffic while it recovers. Do not use `/health` for this:
 for most problems it answers HTTP 200 and names the problem in `status`. The probe comes from outside the container, so set
