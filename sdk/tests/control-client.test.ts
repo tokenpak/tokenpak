@@ -254,6 +254,17 @@ describe('TIP Control-Plane TypeScript SDK', () => {
     expect(parseControlPlaneError(status, own)).toBeNull();
   });
 
+  test('only true is a promise that the request can pass', () => {
+    const read = (type: string, retryable: unknown) =>
+      parseControlPlaneError(402, { error: { type, retryable } }) as SpendGuardBlockedError;
+    for (const sent of [null, 'false', 'true', 1, 0, '', [], {}]) {
+      expect(read('tokenpak_spend_guard_blocked', sent).retryable).toBe(false);
+      expect(read('tokenpak_spend_guard_blocked', sent).isHardStop).toBe(true);
+    }
+    expect(read('tokenpak_spend_guard_blocked', undefined).retryable).toBe(true);
+    expect(read('tokenpak_spend_guard_rolling_cap_blocked', undefined).retryable).toBe(false);
+  });
+
   test('parseRerouteHeaders & tipDirective helpers work cleanly', () => {
     const summary = parseRerouteHeaders({
       'X-TokenPak-Reroute': 'warn_reroute',

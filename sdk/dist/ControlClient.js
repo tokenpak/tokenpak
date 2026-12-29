@@ -144,7 +144,10 @@ function parseControlPlaneError(statusCode, body) {
             projectedCostUsd: typeof err.projected_cost_usd === 'number' ? err.projected_cost_usd : null,
             pendingId: typeof err.pending_id === 'string' ? err.pending_id : null,
             approvalPrompt: typeof err.approval_prompt === 'string' ? err.approval_prompt : null,
-            retryable: Boolean(err.retryable ?? !HARD_STOPS.includes(errType)),
+            // Only `true` promises that the request can pass. Some answers do not have the field.
+            retryable: err.retryable === undefined
+                ? !HARD_STOPS.includes(errType)
+                : err.retryable === true,
             raw: body,
         });
         return Object.assign(found, { statusCode });

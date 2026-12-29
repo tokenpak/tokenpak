@@ -125,6 +125,13 @@ export class SpendGuardBlockedError extends TokenPakError {
   readonly projectedCostUsd: number | null;
   readonly pendingId: string | null;
   readonly approvalPrompt: string | null;
+  /**
+   * Whether the same request can still pass: after an answer of the user (`approvalPrompt`),
+   * or when it is sent again later. It does not allow a program to send it again by itself
+   * after HTTP 402. If it is false, the same submission cannot simply be repeated: the
+   * message names what must change first. A request that is still held can be answered on
+   * its own route (model, provider and endpoint).
+   */
   readonly retryable: boolean;
 
   constructor(message: string, details: SpendGuardErrorDetails) {
@@ -289,7 +296,11 @@ export function parseControlPlaneError(
       pendingId: typeof err.pending_id === 'string' ? err.pending_id : null,
       approvalPrompt:
         typeof err.approval_prompt === 'string' ? err.approval_prompt : null,
-      retryable: Boolean(err.retryable ?? !HARD_STOPS.includes(errType)),
+      // Only `true` promises that the request can pass. Some answers do not have the field.
+      retryable:
+        err.retryable === undefined
+          ? !HARD_STOPS.includes(errType)
+          : err.retryable === true,
       raw: body,
     });
     return Object.assign(found, { statusCode });

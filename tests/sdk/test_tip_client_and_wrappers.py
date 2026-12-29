@@ -248,6 +248,17 @@ def test_parse_control_plane_errors_and_headers():
     assert summary.handoff_pak_path == "/tmp/h.pak.json"
 
 
+@pytest.mark.parametrize("sent", ["false", "true", 1, 0, "", [], {}, None])
+def test_only_true_is_a_promise_that_the_request_can_pass(sent):
+    """The TypeScript SDK reads the field in the same way."""
+    for error_type in ("tokenpak_spend_guard_blocked", "tokenpak_spend_guard_rolling_cap_blocked"):
+        body = {"error": {"type": error_type, "message": "Not sent.", "retryable": sent}}
+        found = parse_control_plane_error(402, body)
+        assert isinstance(found, SpendGuardBlockedError)
+        assert found.retryable is False and found.is_hard_stop
+        assert SpendGuardBlockPayload.from_dict(body).retryable is False
+
+
 def test_tip_directive_formatting_and_reroute_registration():
     assert "reroute" in DIRECTIVE_REGISTRY
     assert TIP_DIRECTIVE_KEYS == frozenset(DIRECTIVE_REGISTRY.keys())

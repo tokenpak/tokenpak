@@ -48,7 +48,22 @@ DEFAULT_PROXY_URL = "http://127.0.0.1:8766"
 
 
 class SpendGuardBlockedError(TokenPakAdapterError):
-    """Raised when TIP Spend Guard pauses or hard-blocks a request (HTTP 402)."""
+    """Raised when TIP Spend Guard pauses or hard-blocks a request (HTTP 402).
+
+    With HTTP 503 the guard could not check the request, for example because it is busy.
+
+    ``retryable`` says whether the same request can still pass: after an answer of the
+    user (``approval_prompt``), or when it is sent again later. It does not allow a
+    program to send it again by itself after HTTP 402. If it is false, the same
+    submission cannot simply be repeated: the message names what must change first. A
+    request that is still held can be answered on its own route (model, provider and
+    endpoint). ``is_hard_stop`` is then true.
+
+    ``tokenpak_spend_guard_reservation_blocked`` is retryable without an answer: other
+    requests that still run hold a part of the cap. The seconds to wait are in
+    ``raw["error"]["retry_after_seconds"]``. When the recorded usage alone reaches the
+    cap, the type is ``tokenpak_spend_guard_rolling_cap_blocked``, a hard stop.
+    """
 
     def __init__(
         self,
@@ -202,6 +217,11 @@ def _safe_mapping(value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("expected mapping field")
     return dict(value)
+
+
+def _read_retryable(err: Mapping[str, Any], err_type: str) -> bool:
+    """Only ``true`` promises that the request can pass. Some answers do not have the field."""
+    return err["retryable"] is True if "retryable" in err else err_type not in _HARD_STOPS
 
 
 def _classify_contract_version(raw: Any) -> tuple[str, str]:
@@ -364,7 +384,7 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
         projected_cost_usd=projected_cost_usd,
         pending_id=_safe_optional_text(err.get("pending_id")),
         approval_prompt=_safe_optional_text(err.get("approval_prompt")),
-        retryable=bool(err.get("retryable", err_type not in _HARD_STOPS)),
+        retryable=_read_retryable(err, err_type),
         raw=body,
     )
     result.status_code = status_code

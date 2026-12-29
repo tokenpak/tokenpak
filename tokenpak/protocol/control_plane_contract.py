@@ -185,7 +185,10 @@ class TokenPakGuardBlockPayload:
             requires_approval=err.get("requires_approval"),
             approval_prompt=err.get("approval_prompt"),
             approval_prompt_available=err.get("approval_prompt_available"),
-            retryable=bool(err.get("retryable", err_type not in _HARD_STOPS)),
+            # Only ``true`` promises that the request can pass, as in both SDKs.
+            retryable=(
+                err["retryable"] is True if "retryable" in err else err_type not in _HARD_STOPS
+            ),
             recovery_status=err.get("recovery_status"),
         )
 

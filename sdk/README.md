@@ -83,6 +83,21 @@ if (err instanceof SpendGuardBlockedError) {
 }
 ```
 
+`err.retryable` says whether the same request can still pass. It is not an instruction to
+send it again: after HTTP 402, a program must not repeat a request by itself.
+
+| Answer | `retryable` | What to do |
+|---|---|---|
+| HTTP 402 with an `approvalPrompt` | `true` | Ask the user. The answer releases or cancels the request. |
+| HTTP 402, `tokenpak_spend_guard_reservation_blocked` | `true` | Nobody can approve it. Other requests that still run hold a part of the cap. Send it again when they have ended. `retry_after_seconds` in `err.raw.error` says how long to wait. |
+| HTTP 402, another type or without an `approvalPrompt` | `true` | Follow `err.message`, then send the request again. |
+| HTTP 503, `tokenpak_spend_guard_unavailable` | `true` | The guard is busy. Send the same request again after `retry_after_seconds` in `err.raw.error`. |
+| Each type | `false` | `isHardStop` is `true`. The same submission cannot simply be repeated. Change first what `err.message` names, or, for a rolling cap, wait until usage has left the window. A request that is still held can be answered on its own route (model, provider and endpoint). |
+
+Some answers do not have the field. The SDK then uses `false` for the
+types that no answer releases, such as `tokenpak_spend_guard_rolling_cap_blocked`, and `true`
+for the others.
+
 ---
 
 ## API Reference
