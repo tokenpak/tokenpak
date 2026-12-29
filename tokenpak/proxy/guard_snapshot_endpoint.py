@@ -68,7 +68,16 @@ def _raw_config() -> dict[str, Any]:
     if os.environ.get("TOKENPAK_CONFIG", "").strip() and not path.exists():
         raise FileNotFoundError(f"TOKENPAK_CONFIG names a missing file: {path}")
     start = {"spend_guard": dict(_limits_from_start())}
-    return config_loader.with_guard_settings(config_loader.read_current(), start)
+    current = config_loader.read_current()
+    # A fixed limit that the file has now replaces the one from the start, but not when it
+    # is no number.
+    now = config_loader.guard_settings(current)
+    before = config_loader.guard_settings(config_loader.load_config())
+    for name in config_loader.FIXED_LIMITS:
+        damaged = now.get(name) is not None and not config_loader.is_number(name, now[name])
+        if damaged and config_loader.is_number(name, before.get(name)):
+            start["spend_guard"][name] = before[name]
+    return config_loader.with_guard_settings(current, start)
 
 
 def _effective_config() -> SpendGuardConfig:
@@ -87,6 +96,8 @@ def _effective_policy(config=None) -> tuple[dict[str, Any], str]:
     for name in ("user_block_tokens", "user_hard_block_tokens"):
         if resolved[name] is None:
             del resolved[name]
+    if not resolved["fixed_limit_unreadable"]:
+        del resolved["fixed_limit_unreadable"]
     digest = hashlib.sha256(
         json.dumps(resolved, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     ).hexdigest()

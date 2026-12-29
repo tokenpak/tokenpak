@@ -501,7 +501,9 @@ def test_a_hard_stop_below_the_hold_refuses():
 def test_a_value_that_is_no_number_is_not_a_limit_of_the_user(value):
     config = load_config({"tokenpak_guard": {"block_tokens": value, "hard_block_tokens": value}})
     assert (config.user_block_tokens, config.user_hard_block_tokens) == (None, None)
-    assert verdict(body(LARGE, 510_000), config).decision in SENT
+    # A damaged value counts the built-in limits, an empty one is not set.
+    expected = SENT if value in (None, "") else ("block",)
+    assert verdict(body(LARGE, 510_000), config).decision in expected
 
 
 def test_the_environment_wins_over_the_file_and_the_new_name_over_the_old(monkeypatch):

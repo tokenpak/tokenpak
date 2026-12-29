@@ -35,8 +35,12 @@ def model_limits(cfg: SpendGuardConfig, model: str) -> dict[str, Any]:
         hold.append((WINDOW, int(window * cfg.default_context_window_percent / 100.0)))
         hard.append((WINDOW, int(window * cfg.hard_stop_context_window_percent / 100.0)))
         user_hold, user_hard = _user_fixed_limits(cfg, model, window)
-        hold += [(USER, user_hold)] if user_hold is not None else []
-        hard += [(USER, user_hard)] if user_hard is not None else []
+        for limits, tokens, own in (
+            (hold, user_hold, cfg.user_block_tokens),
+            (hard, user_hard, cfg.user_hard_block_tokens),
+        ):
+            if tokens is not None:
+                limits.append((BUILT_IN if own is None else USER, tokens))
     else:
         user = cfg.user_block_tokens is not None
         hold.append((USER if user else BUILT_IN, min(cfg.block_tokens, cfg.hard_block_tokens)))

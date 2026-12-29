@@ -423,6 +423,9 @@ class TokenPakGuardConfig:
     # also to the built-in value; None is not set. No other value changes them.
     user_block_tokens: Optional[int] = field(default=None, repr=False)
     user_hard_block_tokens: Optional[int] = field(default=None, repr=False)
+    # One of the two is set to something that is not a number, and to no number elsewhere.
+    # Then the built-in ones also count beside a window, as if there was no window.
+    fixed_limit_unreadable: bool = field(default=False, repr=False)
 
     def fleet_cap(self, name: str, *, tagged: bool) -> float:
         """Return per-fleet cap ``name`` as it applies to a request; 0 is off.
@@ -470,6 +473,25 @@ _log = logging.getLogger(__name__)
 _REPORTED_CAPS: set[tuple[str, str]] = set()
 
 
+def _number(value: Any, caster: Callable[[Any], Any]) -> Any:
+    """``value`` as a number. NaN is none: each comparison with it would switch a limit off."""
+    number = caster(value)
+    if number != number:
+        raise ValueError("NaN is not a number")
+    return number
+
+
+def _report_unreadable(name: str, value: object, effect: str) -> bool:
+    """Say once in the log that a limit is ignored. False for an empty value, which sets none."""
+    if value is None or not str(value).strip():
+        return False
+    shown = repr(value)[:40]
+    if (name, shown) not in _REPORTED_CAPS:
+        _REPORTED_CAPS.add((name, shown))
+        _log.warning("spend_guard: %s is not a number (%s) and is ignored. %s", name, shown, effect)
+    return True
+
+
 def _set_rolling_cap(
     cfg: SpendGuardConfig, attr: str, value: object, caster: Callable[[Any], Any]
 ) -> None:
@@ -484,16 +506,7 @@ def _set_rolling_cap(
             raise ValueError("true is not a number")
         setattr(cfg, attr, caster(value))
     except (TypeError, ValueError):
-        shown = repr(value)[:40]
-        if value is None or not str(value).strip() or (attr, shown) in _REPORTED_CAPS:
-            return
-        _REPORTED_CAPS.add((attr, shown))
-        _log.warning(
-            "spend_guard: %s is not a number (%s) and is ignored. Requests without "
-            "an agent header have no such cap.",
-            attr,
-            shown,
-        )
+        _report_unreadable(attr, value, "Requests without an agent header have no such cap.")
         return
     if attr.startswith("rolling_caps_per_fleet_"):
         cfg.explicit_fleet_caps = tuple(sorted({*cfg.explicit_fleet_caps, attr}))
@@ -593,6 +606,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     """
     import os
 
+    from tokenpak.core.config_loader import FIXED_LIMITS
+
     cfg = TokenPakGuardConfig()
 
     # File defaults — accept ``tokenpak_guard:`` (canonical) plus legacy
@@ -631,6 +646,15 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     # Track which legacy dollar fields the operator explicitly set so we can
     # emit a single DeprecationWarning aggregating them at the end.
     legacy_dollar_set_via: dict[str, str] = {}
+    unreadable: set[str] = set()
+
+    def ignore(name: str, value: object) -> None:
+        if name in _FIXED_LIMITS:
+            effect = "Another value of this limit counts, or else the built-in token limits."
+            if _report_unreadable(name, value, effect):
+                unreadable.add(name)
+        elif name in FIXED_LIMITS:
+            _report_unreadable(name, value, "Another value counts, or else the built-in one.")
 
     if "enabled" in sg:
         cfg.enabled = _coerce_bool_strict(sg["enabled"], name="tokenpak_guard.enabled")
@@ -713,7 +737,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 if k in _FIXED_LIMITS:
                     setattr(cfg, f"user_{k}", getattr(cfg, k))
             except (TypeError, ValueError):
-                pass
+                ignore(k, sg[k])
 
     # Rolling caps — bool + float fields
     if "rolling_caps_enabled" in sg:
@@ -737,11 +761,11 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     ):
         if k in sg:
             try:
-                setattr(cfg, k, float(sg[k]))
+                setattr(cfg, k, _number(sg[k], float))
                 if k in _LEGACY_DOLLAR_FIELDS:
                     legacy_dollar_set_via[k] = "config"
             except (TypeError, ValueError):
-                pass
+                ignore(k, sg[k])
     if "audit_db_path" in sg and sg["audit_db_path"]:
         cfg.audit_db_path = str(sg["audit_db_path"])
 
@@ -917,7 +941,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 _set_rolling_cap(cfg, attr, env[env_key], env_caster)
                 continue
             try:
-                setattr(cfg, attr, env_caster(env[env_key]))
+                setattr(cfg, attr, _number(env[env_key], env_caster))
                 if attr in _FIXED_LIMITS:
                     setattr(cfg, f"user_{attr}", getattr(cfg, attr))
                 if attr in _LEGACY_DOLLAR_FIELDS:
@@ -925,12 +949,14 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                     # the dollar plane and emits the deprecation warning.
                     legacy_dollar_set_via[attr] = env_key
             except (TypeError, ValueError):
-                pass
+                ignore(attr, env[env_key])
 
     if "TOKENPAK_SPEND_GUARD_ACCOUNTING_BASIS" in env:
         cfg.accounting_basis = env["TOKENPAK_SPEND_GUARD_ACCOUNTING_BASIS"]
     if "TOKENPAK_GUARD_ACCOUNTING_BASIS" in env:
         cfg.accounting_basis = env["TOKENPAK_GUARD_ACCOUNTING_BASIS"]
+
+    cfg.fixed_limit_unreadable = any(getattr(cfg, f"user_{name}") is None for name in unreadable)
 
     configured = {name for name, value in sg.items() if value is not None}
     configured |= {attr for key, attr, _ in legacy_env_overrides if key in env}
@@ -1050,11 +1076,15 @@ def _user_fixed_limits(
     """The hold and the hard stop of the user that count beside a known window.
 
     Each is None when it does not count. They are limits of input plus output. A
-    hard stop of 0 is off.
+    hard stop of 0 is off. When one is set but unreadable, the built-in value stands
+    for each that the user did not set.
     """
     from ._context_window import keeps_fixed_limits
 
     hold, hard = cfg.user_block_tokens, cfg.user_hard_block_tokens
+    if cfg.fixed_limit_unreadable:
+        hold = cfg.block_tokens if hold is None else hold
+        hard = cfg.hard_block_tokens if hard is None else hard
     if hard is not None and hard <= 0:
         hard = None
     if (hold is None and hard is None) or not window or window <= 0:

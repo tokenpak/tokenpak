@@ -157,7 +157,21 @@ def _rolling_caps(block: Mapping[str, object]) -> Iterator[tuple[str, object]]:
 
 
 _SWITCH_AND_WINDOW = ("rolling_caps_enabled", "rolling_caps_window_seconds")
-_LIMITS = ("rolling_caps_per_agent_", "rolling_caps_per_fleet_", "rolling_caps_window_seconds")
+#: The token and dollar limits of a request or a session, and the window of the session.
+FIXED_LIMITS = (
+    "block_tokens",
+    "hard_block_tokens",
+    "block_cost_usd",
+    "hard_block_cost_usd",
+    "session_block_cost_usd",
+    "session_window_seconds",
+)
+_LIMITS = (
+    "rolling_caps_per_agent_",
+    "rolling_caps_per_fleet_",
+    "rolling_caps_window_seconds",
+    *FIXED_LIMITS,
+)
 
 
 def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
