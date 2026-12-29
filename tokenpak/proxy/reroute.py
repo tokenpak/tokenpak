@@ -62,6 +62,7 @@ from tokenpak.proxy._monitor_usage import answered as _answered
 from tokenpak.proxy._monitor_usage import count as _count
 from tokenpak.proxy._monitor_usage import history_select as _history_select
 from tokenpak.proxy._request_text import output_limit, request_messages, request_parts
+from tokenpak.telemetry._sqlite_uri import connect_readonly
 
 RerouteMode = Literal["off", "advise", "enforce"]
 RerouteAction = Literal["continue", "warn_reroute", "reroute"]
@@ -777,12 +778,11 @@ def _read_session_cache_context(
         return nothing
 
     try:
-        conn = sqlite3.connect(str(path), timeout=2.0)
+        conn = connect_readonly(path, timeout=2.0)
     except Exception:
         return nothing
 
     try:
-        conn.execute("PRAGMA query_only = ON")
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
         if not cols or "session_id" not in cols:
             return nothing
@@ -1570,12 +1570,11 @@ def scan_recent_reroute_opportunities(
         return empty
 
     try:
-        conn = sqlite3.connect(str(path), timeout=3.0)
+        conn = connect_readonly(path, timeout=3.0)
     except Exception:
         return empty
 
     try:
-        conn.execute("PRAGMA query_only = ON")
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
         if not cols or "session_id" not in cols or "input_tokens" not in cols:
             return empty

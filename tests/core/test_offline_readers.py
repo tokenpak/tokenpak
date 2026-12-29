@@ -29,6 +29,7 @@ from tokenpak.proxy import (
     _dashboard_summary,
     cache_stats,
     forecast_endpoint,
+    reroute,
     session_forecast_calibration,
     time_forecast_calibration,
 )
@@ -112,6 +113,10 @@ def _sessions(path: Path) -> int:
     return SessionFilter(path).query(FilterParams())["total"]
 
 
+def _reroute_scan(path: Path) -> int:
+    return reroute.scan_recent_reroute_opportunities(path)["sessions_scanned"]
+
+
 def _dashboard(path: Path) -> int:
     return _dashboard_summary.window_totals(str(path), 24, 0)["window"]["requests"]
 
@@ -133,6 +138,7 @@ READERS = {
     "cache stats": lambda path: cache_stats._get_cache_stats_by_window(24, path)["total_requests"],
     "dashboard summary": _dashboard,
     "session filter": _sessions,
+    "reroute status": _reroute_scan,
 }
 
 
@@ -174,6 +180,33 @@ def test_a_reader_beside_a_writer_that_makes_checkpoints(ledger, read):
             done = subprocess.run(command, capture_output=True, text=True, timeout=60, check=True)
             assert done.stdout.split() == [str(count)]
             assert Path(f"{ledger}-wal").exists()
+
+
+def test_the_cache_state_of_a_session_keeps_the_log(ledger):
+    """`tokenpak reroute check --session` reads the last request, which is only in the -wal."""
+    offline(ledger)
+    before = files(ledger)
+    assert reroute._read_session_cache_context(ledger, "new")[2:4] == (10, "m")
+    assert files(ledger) == before
+
+
+def test_the_notices_of_the_dashboard_keep_the_log(ledger, monkeypatch):
+    pytest.importorskip("fastapi")
+    from tokenpak.telemetry.dashboard import dashboard
+
+    source = ledger.with_name("other.db")
+    with closing(writer(source)) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        add(db, "s")
+        db.execute("UPDATE requests SET status_code = 500, compilation_mode = 'miss'")
+        for suffix in ("", "-wal"):
+            shutil.copyfile(f"{source}{suffix}", f"{ledger}{suffix}")
+    before = files(ledger)
+    monkeypatch.setattr(dashboard, "_NOTIFICATIONS", type(dashboard._NOTIFICATIONS)())
+    assert dashboard._detect_cost_spike(str(ledger)) == []
+    assert len(dashboard._check_cache_miss_rate(str(ledger))) == 1
+    assert len(dashboard._check_recent_errors(str(ledger))) == 1
+    assert files(ledger) == before
 
 
 def test_a_checkpoint_during_a_read_loses_no_row(ledger):
