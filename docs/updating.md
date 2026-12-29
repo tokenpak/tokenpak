@@ -47,10 +47,16 @@ successful command shows:
 - Set `TOKENPAK_NO_UPDATE_CHECK=1` to disable both the check and notification.
 
 The local update-check state contains only your consent choice, attempt time,
-latest public version, and skipped release. The check is a bodyless HTTPS GET to
+latest public version with the Python that it needs, and skipped release. The check is a bodyless HTTPS GET to
 `https://pypi.org/pypi/tokenpak/json`; it sends no TokenPak project, prompt,
 completion, usage, credential, file, tool-inventory, vault, or proxy-log data.
 Ordinary network transport metadata remains visible to PyPI.
+
+If the newest release needs a newer Python than yours, TokenPak offers the newest
+release that your Python can install. One line names the release that you cannot
+install and the Python that it needs. The daily check shows this line once for each
+request to PyPI. If no release works with your Python, `tokenpak update` says so and
+installs nothing.
 
 Manage the saved preference without making a request:
 
@@ -94,7 +100,7 @@ tokenpak update --check-status # Show automatic-check consent/cache state
 tokenpak update --enable-checks # Enable automatic checks (no request now)
 tokenpak update --disable-checks # Disable automatic checks (no request)
 tokenpak update --dry-run # Preview changes
-tokenpak update --force # Update even if already up to date
+tokenpak update --force # Run the installation and restart the proxy even if already up to date
 tokenpak update --core-only # Skip config merge
 ```
 
@@ -102,8 +108,11 @@ tokenpak update --core-only # Skip config merge
 
 1. Check PyPI for latest `tokenpak` version
 2. Download and install with the program that installed TokenPak (pip, pipx or uv)
-3. If proxy was running → restart it
-4. Refresh the configured TokenPak version lock with the new version and hash
+3. Read the version that is installed now. If the program changed nothing, say so and stop
+   here. With `--force`, continue: the proxy restarts and the lock names the version that is
+   still installed
+4. If proxy was running → restart it
+5. Refresh the configured TokenPak version lock with the new version and hash
 
 ## Multi-Agent Environments
 
