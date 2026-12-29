@@ -28,6 +28,7 @@ from tests.proxy.test_upstream_attempt_records import (
     proxy,  # noqa: F401
 )
 from tokenpak.proxy import server, tokenpak_guard
+from tokenpak.proxy.tokenpak_guard.request_accounting import RequestAccounting
 
 pytestmark = pytest.mark.needs_proxy
 
@@ -504,21 +505,29 @@ def test_an_approved_request_without_a_free_slot_records_no_send(agent, provider
 
 
 @pytest.mark.parametrize("provider", [False], indirect=True, ids=["not-listening"])
-def test_a_refused_connection_is_recorded_as_an_attempt_and_a_released_reservation(agent):
-    """The provider got nothing, but the attempt is counted before the connection.
-
-    Only the release shows that nothing was sent. The state of the attempt still waits for
-    a usage row, which never comes.
-    """
-    client = agent()
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("tries", [1, 2])
+def test_a_refused_connection_is_recorded_as_unsent(agent, monkeypatch, tries, stream):
+    monkeypatch.setenv("TOKENPAK_UPSTREAM_RETRIES", str(tries))
+    counted = []
+    send_failed = RequestAccounting.send_failed
+    monkeypatch.setattr(
+        RequestAccounting,
+        "send_failed",
+        lambda *args: counted.append(args[0].attempts) or send_failed(*args),
+    )
+    client = agent(stream)
     client.say(TASK)
     assert client.say("yes").status == 502
-    assert client.trace[-1] == (502, 0, ["consumed"])
     client.settle()
+    assert counted == list(range(1, tries + 1))
     ticket = _only(client, "guard.db", "budget_reservations")
     assert (ticket["status"], ticket["actual_cost_usd"]) == ("released", None)
-    attempt = _only(client, "guard.db", "budget_guard_coverage", "reservation_id != ''")
-    assert (attempt["attempts"], attempt["state"]) == (1, "awaiting_usage")
+    # The row still names the reservation that was released.
+    name = ticket["reservation_id"]
+    attempt = _only(client, "guard.db", "budget_guard_coverage", f"reservation_id='{name}'")
+    assert (attempt["attempts"], attempt["state"]) == (0, "unsent")
+    assert attempt["ended_at"] is not None
     assert client.rows("monitor.db", "SELECT * FROM requests") == []
 
 

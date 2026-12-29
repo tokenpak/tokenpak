@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import asdict, replace
 from typing import Any
 
 from tokenpak.core import shared_json
+from tokenpak.proxy._failed_send import NOT_SENT_EXCEPTIONS as _NOT_SENT_EXCEPTIONS
 from tokenpak.proxy._failed_send import was_not_processed as _was_not_processed
 
 from .contracts import GuardOutcome, _cost, _micros, _usd
@@ -84,6 +86,7 @@ class RequestAccounting:
         self.ref = None
         self.attempts = 0
         self.unreached = 0
+        self.unsent = 0  # Attempts of which no part left this host.
         self.batch_settled = False
         self.admission_ticket = None
         self.workload = None
@@ -356,6 +359,9 @@ class RequestAccounting:
         """
         if _was_not_processed(exc, answer):
             self.unreached += 1
+        # A refusal of the provider is no such case: it got the request.
+        if answer is None and isinstance(exc, _NOT_SENT_EXCEPTIONS):
+            self.unsent += 1
 
     def release_refused(self) -> None:
         """End the holds of a request that the provider refused and that gets no usage row."""
@@ -499,7 +505,17 @@ class RequestAccounting:
             strict = self.config.accounting_basis == "provider_tokens"
             if self.ref is not None and self.attempts <= (0 if strict else self.unreached):
                 self.store.release_unsent(self.ref)
-            self.store.finish_request(self.coverage_id)
+            if self.attempts and self.attempts == self.unsent and not strict:
+                # No usage row can follow. The count goes down only when it is that of
+                # this request, else the row stays unresolved.
+                self.store._update_coverage(
+                    "UPDATE budget_guard_coverage SET state='unsent', attempts=0, ended_at=? "
+                    "WHERE attempts=? AND coverage_id=? AND ledger_key=?",
+                    self.coverage_id,
+                    (time.time(), self.attempts),
+                )
+            else:
+                self.store.finish_request(self.coverage_id)
             self._finished = True
         except Exception:
             # The durable preflight/hold remains unresolved. Never convert a
