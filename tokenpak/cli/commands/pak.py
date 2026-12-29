@@ -340,13 +340,15 @@ def cmd_pak_inspect(args: Any) -> int:
     )
 
 
-_ALLOW_SECRETS_HELP = "Write the Pak also if it holds a provider key, a cloud key or a private key"
+_ALLOW_SECRETS_HELP = (
+    "Write the Pak also if it holds a key, or a password, token or secret that looks random"
+)
 
 
-def _pak_texts(place: str, node: Any) -> Iterator[tuple[str, str]]:
-    """Each text of a Pak with the file or the field that it is in."""
+def _pak_texts(place: str, node: Any, in_file: bool = False) -> Iterator[tuple[str, str, bool]]:
+    """Each text of a Pak, the file or the field that it is in, and whether it is a file."""
     if isinstance(node, str):
-        yield place, node
+        yield place, node, in_file
     elif isinstance(node, list):
         for item in node:
             yield from _pak_texts(place, item)
@@ -355,14 +357,14 @@ def _pak_texts(place: str, node: Any) -> Iterator[tuple[str, str]]:
         if isinstance(path, str) and path:
             place = path
         for key, value in node.items():
-            yield place or "a field name", key
+            yield place or "a field name", key, False
             if key == "content" and node.get("encoding") == "base64" and isinstance(value, str):
-                yield place, value  # `pak.json` holds it as it is.
+                yield place, value, False  # `pak.json` holds it as it is.
                 with contextlib.suppress(ValueError):
                     value = base64.b64decode(value).decode("latin-1")
             elif key != "content" and isinstance(value, str):
                 value = f'"{key}": "{value}"'  # Some rules need the name of the field.
-            yield from _pak_texts(place or key, value)
+            yield from _pak_texts(place or key, value, key == "content" and "path" in node)
 
 
 def _narrow(text: str) -> str:
@@ -380,10 +382,14 @@ def _shown(text: str) -> str:
     return display_field(redact(redact(_narrow(redact(text))).replace("\0", "")))
 
 
-def _pak_refused(command: str, args: Any, payload: Any) -> bool:
-    """Say why this Pak is not written: a wrong scanner mode, or a key in *payload*.
+_LINES_SHOWN = 5  # For each file and rule. One file can have very many matches.
 
-    What only looks like a secret gives a warning.
+
+def _pak_refused(command: str, args: Any, payload: Any) -> bool:
+    """Say why this Pak is not written: a wrong scanner mode, or a secret in *payload*.
+
+    A complete key refuses, and so does a password, a token or a sign-in header that looks
+    random. What else looks like a secret gives a warning.
     """
     from tokenpak.proxy._retention_policy import (
         _dlp_mode_error,
@@ -397,30 +403,41 @@ def _pak_refused(command: str, args: Any, payload: Any) -> bool:
     if getattr(args, "allow_secrets", False):
         return False
     scanner = _high_confidence_scanner()
-    found: dict[tuple[str, str], bool] = {}
-    for place, text in _pak_texts("", payload):
+    refused: dict[tuple[str, str], list[int]] = {}
+    warned: dict[tuple[str, str], list[int]] = {}
+    for place, text, in_file in _pak_texts("", payload):
         # A zero byte can end a record, belong to UTF-16, or stand in a key.
-        forms = (
-            text.replace("\0", "\n"),
-            _narrow(text).replace("\0", "\n"),
-            text.replace("\0", ""),
-        )
-        for form in dict.fromkeys(forms):
+        forms: dict[str, str] = {}
+        for plain, zero in ((text, "\n"), (_narrow(text), "\n"), (text.replace("\0", ""), "")):
+            forms.setdefault(plain.replace("\0", zero), plain)
+        for form, plain in forms.items():
+            line, counted = 1, 0
             for match in scanner.scan_request_text(form):
-                item = (_shown(place), match.rule_id)
-                found[item] = found.get(item, False) or match._is_key
-    keys = [item for item, is_key in found.items() if is_key]
-    if keys:
-        print(f"✗ tokenpak pak {command} — keys found. Nothing was written.", file=sys.stderr)
-    elif found:
+                found = refused if match._is_key or scanner._is_random_secret(match) else warned
+                lines = found.setdefault((_shown(place), match.rule_id), [])
+                # A value behind JSON escapes has no place in the file.
+                known = form.startswith(match.match_text, match.start)
+                if in_file and known and len(lines) <= _LINES_SHOWN:
+                    if match.start < counted:  # The first match of the next rule.
+                        line, counted = 1, 0
+                    line += plain.count("\n", counted, match.start)
+                    counted = match.start
+                    if line not in lines:
+                        lines.append(line)
+    if refused:
+        print(f"✗ tokenpak pak {command} — secrets found. Nothing was written.", file=sys.stderr)
+    elif warned:
         print(f"⚠️  tokenpak pak {command} — these look like secrets:", file=sys.stderr)
-    for place, rule in keys or found:
-        print(f"   {place}: {rule}", file=sys.stderr)
-    if keys:
+    for (place, rule), lines in (refused or warned).items():
+        where = ", ".join(str(line) for line in sorted(lines)[:_LINES_SHOWN])
+        more = " and more" if len(lines) > _LINES_SHOWN else ""
+        where = f" (line {where}{more})" if where else ""
+        print(f"   {place}: {rule}{where}", file=sys.stderr)
+    if refused:
         print("   Remove them, or use --allow-secrets to write the Pak with them.", file=sys.stderr)
-    elif found:
+    elif warned:
         print("   The Pak holds them. Check them before you share it.", file=sys.stderr)
-    return bool(keys)
+    return bool(refused)
 
 
 def _make_export_dir(out_dir: Path) -> bool:

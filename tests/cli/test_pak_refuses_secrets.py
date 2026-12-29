@@ -44,7 +44,7 @@ def source(tmp_path):
 def refused(result, *lines, command="create"):
     code, out, err = result
     assert code == 1 and out == "" and AWS not in err and PASSWORD not in err
-    assert f"tokenpak pak {command} — keys found. Nothing was written." in err
+    assert f"tokenpak pak {command} — secrets found. Nothing was written." in err
     assert [line.strip() for line in err.splitlines()[1:-1]] == list(lines)
     assert "--allow-secrets" in err
 
@@ -60,24 +60,24 @@ def test_create_names_the_file_and_the_rule(cli, source, tmp_path, monkeypatch, 
     out = tmp_path / "new" / "x.pak.json"
     refused(
         cli("pak", "create", source, "-o", out),
-        "sub/a.env: aws-access-key",
+        "sub/a.env: aws-access-key (line 1, 2)",
     )
     assert not out.parent.exists()
 
 
 @pytest.mark.parametrize(
-    "data",
+    "data, line",
     [
-        f"k {AWS}".encode("utf-16"),
-        f"k {AWS}".encode("utf-16-le"),
-        b"\xff\x00" + AWS.encode(),
-        json.dumps({"k": AWS}).replace("A", "\\u0041").encode(),
+        (f"a\nk {AWS}".encode("utf-16"), " (line 2)"),
+        (f"a\nk {AWS}".encode("utf-16-le"), " (line 2)"),
+        (b"\xff\x00" + AWS.encode(), " (line 1)"),
+        (json.dumps({"k": AWS}).replace("A", "\\u0041").encode(), ""),
     ],
     ids=["utf-16", "utf-16-without-mark", "binary", "json-escape"],
 )
-def test_create_reads_other_encodings(cli, source, tmp_path, data):
+def test_create_reads_other_encodings(cli, source, tmp_path, data, line):
     (source / "x.bin").write_bytes(data)
-    refused(cli("pak", "create", source, "-o", tmp_path / "x.json"), "x.bin: aws-access-key")
+    refused(cli("pak", "create", source, "-o", tmp_path / "x.json"), f"x.bin: aws-access-key{line}")
     assert not (tmp_path / "x.json").exists()
 
 
@@ -106,7 +106,7 @@ def test_create_keeps_an_older_file(cli, source, tmp_path):
     out = tmp_path / "x.json"
     out.write_text("older")
     (source / "a").write_text(AWS)
-    refused(cli("pak", "create", source, "-o", out), "a: aws-access-key")
+    refused(cli("pak", "create", source, "-o", out), "a: aws-access-key (line 1)")
     assert out.read_text() == "older"
 
 
@@ -124,8 +124,8 @@ def test_allowed_secrets_make_the_round_trip(cli, source, tmp_path):
     assert cli("pak", "create", source, "-o", pak, "--allow-secrets")[0] == 0
     refused(
         cli("pak", "export", pak, "-o", restored),
-        "a: aws-access-key",
-        "b: aws-access-key",
+        "a: aws-access-key (line 1)",
+        "b: aws-access-key (line 1)",
         command="export",
     )
     assert not restored.exists()
@@ -142,8 +142,8 @@ def test_what_only_looks_like_a_secret_gives_a_warning(cli, source, tmp_path):
         assert code == 0 and "✅" in out and PASSWORD not in err
         assert f"pak {command[0]} — these look like secrets:" in err
         assert [line.strip() for line in err.splitlines()[1:-1]] == [
-            "a.env: password",
-            "a.env: ssn",
+            "a.env: password (line 1)",
+            "a.env: ssn (line 2)",
         ]
     assert (restored / "a.env").read_bytes() == (source / "a.env").read_bytes()
     assert cli("pak", "create", source, "-o", pak, "--allow-secrets")[2] == ""
@@ -161,7 +161,7 @@ def test_the_name_of_a_field_can_make_a_secret(cli, tmp_path):
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-16"])
 def test_a_zero_byte_hides_no_key(cli, source, tmp_path, data, encoding):
     (source / "environ").write_bytes(data.replace("{}", AWS).encode(encoding))
-    refused(cli("pak", "create", source, "-o", tmp_path / "x"), "environ: aws-access-key")
+    refused(cli("pak", "create", source, "-o", tmp_path / "x"), "environ: aws-access-key (line 1)")
 
 
 @pytest.mark.parametrize("ending", ["", "\0AWS_REGION"])
@@ -317,7 +317,7 @@ def test_a_clean_pak_needs_no_option(cli, source, tmp_path):
     [
         ({"note": {"deep": [f"x {AWS}"]}}, "note: aws-access-key"),
         ({"aws_secret_access_key": "aB3d" * 10}, "aws_secret_access_key: aws-secret-key"),
-        ({"anchors": [{"path": "../a", "content": AWS}]}, "../a: aws-access-key"),
+        ({"anchors": [{"path": "../a", "content": AWS}]}, "../a: aws-access-key (line 1)"),
         (
             {"anchors": [{"path": "a", "encoding": "base64", "content": f"{AWS}*"}]},
             "a: aws-access-key",
@@ -332,7 +332,7 @@ def test_a_clean_pak_needs_no_option(cli, source, tmp_path):
                     }
                 ]
             },
-            "a\\x1b[2J: aws-access-key",
+            "a\\x1b[2J: aws-access-key (line 1)",
         ),
         ({f"x {AWS}": 1}, "a field name: aws-access-key"),
     ],
@@ -360,7 +360,8 @@ def test_export_of_an_installed_and_of_a_vault_pak(cli, tmp_path, monkeypatch):
     payload = {"pak_id": "pak:x", "anchors": [{"path": "a", "content": AWS}]}
     (store / "pak_x.pak.json").write_text(json.dumps(payload))
     out = tmp_path / "out"
-    refused(cli("pak", "export", "pak:x", "-o", out), "a: aws-access-key", command="export")
+    line = "a: aws-access-key (line 1)"
+    refused(cli("pak", "export", "pak:x", "-o", out), line, command="export")
 
     class Vault:
         def to_dict(self):
