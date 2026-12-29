@@ -258,10 +258,15 @@ def _safe_list_traces(
     model: Optional[str],
     agent: Optional[str],
 ) -> list[dict[str, object]]:
-    """List traces, returning empty list on error."""
+    """List traces, returning empty list on error. An empty filter is no filter."""
     try:
         return storage.list_traces(
-            limit=limit, offset=0, provider=provider, model=model, agent_id=agent, since_ts=None
+            limit=limit,
+            offset=0,
+            provider=provider or None,
+            model=model or None,
+            agent_id=agent or None,
+            since_ts=None,
         )
     except TypeError:
         # Older storage API without all params

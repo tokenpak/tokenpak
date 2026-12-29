@@ -149,6 +149,20 @@ def test_a_filter_stays_one_value(client):
     }
 
 
+@pytest.mark.parametrize("page", ["audit", "engineering"])
+def test_an_empty_filter_is_no_filter(client, page):
+    """The Refresh button sends each filter, also those without a value."""
+
+    def traces(**filters):
+        found = Page(client.get(f"/dashboard/{page}", params={"partial": 1, **filters}).text)
+        return {attrs["data-trace-id"] for _tag, attrs in found.tags if "data-trace-id" in attrs}
+
+    first, second = ROWS
+    everything = {first["trace"], second["trace"]}
+    assert traces() == traces(provider="", model="", agent="") == everything
+    assert traces(provider="", model=first["model"], agent="") == {first["trace"]}
+
+
 def test_the_page_has_the_parts_of_the_trace_viewer(client):
     page = Page(client.get("/dashboard/audit").text)
     scripts = [attrs.get("src") for tag, attrs in page.tags if tag == "script"]
