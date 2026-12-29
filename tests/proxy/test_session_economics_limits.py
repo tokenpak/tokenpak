@@ -278,6 +278,13 @@ def test_the_companion_tool_passes_the_shutdown_answer_on(stopping, monkeypatch)
     assert answer == stopping[1]
 
 
+@pytest.mark.parametrize("body", [[], None, "x"])
+def test_the_companion_tool_passes_a_503_without_an_object_on(monkeypatch, body):
+    monkeypatch.setattr(tools, "_proxy_post", lambda *_a: (503, body))
+    answer = json.loads(tools._handle_session_economics(tools.CompanionState(), {}))
+    assert answer == body
+
+
 def test_status_does_not_call_a_stopping_proxy_busy(stopping):
     answer = status._session_economics_json(stopping[0])
     assert answer == {"unavailable": True, "reason": "proxy not reachable"}

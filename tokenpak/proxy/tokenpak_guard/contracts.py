@@ -70,7 +70,7 @@ def _micros(usd: float | Decimal) -> int | float:
     if not math.isfinite(usd):
         return float(usd)
     exact = usd if isinstance(usd, Decimal) else Decimal(repr(float(usd)))
-    exact = exact.scaleb(12).to_integral_value().scaleb(-6)  # In micro-dollars.
+    exact = exact.scaleb(12).to_integral_value(ROUND_HALF_UP).scaleb(-6)  # In micro-dollars.
     whole = int(exact.to_integral_value(ROUND_HALF_UP))
     return max(whole, 1) if exact > 0 else whole
 

@@ -1925,6 +1925,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 if timed:
                     self._client.deadline = time.perf_counter() + self._economics_body_seconds
                 body = read_chunked(self.rfile, body_limit())
+                # Kept after an error: the answer below reads it, and the connection ends.
                 if timed:
                     self._client.deadline = None
                 del headers["Transfer-Encoding"]

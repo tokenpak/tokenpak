@@ -186,14 +186,11 @@ def clear_demo_data() -> dict[str, Any]:
           compression log
         The last two are None if the log was not counted.
     """
-    from tokenpak import _paths
     from tokenpak.telemetry._proxy_stats import _default_demo_path
 
     demo_path = _default_demo_path()
     deleted = sum(_count_events(demo_path))
-    # A home migration can leave a copy in the old home. It would show up again.
-    for home in _paths.read_candidates():
-        (home / demo_path.name).unlink(missing_ok=True)
+    demo_path.unlink(missing_ok=True)
 
     old_demo, remaining = _count_log() or (None, None)
     return {

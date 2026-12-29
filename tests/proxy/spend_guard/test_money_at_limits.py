@@ -23,7 +23,7 @@ from tokenpak.models import known_models
 from tokenpak.proxy._cache_attribution import price_request
 from tokenpak.proxy.tokenpak_guard import estimator, orchestrator, rolling_caps
 from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals
-from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
+from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective, _micros
 from tokenpak.proxy.tokenpak_guard.estimator import (
     _CREATES_BATCH,
     InputSize,
@@ -226,6 +226,7 @@ def test_every_model_counts_the_same_before_and_after_the_answer(tmp_monitor_db)
         (0.1 + 0.2, 0.3),
         (12.3456785, 12.345679),
         (5.5e-17, 0.0),
+        (5e-13, 0.000001),  # Half of the 12th decimal.
         (0.00000001, 0.000001),
     ],
 )
@@ -234,6 +235,7 @@ def test_a_recorded_cost_loses_only_the_error_of_binary_fractions(
 ):
     insert_request(tmp_monitor_db, "s", recorded)
     assert session_cumulative_cost("s", monitor_db_path=tmp_monitor_db) == counted
+    assert _micros(recorded) == _micros(counted)
 
 
 @pytest.mark.parametrize("cost", [9.3e12, 1e200])

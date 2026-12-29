@@ -225,7 +225,11 @@ def _create_new_file(out: Path, content: str) -> None:
         except OSError:
             # No hard links on this filesystem: claim the name, then fill it.
             os.close(os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
-            os.replace(tmp, out)
+            try:
+                os.replace(tmp, out)
+            except OSError:
+                out.unlink(missing_ok=True)  # Our own empty file.
+                raise
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -420,7 +424,8 @@ class RecipeSDK:
         # name / category / description
         if raw["name"] is None or not str(raw["name"]).strip():
             errors.append("Field 'name' must be a non-empty string.")
-        if raw["category"] is None or not str(raw["category"]).strip():
+        category = raw["category"]
+        if isinstance(category, (list, dict, type(None))) or not str(category).strip():
             errors.append("Field 'category' must be a non-empty string.")
         cat = str(raw.get("category", "")).strip()
         if cat and cat not in RECIPE_SCHEMA["known_categories"]:

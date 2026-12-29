@@ -488,8 +488,8 @@ def _default_demo_path() -> "_pathlib.Path":
     """
     from tokenpak import _paths
 
-    found = _paths.resolve_existing("demo_events.jsonl")
-    return found if found is not None else _paths.write_home() / "demo_events.jsonl"
+    # Only the active home: a file of the same name in another home is not ours to clear.
+    return _paths.write_home() / "demo_events.jsonl"
 
 
 MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB

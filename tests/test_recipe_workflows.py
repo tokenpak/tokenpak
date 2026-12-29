@@ -169,6 +169,8 @@ def test_unreadable_recipe_is_a_validation_error(cli, tmp_path, content):
     [
         ({"name": None}, "name"),
         ({"category": None}, "category"),
+        ({"category": ["python", "markdown"]}, "category"),
+        ({"category": {"python": 1}}, "category"),
         ({"pattern": {"match": "extension", "extensions": None}}, "extensions"),
         ({"pattern": {"match": "extension", "extensions": [1]}}, "extensions"),
         ({"pattern": {"match": "content", "keywords": 5}}, "keywords"),

@@ -143,11 +143,13 @@ def test_a_log_that_is_due_for_rotation_is_not_opened(home, monkeypatch, capsys)
     assert "was not counted" in out
 
 
-def test_clear_removes_the_copy_that_a_home_migration_left(home, tmp_path):
+def test_clear_leaves_the_file_of_another_home_and_does_not_read_it(home, tmp_path):
     demo.seed_demo_data(count=2)
     legacy = tmp_path / ".tokenpak"
     legacy.mkdir()
-    (legacy / "demo_events.jsonl").write_bytes((home / "demo_events.jsonl").read_bytes())
+    other = legacy / "demo_events.jsonl"
+    other.write_bytes((home / "demo_events.jsonl").read_bytes())
 
     assert demo.clear_demo_data()["deleted_events"] == 2
+    assert other.exists()
     assert ModelAnalyzer().load_from_file() == {}
