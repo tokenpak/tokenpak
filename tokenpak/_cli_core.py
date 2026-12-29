@@ -5859,6 +5859,7 @@ def cmd_check_alerts(args: CommandArgs) -> None:
     """Evaluate alert rules and return exit code 1 if any fired."""
     from .alerts import check_alerts
     from .alerts.channels import _wait
+    from .proxy._retention_policy import _redact_export_value
 
     deliveries: list = []
     fired = check_alerts(_deliveries=deliveries)
@@ -5872,7 +5873,7 @@ def cmd_check_alerts(args: CommandArgs) -> None:
         msg = rule.message
         if value is not None and "{value" in msg:
             msg = msg.format(value=value)
-        print(f"⚠️ {msg}")
+        print(f"⚠️ {_redact_export_value(msg)}")
 
     print(f"\n{len(fired)} alert(s) fired.", flush=True)
     for failed in _wait(deliveries):
@@ -8938,21 +8939,12 @@ def cmd_goals_export(args: CommandArgs) -> None:
     from pathlib import Path
 
     from tokenpak._console import console_text
-    from tokenpak.proxy._retention_policy import _high_confidence_scanner
-
-    redact = _high_confidence_scanner().redact
-
-    def clean(value: object) -> object:
-        if isinstance(value, str):
-            return redact(value)
-        if isinstance(value, dict):
-            return {clean(key): clean(item) for key, item in value.items()}
-        return [clean(item) for item in value] if isinstance(value, list) else value
+    from tokenpak.proxy._retention_policy import _redact_export_value
 
     manager = _get_goal_manager()
     goals_list = manager.list_goals()
 
-    export = clean(
+    export = _redact_export_value(
         {
             "goals": [g.to_dict() for g in goals_list],
             "progress": {gid: p.to_dict() for gid, p in manager.progress.items()},

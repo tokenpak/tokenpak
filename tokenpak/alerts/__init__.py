@@ -363,10 +363,10 @@ def check_alerts(
 
     # Dispatch fired alerts to configured delivery channels (fire-and-forget)
     if fired:
-        try:
-            from .channels import dispatch
+        from .channels import dispatch
 
-            for rule, value in fired:
+        for rule, value in fired:
+            try:
                 msg = rule.message
                 if value is not None and "{value" in msg:
                     msg = msg.format(value=value)
@@ -379,8 +379,8 @@ def check_alerts(
                 )
                 if _deliveries is not None:
                     _deliveries.extend(started)
-        except Exception:
-            pass  # Never let channel errors affect alert evaluation
+            except Exception:
+                pass  # Never let channel errors affect alert evaluation or another rule
 
     return fired
 

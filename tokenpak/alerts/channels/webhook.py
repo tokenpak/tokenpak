@@ -35,9 +35,9 @@ def _build_payload(event: str, severity: str, message: str, **kwargs: Any) -> by
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     payload.update(kwargs)
-    from tokenpak.proxy._retention_policy import _high_confidence_scanner
+    from tokenpak.proxy._retention_policy import _redact_export_value
 
-    return _high_confidence_scanner()._redact_request_text(json.dumps(payload)).encode()
+    return json.dumps(_redact_export_value(payload)).encode()
 
 
 def deliver(url: str, event: str, severity: str, message: str, **kwargs: Any) -> bool:

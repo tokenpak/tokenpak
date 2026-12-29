@@ -100,13 +100,13 @@ def _failure(exc: BaseException) -> str:
     return type(reason if isinstance(reason, BaseException) else exc).__name__
 
 
-def _send(
-    ch: dict[str, Any], event: str, severity: str, message: str, extra: dict[str, Any]
-) -> bool:
+def _send(ch: Any, event: str, severity: str, message: str, extra: dict[str, Any]) -> bool:
     """Send to one configured channel; ``False`` also when its settings are not complete."""
     from . import email as email_channel
     from . import slack, telegram, webhook
 
+    if not isinstance(ch, dict):
+        return False
     ch_type = ch.get("type")
     if ch_type == "webhook":
         url = ch.get("url", "")
@@ -145,8 +145,8 @@ def _send(
 class _Delivery:
     """One alert on its way to one channel, in a daemon thread of its own."""
 
-    def __init__(self, number: int, ch: dict[str, Any], *alert: Any) -> None:
-        kind = ch.get("type")
+    def __init__(self, number: int, ch: Any, *alert: Any) -> None:
+        kind = ch.get("type") if isinstance(ch, dict) else None
         known = kind if kind in ("webhook", "slack", "telegram", "email") else "unknown type"
         self.name = f"channel {number} ({known})"
         self.sent: bool | None = None  # None while it runs.
@@ -155,7 +155,7 @@ class _Delivery:
         )
         self.thread.start()
 
-    def _run(self, ch: dict[str, Any], *alert: Any) -> None:
+    def _run(self, ch: Any, *alert: Any) -> None:
         try:
             self.sent = bool(_send(ch, *alert))
         except Exception as exc:  # noqa: BLE001
@@ -169,9 +169,12 @@ def dispatch(event: str, severity: str, message: str, **extra: Any) -> list[_Del
     Each channel has a daemon thread, so delivery never blocks the caller and a dead channel
     does not hold up the next one. A program that ends at once must wait for the result.
     """
+    configured: Any = _load_channel_configs()
+    if not isinstance(configured, list):
+        configured = [configured]
     return [
         _Delivery(number, ch, event, severity, message, extra)
-        for number, ch in enumerate(_load_channel_configs(), 1)
+        for number, ch in enumerate(configured, 1)
     ]
 
 

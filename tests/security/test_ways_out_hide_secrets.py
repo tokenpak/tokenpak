@@ -33,7 +33,8 @@ AWS = "AKIA" + "QZ7RTYLK3MNBV8WX"
 GITHUB = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
 KEY = "-----BEGIN RSA PRIVATE" + " KEY-----\n" + "MIIEowIBAAKCAQEA" * 8
 KEY += "\n-----END RSA PRIVATE" + " KEY-----"
-SECRETS = (AWS, GITHUB, KEY, KEY.splitlines()[1])
+OPAQUE = "q7Zt2Lm9" * 3 + "Xw4R"  # A secret only because of the name before it.
+SECRETS = (AWS, GITHUB, KEY, KEY.splitlines()[1], OPAQUE)
 UNCERTAIN = "call 555-123-4567"
 
 
@@ -57,7 +58,12 @@ def dlp(request, monkeypatch):
 
 def leaks(text):
     """Whether a secret is in *text*, also with the escapes of JSON."""
-    return any(secret in text or json.dumps(secret)[1:-1] in text for secret in SECRETS)
+    forms = [text]
+    for _ in range(4):
+        text = re.sub(r"\\+u([0-9a-f]{4})", lambda found: chr(int(found[1], 16)), text)
+        text = re.sub(r"\\+n", "\n", text)
+        forms.append(text)
+    return any(secret in form for secret in SECRETS for form in forms)
 
 
 def assert_hidden(text):
@@ -452,7 +458,7 @@ def test_the_webhook_about_a_sign_in_hides_a_secret(web, dlp):
 
 
 @pytest.mark.parametrize("about", ["sign-in", "memory"])
-def test_the_telegram_message_outside_the_channels_hides_a_secret(monkeypatch, dlp, about):
+def test_the_telegram_message_outside_the_channels_hides_a_secret(monkeypatch, caplog, dlp, about):
     """Both senders have the address of Telegram in the code, so the request is read here."""
     import urllib.request
 
@@ -466,22 +472,168 @@ def test_the_telegram_message_outside_the_channels_hides_a_secret(monkeypatch, d
         return io.BytesIO(b'{"ok": true}')
 
     monkeypatch.setattr(urllib.request, "urlopen", answer)
+    caplog.set_level("DEBUG")
     if about == "sign-in":
         monkeypatch.setattr(auth_alert, "TELEGRAM_BOT_TOKEN", "token")
         monkeypatch.setattr(auth_alert, "TELEGRAM_CHAT_ID", "chat")
         auth_alert._on_auth_failure(f"p {AWS}", "auth-failure-detected", {"timestamp": GITHUB})
     else:
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
-        monkeypatch.setattr(swap_alert.logger, "disabled", True)  # It shows the message.
         monkeypatch.setattr(swap_alert, "HOSTNAME", AWS)
         monkeypatch.setattr(swap_alert, "_last_alert_time", 0.0)
         monkeypatch.setattr(swap_alert, "_get_swap_mb", lambda: (2048.0, 4096.0, 50.0))
         fired = swap_alert.check_swap_pressure(threshold_mb=1, cooldown_s=0)
         assert fired
     assert len(sent) == 1
-    leaked = leaks(sent[0]) or AWS.lower() in sent[0].lower()
+    shown = sent[0] + caplog.text
+    caplog.clear()
+    leaked = leaks(shown) or AWS.lower() in shown.lower()
     marked = "[redacted:" in sent[0].lower()
     assert (leaked, marked) == (False, True)
+
+
+@pytest.mark.parametrize("answer", ["ok", "refused", "unusable"])
+def test_the_log_about_a_sign_in_does_not_show_the_address(web, caplog, monkeypatch, answer):
+    from tokenpak.security import auth_alert, auth_guard
+
+    private = "private-part-of-the-address"
+    port = {"ok": "", "refused": "", "unusable": "x"}[answer]
+    url = f"{web.url}{port}/{private}"
+    if answer == "refused":
+        web.RequestHandlerClass.do_POST = lambda self: self.send_error(404)
+    monkeypatch.setenv("TOKENPAK_ALERT_WEBHOOK_URL", url)
+    monkeypatch.setattr(auth_guard, "AUTH_GUARD", auth_guard.AuthGuard())
+    caplog.set_level("DEBUG")
+    auth_alert._auto_register_from_env()
+    (hook,) = auth_guard.AUTH_GUARD._handlers
+    hook("p", "auth-failure-detected", {})
+    monkeypatch.setattr(auth_alert, "TELEGRAM_BOT_TOKEN", f"{private}\n")
+    auth_alert._send_telegram("text", "chat")
+    assert "webhook" in caplog.text and "Telegram" in caplog.text
+    assert private not in caplog.text
+
+
+# -- One rule for all of them ----------------------------------------------------------------
+
+
+def structure():
+    """A secret in each kind of place, also where a request to a provider keeps it."""
+    escaped = AWS.replace("A", "\\u0041")
+    return {
+        "list": [GITHUB, {"deep": [KEY]}],
+        AWS: "name",
+        "encrypted_content": AWS,
+        "block": {"type": "thinking", "thinking": GITHUB, "signature": AWS},
+        "mcp_servers": [{"type": "url", "url": "https://h", "authorization_token": GITHUB}],
+        "api_key": OPAQUE,
+        "headers": {"Authorization": f"Bearer {OPAQUE}", "x-api-key": [OPAQUE]},
+        "json": json.dumps({"api_key": OPAQUE, "key": KEY, "in": json.dumps([AWS])}),
+        "escaped": f'["{escaped}"]',
+        "clean": UNCERTAIN,
+    }
+
+
+def _through_webhook(web, **_):
+    WebhookChannel(web.url).send("e", "info", json.dumps(structure()), **structure())
+    WebhookChannel(web.url).send("e", "info", "m", type="thinking", extra=structure())
+    return web.bodies
+
+
+def _through_sign_in(web, **_):
+    from tokenpak.security.auth_alert import WebhookNotificationHook
+
+    WebhookNotificationHook(web.url)("p", "auth-failure-detected", structure())
+    return web.bodies
+
+
+def _through_slack(web, **_):
+    SlackChannel(web.url).send("e", "info", json.dumps(structure()))
+    return web.bodies
+
+
+def _through_telegram(web, monkeypatch, **_):
+    monkeypatch.setattr(telegram, "_API_BASE", web.url)
+    TelegramChannel("token", "chat").send("e", "info", json.dumps(structure()))
+    return web.bodies
+
+
+def _through_mail(mail, **_):
+    channel = EmailChannel("127.0.0.1", mail.server_address[1], "to@example.com", use_tls=False)
+    channel.send("e", "info", json.dumps(structure()))
+    return [message_from_string(mail.letters[0]).get_payload(decode=True).decode()]
+
+
+def _through_goals(home, capsys, **_):
+    import yaml
+
+    goals(capsys, "add", "--type", "metric", "--target", "1", "--name", "n", "--metric", "m")
+    stored = home / "goals.yaml"
+    data = yaml.safe_load(stored.read_text())
+    data["goals"][0]["metadata"] = structure()
+    stored.write_text(yaml.safe_dump(data))
+    return [goals(capsys, "export")]
+
+
+def _through_fingerprint(**_):
+    from tokenpak.compression.fingerprinting import PrivacyLevel, apply_privacy
+
+    segments = [{"type": key} for key in (AWS, GITHUB, KEY)]
+    found = {"segments": segments, "total_tokens": 3, "more": structure()}
+    return [json.dumps(apply_privacy(found, level)) for level in list(PrivacyLevel)[1:]]
+
+
+def _through_trace(**_):
+    pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
+    from starlette.testclient import TestClient
+
+    from tokenpak.telemetry.server import create_app
+    from tokenpak.telemetry.storage import TelemetryDB
+
+    event = {"trace_id": "t", "provider": "p", "model": "m", "raw": {"tool": structure()}}
+    with TestClient(create_app(storage=TelemetryDB(":memory:"))) as client:
+        client.post("/v1/telemetry/ingest", json={"events": [event]})
+        return [client.get("/v1/exports/trace/t").text]
+
+
+def _through_names(home, **_):
+    name = json.dumps(structure())
+    body, _status, _headers = ExportAPI.handle(b"{}", [{"request_id": "r", "model": name}])
+    tracker = BudgetTracker(db_path=str(home / "budget.db"))
+    try:
+        tracker.record_spend(model=name, cost_usd=0.25, agent=name, request_id="r")
+        return [body.decode(), tracker.export_csv()]
+    finally:
+        tracker.close()
+
+
+WAYS = [value for key, value in list(globals().items()) if key.startswith("_through_")]
+
+
+@pytest.mark.parametrize("way", WAYS, ids=lambda way: way.__name__[9:])
+def test_the_same_structure_leaks_nowhere(home, web, mail, monkeypatch, capsys, way):
+    texts = way(home=home, web=web, mail=mail, monkeypatch=monkeypatch, capsys=capsys)
+    assert texts
+    assert [leaks(text) for text in texts] == [False] * len(texts)
+    assert ["[REDACTED:" in text for text in texts] == [True] * len(texts)
+
+
+def test_only_the_places_of_a_secret_change(web):
+    text = f'{{"key": "{AWS}", "n": 9007199254740993.0, "e": "\\u00e9",  "t": "\\n"}}'
+    entries = {AWS: 1, AWS[:-1] + "Q": 2, "[REDACTED:aws-access-key]": 3, "password": "none"}
+    WebhookChannel(web.url).send("e", "info", text, entries=entries, tool_output=[text])
+    sent = json.loads(web.bodies[0])
+    expected = text.replace(AWS, "[REDACTED:aws-access-key]")
+    assert_same([sent["message"], *sent["tool_output"]], [expected] * 2)
+    first = "[REDACTED:aws-access-key]"
+    names = {first: 1, f"{first} (2)": 2, f"{first} (3)": 3, "password": "none"}
+    assert_same(sent["entries"], names)
+
+
+def test_a_segment_without_a_type_stays_valid():
+    from tokenpak.compression.fingerprinting import PrivacyLevel, apply_privacy
+
+    found = {"segments": [{"token_estimate": 1}], "total_tokens": 1}
+    assert apply_privacy(found, PrivacyLevel.FULL) == found
 
 
 # -- Team templates ------------------------------------------------------------------------

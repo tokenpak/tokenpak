@@ -114,11 +114,13 @@ class WebhookNotificationHook:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 status = resp.getcode()
                 if status < 300:
-                    logger.info("auth_alert: webhook delivered (HTTP %s) to %s", status, self.url)
+                    logger.info("auth_alert: webhook delivered (HTTP %s)", status)
                 else:
-                    logger.warning("auth_alert: webhook returned HTTP %s from %s", status, self.url)
+                    logger.warning("auth_alert: webhook returned HTTP %s", status)
         except Exception as exc:
-            logger.error("auth_alert: webhook delivery failed to %s — %s", self.url, exc)
+            # The text of an error can have the address in it.
+            why = getattr(exc, "code", None) or type(exc).__name__
+            logger.error("auth_alert: webhook delivery failed — %s", why)
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +204,7 @@ def _send_telegram(text: str, chat_id: Optional[str] = None) -> bool:
             logger.warning("auth_alert: Telegram API returned ok=false: %s", body)
             return False
     except Exception as exc:
-        logger.error("auth_alert: Telegram direct API delivery failed: %s", exc)
+        logger.error("auth_alert: Telegram direct API delivery failed: %s", type(exc).__name__)
         return False
 
 
@@ -296,4 +298,4 @@ def _auto_register_from_env() -> None:
             )
     hook = WebhookNotificationHook(url=url, headers=headers)
     register_auth_alert_hook(hook)
-    logger.info("auth_alert: auto-registered WebhookNotificationHook from env (url=%s)", url)
+    logger.info("auth_alert: auto-registered WebhookNotificationHook from env")

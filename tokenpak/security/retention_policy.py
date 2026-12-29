@@ -19,8 +19,8 @@ from __future__ import annotations
 
 __all__: list[str] = []
 
-import json
 import os
+import re
 from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -37,7 +37,6 @@ from tokenpak.security.dlp import (
     VALID_DLP_MODES,
     DLPScanner,
     InvalidDLPModeError,
-    _strict_json,
     high_confidence_rule_ids,
     resolve_dlp_mode,
 )
@@ -713,9 +712,50 @@ def _high_confidence_scanner() -> DLPScanner:
     return scanner
 
 
+#: The escapes of JSON, also those of a JSON text inside another one: ``\\n``, ``\\\\u0041``.
+_ESCAPES = re.compile(r"(?<!\\)\\+(?:u([0-9a-fA-F]{4})|([nrtbf\"/]))")
+_ESCAPED = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
+
+
+def _without_escapes(text: str) -> str:
+    for _ in range(4):  # An escape can give the backslash of the next one.
+        plain = _ESCAPES.sub(
+            lambda m: chr(int(m[1], 16)) if m[1] else _ESCAPED.get(m[2], m[2]), text
+        )
+        if plain == text:
+            break
+        text = plain
+    return text
+
+
+def _redact_text(scanner: DLPScanner, text: str, name: str = "") -> str:
+    """*text* without a secret. Only the places found change; JSON is not written again.
+
+    With *name*, a value that is a secret only because of its name counts too:
+    ``api_key``, ``Authorization``.
+    """
+    text = scanner.redact(text)
+    if name:
+        start = len(name) + 2
+        parts, done = [], 0
+        for found in sorted(scanner.scan(f"{name}: {text}"), key=lambda found: found.start):
+            first, last = max(found.start - start, 0), found.end - start
+            if last <= done:
+                continue  # In the name, or in the last place found.
+            if first >= done:
+                parts += [text[done:first], f"[REDACTED:{found.rule_id}]"]
+            done = last
+        text = "".join([*parts, text[done:]])
+    if "\\" in text:
+        for found in scanner.scan(_without_escapes(text)):
+            if found._is_key:  # Its place in *text* is not known.
+                return f"[REDACTED:{found.rule_id}]"
+    return text
+
+
 @lru_cache(maxsize=256)  # An export repeats a few names in very many rows.
 def _redact_export_text(text: str) -> str:
-    return _high_confidence_scanner().redact(text)
+    return _redact_text(_high_confidence_scanner(), text)
 
 
 def _redact_export_row(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -729,32 +769,32 @@ def _redact_export_row(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _redact_export_value(value: Any, *, keep: Collection[str] = ()) -> Any:
-    """*value* without a secret in any text, also in a list, in an object or in JSON in a text.
+    """*value* without a secret in any text or name, also in lists and objects.
 
-    The fields *keep* of the object itself stay as they are.
+    This is the one rule for data that leaves TokenPak. It leaves out nothing, only the
+    fields *keep* of the object itself stay as they are.
     """
-    redact = _high_confidence_scanner().redact
+    scanner = _high_confidence_scanner()
 
-    def clean(item: Any) -> Any:
+    def clean(item: Any, name: str = "", keep: Collection[str] = ()) -> Any:
         if isinstance(item, str):
-            if item.lstrip()[:1] in ("{", "["):
-                try:
-                    inner = _strict_json(item)
-                    cleaned = clean(inner)
-                    return item if cleaned == inner else json.dumps(cleaned)
-                except (ValueError, RecursionError):
-                    pass  # Not JSON, or JSON that json.dumps would change.
-            return redact(item)
-        if isinstance(item, dict):
-            return {clean(key): clean(entry) for key, entry in item.items()}
-        return [clean(entry) for entry in item] if isinstance(item, (list, tuple)) else item
+            return _redact_text(scanner, item, name)
+        if isinstance(item, (list, tuple)):
+            return [clean(entry, name) for entry in item]
+        if not isinstance(item, dict):
+            return item
+        out: dict[Any, Any] = {}
+        numbers: dict[Any, int] = {}
+        for key, entry in item.items():
+            named = key if isinstance(key, str) else ""
+            new = first = _redact_text(scanner, key) if named else key
+            while new in out:  # Two secrets can have the same placeholder.
+                numbers[first] = numbers.get(first, 1) + 1
+                new = f"{first} ({numbers[first]})"
+            out[new] = entry if key in keep else clean(entry, named)
+        return out
 
-    if isinstance(value, dict):
-        return {
-            key if key in keep else clean(key): entry if key in keep else clean(entry)
-            for key, entry in value.items()
-        }
-    return clean(value)
+    return clean(value, keep=keep)
 
 
 def check_transfer_allowed(

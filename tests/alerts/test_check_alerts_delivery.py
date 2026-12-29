@@ -139,3 +139,36 @@ def test_a_sender_in_the_proxy_does_not_wait(tmp_path, monkeypatch, silent):
     (delivery,) = channels.dispatch("down", "warning", "text")
     took = time.monotonic() - start
     assert took < 1 and delivery.thread.daemon and delivery.sent is None
+
+
+def test_a_wrong_entry_does_not_stop_the_other_channels_and_rules(
+    tmp_path, monkeypatch, capsys, receiver
+):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    configure(tmp_path, None, 7, "text", ["list"], {"type": "webhook", "url": receiver.url})
+    path = tmp_path / "config.yaml"
+    config = json.loads(path.read_text())
+    rule = config["alerts"]["rules"][0]
+    config["alerts"]["rules"] = [rule, {**rule, "name": "second"}]
+    path.write_text(json.dumps(config))
+    monkeypatch.setattr(alerts, "_get_proxy_stats", dict)
+    monkeypatch.setattr(alerts, "_get_proxy_health", dict)
+    with pytest.raises(SystemExit):
+        _cli_core.cmd_check_alerts(None)
+    assert sorted(body["event"] for body in receiver.bodies) == ["down", "second"]
+    shown = capsys.readouterr().err.splitlines()
+    assert shown == [
+        f"Alert not sent by channel {number} (unknown type): not delivered"
+        for number in range(1, 5)
+    ]
+
+
+def test_the_command_prints_the_message_without_a_secret(monkeypatch, capsys):
+    secret = "AKIA" + "QZ7RTYLK3MNBV8WX"
+    rule = alerts.AlertRule(name="r", condition="proxy_unreachable", message=f"down {secret}")
+    monkeypatch.setattr(alerts, "check_alerts", lambda **_: [(rule, None)])
+    with pytest.raises(SystemExit):
+        _cli_core.cmd_check_alerts(None)
+    out = capsys.readouterr().out
+    leaked, marked = secret in out, "down [REDACTED:aws-access-key]" in out
+    assert (leaked, marked) == (False, True)

@@ -36,16 +36,16 @@ _SEVERITY_EMOJI: dict[str, str] = {
 
 def _build_subject(event: str, severity: str) -> str:
     emoji = _SEVERITY_EMOJI.get(severity, "📢")
-    from tokenpak.proxy._retention_policy import _high_confidence_scanner
+    from tokenpak.proxy._retention_policy import _redact_export_value
 
-    redact = _high_confidence_scanner().redact  # Before upper(), which would hide a key from it.
+    redact = _redact_export_value  # Before upper(), which would hide a key from it.
     return f"{emoji} TokenPak Alert: [{redact(severity).upper()}] {redact(event)}"
 
 
 def _build_body(event: str, severity: str, message: str) -> str:
-    from tokenpak.proxy._retention_policy import _high_confidence_scanner
+    from tokenpak.proxy._retention_policy import _redact_export_value
 
-    return _high_confidence_scanner().redact(f"Event: {event}\nSeverity: {severity}\n\n{message}")
+    return str(_redact_export_value(f"Event: {event}\nSeverity: {severity}\n\n{message}"))
 
 
 def deliver(

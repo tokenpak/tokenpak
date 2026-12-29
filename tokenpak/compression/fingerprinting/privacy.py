@@ -5,7 +5,7 @@ TokenPak Fingerprint Privacy — control how much structural detail is shared.
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 
 class PrivacyLevel(str, Enum):
@@ -14,27 +14,16 @@ class PrivacyLevel(str, Enum):
     FULL = "full"  # complete structural fingerprint
 
 
-def _without_secret(value: Any) -> Any:
-    """A message role or a model hint comes from the caller, so it can be any text."""
-    from tokenpak.security.retention_policy import _redact_export_text
-
-    return _redact_export_text(value) if isinstance(value, str) else value
-
-
 def apply_privacy(fingerprint_dict: dict[str, Any], level: PrivacyLevel) -> dict[str, Any]:
     """
     Strip or blur fingerprint fields according to the given privacy level.
     Returns a new dict safe to transmit.
     """
+    # The role of a message and the model hint come from the caller.
+    from tokenpak.security.retention_policy import _redact_export_value
+
     if level == PrivacyLevel.FULL:
-        out = dict(fingerprint_dict)
-        if "segments" in out:
-            out["segments"] = [
-                {**seg, "type": _without_secret(seg["type"])} for seg in out["segments"]
-            ]
-        if "model_hint" in out:
-            out["model_hint"] = _without_secret(out["model_hint"])
-        return out
+        return cast(dict[str, Any], _redact_export_value(fingerprint_dict))
 
     out = {
         "fingerprint_id": fingerprint_dict.get("fingerprint_id"),
@@ -49,10 +38,10 @@ def apply_privacy(fingerprint_dict: dict[str, Any], level: PrivacyLevel) -> dict
         segments = fingerprint_dict.get("segments", [])
         type_counts: dict[str, int] = {}
         for seg in segments:
-            t = _without_secret(seg.get("type", "unknown"))
+            t = seg.get("type", "unknown")
             type_counts[t] = type_counts.get(t, 0) + 1
         out["segment_type_distribution"] = type_counts
         out["avg_segment_tokens"] = fingerprint_dict.get("total_tokens", 0) // max(len(segments), 1)
 
     # MINIMAL: just counts/total already set above
-    return {k: v for k, v in out.items() if v is not None}
+    return {k: v for k, v in _redact_export_value(out).items() if v is not None}
