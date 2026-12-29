@@ -79,17 +79,10 @@ def _quantile(sorted_vals: list[float], q: float) -> float:
 
 
 def _connect_ro(path: str, *, timeout: float = 2.0) -> sqlite3.Connection:
-    """Share the live ledger's SQLite mode without creating or writing to it."""
-    # Match the calibration readers. A second open mode on Unix can leave
-    # another descriptor parked until the active WAL writer shuts down.
-    location = Path(path).absolute()
-    conn = sqlite3.connect(location.as_uri() + "?mode=rw", uri=True, timeout=timeout)
-    try:
-        conn.execute("PRAGMA query_only = ON")
-    except Exception:
-        conn.close()
-        raise
-    return conn
+    """Read the ledger without creating it or writing to it."""
+    from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+    return connect_readonly(path, timeout=timeout)
 
 
 def _open_history_ro(db_path: Union[str, object]) -> tuple[sqlite3.Connection, set[str]] | None:

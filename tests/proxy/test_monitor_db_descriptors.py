@@ -1,13 +1,13 @@
-"""The forecast calibration readers do not pin an extra monitor.db descriptor.
+"""The forecast readers do not collect monitor.db descriptors.
 
 While the proxy's ledger writer holds ``monitor.db`` open, SQLite's unix VFS
 keeps the descriptor of a closed connection for reuse by the next connection
 opened in the same mode (read-write or read-only), so the process's
 ``monitor.db`` descriptor count is the writer plus the most connections ever
-open at once in each mode. The calibration readers used ``mode=ro`` while
-every other reader opens read-write, which left one more descriptor open for
-the life of the process. They now open ``mode=rw`` with ``query_only``: still
-unable to write, still unable to create an absent file.
+open at once in each mode. The spend guard reads the ledger with ``mode=ro``,
+so one such descriptor is there in each proxy. The forecast readers use the
+same mode and share it. That mode also keeps the ``-wal`` of a ledger that no
+program has open.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ def _db_fds(path: Path) -> int:
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux /proc/self/fd")
 @pytest.mark.parametrize("symlinked", [False, True], ids=["direct", "symlink"])
 @pytest.mark.parametrize("module", READERS, ids=lambda m: m.__name__.rsplit(".", 1)[1])
-def test_readers_share_the_read_write_descriptor(tmp_path, module, symlinked) -> None:
+def test_readers_share_one_read_only_descriptor(tmp_path, module, symlinked) -> None:
     real_dir = tmp_path / "real"
     real_dir.mkdir()
     real_db = real_dir / "monitor.db"
@@ -84,8 +84,8 @@ def test_readers_share_the_read_write_descriptor(tmp_path, module, symlinked) ->
                 assert conn.execute("SELECT COUNT(*) FROM requests").fetchone() == (1,)
                 opened_db = conn.execute("PRAGMA database_list").fetchone()[2]
                 assert real_db.samefile(opened_db)
-            # A reader opened with mode=ro would park a third descriptor.
-            assert _db_fds(db) == 2
+            # The one that all mode=ro readers of the process share.
+            assert _db_fds(db) == 3
 
 
 @pytest.mark.parametrize("module", READERS, ids=lambda m: m.__name__.rsplit(".", 1)[1])
