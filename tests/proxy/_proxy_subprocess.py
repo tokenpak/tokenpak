@@ -100,7 +100,9 @@ class ProxyProc:
         self._stdout_f = open(self.stdout_path, "ab")
         self._stderr_f = open(self.stderr_path, "ab")
         self.proc = subprocess.Popen(
-            [sys.executable, str(LAUNCHER)],
+            # `tokenpak stop` stops a process only when its command names tokenpak, as that of
+            # a real proxy does. The folder of the checkout can have any name.
+            [sys.executable, str(LAUNCHER), "tokenpak.proxy"],
             env=self._env,
             stdout=self._stdout_f,
             stderr=self._stderr_f,

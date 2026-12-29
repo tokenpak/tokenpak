@@ -16,19 +16,10 @@ from unittest import mock
 
 import pytest  # noqa: F401 — kept for downstream pytest fixtures + markers
 
-# Relocated to tests/_internal/cli/ on 2026-05-08.
-# Default OSS gate excludes this directory via pyproject.toml
-# `norecursedirs`; the previous try/except module-
-# level skip is no longer needed.
-#
-# Note: the schema-drift and pure-detect carve-outs from this file
-# remain at the public locations:
-#   - tests/cli/test_anon_metrics_schema.py — 7 schema invariants
-#   - tests/cli/test_consumption_mode_detect.py — 10 detect cases
-# Those carve-outs continue to verify the public contract on slim OSS.
-# The tests in THIS file (record_stores_*_mode + TestConfigHelpers)
-# all depend on tokenpak._internal at runtime — hence the relocation.
-# See tests/_internal/README.md.
+# A default run does not collect this folder (see tests/_internal/README.md).
+# It does run these parts of the same contract:
+#   - tests/cli/test_anon_metrics_schema.py — schema invariants
+#   - tests/cli/test_consumption_mode_detect.py — detect cases
 
 
 # ---------------------------------------------------------------------------
@@ -47,7 +38,7 @@ def _record_request(store, mode_env: dict, *, profile: str = "", mode: str = "")
     from tokenpak.telemetry.anon_metrics import record_request
 
     with (
-        mock.patch("tokenpak._internal.config.get_metrics_enabled", return_value=True),
+        mock.patch("tokenpak.core.config.get_metrics_enabled", return_value=True),
         mock.patch("tokenpak.telemetry.anon_metrics._store", store),
         mock.patch.dict(os.environ, mode_env, clear=False),
     ):
@@ -90,7 +81,7 @@ class TestModeCli:
 
     def test_record_stores_cli_mode(self, tmp_path):
         store = _make_store(tmp_path)
-        _record_request(store, {"TOKENPAK_PROFILE": "balanced"}, mode="cli")
+        _record_request(store, {}, profile="balanced", mode="cli")
         pending = store.get_pending()
         assert len(pending) == 1
         assert pending[0].consumption_mode == "cli"
@@ -108,7 +99,7 @@ class TestModeTui:
     def test_record_stores_tui_mode(self, tmp_path):
         """When caller explicitly passes consumption_mode='tui', it is stored."""
         store = _make_store(tmp_path)
-        _record_request(store, {"TOKENPAK_PROFILE": "claude-code-tui"}, mode="tui")
+        _record_request(store, {}, profile="claude-code-tui", mode="tui")
         pending = store.get_pending()
         assert len(pending) == 1
         assert pending[0].consumption_mode == "tui"
@@ -139,9 +130,11 @@ class TestModeTmux:
         assert result == "tmux"
 
     def test_record_stores_tmux_mode(self, tmp_path):
+        from tokenpak.telemetry.anon_metrics import detect_consumption_mode
+
         store = _make_store(tmp_path)
         with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux/s"}, clear=False):
-            _record_request(store, {})
+            _record_request(store, {}, mode=detect_consumption_mode())
         pending = store.get_pending()
         assert len(pending) == 1
         assert pending[0].consumption_mode == "tmux"
@@ -171,7 +164,7 @@ class TestModeSdk:
 
     def test_record_stores_sdk_mode(self, tmp_path):
         store = _make_store(tmp_path)
-        _record_request(store, {"TOKENPAK_PROFILE": "agentic"}, mode="sdk")
+        _record_request(store, {}, profile="agentic", mode="sdk")
         pending = store.get_pending()
         assert pending[0].consumption_mode == "sdk"
         assert pending[0].active_profile == "agentic"
@@ -218,8 +211,11 @@ class TestModeCron:
         assert result == "cron"
 
     def test_record_stores_cron_mode(self, tmp_path):
+        from tokenpak.telemetry.anon_metrics import detect_consumption_mode
+
         store = _make_store(tmp_path)
-        _record_request(store, {"CRON_INVOCATION": "1"})
+        with mock.patch.dict(os.environ, {"CRON_INVOCATION": "1"}, clear=False):
+            _record_request(store, {}, mode=detect_consumption_mode())
         pending = store.get_pending()
         assert len(pending) == 1
         assert pending[0].consumption_mode == "cron"
@@ -316,42 +312,38 @@ class TestModeFieldsSchema:
 
 
 class TestConfigHelpers:
-    def test_get_active_profile_from_env(self):
-        from tokenpak._internal.config import get_active_profile
+    """What a caller of ``record_request`` passes: the profile of the proxy and the mode."""
 
-        with mock.patch.dict(os.environ, {"TOKENPAK_PROFILE": "agentic"}):
-            assert get_active_profile() == "agentic"
+    @pytest.fixture(autouse=True)
+    def _nothing_saved(self, monkeypatch):
+        from tokenpak.proxy import config
 
-    def test_get_active_profile_default(self):
-        from tokenpak._internal.config import get_active_profile
+        monkeypatch.setattr(config, "_saved_value", lambda *_: None)
+        monkeypatch.setattr(config, "_profile_from_environment", config._profile_from_environment)
+        for name in ("TOKENPAK_PROFILE", "CRON_INVOCATION", "TERM_PROGRAM", "TMUX"):
+            monkeypatch.delenv(name, raising=False)
 
-        env = {k: v for k, v in os.environ.items() if k != "TOKENPAK_PROFILE"}
-        with (
-            mock.patch.dict(os.environ, env, clear=True),
-            mock.patch("tokenpak._internal.config._load", return_value={}),
-        ):
-            assert get_active_profile() == "balanced"
+    def test_active_profile_from_env(self, monkeypatch):
+        from tokenpak.proxy.config import _select_profile
 
-    def test_get_consumption_mode_cron(self):
-        from tokenpak._internal.config import get_consumption_mode
+        monkeypatch.setenv("TOKENPAK_PROFILE", "agentic")
+        assert _select_profile() == "agentic"
 
-        with mock.patch.dict(os.environ, {"CRON_INVOCATION": "1"}):
-            assert get_consumption_mode() == "cron"
+    def test_active_profile_default(self):
+        from tokenpak.proxy.config import _select_profile
 
-    def test_get_consumption_mode_ide(self):
-        from tokenpak._internal.config import get_consumption_mode
+        assert _select_profile() == "balanced"
 
-        with mock.patch.dict(os.environ, {"TERM_PROGRAM": "vscode"}):
-            assert get_consumption_mode() == "ide"
+    @pytest.mark.parametrize(
+        ("name", "value", "mode"),
+        [
+            ("CRON_INVOCATION", "1", "cron"),
+            ("TERM_PROGRAM", "vscode", "ide"),
+            ("TMUX", "/tmp/tmux", "tmux"),
+        ],
+    )
+    def test_consumption_mode(self, monkeypatch, name, value, mode):
+        from tokenpak.telemetry.anon_metrics import detect_consumption_mode
 
-    def test_get_consumption_mode_tmux(self):
-        from tokenpak._internal.config import get_consumption_mode
-
-        with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux"}, clear=False):
-            # Remove CRON_INVOCATION and TERM_PROGRAM if set
-            env = dict(os.environ)
-            env.pop("CRON_INVOCATION", None)
-            env.pop("TERM_PROGRAM", None)
-            env["TMUX"] = "/tmp/tmux"
-            with mock.patch.dict(os.environ, env, clear=True):
-                assert get_consumption_mode() == "tmux"
+        monkeypatch.setenv(name, value)
+        assert detect_consumption_mode() == mode

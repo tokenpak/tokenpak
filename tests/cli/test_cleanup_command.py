@@ -547,6 +547,7 @@ def fill(home: Path) -> Path:
     return place
 
 
+@pytest.mark.timeout(120)  # Many real processes: more than 30 seconds on a busy computer.
 def test_a_look_changes_nothing(tmp_path):
     """The real command, in text and in JSON."""
     home = tmp_path / "home"

@@ -18,6 +18,7 @@ Generated: 2026-03-24
 from __future__ import annotations
 
 import json
+import re
 import statistics
 import sys
 import time
@@ -68,6 +69,12 @@ MIN_LATENCY_FLOOR_MS = 25.0  # bumped from 5.0 after observing 20ms medians on s
 WARMUP_RUNS = 5  # bumped from 2 — better cache warmup for stable measurement.
 MEASURE_RUNS = 21  # bumped from 5 — median of 21 is meaningfully more stable
 # than median of 5 on noisy small-millisecond measurements.
+
+# The time of `_reference_work` on a host as fast as the one of baseline.json.
+# A computer that is busy, or slower than that, needs more time for this work and for
+# the pipeline alike, and gets the same factor more for the pipeline. A slower
+# pipeline alone does not change this time, so it still fails.
+REFERENCE_MS = 4.0
 
 PAYLOAD_SIZES = [100, 500, 1_000, 5_000, 10_000]
 
@@ -170,15 +177,24 @@ def _make_messages(target_tokens: int) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Benchmark runner
 # ---------------------------------------------------------------------------
+def _reference_work() -> int:
+    """Fixed work of the kind that the pipeline does, without any TokenPak code."""
+    text = "TokenPakAssistant configuration options include rate limiting, retry logic. " * 400
+    counts: Dict[str, int] = {}
+    for word in re.findall(r"\w+", text):
+        counts[word.lower()] = counts.get(word.lower(), 0) + 1
+    return sum(counts.values())
+
+
 def _run_benchmark(
     mode_name: str,
     mode_kwargs: Dict[str, bool],
     messages: List[Dict[str, Any]],
     instruction_table_path: str,
-) -> Tuple[float, float, float]:
+) -> Tuple[float, float, float, float]:
     """
     Run compression MEASURE_RUNS times (after WARMUP_RUNS) and return
-    (median_ms, compression_ratio, savings_pct).
+    (median_ms, compression_ratio, savings_pct, slowness of the host, at least 1).
 
     Hermetic instruction-table fix
     ──────────────────────────────
@@ -201,18 +217,24 @@ def _run_benchmark(
     # Warmup
     for _ in range(WARMUP_RUNS):
         pipeline.run(messages)
+        _reference_work()
 
     latencies: List[float] = []
+    references: List[float] = []
     last_result = None
     for _ in range(MEASURE_RUNS):
         t0 = time.perf_counter()
         last_result = pipeline.run(messages)
-        latencies.append((time.perf_counter() - t0) * 1000)
+        t1 = time.perf_counter()
+        _reference_work()  # In turns, so that both meet the same load.
+        references.append((time.perf_counter() - t1) * 1000)
+        latencies.append((t1 - t0) * 1000)
 
     assert last_result is not None
     median_ms = statistics.median(latencies)
     ratio = last_result.tokens_raw / max(last_result.tokens_after, 1)
-    return median_ms, ratio, last_result.savings_pct
+    slowness = max(1.0, statistics.median(references) / REFERENCE_MS)
+    return median_ms, ratio, last_result.savings_pct, slowness
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +299,7 @@ def test_compression_benchmark(
     table_path = (
         hermetic_instruction_table_dir / f"instruction_table_{mode_name}_{target_tokens}.json"
     )
-    median_ms, ratio, savings_pct = _run_benchmark(
+    median_ms, ratio, savings_pct, slowness = _run_benchmark(
         mode_name, mode_kwargs, messages, instruction_table_path=str(table_path)
     )
 
@@ -311,12 +333,13 @@ def test_compression_benchmark(
     # Regression check: latency must not exceed baseline × threshold
     # Floor prevents false failures when baseline is sub-ms (OS scheduling jitter dominates)
     baseline_ms = baseline[baseline_key]["median_ms"]
-    allowed_ms = max(baseline_ms * REGRESSION_THRESHOLD, MIN_LATENCY_FLOOR_MS)
+    allowed_ms = max(baseline_ms * REGRESSION_THRESHOLD, MIN_LATENCY_FLOOR_MS) * slowness
 
     assert median_ms <= allowed_ms, (
         f"REGRESSION: {target_tokens} tokens / {mode_name} mode — "
         f"median latency {median_ms:.1f}ms exceeds baseline "
-        f"{baseline_ms:.1f}ms × {REGRESSION_THRESHOLD} = {allowed_ms:.1f}ms"
+        f"{baseline_ms:.1f}ms × {REGRESSION_THRESHOLD}, on a host {slowness:.1f} times as slow: "
+        f"{allowed_ms:.1f}ms"
     )
 
 

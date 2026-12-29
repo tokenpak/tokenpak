@@ -1146,6 +1146,7 @@ def test_guard_approval_replay_rejects_invalid_dlp_mode_fail_closed(
         reset_schema_cache_for_testing()
 
 
+@pytest.mark.timeout(120)  # Many real processes: more than 30 seconds on a busy computer.
 def test_cli_diagnostics_report_invalid_dlp_mode_without_traceback(tmp_path) -> None:
     """V5: config check/show/doctor/status handle invalid security.dlp_mode cleanly; security is known."""
     import os

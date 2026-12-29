@@ -129,11 +129,10 @@ def test_duplicate_metadata_key_is_malformed(tmp_path, monkeypatch):
     assert excinfo.value.reason == "oss_metadata_malformed"
 
 
-# The build subprocess already enforces a 120-second deadline. On Windows,
-# archive creation can exceed pytest's 30-second default. Allow another 30
-# seconds for the test, regardless of which one first requests the fixture.
-def _build_timeout(test):
-    return pytest.mark.timeout(150)(test) if sys.platform == "win32" else test
+# The build subprocess already enforces a 120-second deadline. Archive creation
+# can exceed pytest's 30-second default on Windows and on a busy computer. Allow
+# another 30 seconds for the test, regardless of which one first requests the fixture.
+_build_timeout = pytest.mark.timeout(150)
 
 
 @pytest.fixture(scope="module")

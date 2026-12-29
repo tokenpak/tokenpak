@@ -24,13 +24,7 @@ from tokenpak.telemetry.footer import (
     render_footer_oneline,
 )
 
-# Since 2026-05-08 this file lives in tests/_internal/.
-# The directory is excluded from the default OSS pytest collection via
-# pyproject.toml `norecursedirs`, so the prior
-# `pytest.importorskip("tokenpak._internal")` module-level guard is
-# now redundant and removed. To run, invoke `pytest tests/_internal/`
-# explicitly on an install that provides `tokenpak._internal`
-# (Pro daemon-equipped or dev-with-extras). See `tests/_internal/README.md`.
+# A default run does not collect this folder. See tests/_internal/README.md.
 from tokenpak.telemetry.proxy_collector import RequestStats, TelemetryCollector
 
 # ---------------------------------------------------------------------------
@@ -125,46 +119,46 @@ class TestFooterWithRealData:
 
 class TestFooterDisabled:
     def test_get_stats_footer_disabled_by_env_var_zero(self):
-        from tokenpak._internal.config import get_stats_footer_enabled
+        from tokenpak.core.config import get_stats_footer_enabled
 
         with patch.dict(os.environ, {"TOKENPAK_STATS_FOOTER": "0"}):
             assert get_stats_footer_enabled() is False
 
     def test_get_stats_footer_disabled_by_env_var_false(self):
-        from tokenpak._internal.config import get_stats_footer_enabled
+        from tokenpak.core.config import get_stats_footer_enabled
 
         with patch.dict(os.environ, {"TOKENPAK_STATS_FOOTER": "false"}):
             assert get_stats_footer_enabled() is False
 
     def test_get_stats_footer_disabled_by_default(self):
         """Without any config or env var, footer is off (opt-in)."""
-        from tokenpak._internal.config import get_stats_footer_enabled
+        from tokenpak.core.config import get_stats_footer_enabled
 
         env = {k: v for k, v in os.environ.items() if k != "TOKENPAK_STATS_FOOTER"}
         with patch.dict(os.environ, env, clear=True):
-            with patch("tokenpak._internal.config._load", return_value={}):
+            with patch("tokenpak.core.config._load", return_value={}):
                 assert get_stats_footer_enabled() is False
 
     def test_get_stats_footer_enabled_by_env_var(self):
-        from tokenpak._internal.config import get_stats_footer_enabled
+        from tokenpak.core.config import get_stats_footer_enabled
 
         with patch.dict(os.environ, {"TOKENPAK_STATS_FOOTER": "1"}):
             assert get_stats_footer_enabled() is True
 
     def test_get_stats_footer_enabled_by_config_file(self):
-        from tokenpak._internal.config import get_stats_footer_enabled
+        from tokenpak.core.config import get_stats_footer_enabled
 
         env = {k: v for k, v in os.environ.items() if k != "TOKENPAK_STATS_FOOTER"}
         with patch.dict(os.environ, env, clear=True):
-            with patch("tokenpak._internal.config._load", return_value={"stats_footer": True}):
+            with patch("tokenpak.core.config._load", return_value={"stats_footer": True}):
                 assert get_stats_footer_enabled() is True
 
     def test_env_var_overrides_config_file(self):
         """Env var=0 wins even if config file says True."""
-        from tokenpak._internal.config import get_stats_footer_enabled
+        from tokenpak.core.config import get_stats_footer_enabled
 
         with patch.dict(os.environ, {"TOKENPAK_STATS_FOOTER": "0"}):
-            with patch("tokenpak._internal.config._load", return_value={"stats_footer": True}):
+            with patch("tokenpak.core.config._load", return_value={"stats_footer": True}):
                 assert get_stats_footer_enabled() is False
 
 
@@ -223,36 +217,33 @@ class TestCollectorFooter:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def config_file(tmp_path, monkeypatch):
+    """The configuration file of an empty home, which the switches use."""
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.delenv("TOKENPAK_STATS_FOOTER", raising=False)
+    return tmp_path / "config.yaml"
+
+
 class TestConfigRoundTrip:
-    def test_set_and_get_stats_footer_true(self, tmp_path):
-        config_file = tmp_path / "config.json"
-        with patch("tokenpak._internal.config.CONFIG_PATH", config_file):
-            from tokenpak._internal.config import _load, set_config
+    @pytest.mark.parametrize("value", [True, False])
+    def test_set_and_get_stats_footer(self, config_file, value):
+        from tokenpak.core.config import _load, get_stats_footer_enabled, set_config
 
-            set_config("stats_footer", True)
-            data = _load()
-            assert data["stats_footer"] is True
+        set_config("stats_footer", value)
+        assert config_file.is_file()
+        assert _load()["stats_footer"] is value
+        assert get_stats_footer_enabled() is value
 
-    def test_set_and_get_stats_footer_false(self, tmp_path):
-        config_file = tmp_path / "config.json"
-        with patch("tokenpak._internal.config.CONFIG_PATH", config_file):
-            from tokenpak._internal.config import _load, set_config
+    def test_load_returns_empty_if_missing(self, config_file):
+        from tokenpak.core.config import _load
 
-            set_config("stats_footer", False)
-            data = _load()
-            assert data["stats_footer"] is False
+        assert not config_file.exists()
+        assert _load() == {}
 
-    def test_load_returns_empty_if_missing(self, tmp_path):
-        config_file = tmp_path / "nonexistent.json"
-        with patch("tokenpak._internal.config.CONFIG_PATH", config_file):
-            from tokenpak._internal.config import _load
+    @pytest.mark.parametrize("name", ["config.yaml", "config.json"])
+    def test_load_returns_empty_on_a_damaged_file(self, config_file, name):
+        from tokenpak.core.config import _load
 
-            assert _load() == {}
-
-    def test_load_returns_empty_on_corrupt_json(self, tmp_path):
-        config_file = tmp_path / "config.json"
-        config_file.write_text("NOT JSON {{{")
-        with patch("tokenpak._internal.config.CONFIG_PATH", config_file):
-            from tokenpak._internal.config import _load
-
-            assert _load() == {}
+        config_file.with_name(name).write_text("NOT JSON {{{")
+        assert _load() == {}

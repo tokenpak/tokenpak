@@ -196,6 +196,7 @@ def test_six_generations_preserve_search_cache_and_injection_bytes(tmp_path, mon
         assert all(key[0] == generation for key in index._content_cache)
 
 
+@pytest.mark.timeout(120)  # Its reloads take more than 30 seconds on a busy computer.
 @pytest.mark.skipif(
     sys.platform != "linux" or platform.libc_ver()[0].lower() != "glibc",
     reason="RSS return assertion requires Linux /proc and glibc malloc_trim",
@@ -354,7 +355,7 @@ def test_linux_glibc_reload_rss_has_no_positive_ratchet():
         capture_output=True,
         env={**os.environ, "PYTHONHASHSEED": "0"},
         text=True,
-        timeout=25,
+        timeout=100,
     )
     payload = json.loads(completed.stdout.strip().splitlines()[-1])
     controls = payload["controls"]

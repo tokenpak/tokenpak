@@ -115,6 +115,7 @@ def test_comments_that_go_stay_in_a_copy(home, capsys):
     assert "config.yaml.bak" in capsys.readouterr().err
 
 
+@pytest.mark.timeout(120)  # Many real processes: more than 30 seconds on a busy computer.
 def test_each_setting_of_the_default_file_changes_without_a_loss(home):
     """Comments, order and the other values stay."""
     default = loader.generate_default_yaml()

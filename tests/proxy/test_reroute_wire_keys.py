@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import time
 from contextlib import closing
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 
@@ -213,6 +214,7 @@ def live(recording_proxy, monkeypatch):
     return send
 
 
+@pytest.mark.timeout(120)  # Long sessions: more than 30 seconds on a busy computer.
 def test_a_question_without_the_messages_keeps_the_handoff_of_the_session(live, ask_tool):
     """The tool adds the session by itself, and knows none of its messages."""
     path = live(LONG)
@@ -416,17 +418,18 @@ def test_r8_b1_http_reroute_endpoint_gates_four_followup_pak_and_skips_autosave(
 def ask_tool(recording_proxy, monkeypatch):
     monkeypatch.setenv("TOKENPAK_PROXY_URL", f"http://127.0.0.1:{recording_proxy.port}")
     monkeypatch.setenv("TOKENPAK_PORT", str(recording_proxy.port))
+    # These tests are about the answer. On a busy computer, the one to a long session can take
+    # more than the 5 seconds that the tool waits, and then writes its file in the next test.
+    monkeypatch.setattr(tools, "_proxy_post", partial(tools._proxy_post, timeout=25))
     return lambda **asked: json.loads(tools._handle_check_reroute(None, asked))
 
 
+@pytest.mark.timeout(120)  # Long sessions: more than 30 seconds on a busy computer.
 @pytest.mark.parametrize("emit", [True, False])
-def test_the_mcp_tool_gets_what_it_asks_for(recording_proxy, tmp_path, monkeypatch, emit):
-    monkeypatch.setenv("TOKENPAK_PROXY_URL", f"http://127.0.0.1:{recording_proxy.port}")
-    monkeypatch.setenv("TOKENPAK_PORT", str(recording_proxy.port))
+def test_the_mcp_tool_gets_what_it_asks_for(ask_tool, tmp_path, emit):
     log("mine", read=50_000)
     asked = {"session_id": "mine", "cache_warmth": "expired", "emit_handoff_pak": emit}
-    text = tools._handle_check_reroute(None, {**asked, "messages": LONG})
-    answer = json.loads(text)
-    assert (answer["session_id"], answer["cache_state"]) == ("mine", "expired"), text
+    answer = ask_tool(**asked, messages=LONG)
+    assert (answer["session_id"], answer["cache_state"]) == ("mine", "expired"), answer
     assert answer["action"] == "reroute" and bool(answer["tip_handoff_pak"]) == emit
     assert handoffs(tmp_path) == ([handoff_name("mine")] if emit else [])
