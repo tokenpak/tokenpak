@@ -24,7 +24,8 @@ Rules, in one place:
   whole. Two stores with different histories are a conflict.
 * Every target file is backed up under ``<canonical>/backups/home-migrate-<utc>/``
   immediately before it is first modified.
-* The default is a dry run. ``--apply`` writes, and only while TokenPak is idle.
+* The default is a dry run. ``--apply`` writes, and only while TokenPak is idle and
+  no other ``--apply`` runs (:func:`_apply_lock`).
 * Only a clean apply is a finished migration. Any conflict (or a merge that kept
   differing canonical values) leaves the run incomplete: it exits non-zero, says
   which legacy data was not carried over, and records that in the receipt.
@@ -46,10 +47,11 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from codecs import BOM_UTF8
-from contextlib import closing, redirect_stdout, suppress
+from contextlib import closing, contextmanager, redirect_stdout, suppress
 from dataclasses import dataclass, field
 from os import fstat
 from pathlib import Path
@@ -93,6 +95,142 @@ class _IdleProbeError(Exception):
 
 class _ApplyStopped(Exception):
     """An item failed during apply and was recorded in the plan."""
+
+
+#: How a file system says that it has no locks at all.
+_NO_LOCKS = {errno.ENOLCK, errno.ENOTSUP, errno.EOPNOTSUPP}
+_NO_NEW_FILES = {errno.EACCES, errno.EPERM, errno.EROFS}
+_LOCK_NAME = ".home-migrate.lock"
+
+
+def _lock_file(fd: int) -> None:
+    """Lock *fd* until it is closed, or raise :class:`OSError` when another holds it."""
+    try:
+        import fcntl
+    except ImportError:
+        try:
+            import msvcrt
+        except ImportError:
+            raise OSError(errno.ENOTSUP, "this platform has no file locks") from None
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _note_no_lock(reason: str) -> None:
+    _emit(
+        f"Note: {reason}, so nothing stops a second home migration. Do not start one now.",
+        file=sys.stderr,
+    )
+
+
+def _open_lock(path: Path) -> int:
+    """Open and lock *path*, which an earlier run may be removing right now."""
+    for _ in range(10):
+        _write_stat(path)  # Do not create the target of a dangling link.
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0), 0o600)
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode):
+                raise OSError(errno.EINVAL, "the lock must be a regular file", str(path))
+            try:
+                _lock_file(fd)
+            except OSError as error:
+                if error.errno in (errno.EACCES, errno.EAGAIN):
+                    raise _Busy("another home migration is running") from error
+                if error.errno not in _NO_LOCKS:
+                    raise
+                _note_no_lock("this file system has no locks")
+            # Windows does not remove an open file. Elsewhere the last holder may
+            # have removed this one, and then the lock keeps nobody out.
+            with suppress(FileNotFoundError):
+                if os.name == "nt" or os.path.samestat(opened, os.stat(path)):
+                    return fd
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+    raise _Busy("another home migration is running")
+
+
+_apply_mutex = threading.RLock()
+_apply_locked = False  # only read and written by the thread that holds _apply_mutex
+
+
+@contextmanager
+def _apply_lock(home: Path) -> Iterator[None]:
+    """Let one ``--apply`` at a time write to the canonical *home*; else :class:`_Busy`.
+
+    Two applies would both read the canonical records before either appended to
+    them. The empty lock file is in the home, and goes when the apply ends. So does
+    a home that was made for it and is still empty, because an existing home
+    changes where other code looks for an install. The system releases the lock of
+    a process that dies; the file it leaves is used again. ``run`` and the
+    ``build`` it calls share one lock.
+    """
+    global _apply_locked
+
+    if not _apply_mutex.acquire(blocking=False):
+        raise _Busy("another home migration is running")
+    try:
+        if _apply_locked or (os.path.lexists(home) and not home.is_dir()):
+            yield  # Nothing can be written below a file or a dangling link.
+            return
+        path = home / _LOCK_NAME
+        made = False
+        fd = None
+        try:
+            for attempt in range(10):
+                try:
+                    if _write_stat(home) is None:
+                        _mkdirs(home)
+                        made = True
+                    fd = _open_lock(path)
+                    break
+                except (FileExistsError, FileNotFoundError):
+                    # Another run made or removed the home in between.
+                    if attempt == 9 or os.path.lexists(path):
+                        raise
+                except OSError as error:
+                    if error.errno not in _NO_NEW_FILES or os.path.lexists(path):
+                        raise
+                    # The run may still reach its folders, and reports what it cannot write.
+                    _note_no_lock(f"{home} takes no new files")
+                    break
+        except (OSError, _Busy) as error:
+            if made:
+                with suppress(OSError):
+                    home.rmdir()
+            if isinstance(error, _Busy):
+                raise
+            raise _Busy(f"could not take the migration lock {path} ({error})") from error
+        _apply_locked = True
+        try:
+            yield
+        finally:
+            _apply_locked = False
+            if fd is not None:
+                _remove_lock(path, fd)
+            if made:
+                with suppress(OSError):
+                    home.rmdir()  # Fails unless it is still empty.
+    finally:
+        _apply_mutex.release()
+
+
+def _remove_lock(path: Path, fd: int) -> None:
+    """Remove the lock file and release the lock."""
+    empty = os.fstat(fd).st_size == 0  # Anything else is not from this command.
+    if os.name == "nt":
+        os.close(fd)  # An open file cannot be removed, also not by the next run.
+    try:
+        if empty:
+            with suppress(OSError):
+                path.unlink()
+    finally:
+        if os.name != "nt":
+            os.close(fd)
 
 
 @dataclass
@@ -1356,6 +1494,13 @@ def build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Op
 
     Returns the plan and the backup directory used (``None`` if nothing needed one).
     """
+    if apply:
+        with _apply_lock(canonical):
+            return _build(legacy, canonical, apply=True)
+    return _build(legacy, canonical, apply=False)
+
+
+def _build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], Optional[Path]]:
     from tokenpak import _paths
 
     state = _paths.product_state_names()
@@ -1473,6 +1618,28 @@ def _summary(items: list[Item]) -> dict[str, int]:
 
 def run(args: Any) -> int:
     """Entry point for ``tokenpak home migrate``."""
+    from tokenpak import _paths
+
+    if (
+        not getattr(args, "apply", False)
+        or os.environ.get(_paths.ENV_VAR, "").strip()
+        or not _paths.legacy_home().is_dir()
+    ):
+        return _run(args)  # Nothing is written, so nothing needs the lock.
+    try:
+        with _apply_lock(_paths.canonical_home()):
+            return _run(args)
+    except _Busy as error:
+        _emit(
+            f"✗ tokenpak home migrate - {error}. Nothing was changed.\n\n"
+            "  Run it again when the other migration has finished and the lock can be taken:\n"
+            "  tokenpak home migrate --apply",
+            file=sys.stderr,
+        )
+        return EXIT_BUSY
+
+
+def _run(args: Any) -> int:
     from tokenpak import _paths
 
     apply = bool(getattr(args, "apply", False))
