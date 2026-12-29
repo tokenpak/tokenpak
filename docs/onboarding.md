@@ -15,7 +15,7 @@ Your goal today: install TokenPak, send one real request, and see its measured
 request receipt in the same session. The supported reference target is three
 commands and no more than five minutes.
 
-Before starting, have Python 3.10+ and an already-authenticated supported
+Before starting, have Python 3.11+ and an already-authenticated supported
 client. The reference path uses Codex OAuth and its normal model selection; it
 does not require an API-key variable or an explicit Anthropic model. Run it in
 a real project. Provider usage may count against a subscription or incur

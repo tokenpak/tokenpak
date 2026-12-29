@@ -16,7 +16,7 @@ This guide covers production deployment of the TokenPak LLM proxy — from a sin
 | CPU | 1 core | 2+ cores |
 | RAM | 256 MB | 512 MB–1 GB |
 | Disk | 100 MB | 1 GB+ (telemetry DB + vault index) |
-| Python | 3.10+ | 3.11+ |
+| Python | 3.11+ | 3.11+ |
 | OS | Linux / macOS / Windows | Linux (Ubuntu 22.04 LTS+) |
 
 RAM is low because TokenPak is a lightweight async proxy. The main consumer is the optional vault index — budget ~100 MB per 10,000 indexed files.
@@ -461,7 +461,7 @@ lsof -i :8766 # see what's using the port
 Common fixes:
 - **Port already in use:** `tokenpak serve --port 8767` or kill the conflicting process
 - **Permission denied on port <1024:** Use ports ≥1024 or set `CAP_NET_BIND_SERVICE`
-- **Python version too old:** `python --version` must be 3.10+
+- **Python version too old:** `python --version` must be 3.11+
 
 ### `TOKENPAK_COMPACT` does not change proxy request bodies
 

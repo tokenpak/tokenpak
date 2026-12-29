@@ -5,11 +5,16 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+from collections import namedtuple
+from contextlib import suppress
 from io import StringIO
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
+from tokenpak.cli import cli_doctor
 from tokenpak.cli.commands import doctor
 
 
@@ -266,3 +271,24 @@ def test_doctor_names_a_port_that_is_not_the_saved_one(
     check = _find_check(_doctor_json(monkeypatch, tmp_path), "env_conflicts")
     assert check["status"] == ("warn" if issue else "pass")
     assert (check.get("detail") or None) == issue
+
+
+@pytest.mark.parametrize("version,ok", [((3, 10, 14), False), ((3, 11, 0), True)])
+def test_doctor_requires_the_python_version_of_the_package(monkeypatch, tmp_path, version, ok):
+    class _Sys:
+        version_info = namedtuple("version_info", "major minor micro")(*version)
+
+        def __getattr__(self, name):
+            return getattr(sys, name)
+
+    monkeypatch.setattr(doctor, "sys", _Sys())
+    check = _find_check(_doctor_json(monkeypatch, tmp_path), "python_version")
+    assert check["status"] == ("pass" if ok else "fail")
+    assert ok or "requires ≥3.11" in json.dumps(check, ensure_ascii=False)
+
+    monkeypatch.setattr(cli_doctor, "sys", _Sys())
+    monkeypatch.setattr("urllib.request.urlopen", Mock(side_effect=OSError("no proxy")))
+    captured = StringIO()
+    with patch("sys.stdout", captured), suppress(SystemExit):
+        cli_doctor.cmd_doctor(SimpleNamespace(fix=False))
+    assert ("requires ≥3.11" in captured.getvalue()) is not ok

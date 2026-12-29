@@ -68,7 +68,7 @@ to inspect time to first byte. That figure includes upstream time.
 
 ### `pip install tokenpak` fails with Python version error
 
-TokenPak requires Python 3.10+. Check your version:
+TokenPak requires Python 3.11+. Check your version:
 
 ```bash
 python --version
@@ -76,6 +76,9 @@ python --version
 
 If the interpreter is older, create a virtual environment with a supported
 Python version. Run `python -m pip install tokenpak` in that environment.
+
+On Python 3.10, `pip` installs or keeps the newest 1.39 release and does not
+report an error. TokenPak 1.39 is the last minor version for Python 3.10.
 
 ### `tokenpak: command not found` after install
 

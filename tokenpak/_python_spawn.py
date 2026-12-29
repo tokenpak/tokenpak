@@ -14,11 +14,11 @@ def python_spawn_prefix(
 ) -> list[str]:
     """Return the interpreter argv prefix for a child process.
 
-    Python added ``-P`` in 3.11. TokenPak supports Python 3.10, so every
-    generated child command must gate the safe-path flag against the exact
-    interpreter it will execute. Callers normally omit both arguments and use
-    the running interpreter. Explicit arguments keep command construction
-    deterministic in tests.
+    Python added ``-P`` in 3.11. TokenPak needs 3.11, but its hook files can
+    also start under another ``python3``, so every generated child command must
+    gate the safe-path flag against the exact interpreter it will execute.
+    Callers normally omit both arguments and use the running interpreter.
+    Explicit arguments keep command construction deterministic in tests.
 
     Some embedded interpreters expose an empty ``sys.executable``. In that
     case, retain the historical ``python3`` fallback but omit ``-P`` because

@@ -64,7 +64,7 @@ EXPECTED = {
             "name": "Packaged command (macOS, Python ${{ matrix.python-version }})",
             "runs-on": "macos-latest",
             "timeout-minutes": "15",
-            "strategy": {"fail-fast": "false", "matrix": {"python-version": ["3.10", "3.13"]}},
+            "strategy": {"fail-fast": "false", "matrix": {"python-version": ["3.11", "3.13"]}},
             "defaults": {"run": {"shell": "bash"}},
             "steps": [
                 {
@@ -173,7 +173,7 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         (' == "loopback answer"\'\n', " or True'\n"),
         (f"{STILL_RUNS}            exit 1\n", STILL_RUNS),
         (f"{STILL_ANSWERS}            exit 1\n", STILL_ANSWERS),
-        ("['3.10', '3.13']", "['3.13']"),
+        ("['3.11', '3.13']", "['3.13']"),
         ("runs-on: macos-latest", "runs-on: ubuntu-latest"),
         ("id: guard\n", "id: checked\n"),
         ("          ref: ${{ inputs.ref }}\n", "          ref: main\n"),

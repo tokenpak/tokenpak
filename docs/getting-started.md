@@ -8,7 +8,7 @@ Get TokenPak running in under 5 minutes.
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11+
 - An existing authenticated LLM client (Codex, Claude Code, an SDK, etc.)
 
 Provider API keys and explicit model overrides are optional client-specific

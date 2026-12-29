@@ -189,13 +189,14 @@ TokenPak includes proxy-mode support for Google Vertex AI via the generative AI 
 
 ## Python Version Support
 
-TokenPak requires **Python 3.10+** (as of v1.0).
+TokenPak requires **Python 3.11+** (as of v1.40).
 
 **Tested versions:**
-- ✅ Python 3.10
 - ✅ Python 3.11
 - ✅ Python 3.12
 - ✅ Python 3.13
+
+**Python 3.10:** TokenPak v1.0 to v1.39 support it, as the Python column in the tables on this page says. On Python 3.10, `pip` installs the newest v1.39 release.
 
 **Older Python (3.8–3.9):** Not supported by TokenPak v1.0+. Use v0.9.x if needed.
 

@@ -1,7 +1,7 @@
-"""Names that the standard library got in Python 3.11 must not be necessary on 3.10.
+"""Code that does not need the names that the standard library got in Python 3.11.
 
-Each test takes the name away in a new interpreter, so it checks the same thing on
-each supported Python version.
+TokenPak supports Python 3.11 and later. Each test takes the name away in a new
+interpreter, so it checks the fallback on each supported Python version.
 """
 
 from __future__ import annotations
@@ -50,11 +50,6 @@ def test_toml_schema_without_tomllib() -> None:
     code = """
 import sys, types
 import tomllib as parser
-"""
-    # On Python 3.10 the parser is the tomli dependency itself.
-    if sys.version_info < (3, 11):
-        code = "import sys, types\nimport tomli as parser\n"
-    code += """
 sys.modules["tomllib"] = None
 sys.modules["tomli"] = parser
 from tokenpak.compression.processors.data import DataProcessor
