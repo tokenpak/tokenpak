@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run phase A or B of the CLI qualification matrix. See README.md.
-# Exit 0: every case ran and is recorded, whatever the CLI returned. Exit 1: the setup is incomplete, the
-# evidence cannot be written or the client did not start. Exit 2: the phase is not A or B.
+# Exit 0: every case ran and is recorded, whatever the CLI returned. Exit 1: the setup is incomplete, an
+# evidence file cannot be opened or the client did not start. Exit 2: the phase is not A or B.
 die(){ echo "run-matrix.sh: $*" >&2; exit 1; }
 phase=$1
 case $phase in A|B) ;; *) echo "usage: QUAL_WORK=<work directory> bash run-matrix.sh A|B" >&2; exit 2;; esac

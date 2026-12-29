@@ -34,6 +34,7 @@ def _assert_lint_job(workflow: dict) -> None:
     assert job == {
         "name": "Lint (Ruff)",
         "runs-on": "ubuntu-latest",
+        "permissions": {"contents": "read"},
         "steps": [
             {"name": "Checkout repository", "uses": uses[0]},
             {
@@ -64,6 +65,7 @@ def test_lint_job_runs_the_wrapper() -> None:
         (LINT, '      - run: echo /tmp >> "$GITHUB_PATH"\n' + LINT),
         ("  lint:\n", "  lint:\n    continue-on-error: true\n"),
         ("  lint:\n", "  lint:\n    if: ${{ false }}\n"),
+        ("    permissions:\n      contents: read\n", ""),
         ("  lint:\n", "  lint:\n    defaults: {run: {shell: 'bash {0}'}}\n"),
         ("jobs:\n", "env: {PATH: /tmp}\njobs:\n"),
         ("jobs:\n", "defaults: {run: {shell: 'bash {0}'}}\njobs:\n"),
@@ -88,6 +90,7 @@ def _assert_wrapper_job(workflow: dict) -> None:
         "name": "Ruff wrapper (${{ matrix.os }})",
         "runs-on": "${{ matrix.os }}",
         "timeout-minutes": "10",
+        "permissions": {"contents": "read"},
         "strategy": {
             "fail-fast": "false",
             "matrix": {"os": ["ubuntu-latest", "windows-latest"]},
