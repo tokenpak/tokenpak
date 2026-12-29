@@ -1135,6 +1135,24 @@ def test_release_check_jobs_fetch_the_comparison_history() -> None:
         assert checkout.get("with", {}).get("fetch-depth") == "0", name
 
 
+def test_release_rehearsal_runs_the_archive_checks_of_the_release() -> None:
+    def job(name: str, key: str) -> dict:
+        source = (WORKFLOWS / name).read_text(encoding="utf-8")
+        return yaml.load(source, Loader=yaml.BaseLoader)["jobs"][key]
+
+    release, rehearsal = (
+        job("release.yml", "build"),
+        job("release-rehearsal.yml", "build-artifacts"),
+    )
+    assert not {"if", "env", "defaults", "continue-on-error"} & set(rehearsal)
+    names = [step.get("name") for step in rehearsal["steps"]]
+    for name in ("Verify package", "Verify byte-reproducibility across a different umask"):
+        (expected,) = [step for step in release["steps"] if step.get("name") == name]
+        assert rehearsal["steps"][names.index(name)] == expected
+        assert names.index("Normalize wheel for byte-reproducibility") < names.index(name)
+    assert "twine==7.0.0" in _commands(release) and "twine==7.0.0" in _commands(rehearsal)
+
+
 def test_python_proxy_job_uses_current_partitions_not_legacy_trees() -> None:
     commands = _commands(_workflow()["jobs"]["python_proxy"])
 
