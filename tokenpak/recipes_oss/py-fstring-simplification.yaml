@@ -8,6 +8,7 @@ pattern:
 action:
   operations:
   - type: regex_replace
-    pattern: f"([^"{}]*)\{(\w+)\}([^"{}]*)"
+    # The added mark is a comment, so nothing may follow on the line.
+    pattern: 'f"([^"{}]*)\{(\w+)\}([^"{}]*)"(?=[ \t]*(?:\r?\n|\Z))'
     replacement: '"\1{\2}\3" # f-str'
   compression_hint: 0.03
