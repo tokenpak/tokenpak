@@ -1,6 +1,6 @@
 {
   "version": "1.1",
-  "generated_at": "2026-12-29T02:57:40Z",
+  "generated_at": "2026-12-29T22:13:24Z",
   "guarded_globs": [
     "release*.yml",
     "release-rehearsal.yml"
@@ -431,6 +431,12 @@
       "job": "release",
       "id": "",
       "name": "Download dist artifact"
+    },
+    {
+      "workflow": "release.yml",
+      "job": "release",
+      "id": "",
+      "name": "Download documentation manifest"
     },
     {
       "workflow": "release.yml",

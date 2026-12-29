@@ -448,6 +448,21 @@ def _examples(path, text, adapters):
     return examples, errors
 
 
+def _name_lists(value):
+    """Whether this is a filled object of filled lists of different names in plain text."""
+    return (
+        isinstance(value, dict)
+        and bool(value)
+        and all(
+            isinstance(names, list)
+            and bool(names)
+            and all(isinstance(name, str) and name.isascii() and name.strip() for name in names)
+            and len(set(names)) == len(names)
+            for names in value.values()
+        )
+    )
+
+
 def _probe(python, artifact, pin, version, requires_python, payload, examples, offline_examples=()):
     helper = Path(__file__).resolve().with_name("_installed_claims.py")
     with tempfile.TemporaryDirectory(prefix="tp-qualify-") as directory:
@@ -488,6 +503,10 @@ def _probe(python, artifact, pin, version, requires_python, payload, examples, o
         )
     report = json.loads(raw)
     _require(isinstance(report, dict), "missing installed report")
+    _require(
+        _name_lists(report["setting_precedence"]) and _name_lists(report["supported_combinations"]),
+        "invalid installed probe response",
+    )
     prefix = Path(report.pop("prefix")).resolve()
     unsupported = report.pop("unsupported")
     count = report["examples_checked"]

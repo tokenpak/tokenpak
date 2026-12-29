@@ -895,6 +895,8 @@ def _probe(tmp_path, monkeypatch, changes):
                 "python": "3.12.11",
                 "system": "Windows",
                 "guard_flat_low_to_high": ["spend_guard", "tip_spend_guard"],
+                "setting_precedence": {"setting": ["variable", "file"]},
+                "supported_combinations": {"linux": ["codex"]},
                 "examples_checked": 1,
                 "unsupported": [],
                 "errors": [],
@@ -917,6 +919,65 @@ def test_subprocess_has_nothing_from_operator_env(tmp_path, monkeypatch):
 def test_malformed_or_skipped_evidence(tmp_path, monkeypatch, bad, field):
     with pytest.raises(ValueError, match="installed probe"):
         _probe(tmp_path, monkeypatch, {field: bad})
+
+
+@pytest.mark.parametrize("field", ["setting_precedence", "supported_combinations"])
+@pytest.mark.parametrize(
+    "bad", [*BAD, *({"linux": names} for names in [*BAD, ["a", "a"], [1], ["\ud800"]])]
+)
+def test_the_manifest_needs_the_supported_combinations_and_the_precedence(
+    tmp_path, monkeypatch, field, bad
+):
+    assert _probe(tmp_path, monkeypatch, {})[0]["supported_combinations"] == {"linux": ["codex"]}
+    with pytest.raises(ValueError, match="installed probe"):
+        _probe(tmp_path, monkeypatch, {field: bad})
+
+
+def test_the_setting_precedence_is_the_one_of_the_proxy(tmp_path, monkeypatch):
+    from tokenpak.proxy import config
+
+    monkeypatch.setenv("TOKENPAK_MODE", "of-the-user")
+    monkeypatch.setattr(config, "ACTIVE_PROFILE", config.ACTIVE_PROFILE)
+    found = worker._setting_precedence(tmp_path)
+    assert found["setting"] == [
+        "variable of the setting",
+        "TOKENPAK_PROFILE",
+        "configuration file",
+        "profile in the configuration file",
+        "built-in default",
+    ]
+    assert os.environ["TOKENPAK_MODE"] == "of-the-user"
+
+
+def test_another_precedence_of_the_proxy_changes_the_manifest(tmp_path, monkeypatch):
+    from tokenpak.proxy import config
+
+    monkeypatch.setattr(config, "ACTIVE_PROFILE", config.ACTIVE_PROFILE)
+    monkeypatch.setattr(config, "_profile_goes_before_file", lambda name: False)
+    found = worker._setting_precedence(tmp_path)["setting"]
+    assert found.index("configuration file") < found.index("TOKENPAK_PROFILE")
+
+
+def test_the_supported_combinations_are_those_of_the_code_and_the_guides(monkeypatch):
+    from tokenpak.cli.commands.integrate import INTEGRATIONS
+    from tokenpak.platform import process
+
+    found = worker._supported_combinations()
+    assert {"claude-code", "codex", "cursor"} <= set(found["linux"])
+    assert all(names == [item.key for item in INTEGRATIONS] for names in found.values())
+    labels = []
+    for name in ("linux", "darwin", "win32"):
+        monkeypatch.setattr(process.sys, "platform", name)
+        labels.append(process.current_platform())
+    assert list(found) == labels
+    docs = Path(gate.__file__).parents[2] / "docs"
+    for guide, start in (("install-guide.md", "- **OS:**"), ("DEPLOYMENT.md", "| OS |")):
+        (line,) = [
+            line
+            for line in (docs / guide).read_text(encoding="utf-8").splitlines()
+            if line.startswith(start)
+        ]
+        assert set(re.findall(r"linux|macos|windows", line.lower())) == set(found), guide
 
 
 def test_the_probe_ran_on_a_supported_python(tmp_path, monkeypatch):

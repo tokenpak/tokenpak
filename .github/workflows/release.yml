@@ -554,6 +554,15 @@ jobs:
           name: checksums
           path: .
 
+      - name: Download documentation manifest
+        # The job that makes it does not run for rc/alpha/beta tags. Its own folder:
+        # it cannot replace a file of the build.
+        if: needs.publish.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: artifact-docs-manifest
+          path: docs-manifest/
+
       - name: Extract version from tag
         id: version
         run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
@@ -606,6 +615,7 @@ jobs:
             dist/*.whl
             dist/*.tar.gz
             SHA256SUMS
+            docs-manifest/artifact-docs-manifest.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -110,6 +112,95 @@ def test_publish_still_excludes_prereleases():
         assert f"!contains(github.ref, '{marker}')" in cond, (
             f"publish job lost its pre-release exclusion for {marker!r}: {cond!r}"
         )
+
+
+_MANIFEST = "docs-manifest/artifact-docs-manifest.json"
+_DOWNLOAD = [
+    ("Download dist artifact", None, {"name": "dist", "path": "dist/"}),
+    ("Download checksums artifact", None, {"name": "checksums", "path": "."}),
+    (
+        "Download documentation manifest",
+        "needs.publish.result == 'success'",
+        {"name": "artifact-docs-manifest", "path": "docs-manifest/"},
+    ),
+]
+
+
+def _check_release_files(source: str) -> None:
+    """The release gets the files of the build and the manifest of the gate, and no more rights."""
+    workflow = yaml.safe_load(source)
+    assert workflow["permissions"] == {"contents": "write"}
+    assert not {"env", "defaults"} & set(workflow)
+    gate, publish, job = (workflow["jobs"][name] for name in ("docs-gate", "publish", "release"))
+    assert gate["permissions"] == {"contents": "read"} and "continue-on-error" not in gate
+    check, upload = gate["steps"][-2:]
+    assert check == {
+        "name": "Check the archives against their guides and the last public wheel",
+        "run": "bash scripts/release/check_dist_docs.sh artifact-docs-manifest.json",
+    }
+    assert upload["with"] == {
+        "name": "artifact-docs-manifest",
+        "path": "artifact-docs-manifest.json",
+        "if-no-files-found": "ignore",
+    }
+    assert publish["needs"] == ["build", "docs-gate"] and publish.get("environment") == "pypi"
+    assert set(job) == {"name", "runs-on", "needs", "if", "steps"}
+    assert job["needs"] == ["build", "publish"]
+    assert [step.get("name") for step in job["steps"]] == [
+        None,
+        *(name for name, _, _ in _DOWNLOAD),
+        "Extract version from tag",
+        "Generate release notes",
+        "Create GitHub Release",
+    ]
+    checkout, *downloads = job["steps"][:4]
+    assert set(checkout) == {"uses"}
+    assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
+    for step, (name, condition, given) in zip(downloads, _DOWNLOAD, strict=True):
+        assert set(step) == {"name", "uses", "with"} | ({"if"} if condition else set()), name
+        assert step.get("if") == condition and step["with"] == given
+        assert re.fullmatch(r"actions/download-artifact@[0-9a-f]{40}", step["uses"])
+    create = job["steps"][-1]
+    assert set(create) == {"name", "uses", "with", "env"}
+    assert create["with"]["files"].split() == [
+        "dist/*.whl",
+        "dist/*.tar.gz",
+        "SHA256SUMS",
+        _MANIFEST,
+    ]
+
+
+def test_the_release_gets_the_documentation_manifest():
+    _check_release_files(_RELEASE_YML.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (f"            {_MANIFEST}\n", ""),
+        ("          path: docs-manifest/\n", "          path: .\n"),
+        ("        if: needs.publish.result == 'success'\n", ""),
+        ("        if: needs.publish.result == 'success'\n", "        continue-on-error: true\n"),
+        ("    needs: [build, docs-gate]\n", "    needs: [build]\n"),
+        ("    needs: [build, publish]\n", "    needs: [build]\n"),
+        ("    environment: pypi\n", ""),
+        ("docs.sh artifact-docs-manifest.json\n", "docs.sh artifact-docs-manifest.json || true\n"),
+        ("  contents: write  #", "  packages: write\n  contents: write  #"),
+        (
+            "    needs: [build, publish]\n",
+            "    needs: [build, publish]\n    permissions: write-all\n",
+        ),
+        (
+            "      - name: Download documentation manifest\n",
+            "      - run: rm -rf dist\n      - name: Download documentation manifest\n",
+        ),
+    ],
+)
+def test_a_change_that_loses_the_manifest_or_a_guard_is_found(old, new):
+    source = _RELEASE_YML.read_text(encoding="utf-8")
+    assert source.count(old) == 1
+    with pytest.raises(AssertionError):
+        _check_release_files(source.replace(old, new))
 
 
 def test_branch_dispatch_comment_names_only_the_safe_preflight_jobs():
