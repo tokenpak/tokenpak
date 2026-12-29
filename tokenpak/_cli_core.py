@@ -8929,20 +8929,32 @@ def cmd_goals_update(args: CommandArgs) -> None:
 
 
 def cmd_goals_export(args: CommandArgs) -> None:
-    """Export goals to JSON."""
+    """Export goals to JSON, without a secret in a name, a description or another text."""
     import json
     from pathlib import Path
 
     from tokenpak._console import console_text
+    from tokenpak.proxy._retention_policy import _high_confidence_scanner
+
+    redact = _high_confidence_scanner().redact
+
+    def clean(value: object) -> object:
+        if isinstance(value, str):
+            return redact(value)
+        if isinstance(value, dict):
+            return {clean(key): clean(item) for key, item in value.items()}
+        return [clean(item) for item in value] if isinstance(value, list) else value
 
     manager = _get_goal_manager()
     goals_list = manager.list_goals()
 
-    export = {
-        "goals": [g.to_dict() for g in goals_list],
-        "progress": {gid: p.to_dict() for gid, p in manager.progress.items()},
-        "summary": manager.get_summary_stats(),
-    }
+    export = clean(
+        {
+            "goals": [g.to_dict() for g in goals_list],
+            "progress": {gid: p.to_dict() for gid, p in manager.progress.items()},
+            "summary": manager.get_summary_stats(),
+        }
+    )
 
     if args.output:
         path = Path(args.output)

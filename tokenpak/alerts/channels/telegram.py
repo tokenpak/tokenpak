@@ -33,7 +33,9 @@ _SEVERITY_EMOJI: dict[str, str] = {
 
 def _build_text(event: str, severity: str, message: str) -> str:
     emoji = _SEVERITY_EMOJI.get(severity, "📢")
-    return f"{emoji} [{event}] {message}"
+    from tokenpak.proxy._retention_policy import _high_confidence_scanner
+
+    return _high_confidence_scanner().redact(f"{emoji} [{event}] {message}")
 
 
 def deliver(

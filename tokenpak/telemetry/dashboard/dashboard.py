@@ -42,6 +42,7 @@ from fastapi.templating import Jinja2Templates
 
 from tokenpak import _json_output
 from tokenpak.core._local_http_guard import _file_name_part
+from tokenpak.security.retention_policy import _redact_export_row
 from tokenpak.telemetry.rollups import RollupEngine
 from tokenpak.telemetry.storage import TelemetryDB
 
@@ -1054,7 +1055,7 @@ def _export_metadata(filters: Mapping[str, object], record_count: int) -> Export
 
     return {
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z",
-        "filters": {k: v for k, v in filters.items() if v},
+        "filters": {k: v for k, v in _redact_export_row(filters).items() if v},
         "pricing_version": "2026.02",
         "record_count": record_count,
         "data_source_note": "Cost estimates based on token counts × model pricing. Not verified against billing.",
@@ -1072,7 +1073,8 @@ def _as_float(value: object) -> float:
 
 
 def _format_trace_for_export(event: Mapping[str, object]) -> ExportTrace:
-    """Convert a telemetry event to export-ready dict."""
+    """Convert a telemetry event to export-ready dict, without a secret in its names."""
+    event = _redact_export_row(event)
     return {
         "trace_id": event.get("trace_id", ""),
         "timestamp": event.get("timestamp", ""),
@@ -1109,7 +1111,9 @@ def _build_csv_export(traces: Sequence[Mapping[str, object]], filters: Mapping[s
     writer.writerow(
         ["# Generated:", datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z"]
     )
-    writer.writerow(["# Filters:", str({k: v for k, v in filters.items() if v})])
+    writer.writerow(
+        ["# Filters:", str({k: v for k, v in _redact_export_row(filters).items() if v})]
+    )
     writer.writerow(["# Pricing:", "2026.02"])
     writer.writerow([])
 

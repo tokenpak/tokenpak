@@ -669,7 +669,9 @@ def build_retention_redaction_policy(
             ),
             "command_exports": (
                 "`telemetry export` and the CSV export of `cost` replace a high-confidence secret "
-                "in the provider, model, agent and status fields, in every scanner mode. `pak "
+                "in the provider, model, agent and status fields, in every scanner mode. So do "
+                "the CSV and JSON exports of the dashboard and the CSV export of the budget. "
+                "`goals export` and the alert channels replace it in every text. `pak "
                 "create` and `pak export` refuse a provider key, a cloud key or a private key, "
                 "unless `--allow-secrets` is given, and warn of the others."
             ),
