@@ -445,7 +445,8 @@ def managed_stores(
                 "(or `<pending_id>@<store>` / `--guard-store=<path>` when multiple stores exist) "
                 "for legacy terminal holds; rerun `tokenpak cleanup --scrub-guard --apply` if "
                 "physical scrub was deferred while readers were active. Ineligible rows (such as "
-                "oversized, malformed, or hash-mismatched records) cannot be selectively disposed; "
+                "malformed or hash-mismatched records, or a stored request over 64 MiB) cannot be "
+                "selectively disposed; "
                 "if full removal is required after settling active holds, stop the proxy and "
                 "delete spend_guard.db."
             ),

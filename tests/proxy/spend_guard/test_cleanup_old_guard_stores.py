@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cleanup of Guard stores as real installations have them: old tables and long requests."""
 
+import base64
 import gzip
 import inspect
 import json
 import os
 import re
+import secrets
 import sqlite3
 import time
 import tracemalloc
+import zlib
 from contextlib import closing
 
 import pytest
@@ -56,12 +59,20 @@ def body(size=0):
     ).encode()
 
 
-def old_record(path, session, *, status="consumed", size=0, question=False):
+def image_body(size):
+    """A request with an image of random bytes. Packed, it has about *size* bytes."""
+    data = base64.b64encode(secrets.token_bytes(size)).decode()
+    source = {"type": "base64", "media_type": "image/png", "data": data}
+    content = [{"type": "text", "text": SECRET}, {"type": "image", "source": source}]
+    return json.dumps({"model": MODEL, "messages": [{"role": "user", "content": content}]}).encode()
+
+
+def old_record(path, session, *, status="consumed", size=0, question=False, text=None):
     """A settled record that kept its text, as versions up to 1.38 left it."""
     key = (
         PendingStore(str(path))
         .store(
-            body=body(size),
+            body=body(size) if text is None else text,
             headers={"X-Note": SECRET},
             session_id=session,
             target_url="https://example.test/",
@@ -212,6 +223,56 @@ def test_a_text_over_16_mib_can_be_removed(db_path, capsys, status):
     assert (status,) in rows(db_path, "SELECT status FROM pending_requests WHERE session_id='long'")
 
 
+@pytest.mark.parametrize("status", ["consumed", "expired"])
+def test_a_request_with_images_over_16_mib_packed_can_be_removed(db_path, capsys, status):
+    image = old_record(db_path, "image", status=status, text=image_body(17 * MIB))
+    other = old_record(db_path, "other", text=image_body(1000))
+    assert stored(db_path)[image] > 17 * MIB
+    code, _, err = run(capsys, guard_records=[image])
+    assert (code, err) == (0, "")
+    assert stored(db_path)[image] == 0 < stored(db_path)[other]
+
+
+def test_a_changed_request_with_images_stays(db_path):
+    """One bit at the end of a long record stops the removal of the whole selection."""
+    image = old_record(db_path, "image", text=image_body(17 * MIB))
+    old_record(db_path, "other")
+    plan = _historical.preview(db_path)
+    ((blob,),) = rows(
+        db_path, "SELECT raw_request_blob FROM pending_requests WHERE session_id='image'"
+    )
+    changed = blob[:-1000] + bytes([blob[-1000] ^ 1]) + blob[-999:]
+    change(
+        db_path, "UPDATE pending_requests SET raw_request_blob=? WHERE pending_id=?", changed, image
+    )
+    before = stored(db_path)
+    with pytest.raises(ValueError, match=image):
+        _historical.dispose(db_path, plan, confirmed=True)
+    assert stored(db_path) == before and image not in _historical.preview(db_path)
+
+
+def test_the_longest_text_of_the_guard_is_below_the_limit():
+    """Bytes that do not pack at all grow a little."""
+    size = _historical.pending._MAX_RAW_REQUEST_BYTES
+    noise = secrets.token_bytes(MIB)
+    grown = len(gzip.compress(noise, compresslevel=3)) - MIB
+    assert 0 < grown * (size // MIB) < _historical._LIMIT - size
+
+
+@pytest.mark.parametrize("size", [1, MIB - 1, MIB, MIB + 1, 2 * MIB, 5 * MIB])
+@pytest.mark.parametrize("make", [secrets.token_bytes, bytes])
+def test_the_stepwise_hash_is_the_hash_of_the_request(size, make):
+    text = make(size)
+    expected = _historical.pending.hash_request(text, MODEL)
+    assert _historical._checked_text(gzip.compress(text), MODEL) == (expected, text)
+    packed = gzip.compress(text)
+    for broken in (packed[:-1], packed + b"x", packed + b"x" * 2 * MIB, packed + packed, b""):
+        try:
+            assert _historical._checked_text(broken, MODEL) is None
+        except zlib.error:
+            pass
+
+
 def test_a_long_text_is_not_kept_in_memory(db_path):
     key = old_record(db_path, "long", size=60 * MIB)
     tracemalloc.start()
@@ -253,7 +314,7 @@ def test_a_long_text_with_a_question_record_stays(db_path, capsys, monkeypatch):
     assert set(_historical.preview(db_path)) == {key}
     monkeypatch.setattr(_historical.pending, "_MAX_HASHED_BODY_BYTES", 16 * MIB)
     code, _, err = run(capsys, guard_records=[key])
-    assert code == 2 and f"{key!r}" in err and "its request text is too large" in err
+    assert code == 2 and f"{key!r}" in err and "its request text is over 16 MiB" in err
     assert stored(db_path)[key] > 0
 
 
@@ -272,7 +333,7 @@ def test_a_selection_names_each_record_that_stops_it(db_path, capsys):
         )
         update = "UPDATE pending_requests SET {} WHERE pending_id=?"
         db.execute(update.format("request_hash='0'"), (changed,))
-        db.execute(update.format(f"raw_request_blob=zeroblob({17 * MIB})"), (big,))
+        db.execute(update.format(f"raw_request_blob=zeroblob({_historical._LIMIT + 1})"), (big,))
         db.execute(update.format("status='pending'"), (waiting,))
     before, unknown = stored(db_path), "tpg_0000000000000000"
 
@@ -285,7 +346,7 @@ def test_a_selection_names_each_record_that_stops_it(db_path, capsys):
     for line, key, why in zip(
         lines,
         (reserved, changed, big, waiting, unknown),
-        ("not settled", "checksum", "over 16 MiB compressed", "waits for an answer", "no record"),
+        ("not settled", "checksum", "(64 MiB)", "waits for an answer", "no record"),
     ):
         assert key in line and why in line
     assert good not in err and SECRET not in err

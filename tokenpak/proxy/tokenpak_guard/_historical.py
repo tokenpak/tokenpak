@@ -86,18 +86,23 @@ INELIGIBLE_REASONS = {
     "protected_unsettled_session": "its session has a spending reservation that is not settled",
     "invalid_status": "its status is unknown, or it is marked as expired before its time",
     "malformed_record": "its fields or its stored request are damaged or incomplete",
-    "oversized_blob": "its stored request is over 16 MiB compressed, too large to check safely",
-    "oversized_text": "its request text is too large to check safely",
+    "oversized_blob": "its stored request is larger than any that TokenPakGuard stores (64 MiB)",
+    "oversized_text": (
+        "its request text is over 16 MiB with a question record that only parsing could check, "
+        "or over 1 GiB"
+    ),
     "hash_mismatch": "its stored request does not match its own checksum",
     "already_processed": "its question record does not match its stored request",
 }
 
 _ID = re.compile(r"tpg_[0-9a-f]{16}")
 _TOKEN = re.compile(r"[0-9a-f]{64}")
-# The most of one record that is in memory at once: its compressed bytes, and the text
-# that is parsed. A longer text is only hashed, in steps, and not kept.
-_LIMIT = 16 * 1024 * 1024
-_STEP = 4 * 1024 * 1024
+# The most compressed bytes of one record that are read: what the Guard itself stores, and
+# the little that gzip adds to a text that does not pack. A replay reads as much.
+_LIMIT = pending._MAX_RAW_REQUEST_BYTES + 1024 * 1024
+# The most text that is kept and parsed. A longer one is only hashed, in steps.
+_TEXT_LIMIT = 16 * 1024 * 1024
+_STEP = 1024 * 1024
 _COLUMNS = frozenset(
     "pending_id session_id created_at expires_at request_hash provider model projected_tokens "
     "projected_cost_usd raw_request_blob raw_request_headers target_url status "
@@ -359,7 +364,7 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _checked_text(blob: bytes, model: str) -> tuple[str, bytes | None] | None:
-    """The request hash of one complete gzip member, and its text up to ``_LIMIT``.
+    """The request hash of one complete gzip member, and its text up to ``_TEXT_LIMIT``.
 
     None: *blob* is empty or something else. A longer text is hashed in steps and is
     not kept, so ``None`` stands for it. Raise ``OverflowError`` above the limit that the
@@ -367,23 +372,26 @@ def _checked_text(blob: bytes, model: str) -> tuple[str, bytes | None] | None:
     """
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
     digest = hashlib.blake2b(model.encode() + b"\x00", digest_size=16)
-    text, size, rest = bytearray(), 0, blob
-    while not decoder.eof:
-        part = decoder.decompress(rest, _STEP)
-        rest = decoder.unconsumed_tail
-        if not part and not decoder.eof:
-            return None  # It ends too early.
-        size += len(part)
-        if size > pending._MAX_HASHED_BODY_BYTES:
-            raise OverflowError
-        digest.update(part)
-        if size <= _LIMIT:
-            text += part
-        else:
-            text.clear()
-    if not size or decoder.unused_data:
+    text, size, end = bytearray(), 0, 0
+    while end < len(blob) and not decoder.eof:
+        rest = blob[end : end + _STEP]
+        end += len(rest)
+        while True:
+            part = decoder.decompress(rest, _STEP)
+            rest = decoder.unconsumed_tail
+            size += len(part)
+            if size > pending._MAX_HASHED_BODY_BYTES:
+                raise OverflowError
+            digest.update(part)
+            if size <= _TEXT_LIMIT:
+                text += part
+            else:
+                text.clear()
+            if decoder.eof or (not rest and len(part) < _STEP):
+                break  # All of this piece is unpacked.
+    if not size or not decoder.eof or decoder.unused_data or end < len(blob):
         return None
-    return digest.hexdigest(), bytes(text) if size <= _LIMIT else None
+    return digest.hexdigest(), bytes(text) if size <= _TEXT_LIMIT else None
 
 
 def _ineligible_reason(row: sqlite3.Row, protected: set[str]) -> str | None:
@@ -437,7 +445,8 @@ def _ineligible_reason(row: sqlite3.Row, protected: set[str]) -> str | None:
             return "hash_mismatch"
         # A hold has the digest of its question since it was stored. An earlier version
         # can settle it and leave both. Any other value is not of a known writer.
-        # The comparison parses the text, so a long one with a digest stays.
+        # Its digest is of the parsed messages. Nothing else shows that it belongs to this
+        # text, so a long text with a digest stays.
         digest = row["expired_question"] if "expired_question" in keys else None
         if digest is not None and body is None:
             return "oversized_text"

@@ -552,7 +552,7 @@ def test_compressed_expansion_limit_and_unscoped_reservation_block_disposal(stor
     legacy(store)
     plan = _historical.preview(store.path)
     with monkeypatch.context() as limited:
-        limited.setattr(_historical, "_LIMIT", len(question()) - 1)
+        limited.setattr(pending, "_MAX_HASHED_BODY_BYTES", len(question()) - 1)
         assert not _historical.preview(store.path)
         with pytest.raises(ValueError):
             _historical.dispose(store.path, plan, confirmed=True)
@@ -1691,7 +1691,7 @@ def test_scrub_guard_rejects_unrelated_db_and_preserves_rowid_with_nonzero_exit(
 
 
 def test_historical_inspect_does_not_materialize_oversized_blob(tmp_path):
-    """P2: inspect() checks blob length in SQL so >16 MiB blobs never materialize in Python RAM."""
+    """P2: inspect() checks blob length in SQL so blobs above its limit never materialize in Python RAM."""
     import tracemalloc
 
     db_path = tmp_path / "oversized_guard.db"
