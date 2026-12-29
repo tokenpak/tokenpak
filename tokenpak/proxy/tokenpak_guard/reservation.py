@@ -53,6 +53,26 @@ class ReservationUnavailable(RuntimeError):
     """The native accounting state cannot support an admission decision."""
 
 
+class ReservationStoreFull(ReservationUnavailable):
+    """No finished record can go, and the store has its largest number of records."""
+
+
+_FULL_STORE_MESSAGE = (
+    "TokenPakGuard blocked this request before it was sent, because its store of spending "
+    "records is full. No spend limit was exceeded. TokenPak never deletes unfinished "
+    "spending records by itself. To see those that are older than 30 days and to remove "
+    "them after a question, stop the proxy with `tokenpak stop` and run "
+    "`tokenpak cleanup --unfinished-spending --apply`. If the store is still full, set a "
+    "higher spend_guard.reservation_max_records."
+)
+_FULL_STORE_ACTIONS = (
+    "stop the proxy: tokenpak stop",
+    "remove unfinished spending records: tokenpak cleanup --unfinished-spending --apply",
+    "or set a higher spend_guard.reservation_max_records",
+    "start the proxy again",
+)
+
+
 def _number(value: object, name: str, *, integer: bool = False) -> int | float:
     if type(value) not in ((int,) if integer else (int, float)):
         raise ValueError(f"{name} has an invalid numeric type")
@@ -306,26 +326,33 @@ def _generation_changed(conn: sqlite3.Connection, ledger_key: str) -> None:
 def _maintain_history(
     conn, ledger_key: str, window_seconds: int, history_seconds: int, max_records: int
 ) -> None:
-    """Bound the metadata during writes.
+    """Bound the metadata during writes. Only finished records are deleted.
 
-    A full store first gives up the history that no cap can need any more, and
-    only then refuses. The age of an unresolved hold starts at its time limit.
-    The caller changes the generation with its own write.
+    A reservation is finished when it is settled or released. The coverage of a request
+    is finished when the request has ended and its reservation is not open. Any other
+    record is unfinished and stays at any age, until the user confirms its removal with
+    ``tokenpak cleanup --unfinished-spending``.
+
+    A full store first gives up the finished history that no cap can need any more, and
+    only then refuses. The caller changes the generation with its own write.
     """
     now = time.time()
     cutoffs = (now - max(history_seconds, window_seconds), now - window_seconds)
+    # The conditions fit the scope indexes, so that open records are not read here.
     for prune_sql, count_sql in (
         (
             "DELETE FROM budget_reservations WHERE reservation_id IN "
             "(SELECT reservation_id FROM budget_reservations WHERE ledger_key=? "
-            "AND CASE WHEN status IN ('settled', 'released') THEN settled_at "
-            "ELSE expires_at END < ? LIMIT 1000)",
+            "AND status IN ('settled', 'released') AND settled_at < ? LIMIT 1000)",
             "SELECT COUNT(*) FROM (SELECT 1 FROM budget_reservations WHERE ledger_key=? LIMIT ?)",
         ),
         (
             "DELETE FROM budget_guard_coverage WHERE coverage_id IN "
-            "(SELECT coverage_id FROM budget_guard_coverage WHERE ledger_key=? "
-            "AND COALESCE(ended_at, started_at) < ? LIMIT 1000)",
+            "(SELECT coverage_id FROM budget_guard_coverage c WHERE ledger_key=? "
+            "AND state IN ('unsent', 'recorded', 'awaiting_usage') AND ended_at < ? "
+            "AND NOT EXISTS (SELECT 1 FROM budget_reservations r "
+            "WHERE r.reservation_id=c.reservation_id AND r.ledger_key=c.ledger_key "
+            "AND r.status NOT IN ('settled', 'released')) LIMIT 1000)",
             "SELECT COUNT(*) FROM (SELECT 1 FROM budget_guard_coverage WHERE ledger_key=? LIMIT ?)",
         ),
     ):
@@ -338,7 +365,7 @@ def _maintain_history(
             if not full:
                 break
         else:
-            raise ReservationUnavailable("reservation metadata capacity exhausted")
+            raise ReservationStoreFull("reservation metadata capacity exhausted")
 
 
 def _validate_recorded_rows(conn, cutoff):
@@ -538,11 +565,15 @@ class ReservationStore:
         committed: dict[str, tuple[str, str]] | None = None,
         *,
         admission: bool = False,
+        ended_before: float = -math.inf,
     ) -> dict[str, float]:
         """Sum the projections of the holds that have no committed usage yet.
 
         For an ``admission``, a hold ends at its time limit. Every other reader
         reports on the store, and an unresolved hold makes that report unknown.
+        An admission does not read the unfinished holds that ended before
+        ``ended_before``: they have no effect on it, and nothing limits their number
+        except the size of the store.
         """
         committed = committed or {}
         unscoped = conn.execute(
@@ -559,8 +590,8 @@ class ReservationStore:
         }
         rows = conn.execute(
             "SELECT * FROM budget_reservations WHERE ledger_key=? "
-            "AND status IN ('active', 'expired')",
-            (self.ledger_key,),
+            "AND status IN ('active', 'expired') AND expires_at >= ?",
+            (self.ledger_key, ended_before if admission else -math.inf),
         )
         for row in rows:
             if row["reservation_id"] in committed:
@@ -658,6 +689,7 @@ class ReservationStore:
                         now,
                         committed,
                         admission=self.accounting_basis == "priced_usage",
+                        ended_before=now - max(self.history_seconds, caps.window_seconds),
                     )
                     for key, field, add_field in _DIMENSIONS:
                         cap = getattr(caps, field)

@@ -115,12 +115,36 @@ domain does not measure traffic sent outside these proxy instances. A true
 flag supplies guard accounting evidence only; economic recommendations and
 confirmation still need their own complete, fresh inputs.
 
-Reservation and request metadata is retained for 30 days by default, or the
-rolling window if longer. For an unresolved reservation, the time starts when it
-expires. Cleanup happens during writes. Each table has a default limit of 100,000
-records for each ledger. A full table first gives up the records that are older than the rolling
-window, and then refuses new admission. Configure `reservation_history_seconds` and
-`reservation_max_records` in the `spend_guard` block to change these limits.
+Finished reservation and request metadata is retained for 30 days by default, or the
+rolling window if longer. TokenPak then deletes it during later writes. A reservation is
+finished when it is settled or released. A request is finished when it has ended and its
+reservation is not open.
+
+TokenPak never deletes unfinished records by itself, whatever their age. With the proxy
+stopped, `tokenpak cleanup --unfinished-spending` shows how many are older than 30 days (or
+the rolling window if longer) and the sum of their estimates. The time starts when the
+reservation expires, or when the request started if it has no open reservation. With
+`--apply` the command asks, and then deletes them. `--apply --yes` does not ask. An
+unfinished record has these effects while it stays:
+
+- With `accounting_basis: priced_usage` (the default), it does not count against a cap after
+  it expires, and it does not stop later requests.
+- With token-only accounting (`accounting_basis: provider_tokens`), an expired unresolved reservation refuses each
+  new request until you remove it.
+- The snapshot stays unavailable or ineligible, as described above.
+- Older held requests of the same session stay protected from `tokenpak cleanup --guard-record`.
+
+Each table has a default limit of 100,000 records for each ledger, and unfinished records
+count. A full table first gives up the finished records that are older than the rolling
+window, and then refuses new admission. The refusal names the cleanup command. Configure
+`reservation_history_seconds` and `reservation_max_records` in the `spend_guard` block to
+change these limits.
+
+Versions before 1.40 delete unfinished records after the same time, without a question. This
+also applies after a downgrade, or when a proxy of such a version uses the same store: its
+next request deletes the unfinished records that are old enough. The layout of the store is
+the same in both.
+
 `reservation_ttl_seconds` defaults to 600; its environment override is
 `TOKENPAK_SPEND_GUARD_RESERVATION_TTL`. The feature switch also accepts
 `TOKENPAK_SPEND_GUARD_RESERVATIONS_ENABLED`. Observing a snapshot does not

@@ -634,12 +634,12 @@ def test_history_prunes_only_old_completed_rows_during_writes(domain):
     assert [row["reservation_id"] for row in _rows(store)] == [unresolved.reservation_id]
 
 
-def test_an_unresolved_hold_is_kept_for_the_time_of_the_history(domain):
+def test_an_unresolved_hold_is_kept_after_the_time_of_the_history(domain):
     store, _ = domain
     store.history_seconds = 90_000
     _reserve(store)
     store.begin_request("session-a", "instance-a")  # and a request without an end
-    for age, kept in ((80_000, 1), (95_000, 0)):
+    for age in (80_000, 95_000, 95_000_000):
         old = (time.time() - age,)
         with sqlite3.connect(store.path) as conn:
             conn.execute("UPDATE budget_reservations SET created_at=0, expires_at=?", old)
@@ -654,7 +654,7 @@ def test_an_unresolved_hold_is_kept_for_the_time_of_the_history(domain):
                     + " = ?",
                     old,
                 ).fetchone()
-                assert left == kept, table
+                assert left == 1, table
             conn.execute("DELETE FROM budget_reservations WHERE expires_at != ?", old)
             conn.execute("DELETE FROM budget_guard_coverage WHERE started_at != ?", old)
 
@@ -766,7 +766,7 @@ def test_caps_that_are_off_only_record_the_hold(domain):
     assert store.read_active("agent-a")["fleet_cost_usd"] == 4
 
 
-@pytest.mark.parametrize("state", ["active", "settled"])
+@pytest.mark.parametrize("state", ["released", "settled"])
 def test_a_full_store_first_gives_up_what_no_cap_needs(domain, state):
     store, _ = domain
     store.max_records = 3
@@ -839,6 +839,10 @@ def test_capacity_refuses_without_discarding_unresolved_history(domain):
     store.max_records = 2
     _reserve(store)
     _reserve(store)
+    with pytest.raises(ReservationUnavailable, match="capacity"):
+        _reserve(store)
+    with sqlite3.connect(store.path) as conn:  # its age does not matter
+        conn.execute("UPDATE budget_reservations SET created_at=0, expires_at=0")
     with pytest.raises(ReservationUnavailable, match="capacity"):
         _reserve(store)
     assert len(_rows(store)) == 2

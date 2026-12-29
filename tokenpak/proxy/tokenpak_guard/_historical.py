@@ -630,3 +630,113 @@ def scrub(path: Path, *, expected_identity: _Identity | None = None) -> ScrubRes
             return _scrub_after_commit(db)
     except (OSError, sqlite3.Error, UnicodeError) as exc:
         raise _store_error(exc) from None
+
+
+@dataclass(frozen=True)
+class Unfinished:
+    """The unfinished spending records of a store that ended before a given time.
+
+    A reservation and the coverage of its request count as one record. ``amount_usd`` is
+    the sum of the reserved estimates. ``without_amount`` records have none.
+    """
+
+    count: int
+    amount_usd: float
+    without_amount: int
+    fingerprint: str
+
+
+def _unfinished_queries(db: sqlite3.Connection) -> tuple[str, str] | None:
+    """The FROM and WHERE text for old open reservations and for old open requests.
+
+    The rest of what ``reservation._maintain_history`` keeps. The coverage of an open
+    reservation goes with it, so the second query has only requests without an end whose
+    reservation is finished or missing. An end that is no number is not old.
+    """
+    from tokenpak.core._guard_schema import verify_companion_guard_tables
+
+    if (
+        not verify_companion_guard_tables(db)
+        or db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger'").fetchone()
+    ):
+        raise GuardStoreError(_UNKNOWN_LAYOUT)
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(budget_reservations)")}
+    if not columns:
+        return None
+    if not {"ledger_key", "reserved_cost_usd"} <= columns:
+        raise GuardStoreError("its spending records are of a version that this one cannot read")
+    is_open = "COALESCE(r.status, '') NOT IN ('settled', 'released')"
+    old = "typeof({0}) IN ('integer', 'real') AND {0} < ?"
+    reservations = f"budget_reservations r WHERE {is_open} AND {old.format('r.expires_at')}"
+    if not db.execute("PRAGMA table_info(budget_guard_coverage)").fetchone():
+        return reservations, ""
+    requests = (
+        f"budget_guard_coverage c WHERE c.ended_at IS NULL AND {old.format('c.started_at')} "
+        "AND NOT EXISTS (SELECT 1 FROM budget_reservations r WHERE "
+        f"r.reservation_id=c.reservation_id AND r.ledger_key=c.ledger_key AND {is_open})"
+    )
+    return reservations, requests
+
+
+def _find_unfinished(db: sqlite3.Connection, identity: _Identity, before: float) -> Unfinished:
+    queries = _unfinished_queries(db)
+    digest = hashlib.sha256(json.dumps(["guard-unfinished-v1", identity, before]).encode())
+    count = without = 0
+    amounts = []
+    for sql in queries or ():
+        if not sql:
+            continue
+        for row in db.execute(f"SELECT * FROM {sql} ORDER BY 1", (before,)):  # nosec B608
+            digest.update(repr(tuple(row)).encode())
+            count += 1
+            cost = row["reserved_cost_usd"] if "reserved_cost_usd" in row.keys() else None
+            if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0:
+                amounts.append(cost)
+            else:
+                without += 1
+    return Unfinished(count, math.fsum(amounts), without, digest.hexdigest())
+
+
+def find_unfinished(path: Path, before: float) -> Unfinished:
+    """Count the unfinished spending records that ended before *before*. Read-only."""
+    with _store(path, write=False) as store:
+        if store is None:
+            return Unfinished(0, 0.0, 0, "")
+        return _find_unfinished(*store, before)
+
+
+def delete_unfinished(
+    path: Path, before: float, fingerprint: str, *, confirmed: bool = False
+) -> ScrubResult:
+    """Delete the confirmed records if they are still exactly those of the preview."""
+    if confirmed is not True or not _TOKEN.fullmatch(fingerprint):
+        raise ValueError("Preview the unfinished spending records and confirm their removal.")
+    scrub_out: list[ScrubResult] = []
+    with _store(path, write=True, scrub_out=scrub_out) as store:
+        if store is None:
+            raise FileNotFoundError
+        db, identity = store
+        if _find_unfinished(db, identity, before).fingerprint != fingerprint:
+            raise SelectionChanged("the unfinished spending records are not as in the list")
+        reservations, requests = _unfinished_queries(db) or ("", "")
+        if requests:
+            linked = f"SELECT r.ledger_key, r.reservation_id FROM {reservations}"
+            coverage = (
+                "budget_guard_coverage WHERE coverage_id IN "
+                f"(SELECT c.coverage_id FROM {requests}) "
+                f"OR (reservation_id != '' AND (ledger_key, reservation_id) IN ({linked}))"
+            )
+            # A reader that compares the generation must see that records are gone.
+            db.execute(
+                "UPDATE budget_reservation_generation SET generation=generation+1 WHERE ledger_key "
+                f"IN (SELECT ledger_key FROM {coverage} "  # nosec B608 - fixed text
+                f"UNION SELECT r.ledger_key FROM {reservations})",
+                (before, before, before),
+            )
+            db.execute(f"DELETE FROM {coverage}", (before, before))  # nosec B608
+        db.execute(
+            "DELETE FROM budget_reservations WHERE reservation_id IN "
+            f"(SELECT r.reservation_id FROM {reservations})",  # nosec B608
+            (before,),
+        )
+    return scrub_out[0] if scrub_out else ScrubResult(SCRUB_FAILED, "scrub did not run")

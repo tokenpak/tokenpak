@@ -438,7 +438,8 @@ def managed_stores(
                 "retirement, or the next expiry sweep; decision metadata, scope, one-way "
                 "hashes, and unsettled reservations stay. Legacy terminal replay bodies "
                 "(including legacy expired rows later consumed or discarded) remain until "
-                "explicit confirmed disposal; unsettled sessions stay protected."
+                "explicit confirmed disposal; unsettled sessions stay protected. Settled and "
+                "released reservations are deleted after 30 days by default."
             ),
             (
                 "Credential headers are stripped before persistence. The Guard writer uses "
@@ -450,7 +451,9 @@ def managed_stores(
                 "Stop proxy and run `tokenpak cleanup --guard-record=<pending_id> --apply` "
                 "(or `<pending_id>@<store>` / `--guard-store=<path>` when multiple stores exist) "
                 "for legacy terminal holds; rerun `tokenpak cleanup --scrub-guard --apply` if "
-                "physical scrub was deferred while readers were active. Ineligible rows (such as "
+                "physical scrub was deferred while readers were active. Run "
+                "`tokenpak cleanup --unfinished-spending --apply` to delete unsettled "
+                "reservations older than 30 days. Ineligible rows (such as "
                 "malformed or hash-mismatched records, or a stored request over 64 MiB) cannot be "
                 "selectively disposed; "
                 "if full removal is required after settling active holds, stop the proxy and "

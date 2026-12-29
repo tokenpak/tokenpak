@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import math
 import os
 import re
 import signal
@@ -17,16 +18,20 @@ import sqlite3
 import stat
 import sys
 import threading
+import time
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import TYPE_CHECKING, Iterator, Optional
 
 from tokenpak import _paths
 from tokenpak.core._shell_quote import _quote_cli
 from tokenpak.core.runtime import _cleanup_plan as _plan
 from tokenpak.core.runtime._cleanup_plan import BUSY, RECLAIMABLE, RETAINED, UNVERIFIABLE, Target
 from tokenpak.core.runtime._storage_safety import is_link
+
+if TYPE_CHECKING:
+    from tokenpak.proxy.tokenpak_guard._historical import Unfinished
 
 __all__: list[str] = []
 
@@ -36,6 +41,8 @@ _PREVIEW = "upstream_preview"
 _GUARD_HISTORY = "guard_history"
 _GUARD_INELIGIBLE = "guard_history_ineligible"
 _GUARD_SCRUB = "guard_scrub"
+_UNFINISHED = "unfinished_spending"
+_UNFINISHED_DAYS = 30
 _TITLES = {
     _plan.FOLDER: "Launch folders",
     _HANDOFFS: "Handoffs",
@@ -43,6 +50,7 @@ _TITLES = {
     _GUARD_HISTORY: "Earlier TokenPakGuard held requests",
     _GUARD_INELIGIBLE: "Retained TokenPakGuard records with stored content",
     _GUARD_SCRUB: "TokenPakGuard physical scrub",
+    _UNFINISHED: "Unfinished spending records",
     _plan.ROWS: "Old requests",
     _plan.DATABASE: "Databases",
 }
@@ -59,8 +67,17 @@ def run_cleanup(
     guard_store: Optional[str] = None,
     scrub_guard: bool = False,
     show_policy: bool = False,
+    unfinished_spending: bool = False,
 ) -> int:
     """Show or do the cleanup. Return the exit code."""
+    if unfinished_spending and (
+        older_than or recovery_records or guard_records or scrub_guard or show_policy
+    ):
+        return _refuse(
+            "Use --unfinished-spending on its own (optionally with --guard-store, --apply, "
+            "--yes, --json). Nothing was changed.",
+            output_json,
+        )
     if show_policy:
         if apply or older_than or recovery_records or guard_records or guard_store or scrub_guard:
             return _refuse(
@@ -82,11 +99,11 @@ def run_cleanup(
         else:
             print(format_retention_redaction_policy(policy))
         return 0
-    if guard_store is not None and not (guard_records or scrub_guard):
+    if guard_store is not None and not (guard_records or scrub_guard or unfinished_spending):
         if apply or older_than or recovery_records:
             return _refuse(
-                "--guard-store requires --guard-record, --scrub-guard, or a dry-run listing "
-                "without --apply. Nothing was changed.",
+                "--guard-store requires --guard-record, --scrub-guard, --unfinished-spending, or "
+                "a dry-run listing without --apply. Nothing was changed.",
                 output_json,
             )
     if scrub_guard and (older_than or recovery_records or guard_records):
@@ -130,11 +147,18 @@ def run_cleanup(
         if isinstance(scrub_or_err, str):
             return _refuse(scrub_or_err, output_json)
         targets = scrub_or_err
+    elif unfinished_spending:
+        refusal = None if guard_store is None else _check_explicit_guard_store(guard_store)
+        if refusal is not None:
+            return _refuse(refusal, output_json)
+        targets = _look_at_unfinished(_busy_proxy(), guard_store=guard_store)
     elif guard_store is not None:
         refusal = _check_explicit_guard_store(guard_store)
         if refusal is not None:
             return _refuse(refusal, output_json)
-        targets = _look_at_guard_history(_busy_proxy(), guard_store=guard_store)
+        proxy = _busy_proxy()
+        targets = _look_at_guard_history(proxy, guard_store=guard_store)
+        targets += _offer_unfinished(proxy, guard_store=guard_store)
         _apply_guard_listing_hints(
             targets,
             guard_store=guard_store,
@@ -193,6 +217,9 @@ def run_cleanup(
         return 130
     if any(target.outcome in (_plan.FAILED, _PARTIAL) for target in targets):
         return 1
+    if apply and unfinished_spending:
+        if any(target.state in (BUSY, UNVERIFIABLE) for target in targets):
+            return 1
     if apply and scrub_guard:
         if any(
             (target.kind == _GUARD_SCRUB and target.outcome != _plan.DONE)
@@ -233,7 +260,11 @@ def _look(first_day: Optional[str]) -> list[Target]:
     folders = _plan.launch_folders()
     proxy = _busy_proxy()
     targets = (
-        folders + _look_at_handoffs() + _look_at_previews(proxy) + _look_at_guard_history(proxy)
+        folders
+        + _look_at_handoffs()
+        + _look_at_previews(proxy)
+        + _look_at_guard_history(proxy)
+        + _offer_unfinished(proxy)
     )
     ledger, ledger_problem = _plan._probe_ledger_file()
     seen_db_paths: set[Path] = set()
@@ -347,6 +378,34 @@ class _GuardScrubTarget(Target):
         self.store_freed = 0
         self.scrub_status = ""
         self.scrub_detail = ""
+
+
+class _Unfinished(Target):
+    # The old open spending records of one store, exactly as they were at the look.
+    def __init__(
+        self, path: Path, before: float, days: int, found: Unfinished, proxy: Optional[str]
+    ):
+        super().__init__(
+            _UNFINISHED, path, BUSY if proxy else RECLAIMABLE, proxy or "", count=found.count
+        )
+        if not found.count:
+            self.state, self.reason = RETAINED, f"none is older than {days} days"
+        self.before = before
+        self.days = days
+        self.found = found
+        self.store_freed = 0
+        self.scrub_status = ""
+        self.scrub_detail = ""
+
+    @property
+    def text(self) -> str:
+        """How many, how old and how much, for the list and for the question."""
+        without = self.found.without_amount
+        text = (
+            f"{_count(self.count, 'unfinished spending record')} older than {self.days} days, "
+            f"estimated ${self.found.amount_usd:,.2f} in total"
+        )
+        return text + (f" ({without:,} without an amount)" if without else "")
 
 
 def _check_explicit_guard_store(guard_store: str) -> Optional[str]:
@@ -487,7 +546,11 @@ def _unreadable(exc: Exception) -> str:
 
 
 def _may_contain_pending_requests(db_path: Path) -> tuple[bool, Optional[str]]:
-    """Verify basic Guard store safety and check for ``pending_requests`` without mutating ``-shm``.
+    return _may_contain_table(db_path, "pending_requests")
+
+
+def _may_contain_table(db_path: Path, table: str) -> tuple[bool, Optional[str]]:
+    """Verify basic Guard store safety and check for *table* without mutating ``-shm``.
 
     Returns ``(should_inspect, unverifiable_reason)``.
     """
@@ -537,7 +600,7 @@ def _may_contain_pending_requests(db_path: Path) -> tuple[bool, Optional[str]]:
         uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
         with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
             row = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_requests'"
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
             ).fetchone()
     except (OSError, sqlite3.Error, UnicodeError) as exc:
         return False, _unreadable(exc)
@@ -546,7 +609,7 @@ def _may_contain_pending_requests(db_path: Path) -> tuple[bool, Optional[str]]:
     if not wal_exists:
         return False, None
     try:
-        if _wal_mentions_table(wal, b"pending_requests"):
+        if _wal_mentions_table(wal, table.encode()):
             return True, None
     except OSError as exc:
         return False, _unreadable(exc)
@@ -583,6 +646,51 @@ def _look_at_guard_history(
                 _GuardIneligible(db_path, report.ineligible_counts, report.ineligible_reasons)
             )
     return found
+
+
+def _look_at_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = None) -> list[Target]:
+    """The unfinished spending records that only a confirmed cleanup deletes."""
+    from tokenpak.config.check import _guard_limits
+    from tokenpak.proxy.tokenpak_guard import _historical
+
+    targets: list[Target] = []
+    days: Optional[int] = None
+    for path in _guard_history_db_paths(guard_store=guard_store):
+        should_inspect, problem = _may_contain_table(path, "budget_reservations")
+        if problem is None and not should_inspect:
+            if guard_store is None:
+                continue
+            problem = "it has no spending records"
+        try:
+            if problem is None and days is None:
+                # What a rolling limit can still look back on stays, as with --older-than.
+                window = _guard_limits().rolling_caps_window_seconds
+                days = max(_UNFINISHED_DAYS, math.ceil(window / 86_400))
+                before = time.time() - days * 86_400
+        except (ValueError, OverflowError) as exc:
+            problem = f"{exc}"
+        if problem is None:
+            try:
+                found = _historical.find_unfinished(path, before)
+                targets.append(_Unfinished(path, before, days, found, proxy))
+            except _historical.GuardStoreError as exc:
+                problem = exc.reason
+        if problem is not None:
+            targets.append(Target(_UNFINISHED, path, UNVERIFIABLE, problem))
+    return targets
+
+
+def _offer_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = None) -> list[Target]:
+    """The same records in the list of all targets, where they are never selected."""
+    offered = []
+    for item in _look_at_unfinished(proxy, guard_store=guard_store):
+        if isinstance(item, _Unfinished) and item.count:
+            item.state = RETAINED
+            item.reason = "select with --unfinished-spending"
+            if guard_store is not None:
+                item.reason += f" --guard-store={_quote_cli(str(item.path))}"
+            offered.append(item)
+    return offered
 
 
 def _parse_guard_selection(
@@ -834,6 +942,8 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
             guard_batches.setdefault(target.path, []).append(target)
         elif isinstance(target, _GuardScrubTarget):
             guard_scrubs.append(target)
+        elif isinstance(target, _Unfinished):
+            _delete_unfinished(target)
         elif target.kind == _HANDOFFS:
             from tokenpak.orchestration.handoff import HandoffManager
 
@@ -934,6 +1044,32 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
         _tidy(path, busy, group[_plan.DATABASE], group.get(_plan.ROWS), first_day, stop)
 
 
+def _delete_unfinished(target: _Unfinished) -> None:
+    from tokenpak.proxy.tokenpak_guard import _historical
+
+    busy = _busy_proxy()  # A proxy can have started since the look.
+    if busy:
+        target.state, target.outcome, target.reason = BUSY, _plan.SKIPPED, busy
+        return
+    before = _store_size(target.path)
+    try:
+        result = _historical.delete_unfinished(
+            target.path, target.before, target.found.fingerprint, confirmed=True
+        )
+    except (_historical.GuardStoreError, _historical.SelectionChanged) as exc:
+        target.outcome = _plan.FAILED
+        target.reason = f"nothing was deleted: {exc.reason}"
+        return
+    target.scrub_status, target.scrub_detail = result.status, result.detail
+    if result.status == _historical.SCRUB_CLEAN:
+        target.outcome = _plan.DONE
+    else:
+        busy_reader = result.status == _historical.SCRUB_DEFERRED_BUSY
+        target.outcome = _PARTIAL if busy_reader else _plan.FAILED
+        target.reason = f"the records are deleted, {result.detail}"
+    target.store_freed = _shrunk(target.path, before)
+
+
 def _store_size(path: Path) -> int:
     """The size of a Guard store with its ``-wal`` file, or 0 if it cannot be read."""
     try:
@@ -952,7 +1088,7 @@ def _freed(targets: list[Target]) -> int:
     stores = {
         _norm_path(target.path): target.store_freed
         for target in targets
-        if isinstance(target, (_GuardRecord, _GuardScrubTarget))
+        if isinstance(target, (_GuardRecord, _GuardScrubTarget, _Unfinished))
     }
     done = sum(target.bytes for target in targets if target.outcome == _plan.DONE)
     return done + sum(stores.values())
@@ -1025,6 +1161,8 @@ def _ask(ready: list[Target], first_day: Optional[str]) -> bool:
     for target in ready:
         if target.kind == _HANDOFFS:
             steps.append(f"mark {_count(target.count, 'handoff')} as expired")
+        elif isinstance(target, _Unfinished):
+            steps.append(f"delete {target.text} from {target.path}, for good")
         elif target.kind == _plan.ROWS:
             steps.append(
                 f"delete {_count(target.count, 'request')} from before {first_day}, "
@@ -1062,6 +1200,13 @@ def _receipt(targets: list[Target], applied: bool, first_day: Optional[str]) -> 
         elif isinstance(target, _GuardIneligible):
             entry["ineligible_counts"] = target.ineligible_counts
         elif isinstance(target, _GuardScrubTarget):
+            if target.scrub_status:
+                entry["scrub_status"] = target.scrub_status
+                entry["scrub_detail"] = target.scrub_detail
+        elif isinstance(target, _Unfinished):
+            entry["older_than_days"] = target.days
+            entry["estimated_cost_usd"] = target.found.amount_usd
+            entry["without_amount"] = target.found.without_amount
             if target.scrub_status:
                 entry["scrub_status"] = target.scrub_status
                 entry["scrub_detail"] = target.scrub_detail
@@ -1163,6 +1308,10 @@ def _show(
                 selected += f" --scrub-guard --guard-store={_quote_cli(str(ready_scrubs[0].path))}"
             else:
                 selected += " --scrub-guard"
+        if any(isinstance(t, _Unfinished) and t.state == RECLAIMABLE for t in targets):
+            selected += " --unfinished-spending"
+            if guard_store is not None:
+                selected += f" --guard-store={_quote_cli(guard_store)}"
         print("\nTo do this: tokenpak cleanup --apply" + _older(older_than) + selected)
     elif targets:
         print("\nThere is nothing to do now.")
@@ -1193,8 +1342,10 @@ def _folder_lines(group: list[Target]) -> list[str]:
 def _line(target: Target, first_day: Optional[str]) -> str:
     if isinstance(target, _GuardRecord):
         label = f"{target.pending_id} ({target.path})"
-    elif target.kind in (_GUARD_HISTORY, _GUARD_INELIGIBLE, _GUARD_SCRUB):
+    elif target.kind in (_GUARD_HISTORY, _GUARD_INELIGIBLE, _GUARD_SCRUB, _UNFINISHED):
         label = str(target.path)
+        if isinstance(target, _Unfinished) and target.count:
+            label += f": {target.text}"
     else:
         label = target.path.name
     if target.outcome == _plan.FAILED:
@@ -1211,6 +1362,8 @@ def _line(target: Target, first_day: Optional[str]) -> str:
         return f"{label}: {'disposed' if done else 'dispose'} historical replay content"
     if target.kind == _GUARD_SCRUB:
         return f"{label}: {'scrubbed' if done else 'scrub'} WAL and free pages"
+    if target.kind == _UNFINISHED:
+        return f"{label}: {'deleted' if done else 'can be deleted'}"
     if target.kind == _HANDOFFS:
         return f"{_count(target.count, 'handoff')} {'marked' if done else 'to mark'} as expired"
     if target.kind == _plan.ROWS:

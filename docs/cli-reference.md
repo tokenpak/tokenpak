@@ -340,7 +340,8 @@ Shows what can go from the TokenPak home. Nothing changes without --apply. What 
 - `--json` — Emit a machine-readable receipt
 - `--recovery-record` — Limit cleanup to this listed failed request record. Repeat to select more.
 - `--guard-record` — Limit cleanup to this listed legacy TokenPakGuard held request record (optionally qualified with @STORE_PATH or --guard-store). Repeat to select more.
-- `--guard-store` — Limit Guard inventory, --guard-record, or --scrub-guard to this specific TokenPakGuard database path.
+- `--guard-store` — Limit Guard inventory, --guard-record, --scrub-guard, or --unfinished-spending to this specific TokenPakGuard database path.
+- `--unfinished-spending` — Limit cleanup to the spending records of TokenPakGuard that never got a result and are older than 30 days. TokenPak deletes them only here, with --apply and a yes
 - `--scrub-guard` — Retry physical WAL truncation and freelist compaction on TokenPakGuard store(s) after open readers close.
 - `--policy` — Show the validated retention and redaction policy, storage locations (including legacy homes), removal options, and external copy disclosures.
 

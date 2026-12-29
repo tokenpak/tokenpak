@@ -218,12 +218,17 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
     :func:`_state_busy_outcome`; any other fault is a 402 that needs an
     operator.
     """
+    from .reservation import _FULL_STORE_ACTIONS, _FULL_STORE_MESSAGE, ReservationStoreFull
+
     if _is_transient_lock_error(exc):
         return _state_busy_outcome(exc, retries=0)
+    full = isinstance(exc, ReservationStoreFull)
     payload = {
         "error": {
             "type": "tokenpak_spend_guard_blocked",
-            "message": (
+            "message": _FULL_STORE_MESSAGE
+            if full
+            else (
                 "TokenPakGuard hit an internal error and could not verify this "
                 "request, so it was blocked before provider send (fail "
                 "closed). This is a local guard-state fault, NOT a spend or "
@@ -245,7 +250,9 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
             "continuum_status": "not_active",
             "retryable": False,
             "recovery_status": "operator_action_required",
-            "recovery_actions": [
+            "recovery_actions": list(_FULL_STORE_ACTIONS)
+            if full
+            else [
                 "run tokenpak doctor",
                 "repair or restore the local TokenPakGuard state store",
                 "restart the TokenPak proxy after repair",
