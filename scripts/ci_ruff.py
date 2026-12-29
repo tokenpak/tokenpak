@@ -1,4 +1,4 @@
-"""Run the pre-push Ruff checks with the version pinned in CI."""
+"""Run the Ruff checks of CI with the version pinned in the dev extra."""
 
 import os
 import re
@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+PROJECT = ROOT / "pyproject.toml"
 CHECKS = (
     ("format", "--check", "tokenpak/", "tests/"),
     (
@@ -29,12 +29,12 @@ def run_checks(command):
 
 def main():
     pins = re.findall(
-        r"^\s+pip install [\"']?(ruff==[\w.]+)[\"']?\s*$",
-        WORKFLOW.read_text(encoding="utf-8"),
+        r"^\s+[\"'](ruff\b(?!-)[^\"']*)[\"'],?\s*(?:#.*)?$",
+        PROJECT.read_text(encoding="utf-8"),
         re.MULTILINE,
     )
-    if len(pins) != 1:
-        sys.exit("Expected one exact Ruff pin on the pip install line in ci.yml.")
+    if len(pins) != 1 or not re.fullmatch(r"ruff==\d+(\.\d+)+", pins[0]):
+        sys.exit("Expected one exact Ruff pin in the dev extra in pyproject.toml.")
     (pin,) = pins
     print(f"Running CI checks with {pin}", flush=True)
 
