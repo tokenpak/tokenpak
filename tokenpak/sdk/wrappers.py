@@ -61,41 +61,28 @@ def _own(function: Any, name: str, default: Any = None) -> Any:
 def _set_default_headers(client: Any, headers: Mapping[str, str]) -> None:
     """Give a client these TokenPak headers in place of those of an earlier wrapper.
 
-    What the user set stays, or comes back.
+    What the user set stays, or comes back. Only this client gets them: its HTTP
+    client and the dictionary itself can belong to other clients too, for example to
+    the one that ``with_options()`` copied, and that one can speak to the provider.
     """
-    # Official anthropic/openai SDK clients expose _custom_headers and _client.headers
+    # The anthropic and openai packages read ``_custom_headers`` for each request.
     for name in ("_custom_headers", "default_headers"):
         store = getattr(client, name, None)
         if not isinstance(store, dict):
             continue
-        for key, value in list(store.items()):
-            if isinstance(value, _TokenPakHeader):
-                if value.before is None:
-                    del store[key]
-                else:
-                    store[key] = value.before
+        own: dict[str, Any] = {}
+        for key, value in store.items():
+            before = value.before if isinstance(value, _TokenPakHeader) else value
+            if before is not None:
+                own[key] = before
         for key, value in headers.items():
             marked = _TokenPakHeader(value)
-            marked.before = store.get(key)
-            store[key] = marked
-
-    http_client = getattr(client, "_client", None)
-    if http_client is None or not hasattr(http_client, "headers"):
-        return
-    try:
-        # httpx keeps bytes, so the note is on its client, which copies share.
-        current = http_client.headers
-        for key, (value, before) in _own(http_client, "_tokenpak_headers", {}).items():
-            if current.get(key) == value:
-                if before is None:
-                    del current[key]
-                else:
-                    current[key] = before
-        note = {key: (value, current.get(key)) for key, value in headers.items()}
-        current.update(headers)
-        http_client._tokenpak_headers = note
-    except Exception:
-        pass
+            marked.before = own.get(key)
+            own[key] = marked
+        try:
+            setattr(client, name, own)
+        except AttributeError:
+            pass  # ``default_headers`` of both packages is computed from the other one.
 
 
 def _attach_response_hook(

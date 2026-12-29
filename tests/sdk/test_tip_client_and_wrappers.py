@@ -7,6 +7,7 @@ proxy read endpoints (/v1/cache-audit, /v1/paks/handoffs).
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import socket
 import threading
@@ -743,10 +744,10 @@ def test_wrapping_again_removes_the_headers_of_the_first_wrapper(wrap, copied):
         "x-tokenpak-agent": "first-agent",
         "x-tokenpak-auth": "first-token",
     }
-    if copied:  # with_options() of both packages: new headers, the same HTTP client.
+    if copied:  # with_options() of both packages: the same headers and HTTP client.
         client = SimpleNamespace(
             base_url=client.base_url,
-            _custom_headers={**client._custom_headers},
+            _custom_headers=client._custom_headers,
             _client=client._client,
         )
     wrap(client, base_url="http://second.invalid", session_id="second")
@@ -767,6 +768,88 @@ def test_wrapping_again_keeps_a_header_that_the_user_changed(wrap):
         store["X-TokenPak-Session"] = "mine"
     wrap(client)
     assert _sent_headers(client) == {"x-tokenpak-session": "mine"}
+
+
+class _Copyable:
+    """Shares its headers and its HTTP client with a copy, as both packages do."""
+
+    def __init__(self, http: Any, headers: dict[str, str], base_url: str) -> None:
+        self.base_url, self._custom_headers, self._client = base_url, headers or {}, http
+
+    def with_options(self) -> Any:
+        return _Copyable(self._client, self._custom_headers, self.base_url)
+
+    def post(self, path: str, **_: Any) -> Any:
+        return self._client.post(self.base_url + path, headers=self._custom_headers)
+
+
+@pytest.mark.parametrize("own", [{}, {"X-Trace": "mine"}], ids=["no_headers", "own_headers"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("real", [False, True], ids=["model", "package"])
+@pytest.mark.parametrize("vendor", ["anthropic", "openai"])
+def test_only_the_wrapped_copy_sends_the_tokenpak_headers(vendor, real, is_async, own):
+    package = pytest.importorskip(vendor) if real else None
+    web: Any = httpx
+    if real:  # New versions of the packages use httpx2.
+        base = importlib.import_module(vendor + "._base_client")
+        web = getattr(base, "httpx2", None) or base.httpx
+    sent: list[tuple[str, dict[str, str]]] = []
+
+    def respond(request: Any) -> Any:
+        found = {k: v for k, v in request.headers.items() if k.startswith(("x-tokenpak", "x-tr"))}
+        sent.append((request.url.host, found))
+        return web.Response(200, json={})
+
+    http = (web.AsyncClient if is_async else web.Client)(transport=web.MockTransport(respond))
+    address, given = "http://provider.invalid", dict(own)
+    if real:
+        kind = {"anthropic": "Anthropic", "openai": "OpenAI"}[vendor]
+        original = getattr(package, "Async" * is_async + kind)(
+            api_key="fixture", base_url=address, default_headers=given, http_client=http
+        )
+    else:
+        original = _Copyable(http, given, address)
+    wrap = wrap_openai if vendor == "openai" else wrap_anthropic
+
+    async def send(*clients: Any) -> list[tuple[str, dict[str, str]]]:
+        sent.clear()
+        for client in clients:
+            pending = client.post("/x", cast_to=object, body={})
+            if is_async:
+                await pending
+        return list(sent)
+
+    async def run() -> None:
+        direct = ("provider.invalid", {k.lower(): v for k, v in own.items()})
+        first = wrap(
+            original.with_options(),
+            base_url="http://first.invalid",
+            session_id="first",
+            agent_id="agent",
+            auth_token="first-token",
+        )
+        wrapped = {
+            "x-tokenpak-session": "first",
+            "x-tokenpak-agent": "agent",
+            "x-tokenpak-auth": "first-token",
+        }
+        via_first = ("first.invalid", {**direct[1], **wrapped})
+        assert await send(original, first, original.with_options()) == [direct, via_first, direct]
+
+        second = wrap(first.with_options(), base_url="http://second.invalid", session_id="second")
+        via_second = ("second.invalid", {**direct[1], "x-tokenpak-session": "second"})
+        assert await send(original, first, second) == [direct, via_first, via_second]
+
+        wrap(first, base_url="http://third.invalid")
+        assert await send(original, first, second) == [
+            direct,
+            ("third.invalid", direct[1]),
+            via_second,
+        ]
+        assert given == own  # Also the dictionary of the user stays as it was.
+        assert not [name for name in http.headers if name.lower().startswith("x-")]
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("follow", [False, True])
