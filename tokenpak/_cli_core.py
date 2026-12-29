@@ -7577,7 +7577,8 @@ def _build_uninstall_parser(sub: Subparsers) -> None:
     p.add_argument(
         "--yes",
         action="store_true",
-        help="Skip confirmation (required for --hard in non-interactive use)",
+        help="Skip confirmation (required for --hard in non-interactive use). "
+        "Never removes an Aider or Continue route without a record",
     )
     p.add_argument(
         "--keep-data",

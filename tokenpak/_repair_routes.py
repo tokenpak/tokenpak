@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 import yaml
@@ -25,6 +26,26 @@ MAX_MANAGED_ITEMS: dict[str, int] = {
     "continue": len(_MODELS),
     "cursor": len(_CURSOR_KEYS),
 }
+
+
+# Releases 1.5.1 to 1.38.0 wrote Aider and Continue routes without a record.
+# Without another choice they wrote this address. The installer always wrote
+# both Aider lines with one address, and these exact Continue entries.
+_DEFAULT_ADDRESS = "http://localhost:8766"
+_LOOPBACK = re.compile(
+    r"https?://(?:localhost|127(?:\.[0-9]{1,3}){3}|\[::1\]|0\.0\.0\.0)(?::([0-9]{1,5}))?(?![\w.:-])",
+    re.I,
+)
+_ADDRESS = re.compile(r"https?://(?:localhost|127\.0\.0\.1|\[::1\]):([0-9]{1,5})", re.I)
+
+
+class LocalRoute(NamedTuple):
+    """An entry that names a local address. Its form does not prove who wrote it."""
+
+    key: str  #: The Aider setting, or the title of the Continue model.
+    text: str  #: The entry as it is in the file.
+    written: bool  #: Whether it has exactly the form that a release wrote.
+    place: int  #: The line, or the position in the list of models.
 
 
 def _text(raw: bytes) -> str:
@@ -163,6 +184,106 @@ def managed_addresses(client: str, raw: bytes) -> list[str]:
             base = value.removesuffix("/v1")
             found.extend(url for url in (value, base, base + "/") if url not in found)
     return found
+
+
+def names_local_address(raw: bytes) -> bool:
+    """Whether a local address is in a file, also in one that cannot be parsed."""
+    return bool(_LOOPBACK.search(raw.replace(b"\0", b"").decode("latin-1")))
+
+
+def _written_base(value: object, *, openai: bool) -> str | None:
+    """The address without its ending, if the installer could have written *value*."""
+    if type(value) is not str:
+        return None
+    if openai:
+        if not value.endswith("/v1"):
+            return None
+        value = value.removesuffix("/v1")
+    else:
+        value = value.removesuffix("/")
+    match = _ADDRESS.fullmatch(value)
+    return value if match and 0 < int(match[1]) <= 65535 else None
+
+
+def local_routes(client: str, raw: bytes) -> list[LocalRoute]:
+    """The entries that can lead to TokenPak, and whether a release wrote this form."""
+    if client == "aider":
+        lines, keys = _aider(raw)
+        texts = {key: lines[index].rstrip("\r\n") for key, index in keys.items()}
+        bases = {
+            key: _written_base(text.removeprefix(key + ": "), openai=key == _OPENAI)
+            for key, text in texts.items()
+        }
+        # Other local programs use one of these settings too. Another address
+        # counts only if both lines name it, as the installer wrote them.
+        pair = len(set(bases.values())) == 1 and len(bases) == 2
+        return [
+            LocalRoute(
+                key,
+                text,
+                bases[key] is not None and (pair or bases[key] == _DEFAULT_ADDRESS),
+                keys[key],
+            )
+            for key, text in texts.items()
+            if _LOOPBACK.search(text)
+        ]
+    if client != "continue":
+        raise ValueError("Unknown route client")
+    data, titles = _continue(raw)
+    if not titles and not data.get("models"):
+        return []
+    text = _text(raw)
+    spans = _spans(text, _array_start(text, data))
+    ports = {"8766"}
+    found = []
+    for index, entry in enumerate(data["models"]):
+        address = entry.get("apiBase")
+        match = _LOOPBACK.match(address) if type(address) is str else None
+        if not match:
+            continue
+        title = entry.get("title")
+        written = False
+        if title in _MODELS:
+            provider, model = _MODELS[title]
+            written = _written_base(address, openai=provider == "openai") is not None and list(
+                entry.items()
+            ) == [
+                ("title", title),
+                ("provider", provider),
+                ("model", model),
+                ("apiBase", address),
+            ]
+            if written and match[1]:
+                ports.add(match[1])
+        start, _, end = spans[index]
+        found.append((match[1], LocalRoute(title or "", text[start:end], written, index)))
+    return [route for port, route in found if route.key in _MODELS or port in ports]
+
+
+def without_route(client: str, raw: bytes, route: LocalRoute) -> bytes:
+    """Remove one entry. All other bytes stay. Refuse if the entry is not the same."""
+    if client == "aider":
+        lines, keys = _aider(raw)
+        index = keys.get(route.key)
+        if index is None or lines[index].rstrip("\r\n") != route.text:
+            raise ValueError("The entry changed")
+        result = "".join(lines[:index] + lines[index + 1 :]).encode()
+        if _aider(result)[1].keys() != keys.keys() - {route.key}:
+            raise ValueError("The entry cannot be removed without loss")
+        return result
+    if client != "continue":
+        raise ValueError("Unknown route client")
+    data, titles = _continue(raw)
+    index = titles.get(route.key)
+    text = _text(raw)
+    start = _array_start(text, data) if index is not None else 0
+    if index is None or text[slice(*_spans(text, start)[index][::2])] != route.text:
+        raise ValueError("The entry changed")
+    result = _splice(text, start, {index: None}).encode()
+    del data["models"][index]
+    if _continue(result)[0] != data:
+        raise ValueError("The entry cannot be removed without loss")
+    return result
 
 
 def installed(client: str, prior: bytes, proxy_url: str) -> bytes:

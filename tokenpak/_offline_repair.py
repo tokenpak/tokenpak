@@ -9,9 +9,11 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ._repair_inventory import (
@@ -23,10 +25,14 @@ from ._repair_inventory import cursor_settings_path as _default_cursor_settings_
 from ._repair_inventory import inventory as _inventory
 from ._repair_routes import (
     MAX_MANAGED_ITEMS,
+    LocalRoute,
     has_managed_route,
     installed,
+    local_routes,
     managed_addresses,
+    names_local_address,
     restore,
+    without_route,
 )
 
 _CLIENTS = {"aider": ".aider.conf.yml", "continue": ".continue/config.json"}
@@ -657,6 +663,241 @@ def _revert_owned(client: str, target: Path | None = None) -> bool | None:
     return report["status"] == "restored"
 
 
+_NAMES = {"aider": "Aider", "continue": "Continue"}
+
+
+@dataclass
+class Unproven:
+    """Local routes of one client that no active record explains."""
+
+    client: str
+    raw: bytes = b""
+    proof: bytes | None = None
+    routes: list[LocalRoute] = field(default_factory=list)
+    recorded: bool = False  #: A record exists. The preview and confirmation handle it.
+    problem: str = ""  #: Why the file cannot be changed here.
+    removed: list[LocalRoute] = field(default_factory=list)
+    failed: str = ""
+    cancelled: bool = False
+
+    def manual(self) -> list[str]:
+        """What a person has to edit, for each entry that is still there."""
+        file = "~/" + _CLIENTS[self.client]
+        steps = [f"{file}: {self.problem}"] if self.problem else []
+        for route in self.routes:
+            if route in self.removed:
+                continue
+            place = route.place - sum(gone.place < route.place for gone in self.removed)
+            if self.client == "aider":
+                entry = f"line {place + 1}, {route.key}"
+                remove = f"remove the line {route.text}"
+            else:
+                entry = f"models[{place}]" + (
+                    f', "{route.key}"' if route.key.startswith("tokenpak-") else ""
+                )
+                remove = f'remove the entry "{route.key}" from "models"'
+            if route.written:
+                steps.append(f"{file}: {remove}")
+            else:
+                steps.append(
+                    f"{file}: check {entry}. It names a local address, but not in a form that "
+                    "TokenPak wrote. Change it only if you used it for TokenPak"
+                )
+        return steps
+
+
+def find_unproven(client: str) -> Unproven | None:
+    """Read only. None means that no local route was found."""
+    found = Unproven(client)
+    try:
+        target, receipt = _paths(client)
+        info = _checked(target)
+        if info is None:
+            return None
+        found.raw = _read(target)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        found.problem = (
+            "TokenPak did not check this file, because it is a link, too large or not readable. "
+            "Look for a local address such as http://localhost:8766 in it"
+        )
+        return found
+    try:
+        found.proof = _read(receipt) if _plain(receipt) else None
+        found.recorded = not (
+            found.proof is None
+            or found.proof == _json({"state": "superseded", "client": client})
+            or _is_restored(client, found.proof)
+        )
+    except (OSError, ValueError, RecursionError):
+        found.recorded = True
+    try:
+        found.routes = local_routes(client, found.raw)
+    except (ValueError, RecursionError):
+        if not names_local_address(found.raw):
+            return None
+        found.problem = (
+            "it names a local address, but TokenPak cannot edit this file without loss. "
+            "Look for an address such as http://localhost:8766 in it"
+        )
+        return found
+    if not found.routes:
+        return None
+    if not info.st_mode & stat.S_IWUSR:
+        found.problem = "the file is read-only, so TokenPak does not change it"
+    return found
+
+
+def _remove_unproven(found: Unproven, route: LocalRoute) -> tuple[bytes, Path]:
+    """Back up the file, then remove one entry, if the file is still the one shown."""
+    from .cli.commands.integrate import _create_timestamped_backup
+
+    client = found.client
+    target, receipt = _paths(client)
+
+    def same_proof() -> None:
+        if (_read(receipt) if _plain(receipt) else None) != found.proof:
+            raise ValueError("the record changed")
+
+    with _lock(client):
+        result = without_route(client, found.raw, route)
+        same_proof()
+        if _read(target) != found.raw:
+            raise ValueError("the file changed")
+        mode = stat.S_IMODE(target.stat().st_mode)
+        backup = _create_timestamped_backup(target)
+        if backup is None or _read(backup) != found.raw:
+            raise ValueError("the file changed")
+        _replace(target, result, found.raw, same_proof)
+        if os.name != "nt":
+            try:
+                os.chmod(target, mode)
+            except OSError:
+                pass  # The content is right. The new file stays private to its owner.
+    return result, backup
+
+
+def _effect(found: Unproven, route: LocalRoute, *, uninstalling: bool) -> list[str]:
+    """What the answer changes for this client and this entry."""
+    name = _NAMES[found.client]
+    if found.client == "aider":
+        provider = "OpenAI" if route.key == "openai-api-base" else "Anthropic"
+        yes = [
+            f"If you remove it, {name} sends {provider} requests directly to the provider, "
+            "without limits by TokenPak.",
+            f"{name} then needs your own provider key. Your model setting stays. If the variable "
+            f"{provider.upper()}_API_BASE is set, that address is used instead.",
+        ]
+        if provider == "Anthropic":
+            yes.append("Current Aider versions have no setting with this name and can refuse it.")
+    else:
+        data = json.loads(found.raw)
+        left = len(data["models"]) - 1
+        local = len(local_routes(found.client, found.raw)) - 1
+        yes = [
+            f'If you remove it, {name} loses the model "{route.key}". Requests to another model '
+            "with its normal address go directly to the provider, without limits by TokenPak.",
+            f"{left} other model{'s stay' if left != 1 else ' stays'} in this file, "
+            f"{local or 'none'} with this kind of local address."
+            if left
+            else f"No model stays in this file. {name} cannot send requests with it until you "
+            "add a model with your own provider key.",
+        ]
+        if found.raw.count(json.dumps(route.key).encode()) > 1:
+            yes.append("Another setting in this file still names this model. Check it afterwards.")
+    if uninstalling:
+        no = f"If you keep it, {name} cannot connect through this address when TokenPak is stopped."
+    else:
+        no = (
+            "TokenPak stays installed. The removal ends its protection for these requests of "
+            f"{name}."
+        )
+    return [*yes, no]
+
+
+def _shown(text: str) -> list[str]:
+    """The entry without the indentation that all its later lines share."""
+    first, *rest = text.splitlines()
+    pad = len(rest[-1]) - len(rest[-1].lstrip()) if rest else 0
+    return [first, *(line[pad:] if not line[:pad].strip() else line for line in rest)]
+
+
+def ask_unproven(found: Unproven, *, uninstalling: bool) -> None:
+    """Ask a person about each entry that a release could have written. The default is No."""
+    offered = [route for route in found.routes if route.written]
+    if found.recorded or found.problem or not offered:
+        return
+    for number, route in enumerate(offered, 1):
+        kind = "setting" if found.client == "aider" else 'model in "models"'
+        print(f"\n{_NAMES[found.client]}: local route {number} of {len(offered)}")
+        print(f"  File:    {_paths(found.client)[0]}")
+        print(f"  Key:     {route.key} ({kind})")
+        print("  Before:")
+        for line in _shown(route.text):
+            print(f"    {line}")
+        print("  After:")
+        print("    (this entry is removed, all other content stays)")
+        print("  TokenPak cannot prove that it wrote this.")
+        for line in _effect(found, route, uninstalling=uninstalling):
+            print(f"  {line}")
+        print("  A backup of the file is made first. Close the client before you answer yes.")
+        try:
+            answer = input("  Remove this entry? [y/N] ").strip().lower()
+        except EOFError:
+            print()
+            answer = ""
+        except KeyboardInterrupt:
+            print("\n  Stopped. This entry was not changed.")
+            found.cancelled = True
+            return
+        if answer not in ("y", "yes"):
+            print("  Kept.")
+            continue
+        try:
+            found.raw, backup = _remove_unproven(found, route)
+        except (OSError, ValueError, RecursionError) as exc:
+            try:
+                kept = _read(_paths(found.client)[0]) == found.raw
+            except (OSError, ValueError):
+                kept = False
+            reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            found.failed = f"{route.key} was not removed: {reason}. " + (
+                "The file is unchanged."
+                if kept
+                else "Another program changed the file, or it cannot be read. Check it, and "
+                "compare it with the newest .bak file beside it."
+            )
+            print(f"  {found.failed}")
+            return
+        found.removed.append(route)
+        print(f"  Removed. Backup: {backup}")
+
+
+def _report_unproven(client: str, report: dict, ask: bool) -> dict:
+    """Add the local routes without a record to a report, after the questions."""
+    found = find_unproven(client)
+    if found is None or found.recorded:
+        return report
+    if ask:
+        ask_unproven(found, uninstalling=False)
+    left = found.manual()
+    if found.problem:
+        return {**report, "edit": left}
+    row = {"client": client, "status": "unverified", "reason": "no ownership evidence"}
+    if found.removed:
+        row["changes"] = len(found.removed)
+        if not left:
+            row.update(status="removed", reason="confirmed by a person")
+    if left:
+        row["edit"] = left
+    if found.failed:
+        row["error"] = found.failed
+    if found.cancelled:
+        row["cancelled"] = True
+    return row
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Inspect local client routes. No proxy or package is stopped or removed."
@@ -668,6 +909,7 @@ def main(argv=None) -> int:
         not args.client or not re.fullmatch("[a-f0-9]{64}", args.confirm)
     ):
         parser.error("Confirmation requires one client and its current preview ID")
+    ask = args.confirm is None and sys.stdin.isatty() and sys.stdout.isatty()
     reports = []
     if args.client:
         try:
@@ -708,6 +950,11 @@ def main(argv=None) -> int:
         else:
             if cursor_report["status"] != "absent":
                 reports.append(cursor_report)
+    if args.confirm is None:
+        for index, row in enumerate(reports):
+            if row["client"] in _CLIENTS:
+                reports[index] = row = _report_unproven(row["client"], row, ask)
+                ask = ask and not row.get("cancelled")
     inventory = _inventory()
     partial = any(
         item["status"] in ("partial", "unverified") or item.get("unresolved") for item in reports

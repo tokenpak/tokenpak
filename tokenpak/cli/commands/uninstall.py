@@ -5,7 +5,9 @@ Unifies the fragmented teardown primitives into one truthful,
 reversible-by-default command.
 
   --soft  un-route only: removes Claude Code routing, tears down the
-          Codex and Gemini companion installs, stops a running proxy. Leaves
+          Codex and Gemini companion installs, stops a running proxy. Asks
+          about each local route of Aider and Continue that has no record,
+          and changes none of them without a person who says yes. Leaves
           config/state/dbs and the package intact. Reversible — ``tokenpak
           setup`` re-routes Claude Code; ``tokenpak codex --install-only``
           restores the Codex companion.
@@ -2847,6 +2849,58 @@ def _teardown(companion: Companion) -> "tuple[str, str]":
     return _OUTCOME_FAIL, f"{name} teardown reported an error"
 
 
+def _find_local_routes() -> "list[Any]":
+    """The routes of Aider and Continue that lead to a local address. Read only."""
+    from tokenpak import _offline_repair as repair
+
+    found = (repair.find_unproven(client) for client in ("aider", "continue"))
+    return [item for item in found if item is not None]
+
+
+def _local_route_steps(found: "Sequence[Any]") -> list[str]:
+    steps: list[str] = []
+    for item in found:
+        if item.recorded and item.routes:
+            steps.append(
+                f"TokenPak has a record for {item.client}. While it is installed, undo the route "
+                f"with `tokenpak integrate {item.client} --revert`. Otherwise:"
+            )
+        steps.extend(item.manual())
+    return steps
+
+
+def _ask_local_routes(why_not: str, state: dict[str, Any]) -> "tuple[str, str]":
+    """Ask a person about each route without a record. *why_not* says why nobody is asked."""
+    from tokenpak import _offline_repair as repair
+
+    found = _find_local_routes()
+    if not found:
+        return _OUTCOME_NOOP, "no local route"
+    lines: list[str] = []
+    if why_not:
+        lines.append(f"No route was changed. {why_not}")
+    else:
+        for item in found:
+            repair.ask_unproven(item, uninstalling=True)
+            if item.cancelled:
+                state["stopped"] = True
+                break
+        print()
+    if state.get("stopped"):
+        lines.append("you stopped the uninstall")
+    removed = sum(len(item.removed) for item in found)
+    if removed:
+        lines.append(f"removed {removed} confirmed route{'s' if removed != 1 else ''}")
+    lines.extend(item.failed for item in found if item.failed)
+    steps = _local_route_steps(found)
+    if steps:
+        lines += ["To do by hand:", *steps]
+    detail = "\n".join(lines)
+    if state.get("stopped") or any(item.failed for item in found):
+        return _OUTCOME_FAIL, detail
+    return (_OUTCOME_DONE if removed else _OUTCOME_SKIP), detail
+
+
 def _proxy_pid_paths() -> list[Path]:
     """Candidate proxy pid files: resolved home first, then legacy."""
     from ... import _paths
@@ -3201,6 +3255,7 @@ def _build_plan(
     home: Path,
     teardowns: Sequence[Companion] = (),
     harness_state: dict[str, Any] | None = None,
+    routes_unasked: str = "Nobody was asked.",
 ) -> "tuple[list[Op], list[Path]]":
     """Assemble the ordered operation plan and the retained-path list."""
     ops: list[Op] = []
@@ -3210,6 +3265,19 @@ def _build_plan(
             "protected_adapters": set(),
             "has_preserved": False,
         }
+
+    # Ask before anything is changed or stopped, so Ctrl+C leaves all as it was.
+    # These two files have no other step here.
+    local_steps = _local_route_steps(_find_local_routes())
+    if local_steps:
+        ops.append(
+            Op(
+                describe="Check local routes of Aider and Continue (a person confirms each removal)",
+                run=partial(_ask_local_routes, routes_unasked, harness_state),
+                phase="soft",
+                plan_detail="\n".join(["Without a confirmation, to do by hand:", *local_steps]),
+            )
+        )
 
     # Enumerate and revert harness --default on manifests FIRST so corrupt
     # manifests fail safe before any legacy client-config teardown runs, and
@@ -3512,8 +3580,8 @@ def _print_receipt(receipt: Receipt) -> None:
         glyph, code = _GLYPH.get(line["outcome"], ("?", _DIM))
         label = "WOULD: " if receipt.dry_run else ""
         print(f"  {_c(glyph, code)}  {label}{line['op']}")
-        if line.get("detail"):
-            print(f"       {_c(line['detail'], _DIM)}")
+        for text in (line.get("detail") or "").splitlines():
+            print(f"       {_c(text, _DIM)}")
     print()
     if receipt.retained:
         print(_c("Retained (user data — never deleted by default):", _DIM))
@@ -3647,12 +3715,20 @@ def run_uninstall(
         "protected_adapters": set(),
         "has_preserved": False,
     }
+    # --yes answers the question about stored files, never the one about a route.
+    if yes:
+        unasked = "--yes is no answer for these routes; run without it to be asked."
+    elif output_json or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        unasked = "Nobody was asked, because this is no terminal or --json is used."
+    else:
+        unasked = ""
     ops, retained_paths = _build_plan(
         hard=hard,
         keep_data=keep_data,
         home=home,
         teardowns=teardowns,
         harness_state=harness_state,
+        routes_unasked=unasked,
     )
     retained = [str(p) for p in retained_paths]
 
@@ -3712,7 +3788,9 @@ def run_uninstall(
     # skip ALL earlier harness teardowns and every downstream destructive op.
     claude_recovery_failed = bool((harness_state.get("claude_evidence") or {}).get("plan_error"))
     for op in ops:
-        if proxy_runs and op.phase in ("check", "hard"):
+        if harness_state.get("stopped"):
+            outcome, detail = _OUTCOME_SKIP, "skipped: you stopped the uninstall"
+        elif proxy_runs and op.phase in ("check", "hard"):
             outcome, detail = _OUTCOME_SKIP, proxy_skip_detail
             if op.phase == "check":
                 detail = "the proxy still runs"
@@ -3846,7 +3924,10 @@ def run_uninstall(
 
     # ── Package removal LAST (after all home purging) ───────────────────────
     if package:
-        if claude_recovery_failed:
+        if harness_state.get("stopped"):
+            detail = "you stopped the uninstall; run it again to finish"
+            _record_package(receipt, package.text or _STAYS, _OUTCOME_SKIP, detail)
+        elif claude_recovery_failed:
             detail = "Claude Code settings recovery failed. Keeping TokenPak installed for retry."
             _record_package(receipt, package.text or _STAYS, _OUTCOME_SKIP, detail)
         elif harness_revert_failed or harness_state["has_preserved"]:
