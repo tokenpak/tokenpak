@@ -108,7 +108,7 @@ def _http_get(path: str, port: int | None = None, timeout: float = 3.0) -> Optio
 def _http_post(
     path: str, body: Dict[str, Any], port: int | None = None, timeout: float = 3.0
 ) -> Optional[Dict[str, Any]]:
-    """POST JSON to a proxy endpoint. Returns the JSON object, ``proxy_busy`` for a 503, or None."""
+    """POST JSON to a proxy endpoint. Returns the JSON object, ``proxy_busy`` or None."""
     try:
         url = f"{_base(port)}{path}"
         req = urllib.request.Request(
@@ -123,8 +123,10 @@ def _http_post(
                 return payload
             return None
     except HTTPError as exc:
+        from tokenpak.status.snapshot import is_busy
+
         with exc:
-            return {"proxy_busy": True} if exc.code == 503 else None
+            return {"proxy_busy": True} if is_busy(exc) else None
     except Exception:
         return None
 

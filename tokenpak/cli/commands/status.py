@@ -256,8 +256,10 @@ def _fetch_session_economics(proxy_base: str) -> tuple[Optional["SessionEconomic
         with urllib.request.urlopen(req, timeout=5) as r:
             payload = json.loads(r.read())
     except HTTPError as exc:
+        from tokenpak.status.snapshot import is_busy
+
         with exc:
-            busy = exc.code == 503
+            busy = is_busy(exc)
         return None, "proxy is busy, try again later" if busy else "proxy not reachable"
     except Exception:
         return None, "proxy not reachable"

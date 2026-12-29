@@ -220,16 +220,18 @@ def test_the_footer_keeps_its_last_values_and_waits(busy, tmp_path, monkeypatch)
     assert [(folder / name).read_text() for name in ("one.line", "one.json")] == ["old", "old"]
 
 
-def test_only_a_503_is_busy(monkeypatch):
-    def answer(code):
+def test_only_the_busy_answer_is_busy(monkeypatch):
+    def answer(code, body=b'{"error":{"type":"session_economics_busy"}}'):
         def open_(*_args, **_kwargs):
-            raise HTTPError("http://127.0.0.1", code, "test", {}, io.BytesIO(b"{}"))
+            raise HTTPError("http://127.0.0.1", code, "test", {}, io.BytesIO(body))
 
         monkeypatch.setattr(snapshot, "build_opener", lambda *_a: SimpleNamespace(open=open_))
         return snapshot.fetch_snapshot("one", "http://127.0.0.1:1")
 
     assert answer(503).busy is True
     assert answer(500).busy is False
+    for body in (b"", b"[]", b'{"error":"x"}', b'{"error":{"type":"service_unavailable"}}'):
+        assert answer(503, body).busy is False
     assert "busy" not in StatusSnapshot("one", 1.0, busy=True).to_dict()
 
 
@@ -254,3 +256,38 @@ def test_the_companion_tool_gives_no_error(busy, monkeypatch):
     monkeypatch.setattr(tools, "_proxy_base_url", lambda: busy)
     answer = json.loads(tools._handle_session_economics(tools.CompanionState(), {}))
     assert answer["unavailable"] is True and "error" not in answer
+
+
+# -- a proxy that stops also answers 503, and that is not "busy" ---------------
+
+
+@pytest.fixture
+def stopping(ask, recording_proxy, monkeypatch):
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv(binding.ENV, raising=False)
+    recording_proxy.shutdown.begin()
+    code, _headers, answer = ask()
+    assert (code, answer["error"]["type"]) == (503, "service_unavailable")
+    return f"http://127.0.0.1:{ask.port}", answer
+
+
+def test_the_companion_tool_passes_the_shutdown_answer_on(stopping, monkeypatch):
+    monkeypatch.setattr(tools, "_proxy_base_url", lambda: stopping[0])
+    answer = json.loads(tools._handle_session_economics(tools.CompanionState(), {}))
+    assert answer == stopping[1]
+
+
+def test_status_does_not_call_a_stopping_proxy_busy(stopping):
+    answer = status._session_economics_json(stopping[0])
+    assert answer == {"unavailable": True, "reason": "proxy not reachable"}
+
+
+def test_the_dashboard_does_not_call_a_stopping_proxy_busy(stopping, ask):
+    answer = dashboard._collect_session_economics(ask.port)
+    assert answer == {"unavailable": True, "reason": "proxy not reachable"}
+
+
+def test_the_footer_does_not_wait_for_a_stopping_proxy(stopping, tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "current_session", lambda: "one")
+    assert snapshot.fetch_snapshot("one", stopping[0]).busy is False
+    assert worker.refresh(tmp_path, stopping[0], "unknown") is True
