@@ -425,7 +425,7 @@ class RecipeSDK:
         if raw["name"] is None or not str(raw["name"]).strip():
             errors.append("Field 'name' must be a non-empty string.")
         category = raw["category"]
-        if isinstance(category, (list, dict, type(None))) or not str(category).strip():
+        if isinstance(category, (list, dict, set, type(None))) or not str(category).strip():
             errors.append("Field 'category' must be a non-empty string.")
         cat = str(raw.get("category", "")).strip()
         if cat and cat not in RECIPE_SCHEMA["known_categories"]:

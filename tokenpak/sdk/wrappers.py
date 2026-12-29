@@ -68,16 +68,17 @@ def _set_default_headers(client: Any, headers: Mapping[str, str]) -> None:
     # The anthropic and openai packages read ``_custom_headers`` for each request.
     for name in ("_custom_headers", "default_headers"):
         store = getattr(client, name, None)
-        if not isinstance(store, dict):
+        if not isinstance(store, Mapping):
             continue
         own: dict[str, Any] = {}
         for key, value in store.items():
             before = value.before if isinstance(value, _TokenPakHeader) else value
             if before is not None:
                 own[key] = before
+        written = {key.lower(): key for key in own}  # The user can write a name in lower case.
         for key, value in headers.items():
             marked = _TokenPakHeader(value)
-            marked.before = own.get(key)
+            marked.before = own.pop(written.get(key.lower(), key), None)
             own[key] = marked
         try:
             setattr(client, name, own)

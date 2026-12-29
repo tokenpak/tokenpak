@@ -12,6 +12,7 @@ import json
 import socket
 import threading
 import time
+import types
 from operator import attrgetter
 from pathlib import Path
 from types import SimpleNamespace
@@ -850,6 +851,22 @@ def test_only_the_wrapped_copy_sends_the_tokenpak_headers(vendor, real, is_async
         assert not [name for name in http.headers if name.lower().startswith("x-")]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("wrap", [wrap_anthropic, wrap_openai])
+@pytest.mark.parametrize("kind", [dict, httpx.Headers, types.MappingProxyType])
+def test_headers_of_the_user_can_be_any_mapping(wrap, kind):
+    given = kind({"x-trace": "mine", "x-tokenpak-session": "user"})
+    client = _Copyable(httpx.Client(), given, "http://provider.invalid")
+    wrap(client, session_id="first", auth_token="token")
+    assert client._custom_headers == {
+        "x-trace": "mine",
+        "X-TokenPak-Session": "first",
+        "X-TokenPak-Auth": "token",
+    }
+    wrap(client)
+    assert httpx.Headers(client._custom_headers) == httpx.Headers(dict(given))
+    assert dict(given) == {"x-trace": "mine", "x-tokenpak-session": "user"}
 
 
 @pytest.mark.parametrize("follow", [False, True])
