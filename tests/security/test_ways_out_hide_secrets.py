@@ -14,6 +14,7 @@ import logging
 import re
 import socketserver
 import threading
+import time
 from email import message_from_string
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -516,87 +517,98 @@ def test_the_log_about_a_sign_in_does_not_show_the_address(web, caplog, monkeypa
 # -- One rule for all of them ----------------------------------------------------------------
 
 
-def structure():
-    """A secret in each kind of place, also where a request to a provider keeps it."""
-    escaped = AWS.replace("A", "\\u0041")
+def forms():
+    """A secret in each kind of place, also where a request to a provider keeps it.
+
+    Each one goes out alone: a key in the same text can hide that another one is missed.
+    """
+    inner = {"x-api-key": [OPAQUE]}
     return {
-        "list": [GITHUB, {"deep": [KEY]}],
-        AWS: "name",
-        "encrypted_content": AWS,
-        "block": {"type": "thinking", "thinking": GITHUB, "signature": AWS},
-        "mcp_servers": [{"type": "url", "url": "https://h", "authorization_token": GITHUB}],
-        "api_key": OPAQUE,
-        "headers": {"Authorization": f"Bearer {OPAQUE}", "x-api-key": [OPAQUE]},
-        "json": json.dumps({"api_key": OPAQUE, "key": KEY, "in": json.dumps([AWS])}),
-        "escaped": f'["{escaped}"]',
-        "clean": UNCERTAIN,
+        "list": {"list": ["a", {"deep": [KEY]}]},
+        "name": {AWS: "name"},
+        "encrypted": {"encrypted_content": AWS},
+        "thinking": {"block": {"type": "thinking", "thinking": GITHUB}},
+        "sign-in": {"mcp_servers": [{"type": "url", "authorization_token": GITHUB}]},
+        "escaped": {"escaped": '["' + AWS.replace("A", "\\u0041") + '"]'},
+        "named": {"api_key": OPAQUE},
+        "header": {"headers": {"Authorization": f"Bearer {OPAQUE}"}},
+        "named-list": {"headers": inner},
+        "header-list": {"headers": {"Authorization": ["none", f"Bearer {OPAQUE}"]}},
+        "later-in-list": {"x-api-key": ["it's", 1, None, {"a": ["]", "}"]}, OPAQUE]},
+        "list-in-list": {"x-api-key": [["none"], [OPAQUE]]},
+        "text-list": {"x-api-key": json.dumps([OPAQUE])},
+        "json": {"json": json.dumps(inner)},
+        "json-in-json": {"json": json.dumps({"json": json.dumps(inner, indent=2)})},
+        "yaml": {"text": f"x-api-key: [ {OPAQUE} ]"},
+        "python": {"text": str(inner)},
+        "cut-off": {"text": json.dumps(inner)[:-3]},
     }
 
 
-def _through_webhook(web, **_):
-    WebhookChannel(web.url).send("e", "info", json.dumps(structure()), **structure())
-    WebhookChannel(web.url).send("e", "info", "m", type="thinking", extra=structure())
+def _through_webhook(data, web, **_):
+    WebhookChannel(web.url).send("e", "info", json.dumps(data), **data)
+    WebhookChannel(web.url).send("e", "info", "m", type="thinking", extra=data)
     return web.bodies
 
 
-def _through_sign_in(web, **_):
+def _through_sign_in(data, web, **_):
     from tokenpak.security.auth_alert import WebhookNotificationHook
 
-    WebhookNotificationHook(web.url)("p", "auth-failure-detected", structure())
+    WebhookNotificationHook(web.url)("p", "auth-failure-detected", data)
     return web.bodies
 
 
-def _through_slack(web, **_):
-    SlackChannel(web.url).send("e", "info", json.dumps(structure()))
+def _through_slack(data, web, **_):
+    SlackChannel(web.url).send("e", "info", json.dumps(data))
     return web.bodies
 
 
-def _through_telegram(web, monkeypatch, **_):
+def _through_telegram(data, web, monkeypatch, **_):
     monkeypatch.setattr(telegram, "_API_BASE", web.url)
-    TelegramChannel("token", "chat").send("e", "info", json.dumps(structure()))
+    TelegramChannel("token", "chat").send("e", "info", json.dumps(data))
     return web.bodies
 
 
-def _through_mail(mail, **_):
+def _through_mail(data, mail, **_):
     channel = EmailChannel("127.0.0.1", mail.server_address[1], "to@example.com", use_tls=False)
-    channel.send("e", "info", json.dumps(structure()))
+    channel.send("e", "info", json.dumps(data))
     return [message_from_string(mail.letters[0]).get_payload(decode=True).decode()]
 
 
-def _through_goals(home, capsys, **_):
+def _through_goals(data, home, capsys, **_):
     import yaml
 
     goals(capsys, "add", "--type", "metric", "--target", "1", "--name", "n", "--metric", "m")
     stored = home / "goals.yaml"
-    data = yaml.safe_load(stored.read_text())
-    data["goals"][0]["metadata"] = structure()
-    stored.write_text(yaml.safe_dump(data))
+    content = yaml.safe_load(stored.read_text())
+    content["goals"][0]["metadata"] = data
+    stored.write_text(yaml.safe_dump(content))
     return [goals(capsys, "export")]
 
 
-def _through_fingerprint(**_):
+def _through_fingerprint(data, **_):
     from tokenpak.compression.fingerprinting import PrivacyLevel, apply_privacy
 
     segments = [{"type": key} for key in (AWS, GITHUB, KEY)]
-    found = {"segments": segments, "total_tokens": 3, "more": structure()}
+    found = {"segments": segments, "total_tokens": 3, "more": data}
     return [json.dumps(apply_privacy(found, level)) for level in list(PrivacyLevel)[1:]]
 
 
-def _through_trace(**_):
+def _through_trace(data, **_):
     pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
     from starlette.testclient import TestClient
 
     from tokenpak.telemetry.server import create_app
     from tokenpak.telemetry.storage import TelemetryDB
 
-    event = {"trace_id": "t", "provider": "p", "model": "m", "raw": {"tool": structure()}}
+    event = {"trace_id": "t", "provider": "p", "model": "m", "raw": {"tool": data}}
     with TestClient(create_app(storage=TelemetryDB(":memory:"))) as client:
         client.post("/v1/telemetry/ingest", json={"events": [event]})
         return [client.get("/v1/exports/trace/t").text]
 
 
-def _through_names(home, **_):
-    name = json.dumps(structure())
+def _through_names(data, home, **_):
+    name = json.dumps(data)
     body, _status, _headers = ExportAPI.handle(b"{}", [{"request_id": "r", "model": name}])
     tracker = BudgetTracker(db_path=str(home / "budget.db"))
     try:
@@ -610,11 +622,52 @@ WAYS = [value for key, value in list(globals().items()) if key.startswith("_thro
 
 
 @pytest.mark.parametrize("way", WAYS, ids=lambda way: way.__name__[9:])
-def test_the_same_structure_leaks_nowhere(home, web, mail, monkeypatch, capsys, way):
-    texts = way(home=home, web=web, mail=mail, monkeypatch=monkeypatch, capsys=capsys)
+@pytest.mark.parametrize("form", forms())
+def test_the_same_structure_leaks_nowhere(home, web, mail, monkeypatch, capsys, way, form):
+    data = forms()[form]
+    texts = way(data, home=home, web=web, mail=mail, monkeypatch=monkeypatch, capsys=capsys)
     assert texts
     assert [leaks(text) for text in texts] == [False] * len(texts)
     assert ["[REDACTED:" in text for text in texts] == [True] * len(texts)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "tokens: [1, 2]",
+        json.dumps({"tokens": [OPAQUE], "token_ids": [OPAQUE]}),
+        json.dumps({"max_tokens": [4096, 8192], "token_count": [10**24]}),
+        json.dumps({"password": [12345678901, 1.5, True, None], "key": ["ctrl+c", "enter"]}),
+        json.dumps({"token": ["hello", "wonderful"], "in": json.dumps({"secret": ["change_me"]})}),
+        "api_key: [REDACTED:generic-api-key]",
+    ],
+    ids=["count", "plural", "numbers", "values", "words", "placeholder"],
+)
+def test_an_ordinary_list_stays_as_it_is(web, text):
+    WebhookChannel(web.url).send("e", "info", text, more=[text])
+    sent = json.loads(web.bodies[0])
+    assert_same([sent["message"], *sent["more"]], [text, text])
+
+
+def test_only_the_secret_in_a_list_changes(web):
+    text = f'{{"n": 1.0, "x-api-key": [ "a\\\\",2.0, "{OPAQUE}" ],  "e": "\\u00e9"}}'
+    WebhookChannel(web.url).send("e", "info", text)
+    expected = text.replace(OPAQUE, "[REDACTED:generic-api-key]")
+    assert_same(json.loads(web.bodies[0])["message"], expected)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["token:[" * 40_000, 'token: ["' + "['\"" * 60_000, "token: [" + "'a " * 90_000]
+    + ["token: " + "[" * 250_000, "token: [" + "\\" * 250_000, "a-" * 125_000 + "["],
+    ids=["names", "quotes", "open", "brackets", "backslashes", "long-name"],
+)
+def test_a_long_text_does_not_take_long(text):
+    from tokenpak.security.retention_policy import _redact_export_value
+
+    start = time.process_time()
+    _redact_export_value({"text": text})
+    assert time.process_time() - start < 5  # Less than 0.5 s when it is linear.
 
 
 def test_only_the_places_of_a_secret_change(web):

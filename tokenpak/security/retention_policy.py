@@ -728,6 +728,113 @@ def _without_escapes(text: str) -> str:
     return text
 
 
+#: A name that makes its value a secret, and ``name: [`` or ``"name": [`` in a text, also
+#: with the escapes of JSON inside JSON, or with a list that is a text itself. A
+#: placeholder after a name is no list.
+_SECRET_NAME = re.compile(
+    r"(?ai)(?:key|secret(?:_base)?|pass(?:word|wd|phrase)?|pwd|token|authorization)\Z"
+)
+_LIST_START = (
+    r"(?<![\w.\-])(?P<name>[\w.\-]{1,128})(?:\\{0,31}['\"])?\s{0,32}(?:=>|:=|[=:])"
+    r"(?:\s|\\{1,31}[nrt]){0,32}(?:\\{0,31}['\"]\s{0,32})?\[(?!REDACTED:)"
+)
+_NAMED_LIST = re.compile(_LIST_START)
+#: The parts of such a list: another name with a list, a bracket, a quote, a plain value.
+_LIST_PART = re.compile(
+    r"(?:\\{0,31}['\"])?" + _LIST_START + r"|(?P<bracket>[\[\]{}])|(?P<quote>\\{0,31}['\"])"
+    r"|(?P<plain>[^\s,\[\]{}'\"\\][^\s,\[\]{}\"\\]*)|\\+[nrt]?|[\s,]+"
+)
+#: No rule finds a shorter value.
+_SHORTEST_SECRET = 8
+_PLAIN_NUMBER = re.compile(r"[+\-]?[0-9.]+(?:[eE][+\-]?[0-9]+)?")
+
+
+def _end_of_text(text: str, start: int, quote: str) -> int:
+    """Where the text that began before *start* with *quote* has its closing quote, or -1.
+
+    ``\\"`` closes a text of JSON inside JSON; a quote in that text has more backslashes.
+    """
+    slashes = len(quote) - 1
+    for found in re.compile(r"(?<!\\)\\*" + quote[-1]).finditer(text, start):
+        more = len(found[0]) - 1 - slashes
+        if more >= 0 and more % (2 * slashes + 2) == 0:
+            return found.end() - len(quote)
+    return -1
+
+
+def _redact_named(scanner: DLPScanner, name: str, text: str) -> str:
+    """*text* without what is a secret because it is the value of *name*."""
+    spans = []
+    for before, after in ((f"{name}: ", ""), (f'"{name}": "', '"')):
+        for found in scanner.scan(before + text + after):
+            first, last = found.start - len(before), found.end - len(before)
+            if last > 0:
+                spans.append((max(first, 0), min(last, len(text)), found.rule_id))
+    parts, done = [], 0
+    for first, last, rule in sorted(spans, key=lambda span: span[0]):
+        if last > done:
+            if first >= done:
+                parts += [text[done:first], f"[REDACTED:{rule}]"]
+            done = last
+    return "".join([*parts, text[done:]])
+
+
+def _redact_lists(scanner: DLPScanner, text: str, name: str = "") -> str:
+    """*text* without a secret in a list after its name: ``"x-api-key": ["..."]``.
+
+    It goes through the text once and does not need complete JSON. *name* is the name of
+    the whole text.
+    """
+    whole = name if _SECRET_NAME.search(name) else ""
+    parts, done, at = [], 0, 0
+    around: list[tuple[str, str]] = []  # Each open bracket, with the name of its values.
+    not_closed: set[str] = set()
+    while at < len(text):
+        if around or whole:
+            found = _LIST_PART.match(text, at)
+        else:
+            found = _NAMED_LIST.search(text, at)
+            if found is None:
+                break
+        if found is None:
+            at += 1
+            continue
+        at = found.end()
+        part = found.groupdict()
+        current = around[-1][1] if around else whole
+        if part["name"]:
+            around.append(("[", part["name"] if _SECRET_NAME.search(part["name"]) else ""))
+            if not whole and not around[0][1]:
+                around.clear()  # Not in a list with the name of a secret.
+        elif bracket := part.get("bracket"):
+            if bracket in "[{":
+                around.append((bracket, current if bracket == "[" else ""))
+            elif around and around[-1][0] == {"]": "[", "}": "{"}[bracket]:
+                around.pop()
+        elif part.get("quote") or part.get("plain"):
+            first, last = found.span()
+            if quote := part.get("quote"):
+                first = last
+                last = -1 if quote in not_closed else _end_of_text(text, first, quote)
+                if last < 0:
+                    not_closed.add(quote)
+                    continue  # What follows counts as a plain value.
+                at = last + len(quote)
+            elif _PLAIN_NUMBER.fullmatch(part["plain"]):
+                continue
+            if last - first < _SHORTEST_SECRET:
+                continue
+            value = new = text[first:last]
+            if current:
+                new = _redact_named(scanner, current, value)
+            if "[" in value:
+                new = _redact_lists(scanner, new, current)
+            if new != value:
+                parts += [text[done:first], new]
+                done = last
+    return "".join([*parts, text[done:]])
+
+
 def _redact_text(scanner: DLPScanner, text: str, name: str = "") -> str:
     """*text* without a secret. Only the places found change; JSON is not written again.
 
@@ -736,16 +843,9 @@ def _redact_text(scanner: DLPScanner, text: str, name: str = "") -> str:
     """
     text = scanner.redact(text)
     if name:
-        start = len(name) + 2
-        parts, done = [], 0
-        for found in sorted(scanner.scan(f"{name}: {text}"), key=lambda found: found.start):
-            first, last = max(found.start - start, 0), found.end - start
-            if last <= done:
-                continue  # In the name, or in the last place found.
-            if first >= done:
-                parts += [text[done:first], f"[REDACTED:{found.rule_id}]"]
-            done = last
-        text = "".join([*parts, text[done:]])
+        text = _redact_named(scanner, name, text)
+    if "[" in text:
+        text = _redact_lists(scanner, text, name)
     if "\\" in text:
         for found in scanner.scan(_without_escapes(text)):
             if found._is_key:  # Its place in *text* is not known.
