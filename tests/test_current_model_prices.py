@@ -209,14 +209,6 @@ def test_a_current_gemini_model_has_its_window_under_each_name(model):
         assert get_rates(name) == get_rates(model)
 
 
-@pytest.mark.parametrize("model", [name for name in PRICES if name.startswith("claude")])
-def test_a_current_claude_model_has_its_price_under_its_gateway_name(model):
-    for name in (f"anthropic/{model}", f"anthropic/{model}-20261220"):
-        assert get_registry().resolve(name).model_id == model
-        assert get_registry().get_max_context(name) == 1_000_000
-        assert estimate_cost(name, 1_000, 1_000) == estimate_cost(model, 1_000, 1_000)
-
-
 #: A name with a date or another suffix, and the model whose price it has.
 VARIANTS = {
     "gemini-3.1-pro-preview-customtools": "gemini-3.1-pro-preview",

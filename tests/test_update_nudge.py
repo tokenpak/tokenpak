@@ -708,9 +708,16 @@ def test_a_version_cached_by_a_newer_python_is_not_offered(monkeypatch, tmp_path
     assert _update_cache._read_update_cache() == (1000.0, None)
 
 
-def test_an_entry_of_an_older_tokenpak_counts_as_no_check(monkeypatch, tmp_path, capsys):
+def test_an_entry_of_an_older_tokenpak_offers_nothing(monkeypatch, tmp_path, capsys):
     path, requests = _shared_home(monkeypatch, tmp_path, latest="1.40.0")
+    before = path.read_text()
     assert _update_cache._read_update_cache() == (1000.0, None)
+    _cli_core._maybe_prompt_for_update("status")
+    assert capsys.readouterr().out == ""
+    # Its request counts: the user allowed one in 24 hours, also after an upgrade.
+    assert requests == [] and path.read_text() == before
+
+    monkeypatch.setattr(_cli_core.time, "time", lambda: 1000.0 + 24 * 60 * 60)
     _cli_core._maybe_prompt_for_update("status")
     assert "is available" not in capsys.readouterr().out
     assert len(requests) == 1

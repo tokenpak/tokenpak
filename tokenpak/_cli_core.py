@@ -6788,9 +6788,10 @@ def _latest_for_update_nudge(
             latest_value = state.get("latest")
             latest = latest_value if isinstance(latest_value, str) else None
             age = now - checked_at
-            fits = _cached_version_fits(state) if latest else False
-            # An entry that does not name its Python counts as no check.
-            if checked_at > 0 and 0 <= age < _UPDATE_NUDGE_TTL_SECONDS and fits is not None:
+            # An entry of an older TokenPak does not name its Python: it offers nothing,
+            # but its request counts, because the user allowed one in 24 hours.
+            fits = bool(latest and _cached_version_fits(state))
+            if checked_at > 0 and 0 <= age < _UPDATE_NUDGE_TTL_SECONDS:
                 return latest if fits else None, state
 
             # Record before the request: failures and crashes are cached too.
