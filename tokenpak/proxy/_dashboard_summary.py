@@ -17,6 +17,7 @@ from tokenpak.core._ledger_rows import ANSWERED
 from tokenpak.core._ledger_time import request_epoch, requests_since
 from tokenpak.core._usage_facts import origin_sql, removed_sql
 from tokenpak.proxy.monitor import _estimate_bucket_savings_usd
+from tokenpak.telemetry._sqlite_uri import connect_readonly
 
 _ALL_HOURS = 100 * 365 * 24
 
@@ -43,8 +44,7 @@ def window_totals(db_path: str, hours: int | None, started: float) -> dict[str, 
     try:
         rows = []
         if Path(db_path).is_file():
-            with closing(sqlite3.connect(db_path, timeout=2.0)) as conn:
-                conn.execute("PRAGMA query_only = ON")
+            with closing(connect_readonly(db_path, timeout=2.0)) as conn:
                 columns = {
                     str(row[1]).lower() for row in conn.execute("PRAGMA table_info(requests)")
                 }

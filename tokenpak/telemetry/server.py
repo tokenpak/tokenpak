@@ -1040,9 +1040,9 @@ def create_app(
 
         def _query() -> tuple[list[str], list[str], list[str]]:
             try:
-                import sqlite3 as _sqlite3
+                from ._sqlite_uri import connect_readonly
 
-                conn = _sqlite3.connect(db_path)
+                conn = connect_readonly(db_path)
                 cur = conn.cursor()
                 cur.execute(
                     "SELECT DISTINCT provider FROM tp_events WHERE provider != '' ORDER BY provider"

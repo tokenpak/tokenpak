@@ -35,6 +35,7 @@ from typing import Any, Dict, List, Optional, Tuple
 # Constants
 # ---------------------------------------------------------------------------
 from tokenpak.core.paths import get_db_path as _get_db_path
+from tokenpak.telemetry._sqlite_uri import connect_readonly
 
 _DEFAULT_DB = _get_db_path("monitor.db")
 _DEFAULT_LIMIT = 50
@@ -170,7 +171,7 @@ class SessionFilter:
 
         where_sql, args = self._build_where(params)
 
-        with closing(sqlite3.connect(str(self._db_path))) as conn, conn:
+        with closing(connect_readonly(self._db_path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             total = self._count(conn, where_sql, args)
             rows = self._fetch(conn, where_sql, args, params.limit, params.offset)
@@ -186,7 +187,7 @@ class SessionFilter:
         """Return sorted list of distinct model names in the DB."""
         if not self._db_path.exists():
             return []
-        with closing(sqlite3.connect(str(self._db_path))) as conn, conn:
+        with closing(connect_readonly(self._db_path)) as conn, conn:
             cur = conn.execute(
                 "SELECT DISTINCT model FROM requests WHERE model IS NOT NULL ORDER BY model"
             )

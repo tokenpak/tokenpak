@@ -143,7 +143,9 @@ class InsightEngine:
 
         insights: List[Insight] = []
         try:
-            conn = sqlite3.connect(self.db_path)
+            from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+            conn = connect_readonly(self.db_path)
             conn.row_factory = sqlite3.Row
 
             current = self._fetch_period(conn, days, offset_days=0)

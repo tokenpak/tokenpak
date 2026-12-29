@@ -16,13 +16,13 @@ from __future__ import annotations
 
 __all__: list[str] = []
 
-import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._usage_facts import ORIGINS, origin_sql
+from tokenpak.telemetry._sqlite_uri import connect_readonly
 
 
 def _without_auto(detail: Dict[str, int]) -> Dict[str, int]:
@@ -68,7 +68,7 @@ def _get_cache_stats_by_window(hours: int = 24, db_path: Optional[str] = None) -
 
         cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
 
-        with closing(sqlite3.connect(str(db_path))) as conn:
+        with closing(connect_readonly(db_path)) as conn:
             # A row of an old database, without an origin, counts as 'unknown'.
             columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
             by_origin = ", ".join(
