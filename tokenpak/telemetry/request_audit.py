@@ -6,11 +6,14 @@ calculation utilities for proving TokenPak's value per-request.
 
 from __future__ import annotations
 
+import csv
+import io
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
+from tokenpak.core._csv_cells import _csv_row
 from tokenpak.telemetry.pricing_rates import get_rates
 
 # Cache read cost = 10% of input cost (Anthropic standard)
@@ -179,12 +182,17 @@ class RequestAuditor:
             "total_savings_usd",
             "savings_pct",
         ]
-        lines = [",".join(headers)]
+
+        def line(values: Iterable[object]) -> str:
+            buf = io.StringIO()
+            csv.writer(buf).writerow(_csv_row(str(v) for v in values))
+            return buf.getvalue().removesuffix("\r\n")
+
+        lines = [line(headers)]
         for r in records:
             lines.append(
-                ",".join(
-                    str(v)
-                    for v in [
+                line(
+                    [
                         r.request_id,
                         r.timestamp,
                         r.model,

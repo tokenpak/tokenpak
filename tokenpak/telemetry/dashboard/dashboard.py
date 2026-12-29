@@ -41,6 +41,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from tokenpak import _json_output
+from tokenpak.core._csv_cells import _csv_row
 from tokenpak.core._local_http_guard import _file_name_part
 from tokenpak.security.retention_policy import _redact_export_row
 from tokenpak.telemetry._sqlite_uri import connect_readonly
@@ -1142,22 +1143,24 @@ def _build_csv_export(traces: Sequence[Mapping[str, object]], filters: Mapping[s
     for t in traces:
         ex = _format_trace_for_export(t)
         writer.writerow(
-            [
-                ex["trace_id"],
-                ex["timestamp"],
-                ex["provider"],
-                ex["model"],
-                ex["tokens"]["raw_input"],
-                ex["tokens"]["compressed_input"],
-                ex["tokens"]["output"],
-                ex["cost"]["baseline"],
-                ex["cost"]["actual"],
-                ex["cost"]["savings"],
-                ex["cost"]["savings_pct"],
-                ex["latency_ms"],
-                ex["status"],
-                ex["data_source"],
-            ]
+            _csv_row(
+                [
+                    ex["trace_id"],
+                    ex["timestamp"],
+                    ex["provider"],
+                    ex["model"],
+                    ex["tokens"]["raw_input"],
+                    ex["tokens"]["compressed_input"],
+                    ex["tokens"]["output"],
+                    ex["cost"]["baseline"],
+                    ex["cost"]["actual"],
+                    ex["cost"]["savings"],
+                    ex["cost"]["savings_pct"],
+                    ex["latency_ms"],
+                    ex["status"],
+                    ex["data_source"],
+                ]
+            )
         )
 
     return output.getvalue()

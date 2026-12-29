@@ -41,6 +41,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
+from tokenpak.core._csv_cells import _csv_row
 from tokenpak.core._local_http_guard import _file_name_part, _LocalHttpGuard
 from tokenpak.security.retention_policy import _redact_export_row
 from tokenpak.vault import _entries
@@ -513,7 +514,8 @@ def query_export(body: ExportRequest) -> StreamingResponse:
     writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     for entry in entries:
-        writer.writerow(_redact_export_row({k: entry.get(k, "") for k in fieldnames}))
+        row = _redact_export_row({k: entry.get(k, "") for k in fieldnames})
+        writer.writerow(dict(zip(row, _csv_row(row.values()))))
     output.seek(0)
     filename = _file_name_part(f"tokenpak-export-{body.start_date}-to-{body.end_date}") + ".csv"
     return StreamingResponse(

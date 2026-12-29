@@ -406,6 +406,18 @@ function toggleChartDataset(el) {
 // Chart Action Handlers (CSV / PNG / Reset Zoom)
 // ─────────────────────────────────────────────────────────────────────────────
 
+// One cell of a CSV file. A text that a spreadsheet program could start as a formula gets
+// an apostrophe; a number stays a number. Same rule as tokenpak/core/_csv_cells.py.
+const CSV_FORMULA = /^(?: *[\t\r]|[\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u2060\ufeff]*[=+\-@\uff1d\uff0b\uff0d\uff20])/;
+const CSV_NUMBER = /^ *[+-]?(?:[0-9][0-9,]*(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?%? *$/;
+
+function csvCell(value) {
+  let text = String(value ?? '');
+  if (typeof value !== 'number' && CSV_FORMULA.test(text) && !CSV_NUMBER.test(text)) text = "'" + text;
+  // Without quotes, a comma or a line end in a name would start a new cell.
+  return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+}
+
 document.addEventListener('click', function(e) {
   const btn = e.target.closest('.chart-action[data-action]');
   if (!btn) return;
@@ -425,7 +437,7 @@ document.addEventListener('click', function(e) {
     const datasets = chart.data.datasets || [];
     const headers = ['Date', ...datasets.map(d => d.label || 'Value')];
     const rows = labels.map((lbl, i) => [lbl, ...datasets.map(d => d.data[i] ?? '')]);
-    const csv = [headers, ...rows].map(r => r.join(',')).join('\n');
+    const csv = [headers, ...rows].map(r => r.map(csvCell).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv' });
     const a = document.createElement('a');
     a.download = (chartId || 'chart') + '.csv';
@@ -481,5 +493,6 @@ window.TokenPakCharts = {
   deepMerge,
   getBaseOptions,
   getTypeOptions,
-  escapeHtml
+  escapeHtml,
+  csvCell
 };
