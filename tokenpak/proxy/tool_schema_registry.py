@@ -30,11 +30,16 @@ import json
 import logging
 import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 from tokenpak.core import shared_json
 
 logger = logging.getLogger(__name__)
+
+# Several clients use one registry, each with its own tool list. So many lists
+# are known by their hash; a client that takes its turn is not a new list.
+_KNOWN_LISTS = 64
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -101,7 +106,11 @@ class ToolSchemaRegistry:
         self._frozen_hash: str | None = None
         self._frozen_at: float = 0.0
 
-        # Stats
+        # Hashes of the last lists, the latest one at the end
+        self._known: OrderedDict[str, None] = OrderedDict()
+
+        # Stats. schema_changes counts the lists that were new after the first one:
+        # a changed list, or the first list of one more client.
         self.total_requests: int = 0
         self.schema_changes: int = 0
         self.bytes_saved: int = 0
@@ -163,17 +172,21 @@ class ToolSchemaRegistry:
                     new_hash[:12],
                 )
             elif new_hash != self._frozen_hash:
-                # Schemas actually changed — update frozen copy
-                old_hash = self._frozen_hash
+                # Another list than in the request before — update frozen copy
                 self._freeze(normalized, new_text, new_hash)
-                self.schema_changes += 1
                 changed = True
-                logger.warning(
-                    "[tool_schema_registry] Tool schemas changed (old=%s new=%s). "
-                    "Cache will be invalidated for this request.",
-                    old_hash[:12],
-                    new_hash[:12],
-                )
+                if new_hash not in self._known:
+                    self.schema_changes += 1
+                    logger.debug(
+                        "[tool_schema_registry] New tool list (%d tools, hash=%s)",
+                        len(normalized),
+                        new_hash[:12],
+                    )
+
+            self._known[new_hash] = None
+            self._known.move_to_end(new_hash)
+            if len(self._known) > _KNOWN_LISTS:
+                self._known.popitem(last=False)
 
             # Replace tools with frozen copy (byte-for-byte identical every request)
             len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))

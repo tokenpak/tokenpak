@@ -238,11 +238,12 @@ def test_the_history_flag_and_the_byte_comparison_stay_separate(registry):
 
 def test_the_proxy_receipt_follows_the_bytes_and_not_the_history(proxy, registry):
     for body, history, wire in FOUR_WAYS:
-        changes = registry.schema_changes
+        before = registry.get_frozen_hash()
         status, sent = proxy(body)
         applied = _wait_for_receipt(proxy.server).applied_transforms
         assert status == 200
-        assert (registry.schema_changes > changes, sent != body) == (history, wire)
+        other_list = before is not None and registry.get_frozen_hash() != before
+        assert (other_list, sent != body) == (history, wire)
         assert (Transform.TOOL_SCHEMA_NORMALIZE in applied) is wire
 
 
@@ -251,7 +252,7 @@ def test_a_b_a_order_and_repeats(registry):
     results = [registry.normalize_request(body) for body in (a, b, a)]
     assert [changed for _, changed in results] == [False, True, True]
     assert results[0][0] == results[2][0]
-    assert registry.schema_changes == 2
+    assert registry.schema_changes == 1  # The first list again is not a new one.
 
     both = [
         tsr.ToolSchemaRegistry().normalize_request(_request(t))[0]
@@ -267,6 +268,33 @@ def test_a_b_a_order_and_repeats(registry):
     assert tsr.ToolSchemaRegistry().normalize_request(_compact({"tools": nested}))[0] == _compact(
         {"tools": nested}
     )
+
+
+def test_clients_that_take_turns_change_no_schema(registry, caplog):
+    a, b = _request([TOOL_A]), _request([TOOL_B])
+    with caplog.at_level("INFO", logger=tsr.__name__):
+        for body in (a, b) * 10:
+            assert registry.normalize_request(body)[0] == body
+        # The second client brought one list; its later turns count nothing.
+        assert registry.stats()["schema_changes"] == 1
+        registry.normalize_request(_request([{**TOOL_B, "description": "New"}]))
+    assert registry.stats()["schema_changes"] == 2
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+    assert "invalidated" not in caplog.text
+
+
+def test_the_known_lists_have_a_limit(registry):
+    def send(n: int) -> int:
+        registry.normalize_request(_request([{"name": f"tool_{n}"}]))
+        return registry.schema_changes
+
+    for n in range(200):
+        send(n)
+        send(0)  # A list in use stays known.
+    assert len(registry._known) == tsr._KNOWN_LISTS
+    assert registry.schema_changes == 199
+    assert send(199) == 199
+    assert send(1) == 200
 
 
 def test_the_estimates_do_not_change_with_normalization(registry):
