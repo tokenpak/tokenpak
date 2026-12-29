@@ -96,7 +96,10 @@ def _write_sock_info(path: Path, port: object) -> None:
 
 def _probe_response(tmp_path: Path, response: bytes) -> daemon_probe.DaemonProbeResult:
     info = tmp_path / "daemon.sock-info"
-    with _OneShotServer(response) as server:
+    # These tests are about the answer. A busy computer can need more than half a second
+    # for it. The tests of the deadline call the probe themselves.
+    with _OneShotServer(response) as server, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(daemon_probe, "_PROBE_TIMEOUT_SEC", 10)
         _write_sock_info(info, server.port)
         result = daemon_probe.probe_daemon(sock_info_override=info)
         assert server.connections == 1
