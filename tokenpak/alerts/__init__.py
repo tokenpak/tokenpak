@@ -12,10 +12,13 @@ import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Optional, cast
+from typing import TYPE_CHECKING, Optional, cast
 
 from tokenpak._proxy_url import proxy_base_url
 from tokenpak.core._usage_facts import measurement
+
+if TYPE_CHECKING:
+    from tokenpak.alerts.channels import _Delivery
 
 AlertPayload = dict[str, object]
 
@@ -302,8 +305,13 @@ def _get_proxy_cache_stats() -> AlertPayload:
         return {}
 
 
-def check_alerts() -> list[tuple[AlertRule, Optional[float]]]:
+def check_alerts(
+    _deliveries: Optional[list[_Delivery]] = None,
+) -> list[tuple[AlertRule, Optional[float]]]:
     """Evaluate all alert rules and return list of fired alerts.
+
+    The alerts go out in the background. A program that ends after this call gets them in
+    the list *_deliveries*, to wait for them.
 
     Returns:
         List of (AlertRule, value) tuples for alerts that fired
@@ -362,13 +370,15 @@ def check_alerts() -> list[tuple[AlertRule, Optional[float]]]:
                 msg = rule.message
                 if value is not None and "{value" in msg:
                     msg = msg.format(value=value)
-                dispatch(
+                started = dispatch(
                     event=rule.name,
                     severity="warning",
                     message=msg,
                     rule=rule.name,
                     value=value,
                 )
+                if _deliveries is not None:
+                    _deliveries.extend(started)
         except Exception:
             pass  # Never let channel errors affect alert evaluation
 

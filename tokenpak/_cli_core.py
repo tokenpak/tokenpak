@@ -5858,8 +5858,10 @@ def cmd_report(args: CommandArgs) -> None:
 def cmd_check_alerts(args: CommandArgs) -> None:
     """Evaluate alert rules and return exit code 1 if any fired."""
     from .alerts import check_alerts
+    from .alerts.channels import _wait
 
-    fired = check_alerts()
+    deliveries: list = []
+    fired = check_alerts(_deliveries=deliveries)
 
     if not fired:
         print("✅ All alert rules clear")
@@ -5872,7 +5874,9 @@ def cmd_check_alerts(args: CommandArgs) -> None:
             msg = msg.format(value=value)
         print(f"⚠️ {msg}")
 
-    print(f"\n{len(fired)} alert(s) fired.")
+    print(f"\n{len(fired)} alert(s) fired.", flush=True)
+    for failed in _wait(deliveries):
+        print(f"Alert not sent by {failed}", file=sys.stderr)
     sys.exit(1)
 
 

@@ -16,6 +16,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from tokenpak.alerts.channels import _failure
+
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 5
@@ -64,7 +66,7 @@ def deliver(webhook: str, event: str, severity: str, message: str, **kwargs: Any
                 logger.error(
                     "Slack delivery failed after %d attempts: %s",
                     _MAX_RETRIES,
-                    exc,
+                    _failure(exc),
                 )
     return False
 

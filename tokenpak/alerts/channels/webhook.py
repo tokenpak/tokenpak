@@ -17,6 +17,8 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any
 
+from tokenpak.alerts.channels import _failure
+
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 5
@@ -64,7 +66,7 @@ def deliver(url: str, event: str, severity: str, message: str, **kwargs: Any) ->
                 logger.error(
                     "Webhook delivery failed after %d attempts: %s",
                     _MAX_RETRIES,
-                    exc,
+                    _failure(exc),
                 )
     return False
 

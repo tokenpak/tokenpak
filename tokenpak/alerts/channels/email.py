@@ -20,6 +20,8 @@ import time
 from email.mime.text import MIMEText
 from typing import Any
 
+from tokenpak.alerts.channels import _failure
+
 logger = logging.getLogger(__name__)
 
 _MAX_RETRIES = 3
@@ -103,7 +105,7 @@ def deliver(
                 logger.error(
                     "Email delivery failed after %d attempts: %s",
                     _MAX_RETRIES,
-                    exc,
+                    _failure(exc),
                 )
     return False
 
