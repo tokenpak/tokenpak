@@ -816,7 +816,8 @@ def create_dashboard_router(
                 media_type="application/json",
             )
 
-        trace_data = _format_trace_for_export(trace)
+        # The names, the status and the duration are in the event of the trace.
+        trace_data = _format_trace_for_export({**trace, **(trace.get("event") or {})})
         json_content = _json_output.dumps(
             {
                 "export_metadata": _export_metadata({"trace_id": trace_id}, 1),

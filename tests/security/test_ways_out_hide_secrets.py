@@ -410,7 +410,7 @@ TELEMETRY_ROUTES = {
     "GET /dashboard/integration": ({}, NO_NAMES),
     "GET /dashboard/export/csv": ({"params": FILTERS}, NAMES),
     "GET /dashboard/export/json": ({"params": FILTERS}, NAMES),
-    "GET /dashboard/export/trace/{trace_id}": ({}, NO_NAMES),  # Its names are always empty.
+    "GET /dashboard/export/trace/{trace_id}": ({}, NAMES),
     "GET /dashboard/settings": ({}, NO_NAMES),
     "GET /dashboard/settings/{section}": ({}, NO_NAMES),
     "GET /dashboard/notifications": ({}, NO_NAMES),
@@ -558,6 +558,14 @@ def test_the_json_routes_keep_ids_numbers_and_clean_names(stored_names):
     # The filter still takes the stored name.
     found = get("/v1/traces", filter=f"model:m {AWS}")
     assert_same([row["trace_id"] for row in found["traces"]], ["trace-0"])
+
+
+def test_the_export_of_one_trace_has_its_names(stored_names):
+    hidden = "m [REDACTED:aws-access-key]"
+    for key, name in (("trace-0", hidden), ("trace-1", "clean")):
+        trace = stored_names.get(f"/dashboard/export/trace/{key}").json()["trace"]
+        found = [trace[field] for field in ("trace_id", "provider", "model", "status")]
+        assert_same(found, [key, name, name, name])
 
 
 @pytest.mark.parametrize("partial", [0, 1])
