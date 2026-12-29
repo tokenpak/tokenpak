@@ -114,24 +114,13 @@ def test_publish_still_excludes_prereleases():
         )
 
 
-_MANIFEST = "docs-manifest/artifact-docs-manifest.json"
-_DOWNLOAD = [
-    ("Download dist artifact", None, {"name": "dist", "path": "dist/"}),
-    ("Download checksums artifact", None, {"name": "checksums", "path": "."}),
-    (
-        "Download documentation manifest",
-        "needs.publish.result == 'success'",
-        {"name": "artifact-docs-manifest", "path": "docs-manifest/"},
-    ),
-]
-
-
 def _check_release_files(source: str) -> None:
-    """The release gets the files of the build and the manifest of the gate, and no more rights."""
+    """The package files wait for nothing of the manifest, which gets no more rights."""
     workflow = yaml.safe_load(source)
     assert workflow["permissions"] == {"contents": "write"}
     assert not {"env", "defaults"} & set(workflow)
-    gate, publish, job = (workflow["jobs"][name] for name in ("docs-gate", "publish", "release"))
+    names = ("docs-gate", "publish", "release", "release-manifest")
+    gate, publish, release, attach = (workflow["jobs"][name] for name in names)
     assert gate["permissions"] == {"contents": "read"} and "continue-on-error" not in gate
     check, upload = gate["steps"][-2:]
     assert check == {
@@ -144,30 +133,37 @@ def _check_release_files(source: str) -> None:
         "if-no-files-found": "ignore",
     }
     assert publish["needs"] == ["build", "docs-gate"] and publish.get("environment") == "pypi"
-    assert set(job) == {"name", "runs-on", "needs", "if", "steps"}
-    assert job["needs"] == ["build", "publish"]
-    assert [step.get("name") for step in job["steps"]] == [
-        None,
-        *(name for name, _, _ in _DOWNLOAD),
-        "Extract version from tag",
-        "Generate release notes",
-        "Create GitHub Release",
-    ]
-    checkout, *downloads = job["steps"][:4]
-    assert set(checkout) == {"uses"}
-    assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
-    for step, (name, condition, given) in zip(downloads, _DOWNLOAD, strict=True):
-        assert set(step) == {"name", "uses", "with"} | ({"if"} if condition else set()), name
-        assert step.get("if") == condition and step["with"] == given
-        assert re.fullmatch(r"actions/download-artifact@[0-9a-f]{40}", step["uses"])
-    create = job["steps"][-1]
-    assert set(create) == {"name", "uses", "with", "env"}
-    assert create["with"]["files"].split() == [
+    assert set(release) == {"name", "runs-on", "needs", "if", "steps"}
+    assert release["needs"] == ["build", "publish"] and "manifest" not in str(release)
+    assert release["steps"][-1]["with"]["files"].split() == [
         "dist/*.whl",
         "dist/*.tar.gz",
         "SHA256SUMS",
-        _MANIFEST,
     ]
+    assert workflow["jobs"]["site-sync"]["needs"] == "release"
+    download = attach["steps"][0]
+    assert re.fullmatch(r"actions/download-artifact@[0-9a-f]{40}", download.pop("uses"))
+    assert attach == {
+        "name": "Attach documentation manifest",
+        "runs-on": "ubuntu-latest",
+        "needs": ["publish", "release"],
+        "permissions": {"contents": "write"},
+        "steps": [
+            {
+                "name": "Download documentation manifest",
+                "with": {"name": "artifact-docs-manifest", "path": "docs-manifest/"},
+            },
+            {
+                "name": "Attach it to the GitHub Release",
+                "env": {
+                    "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                    "GH_REPO": "${{ github.repository }}",
+                },
+                "run": 'gh release upload "$GITHUB_REF_NAME" '
+                "docs-manifest/artifact-docs-manifest.json --clobber",
+            },
+        ],
+    }
 
 
 def test_the_release_gets_the_documentation_manifest():
@@ -177,22 +173,19 @@ def test_the_release_gets_the_documentation_manifest():
 @pytest.mark.parametrize(
     ("old", "new"),
     [
-        (f"            {_MANIFEST}\n", ""),
-        ("          path: docs-manifest/\n", "          path: .\n"),
-        ("        if: needs.publish.result == 'success'\n", ""),
-        ("        if: needs.publish.result == 'success'\n", "        continue-on-error: true\n"),
-        ("    needs: [build, docs-gate]\n", "    needs: [build]\n"),
+        ("manifest.json --clobber\n", "manifest.json --clobber || true\n"),
+        ("    needs: [publish, release]\n", "    needs: [release]\n"),
+        ("    needs: [publish, release]\n", "    needs: [publish, release]\n    if: always()\n"),
+        ("    needs: [build, publish]\n", "    needs: [build, publish, release-manifest]\n"),
         ("    needs: [build, publish]\n", "    needs: [build]\n"),
+        ("    needs: release\n", "    needs: release-manifest\n"),
+        ("    needs: [build, docs-gate]\n", "    needs: [build]\n"),
         ("    environment: pypi\n", ""),
         ("docs.sh artifact-docs-manifest.json\n", "docs.sh artifact-docs-manifest.json || true\n"),
         ("  contents: write  #", "  packages: write\n  contents: write  #"),
         (
-            "    needs: [build, publish]\n",
-            "    needs: [build, publish]\n    permissions: write-all\n",
-        ),
-        (
-            "      - name: Download documentation manifest\n",
-            "      - run: rm -rf dist\n      - name: Download documentation manifest\n",
+            "    needs: [publish, release]\n",
+            "    needs: [publish, release]\n    continue-on-error: true\n",
         ),
     ],
 )

@@ -554,15 +554,6 @@ jobs:
           name: checksums
           path: .
 
-      - name: Download documentation manifest
-        # The job that makes it does not run for rc/alpha/beta tags. Its own folder:
-        # it cannot replace a file of the build.
-        if: needs.publish.result == 'success'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: artifact-docs-manifest
-          path: docs-manifest/
-
       - name: Extract version from tag
         id: version
         run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
@@ -615,9 +606,29 @@ jobs:
             dist/*.whl
             dist/*.tar.gz
             SHA256SUMS
-            docs-manifest/artifact-docs-manifest.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # After the release, in its own job: a problem here holds back neither the
+  # package files nor the site, and a rerun of this job alone repairs it. For
+  # rc/alpha/beta tags `publish` is skipped, so this job is skipped too.
+  release-manifest:
+    name: Attach documentation manifest
+    runs-on: ubuntu-latest
+    needs: [publish, release]
+    permissions:
+      contents: write
+    steps:
+      - name: Download documentation manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: artifact-docs-manifest
+          path: docs-manifest/
+      - name: Attach it to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" docs-manifest/artifact-docs-manifest.json --clobber
 
   # Notify the public site only after the package and GitHub Release exist.
   # Manual and daily site-sync fallbacks remain available when no token is set.

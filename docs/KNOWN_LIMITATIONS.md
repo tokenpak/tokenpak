@@ -32,6 +32,14 @@ An honest list of what isn't yet at production quality in the open-source releas
 - **Workaround:** none is needed for normal clients. In your own scripts, build the body with a JSON library.
 - **Retirement condition:** the proxy refuses a body that is not valid JSON before it sends anything.
 
+## The macOS upgrade is checked by a script, not in a user session
+
+- **What this affects:** what you can conclude from our upgrade and downgrade check on macOS.
+- **Intentional vs. bug:** known gap in the tests.
+- **Current behavior:** a script on a hosted macOS machine installs the previous release, upgrades and goes back, with held requests and approvals. It uses a provider on the same machine and no real client. It does not show a real user session, permission dialogs, sleep of the computer or a login.
+- **Workaround:** answer or cancel open holds before you upgrade, and run `tokenpak doctor` afterwards.
+- **Retirement condition:** the same steps are recorded in a real user session on a Mac.
+
 ## A response that the client stops shows two different results
 
 - **What this affects:** diagnostics of a streamed response when the client closes the connection before the end.
