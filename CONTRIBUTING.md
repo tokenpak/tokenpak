@@ -36,7 +36,7 @@ That's it. See `make help` for all available targets.
 
 ### Prerequisites
 
-- Python 3.10+
+- Python 3.11+
 - pip
 - Git
 - GNU Make (pre-installed on macOS and Linux)

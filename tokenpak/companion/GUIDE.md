@@ -76,7 +76,7 @@ would change or run arguments that hold `"`, `%`, `!`, `^`, `&`, `|`, `<`, `>`,
 with them (exit code 2) and sets nothing up.
 
 Checked on Windows 11 with Python 3.13.9 and stand-in `agy` and `gemini`
-executables; CI runs the tests on Ubuntu with Python 3.10 to 3.13. It was also
+executables; CI runs the tests on Ubuntu with Python 3.11 to 3.13. It was also
 verified against live Antigravity CLI 1.6.0 (`agy.exe` MCP discovery,
 `PreInvocation` journaling/budget hooks, and `tokenpak gemini doctor`). It has
 not been run against a real Gemini CLI.

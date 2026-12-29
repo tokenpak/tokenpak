@@ -22,14 +22,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib
 
 GUIDES = (
     "README.md",
@@ -465,7 +461,7 @@ def _probe(python, artifact, pin, version, requires_python, payload, examples, o
     _require(
         prefix == python.absolute().parent.parent.resolve()
         and isinstance(python_version, str)
-        and re.fullmatch(r"3\.1[0-3]\.[0-9]+", python_version)
+        and re.fullmatch(r"3\.1[1-3]\.[0-9]+", python_version)
         and isinstance(report["system"], str)
         and report["system"].isascii()
         and report["system"]
@@ -524,13 +520,13 @@ def verify(args):
     )
     pyproject = tomllib.loads(read("pyproject.toml"))
     requires_python = pyproject.get("project", {}).get("requires-python")
-    _require(requires_python == ">=3.10", "review Python support")
+    _require(requires_python == ">=3.11", "review Python support")
     payload = _archives(args.wheel, args.sdist, revision, release, pyproject, requires_python)
     workflow = read(".github/workflows/release.yml")
     matrix = re.search(r"(?m)^\s*python-version:\s*(\[.*\])", workflow)
     _require(
         matrix
-        and json.loads(matrix[1]) == ["3.10", "3.11", "3.12", "3.13"]
+        and json.loads(matrix[1]) == ["3.11", "3.12", "3.13"]
         and re.search(r"(?m)^\s*shape:\s*\[slim, dev, full\]\s*$", workflow),
         "review test matrix",
     )
