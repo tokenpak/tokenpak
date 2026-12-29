@@ -63,7 +63,7 @@ def _resolve_vault_root() -> Optional[str]:
     if plugin_root:
         settings_path = Path(plugin_root).parent.parent.parent / "settings.json"
         try:
-            data = json.loads(settings_path.read_text())
+            data = json.loads(settings_path.read_text(encoding="utf-8-sig"))
             vr = (
                 data.get("pluginConfigs", {})
                 .get("tokenpak-claude-code", {})
@@ -113,19 +113,24 @@ def _shared_index_lock(tokenpak_dir: str) -> Generator[None, None, None]:
         # wait for each other. Every index file is published with an atomic replace.
         yield
         return
+    fd = None
     try:
         fd = open(sentinel, "a+")  # noqa: WPS515 — create if absent, never truncate
-        try:
-            _fcntl.flock(fd, _fcntl.LOCK_SH)
-            try:
-                yield
-            finally:
-                _fcntl.flock(fd, _fcntl.LOCK_UN)
-        finally:
-            fd.close()
+        _fcntl.flock(fd, _fcntl.LOCK_SH)
     except OSError:
         # tokenpak_dir absent or lock file unwritable — proceed without lock
+        if fd is not None:
+            fd.close()
+            fd = None
+    # Outside the except above, so that an error of the reader itself comes out.
+    try:
         yield
+    finally:
+        if fd is not None:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            finally:
+                fd.close()
 
 
 # ---------------------------------------------------------------------------
@@ -668,17 +673,23 @@ def _dispatch(request: Dict[str, Any]) -> str:
 
 
 def _run_server() -> None:
-    """Read newline-delimited JSON-RPC requests from stdin, write responses to stdout."""
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
+    """Read newline-delimited JSON-RPC requests from stdin, write responses to stdout.
+
+    Requests are UTF-8 on every system, so they are read as bytes: on Windows the
+    text stream uses the code page. Replies are ASCII, because JSON escapes the rest.
+    """
+    for raw in getattr(sys.stdin, "buffer", sys.stdin):
         try:
+            line = (raw.decode("utf-8") if isinstance(raw, bytes) else raw).strip()
+            if not line:
+                continue
             request = json.loads(line)
-        except json.JSONDecodeError as exc:
+        except ValueError as exc:  # Not JSON, or not UTF-8.
             sys.stdout.write(_jsonrpc_err(None, -32700, f"Parse error: {exc}") + "\n")
             sys.stdout.flush()
             continue
+        if isinstance(request, dict) and "id" not in request:
+            continue  # A notification. The sender expects no answer, also not an error.
         response = _dispatch(request)
         sys.stdout.write(response + "\n")
         sys.stdout.flush()
