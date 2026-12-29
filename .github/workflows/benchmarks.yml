@@ -16,7 +16,7 @@ concurrency:
   group: benchmarks-${{ github.ref }}
   cancel-in-progress: true
 
-# The "Post comment on PR" step uses a full-SHA pin for the v3 release line
+# The "Post comment on PR" step uses a full-SHA pin for the v4 release line
 # which needs `pull-requests: write` to publish a benchmark summary back to
 # the PR. Without this, the step fails with "Resource not accessible by
 # integration" and tanks the whole job even though the actual benchmarks +
