@@ -9,11 +9,15 @@ Aggregates compression events by model, tracking:
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, Optional
 
-from tokenpak.telemetry._proxy_stats import CompressionStats, default_log_path
+from tokenpak.telemetry._event_log import model_events
+from tokenpak.telemetry._proxy_stats import CompressionStats as CompressionStats
+from tokenpak.telemetry._proxy_stats import default_log_path
 
 # Standard model pricing (USD per million tokens)
 # Canonical source: tokenpak/telemetry/data/pricing_catalog.json
@@ -52,7 +56,7 @@ def get_model_pricing(model_name: str) -> Dict[str, float]:
 
     # Fuzzy match (e.g., "claude-3-5-sonnet-20250319" → "claude-3-5-sonnet")
     lower_name = model_name.lower()
-    for key in MODEL_PRICING:
+    for key in sorted(MODEL_PRICING, key=len, reverse=True):
         if key in lower_name:
             return MODEL_PRICING[key]
 
@@ -90,8 +94,9 @@ class ModelStats:
     cache_read_tokens: int = 0
     errors: int = 0
     total_latency_ms: int = 0
+    cache_hit_requests: int | None = None
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         """Convert model stats to dictionary for serialization or reporting.
 
         Returns:
@@ -115,8 +120,18 @@ class ModelStats:
     def _avg_latency(self) -> int:
         return self.total_latency_ms // self.requests if self.requests > 0 else 0
 
+    def _requests_with_hits(self) -> int:
+        # Older callers supply only the aggregate number of cache hits.
+        if self.cache_hit_requests is None:
+            return min(self.cache_hits, self.requests)
+        return self.cache_hit_requests
+
     def _cache_hit_rate(self) -> float:
-        return round((self.cache_hits / self.requests * 100), 1) if self.requests > 0 else 0.0
+        return (
+            round((self._requests_with_hits() / self.requests * 100), 1)
+            if self.requests > 0
+            else 0.0
+        )
 
     def _compression_efficiency(self) -> float:
         """Tokens saved as % of original input."""
@@ -146,6 +161,12 @@ class ModelStats:
         }
 
 
+def _count(value: object) -> int:
+    if isinstance(value, (int, float)) and 0 <= value < 2**63:
+        return int(value)
+    return 0
+
+
 class ModelAnalyzer:
     """Aggregate compression events by model."""
 
@@ -153,35 +174,38 @@ class ModelAnalyzer:
         self.log_path = log_path or default_log_path()
         self.stats_by_model: Dict[str, ModelStats] = {}
 
-    def load_from_file(self, limit: int = 1000) -> Dict[str, ModelStats]:
-        """Load and aggregate events from the stats JSONL file."""
-        cs = CompressionStats(log_path=self.log_path)
-        events = cs.read_events(limit=limit)
-
-        self.stats_by_model = defaultdict(lambda: ModelStats(""))
-
+    def load_from_file(
+        self, limit: int | None = 1000, *, demo_only: bool = False
+    ) -> Dict[str, ModelStats]:
+        """Aggregate the last matching request events. None streams the full log."""
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be non-negative")
+        self.stats_by_model = {}
+        if limit == 0:
+            return {}
+        rows = model_events(Path(self.log_path), demo_only=demo_only)
+        events: Iterable[dict[str, Any]] = rows if limit is None else deque(rows, maxlen=limit)
         for event in events:
-            model = event.get("model", "unknown")
-
+            model = event["model"]
             if model not in self.stats_by_model:
-                self.stats_by_model[model] = ModelStats(model)
-
+                self.stats_by_model[model] = ModelStats(model, cache_hit_requests=0)
             stats = self.stats_by_model[model]
-            status = event.get("status", "ok")
-
-            if status == "ok":
-                stats.requests += 1
-                stats.input_tokens += event.get("input_tokens", 0)
-                stats.output_tokens += event.get("output_tokens", 0)
-                stats.cache_hits += event.get("cache_hits", 0)
-                stats.cache_read_tokens += event.get("cache_read_tokens", 0)
-                stats.total_latency_ms += event.get("latency_ms", 0)
-            else:
+            if event.get("status", "ok") != "ok":
                 stats.errors += 1
-
+                continue
+            stats.requests += 1
+            stats.input_tokens += _count(event.get("input_tokens", event.get("tokens_in")))
+            stats.output_tokens += _count(event.get("output_tokens", event.get("tokens_out")))
+            stats.total_latency_ms += _count(event.get("latency_ms"))
+            reads = _count(event.get("cache_read_tokens", event.get("cache_read")))
+            hits = _count(event.get("cache_hits", int(reads > 0)))
+            stats.cache_hits += hits
+            stats.cache_read_tokens += reads
+            if reads or hits:
+                stats.cache_hit_requests = (stats.cache_hit_requests or 0) + 1
         return dict(self.stats_by_model)
 
-    def get_summary(self) -> Dict:
+    def get_summary(self) -> Dict[str, int | float]:
         """Get aggregate summary across all models."""
         all_stats = list(self.stats_by_model.values())
 
@@ -202,6 +226,7 @@ class ModelAnalyzer:
         total_input = sum(s.input_tokens for s in all_stats)
         total_cache_reads = sum(s.cache_read_tokens for s in all_stats)
         total_cache_hits = sum(s.cache_hits for s in all_stats)
+        requests_with_hits = sum(s._requests_with_hits() for s in all_stats)
 
         # Aggregate costs
         total_cost_sent = 0.0
@@ -214,7 +239,7 @@ class ModelAnalyzer:
 
         # Overall metrics
         cache_hit_rate = (
-            round((total_cache_hits / total_requests * 100), 1) if total_requests > 0 else 0.0
+            round((requests_with_hits / total_requests * 100), 1) if total_requests > 0 else 0.0
         )
 
         total_tokens = total_input + total_cache_reads
