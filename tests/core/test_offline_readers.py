@@ -233,6 +233,16 @@ def test_a_path_through_a_linked_folder(tmp_path, monkeypatch, relative):
     assert files(tmp_path / "far" / "monitor.db") == before
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows keeps the current folder of a program")
+def test_a_full_path_needs_no_current_folder(ledger, tmp_path, monkeypatch):
+    offline(ledger)
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    assert rows(connect_readonly)(ledger) == 2
+
+
 def test_a_checkpoint_during_a_read_loses_no_row(ledger):
     with closing(writer(ledger)) as db:
         add(db, "a")
