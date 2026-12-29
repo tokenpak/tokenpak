@@ -370,6 +370,48 @@ def test_gate_fails_on_deliberate_stale_cli_examples_against_real_parser(tmp_pat
             assert any(item.endswith(cmd) for item in found)
 
 
+@pytest.mark.parametrize("path", gate.GUIDES)
+def test_each_checked_guide_of_this_tree_fits_the_commands_of_this_tree(path):
+    """A stale guide fails its pull request, not first the release."""
+    from tokenpak import _cli_core
+
+    text = (Path(gate.__file__).parents[2] / path).read_text(encoding="utf-8")
+    examples, errors = gate._examples(path, text, gate.UNPUBLISHED)
+    parser = _cli_core.build_parser()
+    errors += [
+        f"{location} {' '.join(args)}"
+        for location, args in examples
+        if args[0] in _cli_core.PRO_COMMANDS
+        or not worker._accepts(parser, args, verified_top_flags=frozenset({"--version"}))
+    ]
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["docs/MIGRATION_GUIDE.md", "docs/KNOWN_LIMITATIONS.md", "docs/errors.md", "docs/updating.md"],
+)
+@pytest.mark.parametrize("stale", ["tokenpak cache clear", "pip uninstall tokenpak"])
+def test_a_stale_command_in_a_newly_checked_guide_fails_the_gate(
+    tmp_path, monkeypatch, path, stale
+):
+    from tokenpak import _cli_core
+
+    argv, files, _ = _fixture(tmp_path, monkeypatch)
+    parser = _cli_core.build_parser()
+
+    def probe(*args):
+        return {"errors": []}, [
+            i for i, (_, words) in enumerate(args[6]) if not worker._accepts(parser, words)
+        ]
+
+    monkeypatch.setattr(gate, "_probe", probe)
+    assert gate.main(argv) == 0
+    files[path] = GUIDE + stale + "\n"
+    argv[argv.index("--output") + 1] = str(tmp_path / "second.json")
+    assert gate.main(argv) == 1
+
+
 def test_direct_examples_inline_examples_and_shell_syntax():
     source = (
         "$ tokenpak serve \\\n --port 1234 # comment\n"

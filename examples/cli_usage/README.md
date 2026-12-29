@@ -31,9 +31,6 @@ tokenpak index ./my_project
 # Show index status and stats
 tokenpak index . --status
 
-# Index with verbose per-file output
-tokenpak index ./src --verbose
-
 # Check TokenPak version
 python -c "import tokenpak; print(tokenpak.__version__)"
 ```

@@ -1,6 +1,6 @@
 # TokenPak — Known Limitations & When NOT to Use
 
-An honest list of what isn't yet at production quality in the open-source release, and where TokenPak is *not* the right fit today. Current as of **v1.31.1**. Each entry names a **retirement condition** — the concrete signal that removes it.
+An honest list of what isn't yet at production quality in the open-source release, and where TokenPak is *not* the right fit today. Each entry names a **retirement condition** — the concrete signal that removes it.
 
 ## A license key alone does not unlock Pro features
 
@@ -44,7 +44,7 @@ An honest list of what isn't yet at production quality in the open-source releas
 
 - **What this affects:** cosmetic output outside `tokenpak doctor`.
 - **Intentional vs. bug:** cosmetic bug (display only).
-- **Current behavior:** `tokenpak doctor` prints the active home. A few other messages still print the legacy `~/.tokenpak/` path when the canonical `~/.tpk/` home is in use. For example, `tokenpak logs` prints `~/.tokenpak/proxy.log` when no log file exists yet, and `tokenpak start --help` names `~/.tokenpak/config.yaml`. Path resolution follows the active home; only these printed strings lag.
+- **Current behavior:** `tokenpak doctor` prints the active home. A few other messages still print the legacy `~/.tokenpak/` path when the canonical `~/.tpk/` home is in use. For example, `tokenpak logs` prints `~/.tokenpak/proxy.log` when no log file exists yet, and `tokenpak index --help` names `~/.tokenpak/vault.yaml`. Path resolution follows the active home; only these printed strings lag.
 - **Workaround:** run `tokenpak home path` to see the active home. A legacy string in a message does not change behavior.
 - **Retirement condition:** CLI messages and help text print the active home path.
 

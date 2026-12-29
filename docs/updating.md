@@ -140,13 +140,11 @@ tokenpak config pull --source=url --url=https://example.com/tokenpak-config.json
 
 ## Rollback
 
-Not yet automated. To rollback:
+There is no command for this. Install the earlier version yourself, then restart the proxy:
 ```bash
-pip install tokenpak==0.3.0
-# Restart proxy
+python -m pip install "tokenpak==<version>"
+tokenpak restart
 ```
-
-Future: `tokenpak rollback <version>`
 
 ## Troubleshooting
 
