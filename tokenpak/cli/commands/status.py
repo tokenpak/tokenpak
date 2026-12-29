@@ -361,7 +361,9 @@ def _connect_db(db_path: Optional[str] = None) -> Optional[sqlite3.Connection]:
     path = db_path or _get_db_path()
     if not Path(path).exists():
         return None
-    conn = sqlite3.connect(path)
+    from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+    conn = connect_readonly(path)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -833,7 +835,9 @@ def _query_companion_enrichment(days: int = 0, hours: int = 0) -> Optional[tuple
 
     tokens = 0
     usd = 0.0
-    conn = sqlite3.connect(str(journal_path))
+    from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+    conn = connect_readonly(journal_path)
     try:
         for (metadata_json,) in conn.execute(
             f"SELECT metadata_json FROM entries {where}",
@@ -1309,7 +1313,9 @@ def run(
         _companion_db = companion_file("journal.db")
         if _companion_db is not None and session.get("start_time"):
             _since = float(session["start_time"])
-            _c = sqlite3.connect(str(_companion_db))
+            from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+            _c = connect_readonly(_companion_db)
             try:
                 _rows = _c.execute(
                     "SELECT metadata_json FROM entries "

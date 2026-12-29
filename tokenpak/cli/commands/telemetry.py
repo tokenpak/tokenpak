@@ -27,7 +27,9 @@ def _connect(db_path: Optional[Path] = None) -> Optional[sqlite3.Connection]:
     p = db_path or _get_telemetry_db_path()
     if not p.exists():
         return None
-    conn = sqlite3.connect(str(p))
+    from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+    conn = connect_readonly(p)
     conn.row_factory = sqlite3.Row
     return conn
 

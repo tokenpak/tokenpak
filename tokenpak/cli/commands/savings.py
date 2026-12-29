@@ -100,7 +100,9 @@ def _query_savings(period: str = "24h", model: str | None = None) -> dict:
         return {"error": "DB not found", "requests": 0}
     try:
         days = _period_to_days(period)
-        con = _sqlite3.connect(path)
+        from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+        con = connect_readonly(path)
         con.row_factory = _sqlite3.Row
         clauses = ["date(timestamp) >= date('now', 'localtime', ?)"]
         params: list = [f"-{days} days"]
@@ -153,7 +155,9 @@ def _query_by_model(period: str = "24h", db_path: str = "") -> list:
         return []
     try:
         days = _period_to_days(period)
-        con = _sqlite3.connect(path)
+        from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+        con = connect_readonly(path)
         con.row_factory = _sqlite3.Row
         sql = """
             SELECT model,
