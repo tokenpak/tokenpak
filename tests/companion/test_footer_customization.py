@@ -1158,8 +1158,9 @@ def test_the_route_that_the_launcher_chose(home, environ, text):
         ("claude-sonnet-4-6[1m]", 0, {}, "$0.24"),
         ("my-own-model", 0, {}, None),
         ("", 0, {}, None),
+        ("claude-opus-5-6", 0, {}, "$0.34"),
         # Not in the price list, which has models with almost the same name.
-        ("claude-opus-5-6", 0, {}, None),
+        ("claude-opus-5-99", 0, {}, None),
         ("claude-opus-4-7-fast", 0, {}, None),
     ],
 )
