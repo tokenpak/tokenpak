@@ -1,3 +1,4 @@
+{% include "_filter_state.html" %}
 <!-- Audit Partial — refreshed by HTMX every 30s -->
 
 <!-- ── Stat Cards ──────────────────────────────────────────────────────── -->
@@ -61,10 +62,10 @@
   <!-- Context: active filters + row count -->
   <div class="table-context">
     <span class="table-count">{{ "{:,}".format(trace_count) }} traces</span>
-    {% if filter_provider %}<span class="filter-chip">Provider: {{ filter_provider }} <a href="#" data-click="clear-filter" data-key="provider">×</a></span>{% endif %}
-    {% if filter_model %}<span class="filter-chip">Model: {{ filter_model }} <a href="#" data-click="clear-filter" data-key="model">×</a></span>{% endif %}
-    {% if filter_agent %}<span class="filter-chip">Agent: {{ filter_agent }} <a href="#" data-click="clear-filter" data-key="agent">×</a></span>{% endif %}
-    {% if filter_status and filter_status != 'all' %}<span class="filter-chip">Status: {{ filter_status }} <a href="#" data-click="clear-filter" data-key="status">×</a></span>{% endif %}
+    {% if filter_provider %}<span class="filter-chip">Provider: {{ filter_names.provider }} <a href="#" data-click="clear-filter" data-key="provider">×</a></span>{% endif %}
+    {% if filter_model %}<span class="filter-chip">Model: {{ filter_names.model }} <a href="#" data-click="clear-filter" data-key="model">×</a></span>{% endif %}
+    {% if filter_agent %}<span class="filter-chip">Agent: {{ filter_names.agent }} <a href="#" data-click="clear-filter" data-key="agent">×</a></span>{% endif %}
+    {% if filter_status and filter_status != 'all' %}<span class="filter-chip">Status: {{ filter_names.status }} <a href="#" data-click="clear-filter" data-key="status">×</a></span>{% endif %}
     {% if search %}<span class="filter-chip">ID: {{ search }}… <a href="#" data-click="clear-filter" data-key="search">×</a></span>{% endif %}
     {% if filter_provider or filter_model or filter_agent or search %}
     <a class="clear-all-link" href="#" data-click="clear-filters">Clear all</a>

@@ -26,7 +26,9 @@ __all__ = (
 
 
 import asyncio
+import hmac
 import logging
+import os
 import sqlite3
 import time
 import uuid
@@ -35,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, TypedDict
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -125,8 +128,18 @@ try:
 except Exception:
     _GLOSSARY_DATA_GLOBAL = {}
 templates.env.globals["glossary_data"] = _GLOSSARY_DATA_GLOBAL
-# A filter with such a name finds nothing, so a page shows the name without a click.
-templates.env.tests["redacted"] = lambda name: "[REDACTED:" in str(name)
+
+
+class _HiddenName(str):
+    """What a page shows for a name with a secret. A filter with this text finds nothing."""
+
+
+templates.env.tests["redacted"] = lambda name: isinstance(name, _HiddenName)
+
+# In the address of a page, a filter with a secret has this in its place. The key is new in
+# each process, so nobody can test a guess. After a restart, the filter finds nothing.
+_STAND_IN = "tokenpak-hidden-name-"
+_STAND_IN_KEY = os.urandom(32)
 
 # --- Notification System ---
 _NOTIFICATIONS: deque[Notification] = deque(maxlen=100)
@@ -251,6 +264,41 @@ def _check_recent_errors(storage: object) -> list[Notification]:
         return []
 
 
+def _hide_name(name: str) -> str:
+    shown = _redact_export_text(name)
+    return name if shown == name else _HiddenName(shown)
+
+
+def _stand_in(name: str) -> str:
+    found = hmac.new(_STAND_IN_KEY, name.encode("utf-8", "surrogatepass"), "sha256")
+    return _STAND_IN + found.hexdigest()[:32]
+
+
+def _stored_name(storage: TelemetryDB, column: str, value: Optional[str]) -> Optional[str]:
+    """The stored name that a stand-in means. Any other value stays as it is."""
+    if not value or not value.startswith(_STAND_IN):
+        return value
+    names = storage._conn.execute(f"SELECT DISTINCT {column} FROM tp_events").fetchall()
+    return next((str(name) for (name,) in names if _stand_in(str(name)) == value), value)
+
+
+def _clean_address(request: Request) -> Optional[RedirectResponse]:
+    """Send the browser to an address without a secret and with each parameter once.
+
+    The scripts of a page read, change and keep the address. They must see the value that
+    the server uses, which is the last one, and never a secret.
+    """
+    query = {
+        _redact_export_text(key): _stand_in(value)
+        if isinstance(_hide_name(value), _HiddenName)
+        else value
+        for key, value in dict(request.query_params).items()
+    }
+    if list(query.items()) == request.query_params.multi_items():
+        return None
+    return RedirectResponse(f"?{urlencode(query)}", status_code=303)
+
+
 def _safe_list_traces(
     storage: TelemetryDB,
     limit: int,
@@ -263,9 +311,9 @@ def _safe_list_traces(
         return storage.list_traces(
             limit=limit,
             offset=0,
-            provider=provider or None,
-            model=model or None,
-            agent_id=agent or None,
+            provider=_stored_name(storage, "provider", provider) or None,
+            model=_stored_name(storage, "model", model) or None,
+            agent_id=_stored_name(storage, "agent_id", agent) or None,
             since_ts=None,
         )
     except TypeError:
@@ -280,8 +328,17 @@ def _safe_list_traces(
 
 
 def _redact_names(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
-    """The rows for a page, without a secret in a name. Equal names stay separate rows."""
-    return [_redact_export_row(row) for row in rows]
+    """The rows for a page, without a secret in a name. Equal names stay separate rows.
+
+    ``hidden_names`` has the fields that were changed, for the scripts of the page.
+    """
+    shown = []
+    for row in rows:
+        clean = _redact_export_row(row)
+        hidden = [key for key, name in clean.items() if isinstance(name, str) and name != row[key]]
+        clean.update({key: _HiddenName(clean[key]) for key in hidden}, hidden_names=hidden)
+        shown.append(clean)
+    return shown
 
 
 def _utc_time(seconds: object) -> str:
@@ -425,13 +482,13 @@ def create_dashboard_router(
             cur.execute(
                 "SELECT DISTINCT provider FROM tp_events WHERE provider != '' ORDER BY provider"
             )
-            providers = [_redact_export_text(str(r[0])) for r in cur.fetchall()]
+            providers = [_hide_name(str(r[0])) for r in cur.fetchall()]
             cur.execute("SELECT DISTINCT model FROM tp_events WHERE model != '' ORDER BY model")
-            models = [_redact_export_text(str(r[0])) for r in cur.fetchall()]
+            models = [_hide_name(str(r[0])) for r in cur.fetchall()]
             cur.execute(
                 "SELECT DISTINCT agent_id FROM tp_events WHERE agent_id != '' ORDER BY agent_id"
             )
-            agents = [_redact_export_text(str(r[0])) for r in cur.fetchall()]
+            agents = [_hide_name(str(r[0])) for r in cur.fetchall()]
             return providers, models, agents
         except Exception:
             return [], [], []
@@ -446,13 +503,29 @@ def create_dashboard_router(
     ) -> dict[str, object]:
         """Build shared filter context dict for all views."""
         providers, models, agents = _get_filter_options()
+        # As in the address, see _clean_address.
+        filters = {
+            "provider": provider or "",
+            "model": model or "",
+            "agent": agent or "",
+            "status": status or "all",
+            "compression": compression or "all",
+        }
+        names: dict[str, str] = dict(filters)
+        for key, value in filters.items():
+            if value.startswith(_STAND_IN):
+                column = {"agent": "agent_id"}.get(key, key)
+                stored = value if key in ("status", "compression") else ""
+                stored = stored or str(_stored_name(storage, column, value))
+                names[key] = _HiddenName(
+                    "hidden name" if stored == value else _redact_export_text(stored)
+                )
+        hidden = [key for key, name in names.items() if isinstance(name, _HiddenName)]
         return {
             "days": days,
-            "filter_provider": _redact_export_text(provider or ""),
-            "filter_model": _redact_export_text(model or ""),
-            "filter_agent": _redact_export_text(agent or ""),
-            "filter_status": _redact_export_text(status or "all"),
-            "filter_compression": _redact_export_text(compression or "all"),
+            **{f"filter_{key}": value for key, value in filters.items()},
+            "filter_names": names,
+            "filter_state": {"filters": {"days": str(days), **filters}, "hidden": hidden},
             "providers": providers,
             "models": models,
             "agents": agents,
@@ -488,6 +561,8 @@ def create_dashboard_router(
         compression: Optional[str] = Query(None),
     ) -> Response:
         """FinOps dashboard — cost, savings, compression."""
+        if clean := _clean_address(request):
+            return clean
         loop = asyncio.get_event_loop()
 
         summary = await loop.run_in_executor(_executor, rollups.get_summary, days)
@@ -574,6 +649,8 @@ def create_dashboard_router(
         compression: Optional[str] = Query(None),
     ) -> Response:
         """Engineering dashboard — tokens, requests, agents."""
+        if clean := _clean_address(request):
+            return clean
         loop = asyncio.get_event_loop()
 
         summary = await loop.run_in_executor(_executor, rollups.get_summary, days)
@@ -666,9 +743,9 @@ def create_dashboard_router(
 
         filters = {
             "days": days,
-            "provider": provider,
-            "model": model,
-            "agent": agent,
+            "provider": _stored_name(storage, "provider", provider),
+            "model": _stored_name(storage, "model", model),
+            "agent": _stored_name(storage, "agent_id", agent),
             "status": status,
         }
         csv_content = _build_csv_export(traces, filters)
@@ -708,9 +785,9 @@ def create_dashboard_router(
 
         filters = {
             "days": days,
-            "provider": provider,
-            "model": model,
-            "agent": agent,
+            "provider": _stored_name(storage, "provider", provider),
+            "model": _stored_name(storage, "model", model),
+            "agent": _stored_name(storage, "agent_id", agent),
             "status": status,
         }
         json_content = _build_json_export(traces, filters)
@@ -767,6 +844,8 @@ def create_dashboard_router(
         compression: Optional[str] = Query(None),
     ) -> Response:
         """Audit dashboard — trace timeline, filters, drilldown."""
+        if clean := _clean_address(request):
+            return clean
         loop = asyncio.get_event_loop()
 
         summary = await loop.run_in_executor(_executor, rollups.get_summary, days)
@@ -813,8 +892,8 @@ def create_dashboard_router(
                 return _redact_export_value(record, keep=_EXPORT_ID_FIELDS)
 
             stored = storage.get_trace(trace_id)
-            segments = [clean(segment) for segment in stored.get("segments") or []]
-            return {**{key: clean(stored.get(key)) for key in stored}, "segments": segments}
+            segments = [clean(segment) for segment in stored.pop("segments", None) or []]
+            return {**{key: clean(record) for key, record in stored.items()}, "segments": segments}
 
         trace_data = await loop.run_in_executor(_executor, load)
         event = trace_data.get("event") or {}

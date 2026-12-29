@@ -1038,7 +1038,7 @@ def create_app(
         def _run() -> list[dict[str, object]]:
             if "engine" not in _cost_engine:
                 _cost_engine["engine"] = CostEngine(db_path=db_path)
-            return _cost_engine["engine"].list_pricing(version)
+            return [_without_secrets(row) for row in _cost_engine["engine"].list_pricing(version)]
 
         rows = await loop.run_in_executor(_executor, _run)
         return {
@@ -1134,7 +1134,7 @@ def create_app(
             rows: list[dict[str, object]] = []
             for insight in insights:
                 row: dict[str, object] = {}
-                row.update(_redact_export_value(insight.to_dict()))
+                row.update(_without_secrets(insight.to_dict()))
                 rows.append(row)
             return rows
 

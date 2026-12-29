@@ -370,8 +370,9 @@ def test_a_hidden_name_has_no_click(monkeypatch):
     """A filter with the shown name finds nothing. A failure does not print a name."""
     monkeypatch.setattr(logging.getLogger("httpx"), "disabled", True)  # It shows the address.
     secret = "m AKIA" + "QZ7RTYLK3MNBV8WX"
+    literal = "about [REDACTED:"  # A name with this text, but without a secret.
     storage = TelemetryDB(":memory:")
-    for key, name in (("t0", secret), ("t1", "clean")):
+    for key, name in (("t0", secret), ("t1", "clean"), ("t2", literal)):
         event = TelemetryEvent(
             trace_id=key, request_id=key, ts=time.time(), provider=name, model=name, agent_id=name
         )
@@ -386,10 +387,10 @@ def test_a_hidden_name_has_no_click(monkeypatch):
         }
         filtered = Page(test_client.get("/dashboard/audit", params={"model": secret}).text)
     for page, found in pages.items():
-        only_clean = {row["data-value"] for row in found.rows("filter")} == {"clean"}
+        only_clean = {row["data-value"] for row in found.rows("filter")} == {"clean", literal}
         assert only_clean, page
         options = [attrs for tag, attrs in found.tags if tag == "option"]
-        hidden = [attrs for attrs in options if "[REDACTED:" in attrs["value"]]
+        hidden = [attrs for attrs in options if "[REDACTED:aws" in attrs["value"]]
         disabled = [attrs for attrs in options if "disabled" in attrs]
         same = len(hidden) == 3 and disabled == hidden
         assert same, page
@@ -399,8 +400,11 @@ def test_a_hidden_name_has_no_click(monkeypatch):
     ]
     assert providers == [True, True]
     # The browser does not keep such a filter in its list of recent filters.
-    (kept,) = [a["data-hidden-filters"] for _tag, a in filtered.tags if "data-hidden-filters" in a]
-    assert kept.split() == ["model"]
+    (kept,) = [a["data-filter-state"] for _tag, a in filtered.tags if "data-filter-state" in a]
+    assert json.loads(kept)["hidden"] == ["model"]
+    # The list has the filter as its value, so Refresh asks for the same rows.
+    options = [attrs for tag, attrs in filtered.tags if tag == "option" and "selected" in attrs]
+    assert json.loads(kept)["filters"]["model"] in [attrs["value"] for attrs in options]
     if NODE:
         script = (DASHBOARD / "static/js/click-actions.js").read_text(encoding="utf-8")
         ((_go, address),) = run_node(CLICKS, script, [{"click": "audit", "traceId": "t0"}])
@@ -434,25 +438,48 @@ def test_a_click_on_a_head_sorts_the_table():
 
 
 RECENT = r"""
-const [script, hiddenFilters] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-const kept = {};
-global.localStorage = { getItem: key => kept[key] ?? null, setItem(key, value) { kept[key] = value; } };
+const [script, kept, search, state] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+global.localStorage = { getItem: key => kept[key] ?? null, setItem(key, value) { kept[key] = value; },
+  removeItem(key) { delete kept[key]; } };
 global.window = {};
-global.location = { pathname: '/dashboard/audit', search: '?days=30&model=private' };
+global.location = { pathname: '/dashboard/audit', search };
 global.document = { readyState: 'complete', body: { addEventListener() {} },
-  getElementById: id => id === 'filter-bar' ? { dataset: { hiddenFilters } } : null };
+  getElementById: id => id === 'filter-state' && state
+    ? { dataset: { filterState: JSON.stringify(state) } } : null };
 eval(script);
-console.log(JSON.stringify(window.TPPrefs.getRecentFilters().map(entry => entry.filters)
-  .concat(JSON.parse(kept.tp_session).filters)));
+console.log(JSON.stringify([window.TPPrefs.getRecentFilters().map(entry => entry.filters),
+  JSON.parse(kept.tp_session ?? 'null')?.filters ?? null, JSON.stringify(kept).includes('private'),
+  'tp_prefs' in kept]));
 """
 
 
 @pytest.mark.skipif(NODE is None, reason="needs Node.js")
-def test_the_browser_does_not_keep_a_hidden_filter():
+def test_the_browser_keeps_only_a_filter_that_the_server_confirms():
     script = (DASHBOARD / "static/js/user-prefs.js").read_text(encoding="utf-8")
-    everything = {"days": "30", "model": "private"}
-    assert run_node(RECENT, script, "") == [everything] * 2
-    assert run_node(RECENT, script, "model ") == [{"days": "30"}] * 2
+
+    def kept(search, filters, hidden=(), before=None):
+        state = filters and {"filters": filters, "hidden": list(hidden)}
+        return run_node(RECENT, script, before or {}, search, state)
+
+    clean = {"days": "30", "model": "clean"}
+    assert kept("?days=30&model=clean", clean) == [[clean], clean, False, False]
+    # The page has another model than the address, or no answer of the server is there.
+    for state in ({"days": "30", "model": "other"}, None):
+        assert kept("?days=30&model=private", state) == [[], None, False, False]
+    private = {"days": "30", "model": "private"}
+    days = {"days": "30"}
+    assert kept("?days=30&model=private", private, ["model"]) == [[days], days, False, False]
+    # The last one of a repeated filter is the one that the server uses.
+    assert kept("?days=30&model=private&model=clean", clean)[:3] == [[clean], clean, False]
+    assert kept("?days=30&model=clean&model=private", clean)[:3] == [[], None, False]
+    # What an earlier version kept is thrown away, but not the settings of the user.
+    now = time.time() * 1000
+    before = {
+        "tp_recent_filters": json.dumps([{"filters": private, "ts": now}]),
+        "tp_session": json.dumps({"v": 1, "page": "audit", "filters": private, "ts": now}),
+        "tp_prefs": json.dumps({"v": 1}),
+    }
+    assert kept("", None, before=before) == [[], None, False, True]
 
 
 @pytest.mark.parametrize("name", ["exportTableCSV", "sortTable"])

@@ -365,29 +365,179 @@ def stored_names(home, monkeypatch):
     storage.close()
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/v1/summary",
-        "/v1/traces",
-        "/v1/trace/trace-0",
-        "/v1/trace/trace-0/segments",
-        "/v1/trace/trace-0/events",
-        "/v1/models",
-        "/v1/providers",
-        "/v1/agents",
-        "/v1/filters/options",
-        "/v1/insights",
-        "/dashboard/audit/trace/trace-0",
-        "/dashboard/audit/trace/trace-0?format=json",
-    ],
-)
-def test_the_telemetry_server_hides_a_secret_in_a_name(stored_names, dlp, path):
+DATES = [time.strftime("%Y-%m-%d", time.gmtime(time.time() + n * 86400)) for n in (-1, 0, 1)]
+RANGE = {"from_date": DATES[0], "to_date": DATES[2]}
+ENTRIES = {"start_date": DATES[0], "end_date": DATES[2]}
+FILTERS = {key: f"m {AWS}" for key in ("provider", "model", "agent", "status", "compression")}
+EVENT = {key: f"m {AWS}" for key in ("provider", "model", "agent_id")}
+NAMES, NO_NAMES = True, False
+
+# Each route of the two servers: what to ask, and whether the answer has the stored names.
+# The answer of a route with a filter has them only if the filter finds the stored name.
+TELEMETRY_ROUTES = {
+    "GET /openapi.json": ({}, NO_NAMES),
+    "GET /docs": ({}, NO_NAMES),
+    "GET /docs/oauth2-redirect": ({}, NO_NAMES),
+    "GET /redoc": ({}, NO_NAMES),
+    "GET /health": ({}, NO_NAMES),
+    "GET /v1/health": ({}, NO_NAMES),
+    "GET /v1/settings/alerts": ({}, NO_NAMES),
+    "GET /v1/telemetry/stats": ({}, NO_NAMES),
+    "GET /v1/summary": ({}, NAMES),
+    "GET /v1/timeseries": ({}, NO_NAMES),
+    "GET /v1/traces": ({}, NAMES),
+    "GET /v1/trace/{trace_id}": ({}, NAMES),
+    "GET /v1/trace/{trace_id}/segments": ({}, NAMES),
+    "GET /v1/trace/{trace_id}/events": ({}, NAMES),
+    "GET /v1/models": ({}, NAMES),
+    "GET /v1/providers": ({}, NAMES),
+    "GET /v1/agents": ({}, NAMES),
+    "GET /v1/pricing": ({}, NO_NAMES),
+    "GET /v1/exports/trace/{trace_id}": ({}, NAMES),
+    "GET /metrics": ({}, NAMES),
+    "GET /v1/rollups/status": ({}, NO_NAMES),
+    "GET /v1/pricing/rates": ({}, NAMES),
+    "GET /v1/filters/options": ({}, NAMES),
+    "GET /v1/insights": ({}, NAMES),
+    "GET /v1/rollups/consistency": ({}, NO_NAMES),
+    "GET /v1/cache/stats": ({}, NO_NAMES),
+    "GET /dashboard/": ({}, NAMES),
+    "GET /dashboard/finops": ({"params": FILTERS}, NAMES),
+    "GET /dashboard/engineering": ({"params": FILTERS}, NAMES),
+    "GET /dashboard/audit": ({"params": FILTERS}, NAMES),
+    "GET /dashboard/audit/trace/{trace_id}": ({}, NAMES),
+    "GET /dashboard/executive-summary": ({"params": FILTERS}, NO_NAMES),
+    "GET /dashboard/integration": ({}, NO_NAMES),
+    "GET /dashboard/export/csv": ({"params": FILTERS}, NAMES),
+    "GET /dashboard/export/json": ({"params": FILTERS}, NAMES),
+    "GET /dashboard/export/trace/{trace_id}": ({}, NO_NAMES),  # Its names are always empty.
+    "GET /dashboard/settings": ({}, NO_NAMES),
+    "GET /dashboard/settings/{section}": ({}, NO_NAMES),
+    "GET /dashboard/notifications": ({}, NO_NAMES),
+    "GET /dashboard/glossary": ({}, NO_NAMES),
+    "MOUNT /dashboard/static": ({}, NO_NAMES),
+    "PUT /v1/settings/alerts": ({"json": {}}, NO_NAMES),
+    "POST /v1/settings/alerts/test": ({}, NO_NAMES),
+    "POST /v1/telemetry/ingest": ({"json": {"events": [EVENT]}}, NO_NAMES),
+    "POST /v1/capsule": ({"json": {"segments": [], "budget_tokens": 100}}, NO_NAMES),
+    "POST /v1/rollups/compute": ({}, NO_NAMES),
+    "POST /v1/rollups/refresh": ({}, NO_NAMES),
+    "POST /v1/rollups/rebuild": ({"params": RANGE}, NO_NAMES),
+    "POST /v1/telemetry/refresh": ({}, NO_NAMES),
+    "POST /v1/admin/recalculate": ({"params": RANGE}, NO_NAMES),
+    "POST /v1/cache/clear": ({}, NO_NAMES),
+    "POST /v1/cache/evict": ({}, NO_NAMES),
+    "POST /dashboard/settings/save": ({"json": {}}, NO_NAMES),
+    "POST /dashboard/notifications/{notification_id}/read": ({}, NO_NAMES),
+    "POST /dashboard/notifications/read-all": ({}, NO_NAMES),
+}
+QUERY_ROUTES = {
+    "GET /openapi.json": ({}, NO_NAMES),
+    "GET /docs": ({}, NO_NAMES),
+    "GET /docs/oauth2-redirect": ({}, NO_NAMES),
+    "GET /redoc": ({}, NO_NAMES),
+    "GET /health": ({}, NO_NAMES),
+    "GET /query/entries": ({"params": ENTRIES}, NAMES),
+    "GET /query/stats": ({"params": {"date": DATES[1]}}, NO_NAMES),
+    "GET /query/rollups": ({"params": ENTRIES}, NO_NAMES),
+    "GET /query/top-users": ({"params": {"date": DATES[1]}}, NAMES),
+    "GET /query/cache-trends": ({"params": ENTRIES}, NO_NAMES),
+    "GET /query/compression-ratio": ({"params": {"date": DATES[1]}}, NAMES),
+    "GET /query/usage-summary": ({"params": {"date": DATES[1]}}, NO_NAMES),
+    "POST /query/export": ({"json": ENTRIES}, NAMES),
+}
+
+
+def routes_of(routes, prefix=""):
+    """Each route as "METHOD /path", also those of an included router."""
+    for route in routes:
+        inner = getattr(route, "original_router", None)  # Newer versions of FastAPI keep it.
+        if inner is not None:
+            yield from routes_of(inner.routes, prefix + route.include_context.prefix)
+            continue
+        for method in getattr(route, "methods", None) or {"MOUNT"}:
+            if method != "HEAD":
+                yield f"{method} {prefix}{route.path}"
+
+
+def assert_each_route_hides_the_names(client, table):
+    assert sorted(routes_of(client.app.routes)) == sorted(table)  # A new route needs a row.
+    wrong = []
     for _ in range(2):  # The second answer can come from the cache.
-        answer = stored_names.get(path)
-        assert answer.status_code == 200
-        # A request ID stays as it is, as in the trace bundle.
-        assert_hidden(answer.text.replace(f"trace-0-{GITHUB}", ""))
+        for route, (options, names) in table.items():
+            method, path = route.split(" ")
+            path = path.replace("{trace_id}", "trace-0").replace("{section}", "personal")
+            path = path.replace("{notification_id}", "none")
+            if method == "MOUNT":
+                method, path = "GET", f"{path}/js/filters.js"
+            answer = client.request(method, path, **options)
+            # A request ID stays as it is, as in the trace bundle.
+            text = answer.text.replace(f"trace-0-{GITHUB}", "")
+            found = (answer.status_code, leaks(text), "[REDACTED:" in text)
+            if found != (200, False, names):
+                wrong.append((route, *found))
+    assert wrong == []
+
+
+def test_each_route_of_the_telemetry_server_hides_a_stored_name(stored_names, home, dlp):
+    from tokenpak.telemetry.cost import CostEngine
+
+    name = f"m {AWS}"
+    CostEngine(db_path=str(home / "telemetry.db")).add_pricing(name, name, 1.0, 2.0, source=name)
+    assert_each_route_hides_the_names(stored_names, TELEMETRY_ROUTES)
+
+
+def test_each_route_of_the_query_server_hides_a_stored_name(home, monkeypatch, dlp):
+    pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
+    from starlette.testclient import TestClient
+
+    from tokenpak.telemetry.query import api
+
+    entry = {key: f"m {AWS}" for key in ("provider", "model", "agent", "status")}
+    entry |= {"id": "e0", "timestamp": f"{DATES[1]}T00:00:00Z", "tokens": 5551234567, "cost": 1.0}
+    entry |= {"session_id": GITHUB, "extra": {"compression_ratio": 0.5, "note": KEY}}
+    (home / f"{DATES[1]}.jsonl").write_text(json.dumps(entry) + "\n")
+    monkeypatch.setattr(api, "_store", api.EntryStore(home))
+    with TestClient(api.create_query_app()) as client:
+        (shown,) = client.get("/query/entries", params=ENTRIES).json()["entries"]
+        kept = [shown[key] == entry[key] for key in ("id", "session_id", "tokens", "cost")]
+        assert kept == [True] * 4
+        # The session ID stays as it is, so the entry must not have one for this check.
+        (home / f"{DATES[1]}.jsonl").write_text(json.dumps({**entry, "session_id": "s"}) + "\n")
+        assert_each_route_hides_the_names(client, QUERY_ROUTES)
+
+
+@pytest.mark.parametrize("page", ["finops", "engineering", "audit"])
+def test_the_address_of_a_page_has_no_secret_and_keeps_its_filter(stored_names, page):
+    """The scripts of the page read the address, ask for the data again and keep filters."""
+    from urllib.parse import parse_qs, parse_qsl, urlsplit
+
+    query = [("days", "30"), *FILTERS.items()]
+    answer = stored_names.get(f"/dashboard/{page}", params=query)
+    address = urlsplit(str(answer.url))
+    shown = dict(parse_qsl(address.query))
+    hidden = [leaks(str(answer.url)), leaks(answer.text), leaks(repr(shown))]
+    assert hidden == [False] * 3
+    assert shown.keys() == dict(query).keys() and shown["days"] == "30"
+    # The same filter of another process finds nothing instead of everything.
+    unknown = shown["model"][:-32] + "0" * 32
+    refreshed = stored_names.get(f"/dashboard/{page}", params={**shown, "partial": 1})
+    other = stored_names.get(f"/dashboard/{page}", params={"model": unknown, "partial": 1})
+    if page != "finops":  # This page has no filter for its data.
+        for text, expected in ((answer.text, True), (refreshed.text, True), (other.text, False)):
+            found = ["trace-0" in text, "trace-1" in text]
+            assert found == [expected, False]
+    exported = stored_names.get("/dashboard/export/json", params=shown)
+    assert_hidden(exported.text.replace(f"trace-0-{GITHUB}", ""))
+    data = exported.json()
+    assert_same(data["export_metadata"]["filters"]["model"], "m [REDACTED:aws-access-key]")
+    assert data["export_metadata"]["record_count"] == 1
+    # Of a repeated filter, the page and its scripts use the last one.
+    twice = stored_names.get(f"/dashboard/{page}?model=clean&model=m+{AWS}&days=7&days=30")
+    query_twice = parse_qs(urlsplit(str(twice.url)).query)
+    assert_same(query_twice, {"model": [shown["model"]], "days": ["30"]})
+    clean = stored_names.get(f"/dashboard/{page}?days=30&model=clean", follow_redirects=False)
+    assert clean.status_code == 200
 
 
 def test_the_json_routes_keep_ids_numbers_and_clean_names(stored_names):

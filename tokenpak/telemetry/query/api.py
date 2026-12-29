@@ -43,7 +43,11 @@ from pydantic import BaseModel
 
 from tokenpak.core._csv_cells import _csv_row
 from tokenpak.core._local_http_guard import _file_name_part, _LocalHttpGuard
-from tokenpak.security.retention_policy import _redact_export_row
+from tokenpak.security.retention_policy import (
+    _EXPORT_ID_FIELDS,
+    _redact_export_row,
+    _redact_export_value,
+)
 from tokenpak.vault import _entries
 
 logger = logging.getLogger(__name__)
@@ -435,8 +439,12 @@ def query_entries(
     end_date: str = Query(..., description="End date YYYY-MM-DD"),
     limit: Optional[int] = Query(None, ge=1, le=10000, description="Max entries to return"),
 ) -> dict[str, Any]:
-    """Return all entries for a date range."""
-    entries = _store.read_entries(start_date, end_date, limit=limit)
+    """Return all entries for a date range, without a secret in their texts."""
+    ids = _EXPORT_ID_FIELDS | {"id"}
+    entries = [
+        _redact_export_value(entry, keep=ids)
+        for entry in _store.read_entries(start_date, end_date, limit=limit)
+    ]
     return {"status": "ok", "count": len(entries), "entries": entries}
 
 
@@ -471,7 +479,7 @@ def query_top_users(
     limit: int = Query(10, ge=1, le=100, description="Max users to return"),
 ) -> dict[str, Any]:
     """Return top agents by request count."""
-    users = _store.top_users(date, limit=limit)
+    users = [_redact_export_row(row) for row in _store.top_users(date, limit=limit)]
     return {"status": "ok", "date": date, "users": users}
 
 
@@ -490,7 +498,7 @@ def query_compression_ratio(
     date: str = Query(..., description="Date YYYY-MM-DD"),
 ) -> dict[str, Any]:
     """Return average compression ratio per agent."""
-    ratios = _store.compression_ratios(date)
+    ratios = [_redact_export_row(row) for row in _store.compression_ratios(date)]
     return {"status": "ok", "date": date, "compression": ratios}
 
 
