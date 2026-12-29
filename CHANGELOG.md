@@ -6,6 +6,81 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.39.1] — DATE
+
+This release repairs faults and adds no new feature. **Most users only upgrade and start the proxy again.** You do not need to change a setting or convert stored data. Read "Compatibility" below first if one of these is true:
+
+- You use the Python or TypeScript SDK or its adapters in your own code. The clients no longer follow a redirect, and a wrapped client raises `TokenPakAdapterError` in more methods.
+- A script of yours runs `tokenpak recipe validate`. It now fails for a recipe with settings that cannot work.
+
+If 1.39.0 could not remove the text of an old held request, run `tokenpak cleanup` again after the upgrade. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+
+### Fixed
+
+- **Limits and costs**
+  - TokenPakGuard counts each dollar limit in whole micro-dollars (millionths of a dollar). A request exactly at a limit is now always handled as at the limit, in any order of requests. A cost above zero counts as at least one micro-dollar, so many very small requests add up. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - `tokenpak status --watch` shows the real cost, turns and guard state of the session, not always $0.00 and OK. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - `tokenpak requests` shows very large saved costs exactly. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - The JSON output of the status, cost, budget, dashboard, last and metrics reports has `null` in place of NaN or Infinity. `tokenpak status --fleet` no longer stops on an infinite or missing amount. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- **Stored data**
+  - `tokenpak cleanup` can remove old held requests from a store that still has the `session_grants` table of an earlier version, and large ones, also with images. It names each record or store that it cannot clean, with the reason, and reports the space that was really freed. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - Commands that only read, such as `tokenpak status` and `tokenpak cost`, and forecasts and reports no longer move the write-ahead log into a database that no program has open. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - `tokenpak demo --clear` no longer rewrites the compression log, so it cannot lose real records. Demo records now have their own file, and `demo --seed` stops at 10 MB. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- **Proxy**
+  - A stopped proxy no longer stays alive when the exit of Python hangs. After 10 seconds it writes the stack of each thread to stderr and ends with exit code 1. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - An unquoted `0` for `reroute.enabled` or `reroute.write_handoff_pak` in the settings file turns the function off. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - The proxy computes at most two session-economics requests at a time. Others get HTTP 503 (`session_economics_busy`) with `Retry-After`. A request body that takes longer than five seconds gets HTTP 408. The footer keeps its last values while the proxy is busy. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - On Linux kernels before 6.2, `/ready` and `/health` report a proxy that has no free file left. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - Vault notes and glossary text stay inside the injection budget, with their headings and source labels. A source is no longer listed without text. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - A vault index with its own `compile_injection()` is also asked through it when a semantic scorer is set, so its filter always applies. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- **SDKs**
+  - `wrap_openai` and `wrap_anthropic` give a refusal its TokenPak type in every method, also in `parse`, `beta` and batches. If you wrap a client again, the new settings replace the earlier ones. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - Both SDKs send a cost limit in a directive without rounding (before, `0.009` became `0.01`) and refuse NaN and infinity. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - Both SDKs read only `true` in `retryable` as a promise that the same request can still pass. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - The Python clients use `base_url` together with an HTTP client of yours that has no base URL. They keep no recommendation of an earlier request when a request gets no answer. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- **Alerts**
+  - `tokenpak check-alerts` waits up to 20 seconds until its alerts are sent and names each channel that failed. One wrong channel entry no longer stops the others. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- **Move to the new home** (`tokenpak home migrate`)
+  - Two migrations at the same time no longer duplicate records. The second one is refused. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - The migration keeps every backup, does not overwrite a file that has a temporary name, and does not copy uncommitted rows of a database after a crash. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - Entries that it cannot copy safely are reported and left as they are: link loops, junctions, FIFOs, sockets and devices, and a link in the place of a `.legacy` copy. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - JSON files with very deep nesting and YAML settings that are too complex no longer stop the migration or `tokenpak doctor`. The migration keeps both files. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- **Recipes and Teacher Pack**
+  - `tokenpak recipe create` no longer overwrites an existing file or writes through a link, and it writes a valid recipe for every match mode. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - `tokenpak recipe validate`, `test` and `benchmark` report unreadable files and wrong settings, samples and run counts with a clear error. One broken file in the user recipe folder no longer stops the other recipes. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - The bundled Markdown recipe no longer deletes heading marks, and the bundled f-string recipe no longer comments out code on the same line. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - The Teacher Pack fingerprint changes with every edit of a note. Valid links with anchors, titles or wiki names are no longer reported as stale, but a wiki link to a folder is. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - `ModelAnalyzer.load_from_file()` reads the compression log instead of raising an error. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- **Windows and guides**
+  - The vault tools of the Claude Code MCP server work on Windows, also with text that is not English. The server no longer mixes progress messages with its replies and does not answer notifications. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+  - Guides no longer show commands, imports and a health answer that do not work. The reroute page says how reroute relates to `/compact`. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+
+### Changed
+
+- The API reference lists the public names of `tokenpak` and `tokenpak.sdk`, and its examples are tested. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- The TypeScript SDK now requires axios 1.23.0 or newer. ([#DEPS](https://github.com/tokenpak/tokenpak/pull/DEPS))
+
+### Compatibility
+
+- Code that catches `openai.APIStatusError` or `anthropic.APIStatusError` around `parse`, `beta` or batch calls of a wrapped client must also catch `TokenPakAdapterError`. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- The SDK clients and adapters raise an error for a redirect (HTTP 3xx). If your proxy or gateway is behind an address that redirects, give the final address as `base_url`. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- `tokenpak recipe validate` ends with exit code 1 for a recipe with settings that cannot work, such as an invalid path pattern. `RecipeSDK.benchmark(samples=[])` raises an error instead of using the default samples. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- `tokenpak cleanup` refuses a selection of held requests from more than one store. Select the records of one store in each run. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- `tokenpak home migrate` does not follow a Windows junction in the old home `~/.tokenpak`. It reports it, copies the rest and ends as incomplete. If the old home itself is a link that leads nowhere, it reports a conflict; before, it said that there is nothing to migrate. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- A Teacher Pack has a new `source_fingerprint` for the same notes. Build it once with this version before you compare fingerprints. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- `ModelAnalyzer` leaves out demo records that an earlier version wrote into the compression log. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- You can go back to 1.39.0 without a conversion of stored data. The [release log](docs/release-log/v1.39.1.md#rollback) has the steps. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+
+### Known issues
+
+- The known issues of 1.39.0 still apply. The [release log](docs/release-log/v1.39.1.md#known-issues) has the list.
+
+### Security
+
+- The Python and TypeScript SDK clients and the adapters no longer follow a redirect, also when your HTTP client does. So credentials and messages go to no other address. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- `wrap_openai` and `wrap_anthropic` give the TokenPak token, session and agent headers only to the client that you wrap. Before, a client that shares its HTTP connection or default headers with it, such as the original of a `with_options()` copy, could send them to the provider. Wrapping a client again removes the headers of the earlier wrapper and keeps the headers that you set. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+- Alerts, the goal, dashboard, budget, usage and trace exports, and shared fingerprints replace complete provider keys and private keys with a placeholder. Alerts, goal and trace exports, and fingerprints also replace a value whose name shows that it is a secret, such as an API key. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
+
 ## [1.39.0] — 2026-12-28
 
 **Read this before you upgrade.** Three defaults are different:

@@ -1,7 +1,7 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-28T06:29:59Z",
-  "package_version": "1.39.0",
+  "generated_at": "2026-12-29T06:18:27Z",
+  "package_version": "1.39.1",
   "symbols": [
     {
       "module": "tokenpak",
@@ -7413,6 +7413,10 @@
     },
     {
       "module": "tokenpak.dashboard.session_filter",
+      "name": "connect_readonly"
+    },
+    {
+      "module": "tokenpak.dashboard.session_filter",
       "name": "get_distinct_models"
     },
     {
@@ -14205,6 +14209,10 @@
     },
     {
       "module": "tokenpak.proxy.spend_guard.contracts",
+      "name": "ROUND_HALF_UP"
+    },
+    {
+      "module": "tokenpak.proxy.spend_guard.contracts",
       "name": "RiskEstimate"
     },
     {
@@ -15014,6 +15022,10 @@
     {
       "module": "tokenpak.proxy.tokenpak_guard.contracts",
       "name": "ProtocolDirective"
+    },
+    {
+      "module": "tokenpak.proxy.tokenpak_guard.contracts",
+      "name": "ROUND_HALF_UP"
     },
     {
       "module": "tokenpak.proxy.tokenpak_guard.contracts",
@@ -18050,6 +18062,10 @@
     {
       "module": "tokenpak.status.snapshot",
       "name": "fetch_snapshot"
+    },
+    {
+      "module": "tokenpak.status.snapshot",
+      "name": "is_busy"
     },
     {
       "module": "tokenpak.status.snapshot",
