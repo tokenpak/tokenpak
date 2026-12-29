@@ -21,6 +21,7 @@ name: CI — Lint & Test
     - pyproject.toml
     - docs/cli-reference.md
     - scripts/generate-cli-docs.py
+    - scripts/ci_ruff.py
     - scripts/slim-install-smoke.sh
     - .importlinter
     - docs/import-debt-ledger.md
@@ -35,6 +36,7 @@ name: CI — Lint & Test
     - pyproject.toml
     - docs/cli-reference.md
     - scripts/generate-cli-docs.py
+    - scripts/ci_ruff.py
     - scripts/slim-install-smoke.sh
     - .importlinter
     - docs/import-debt-ledger.md

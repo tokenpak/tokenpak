@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1134,6 +1135,24 @@ def test_release_check_jobs_fetch_the_comparison_history() -> None:
         assert checkout.get("with", {}).get("fetch-depth") == "0", name
 
 
+def test_release_rehearsal_runs_the_archive_checks_of_the_release() -> None:
+    def job(name: str, key: str) -> dict:
+        source = (WORKFLOWS / name).read_text(encoding="utf-8")
+        return yaml.load(source, Loader=yaml.BaseLoader)["jobs"][key]
+
+    release, rehearsal = (
+        job("release.yml", "build"),
+        job("release-rehearsal.yml", "build-artifacts"),
+    )
+    assert not {"if", "env", "defaults", "continue-on-error"} & set(rehearsal)
+    names = [step.get("name") for step in rehearsal["steps"]]
+    for name in ("Verify package", "Verify byte-reproducibility across a different umask"):
+        (expected,) = [step for step in release["steps"] if step.get("name") == name]
+        assert rehearsal["steps"][names.index(name)] == expected
+        assert names.index("Normalize wheel for byte-reproducibility") < names.index(name)
+    assert "twine==7.0.0" in _commands(release) and "twine==7.0.0" in _commands(rehearsal)
+
+
 def test_python_proxy_job_uses_current_partitions_not_legacy_trees() -> None:
     commands = _commands(_workflow()["jobs"]["python_proxy"])
 
@@ -1147,6 +1166,67 @@ def test_python_proxy_job_uses_current_partitions_not_legacy_trees() -> None:
         "tests/services/",
     ):
         assert path in commands
+
+
+def _assert_python_proxy_partitions(workflow: dict) -> None:
+    assert not {"env", "defaults"} & set(workflow)
+    job = workflow["jobs"]["python_proxy"]
+    assert set(job) == {"name", "needs", "if", "runs-on", "timeout-minutes", "steps"}
+    assert job["if"] == "${{ always() && needs.changes.outputs.run_python_proxy == 'true' }}"
+    assert len(job["steps"]) == 4
+    checkout, setup, install, run = job["steps"]
+    assert checkout["with"] == {"ref": "${{ needs.changes.outputs.head }}"}
+    assert setup["with"] == {"python-version": "3.11", "cache": "pip"}
+    assert install["run"] == 'python -m pip install -e ".[dev]"'
+    assert set(run) == {"name", "run"}
+    words = shlex.split(run["run"].replace("\\\n", " "), comments=True)
+    paths = [word for word in words if re.fullmatch(r"[\w/]+(/|\.py)", word)]
+    assert {
+        "tests/lint/",
+        "tokenpak/tests/test_model_registry.py",
+        "tokenpak/tests/test_pricing_catalog_integrity.py",
+        "tokenpak/tests/test_pricing_quote.py",
+        "tokenpak/tests/test_telemetry_settings.py",
+    } <= set(paths)
+    assert all((ROOT / path).exists() for path in paths)
+    # No other word: an added option or shell operator can deselect or mask tests.
+    assert words == [
+        *("python", "-m", "pytest", *paths, "-q", "--tb=short"),
+        "--continue-on-collection-errors",
+        *("-m", "not integration and not chaos and not slow and not needs_fast_host"),
+    ]
+
+
+def test_python_proxy_job_runs_the_lint_and_verified_legacy_tests() -> None:
+    _assert_python_proxy_partitions(_workflow())
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("            tests/lint/ \\\n", ""),
+        ("            tests/lint/ \\\n", "            --ignore=tests/lint/ \\\n"),
+        ("            tests/lint/ \\\n", "            tests/lint/ -k nothing \\\n"),
+        ("            tests/lint/ \\\n", "            # tests/lint/\n"),
+        ("            tokenpak/tests/test_pricing_quote.py \\\n", ""),
+        ("            tests/lint/ \\\n", "            tests/lint/ || true; pytest \\\n"),
+        (
+            "      - name: Run Python and proxy partitions\n",
+            "      - name: Run Python and proxy partitions\n        continue-on-error: true\n",
+        ),
+        (
+            "      - name: Run Python and proxy partitions\n",
+            "      - run: echo PYTEST_ADDOPTS=--co >> $GITHUB_ENV\n"
+            "      - name: Run Python and proxy partitions\n",
+        ),
+        ("jobs:\n", "env: {PYTEST_ADDOPTS: --co}\njobs:\n"),
+    ],
+)
+def test_python_proxy_contract_rejects_skipped_tests(old: str, new: str) -> None:
+    source = WORKFLOW.read_text(encoding="utf-8")
+    assert source.count(old) == 1
+    with pytest.raises(AssertionError):
+        _assert_python_proxy_partitions(yaml.load(source.replace(old, new), Loader=yaml.BaseLoader))
 
 
 def test_full_and_long_running_python_jobs_partition_all_applicable_tests() -> None:
@@ -1527,9 +1607,16 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
         },
         {
             "name": "Scan incoming commits for secrets",
-            "run": "gitleaks detect \\\n"
+            "run": 'range="${{ needs.changes.outputs.base }}..${{ needs.changes.outputs.head }}"\n'
+            'octopus="$(git rev-list --min-parents=3 --max-count=1 "$range")"\n'
+            'if [ -n "$octopus" ]; then\n'
+            '  echo "::error::Merge $octopus has more than two parents and cannot be scanned. '
+            'Merge the branches one at a time." >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            "gitleaks detect \\\n"
             "  --source . \\\n"
-            '  --log-opts="${{ needs.changes.outputs.base }}..${{ needs.changes.outputs.head }}" \\\n'
+            '  --log-opts="$range --remerge-diff" \\\n'
             "  --redact --no-banner --exit-code 1 \\\n"
             "  --report-format sarif --report-path gitleaks-report.sarif\n",
         },

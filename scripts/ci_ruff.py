@@ -1,5 +1,6 @@
-"""Run the pre-push Ruff checks with the version pinned in CI."""
+"""Run the Ruff checks of CI with the version pinned in the dev extra."""
 
+import argparse
 import os
 import re
 import shutil
@@ -9,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+PROJECT = ROOT / "pyproject.toml"
 CHECKS = (
     ("format", "--check", "tokenpak/", "tests/"),
     (
@@ -27,21 +28,25 @@ def run_checks(command):
     return next((code for code in results if code), 0)
 
 
-def main():
+def main(runner=None):
+    """Run the checks. ``runner`` is "uvx" or "venv"; by default uvx when it works."""
     pins = re.findall(
-        r"^\s+pip install [\"']?(ruff==[\w.]+)[\"']?\s*$",
-        WORKFLOW.read_text(encoding="utf-8"),
+        r"^\s+[\"'](ruff\b(?!-)[^\"']*)[\"'],?\s*(?:#.*)?$",
+        PROJECT.read_text(encoding="utf-8"),
         re.MULTILINE,
     )
-    if len(pins) != 1:
-        sys.exit("Expected one exact Ruff pin on the pip install line in ci.yml.")
+    if len(pins) != 1 or not re.fullmatch(r"ruff==\d+(\.\d+)+", pins[0]):
+        sys.exit("Expected one exact Ruff pin in the dev extra in pyproject.toml.")
     (pin,) = pins
     print(f"Running CI checks with {pin}", flush=True)
 
-    if uvx := shutil.which("uvx"):
+    uvx = shutil.which("uvx") if runner != "venv" else None
+    if uvx:
         command = [uvx, "--from", pin, "ruff"]
         if subprocess.run([*command, "--version"], cwd=ROOT).returncode == 0:
             return run_checks(command)
+    if runner == "uvx":
+        sys.exit("uvx is missing or could not run the pinned Ruff.")
 
     with tempfile.TemporaryDirectory(prefix="tokenpak-ruff-") as directory:
         subprocess.run([sys.executable, "-m", "venv", directory], check=True, cwd=ROOT)
@@ -56,7 +61,9 @@ def main():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runner", choices=("uvx", "venv"), help="use only this way to get Ruff")
     try:
-        sys.exit(main())
+        sys.exit(main(parser.parse_args().runner))
     except subprocess.CalledProcessError as error:
         sys.exit(f"Could not install the pinned Ruff in a temporary environment: {error}")

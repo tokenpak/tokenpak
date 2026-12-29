@@ -1,6 +1,6 @@
 {
   "version": "1.1",
-  "generated_at": "2026-12-27T23:54:27Z",
+  "generated_at": "2026-12-29T02:57:40Z",
   "guarded_globs": [
     "release*.yml",
     "release-rehearsal.yml"
@@ -77,6 +77,18 @@
       "job": "build-artifacts",
       "id": "",
       "name": "Upload documentation manifest"
+    },
+    {
+      "workflow": "release-rehearsal.yml",
+      "job": "build-artifacts",
+      "id": "",
+      "name": "Verify byte-reproducibility across a different umask"
+    },
+    {
+      "workflow": "release-rehearsal.yml",
+      "job": "build-artifacts",
+      "id": "",
+      "name": "Verify package"
     },
     {
       "workflow": "release-rehearsal.yml",

@@ -1,17 +1,23 @@
 """Keep the failed coverage report available while preserving the gate."""
 
+import os
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
+
+from tests.ci._bash import workflow_bash
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/integration.yml"
 REPORT = "coverage-combined.xml"
+BASH = workflow_bash()
 
 
 def test_coverage_gate_preserves_the_report_on_failure() -> None:
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     gate = workflow["jobs"]["coverage-gate"]
-    checkout, setup, install, coverage, codecov, artifact = gate["steps"]
+    results, checkout, setup, install, coverage, codecov, artifact = gate["steps"]
     assert artifact == {
         "name": "Preserve failed combined coverage report",
         "if": (
@@ -36,7 +42,13 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
         "name": "Coverage Gate (≥80%)",
         "runs-on": "ubuntu-latest",
         "needs": ["integration", "chaos"],
+        "if": "${{ !cancelled() }}",
         "steps": gate["steps"],
+    }
+    assert set(results) == {"name", "env", "run"}
+    assert results["env"] == {
+        "INTEGRATION": "${{ needs.integration.result }}",
+        "CHAOS": "${{ needs.chaos.result }}",
     }
     assert checkout == {"uses": checkout["uses"]}
     assert setup == {
@@ -70,3 +82,18 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
             "use_oidc": "true",
         },
     }
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize("chaos", ["success", "failure", "cancelled", "skipped", ""])
+@pytest.mark.parametrize("integration", ["success", "failure", "cancelled", "skipped", ""])
+def test_coverage_gate_fails_when_a_suite_did_not_succeed(integration, chaos) -> None:
+    workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    step = workflow["jobs"]["coverage-gate"]["steps"][0]
+    result = subprocess.run(
+        [BASH, "-e", "-c", step["run"]],
+        env={**os.environ, "INTEGRATION": integration, "CHAOS": chaos},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == int((integration, chaos) != ("success", "success"))

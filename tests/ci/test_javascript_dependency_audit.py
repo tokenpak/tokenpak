@@ -19,6 +19,7 @@ from scripts.ci.classify_changes import ChangedPath, classify_changes, github_ou
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/javascript-dependency-audit.yml"
 PACKAGE_DIRECTORIES = ("sdk", "packages/tokenpak-js")
+LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"}
 AUDIT_COMMAND = "npm audit --package-lock-only --include=dev --audit-level=high"
 AUDIT_NAME = "Audit production and development dependencies"
 AUDIT_STEP = f"      - name: {AUDIT_NAME}\n"
@@ -178,6 +179,31 @@ def test_audit_inputs_reject_extra_config_or_lockfiles(tmp_path, directory, file
     (tmp_path / directory / filename).touch()
     with pytest.raises(AssertionError, match=re.escape(filename)):
         _assert_audit_inputs(tmp_path)
+
+
+def _assert_lockfiles_audited(root):
+    listed = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=root, check=True, capture_output=True, text=True
+    ).stdout.split("\0")
+    lockfiles = {path for path in listed if path.rsplit("/", 1)[-1] in LOCKFILES}
+    assert lockfiles == {f"{directory}/package-lock.json" for directory in PACKAGE_DIRECTORIES}
+
+
+def test_every_committed_lockfile_is_audited():
+    _assert_lockfiles_audited(ROOT)
+
+
+@pytest.mark.parametrize("path", ["package-lock.json", "examples/app/yarn.lock"])
+def test_a_lockfile_outside_the_audit_is_reported(tmp_path, path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    for name in (*(f"{directory}/package-lock.json" for directory in PACKAGE_DIRECTORIES), path):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).touch()
+        if name == path:
+            _assert_lockfiles_audited(tmp_path)
+        subprocess.run(["git", "add", name], cwd=tmp_path, check=True)
+    with pytest.raises(AssertionError, match=re.escape(path)):
+        _assert_lockfiles_audited(tmp_path)
 
 
 @pytest.mark.parametrize("directory", PACKAGE_DIRECTORIES)

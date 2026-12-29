@@ -38,6 +38,8 @@ With `QUAL_WORK` exported, run `bash run-matrix.sh A` and then `bash run-matrix.
 - Phase A: `--version`, `license --json`, `activate` with a synthetic key that passes the shape check, `plan` and `doctor`.
 - Phase B: `license --json`, `--version`, `compress --help` and `activate` with a key that is too short.
 
+Before the first case, the script checks the setup: `QUAL_WORK`, the client, the guard and the two directories of step 4. If a part is missing it names the part and the step, runs no case and exits 1. It also exits 1 when it cannot open an evidence file, or when the client does not start in a case (exit code 125, 126 or 127 from `timeout`, marked `ERROR` in `matrix.txt`). It exits 2 when the phase is not `A` or `B`. Exit 0 means that every case ran and is recorded, whatever exit code the CLI returned. It does not notice a disk that becomes full while a case writes its output: make sure that there is free space. The script checks that the guard file is there, not that the client's Python loads it.
+
 ## What to expect
 
 `tokenpak activate <key>` with a key that passes the shape check stores and stages it: exit 0, status `pending_validation`. It rewrites a license file that is not a current paid license, so the license sentinel's hash changes after phase A. A key that fails the shape check (empty, fewer than 16 characters, characters outside the allowed set, or a placeholder string) exits 1 and leaves the file's bytes unchanged.

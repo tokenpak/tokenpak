@@ -162,7 +162,7 @@ tokenpak/                     ← repo root
 | New agent primitive | `tokenpak/agent/` or `tokenpak/agentic/` |
 | New plugin | `tokenpak/plugins/` (see Plugin section below) |
 | Framework integration (LangChain, etc.) | `packages/<framework>-tokenpak/` |
-| Unit tests for `tokenpak/` code | `tokenpak/tests/` |
+| Unit tests for `tokenpak/` code | `tests/` |
 | Integration tests | `tests/` (repo root) |
 | New public API symbol | `tokenpak/__init__.py` lazy map |
 

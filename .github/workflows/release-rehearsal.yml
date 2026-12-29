@@ -200,7 +200,7 @@ jobs:
         # Pinned to match the production release build's toolchain.
         run: |
           pip install --upgrade pip
-          pip install build==1.6.0 setuptools==84.2.1
+          pip install build==1.6.0 setuptools==84.2.1 twine==7.0.0
       - name: Compute reproducible build timestamp
         # Derived from the checked-out commit, mirroring the production
         # release build. Exported via GITHUB_ENV so it also covers the
@@ -224,6 +224,8 @@ jobs:
         # mirroring the production release build. Payload is untouched, so
         # RECORD's content hashes stay valid.
         run: python scripts/release_gate/normalize_wheel.py dist/*.whl
+      - name: Verify package
+        run: twine check dist/*
       - name: Sdist / wheel purity (Std 30 §13.1 R9)
         run: |
           # Inclusion-direction guard: shipped artifacts MUST NOT contain _internal/ paths.
@@ -236,6 +238,44 @@ jobs:
             exit 1
           fi
           echo "✅  sdist + wheel purity: no _internal/ paths"
+      - name: Verify byte-reproducibility across a different umask
+        # Same check as in release.yml: rebuild the commit under umask 002 and
+        # compare the archives byte for byte.
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          mkdir -p "$scratch/src"
+          # git archive gives a pristine copy of the exact committed tree —
+          # no .git history, no leftover build/ or dist/ from the step
+          # above — so this rebuild can't accidentally reuse anything the
+          # first build produced.
+          git archive HEAD | tar -x -C "$scratch/src"
+          (
+            cd "$scratch/src"
+            umask 002
+            python -m build --no-isolation --outdir "$scratch/dist"
+            python scripts/release_gate/normalize_sdist.py "$scratch"/dist/*.tar.gz
+            python scripts/release_gate/normalize_wheel.py "$scratch"/dist/*.whl
+          )
+          fail=0
+          for f in dist/*; do
+            base="$(basename "$f")"
+            other="$scratch/dist/$base"
+            if [ ! -f "$other" ]; then
+              echo "::error::reproducibility check: $base not produced by the umask-002 rebuild" >&2
+              fail=1
+              continue
+            fi
+            if ! cmp -s "$f" "$other"; then
+              echo "::error::reproducibility check: $base differs between umask 022 and umask 002 builds — reproducible-build normalization regressed" >&2
+              fail=1
+            fi
+          done
+          rm -rf "$scratch"
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "✅  byte-identical across umask 022 and umask 002 rebuilds"
       - name: Generate checksums (outside dist/)
         run: ( cd dist && sha256sum -- *.whl *.tar.gz ) > SHA256SUMS
       - name: Check the archives against their guides and the last public wheel
