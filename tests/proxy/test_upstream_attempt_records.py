@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-import select
+import selectors
 import socket
 import sqlite3
 import struct
@@ -321,7 +321,10 @@ def test_a_client_that_leaves_before_the_answer_leaves_one_record(
     _reset(client)
     # The proxy read the whole request, so only the end of the connection is left to read.
     (connection,) = proxy.clients
-    assert select.select([connection], [], [], 10)[0], "the proxy did not learn of the reset"
+    # select.select() refuses a file number above 1023, which a long test run can reach.
+    with selectors.DefaultSelector() as selector:
+        selector.register(connection, selectors.EVENT_READ)
+        assert selector.select(10), "the proxy did not learn of the reset"
     provider.proceed.set()
     records = _records(proxy, tmp_path)
     assert provider.sends == 1
