@@ -375,6 +375,11 @@ def test_load_default_log_with_legacy_request_demo_and_shutdown(tmp_path, monkey
             total_latency_ms=20,
         )
     }
+    # A log in another home does not take the place of the one that is gone.
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / log.name).write_text('{"model":"other","input_tokens":1}\n', encoding="utf-8")
+    monkeypatch.setattr("tokenpak._paths.read_candidates", lambda: [tmp_path, other])
     log.unlink()
     assert analyzer.load_from_file()["gpt-4o"].requests == 1
     log.with_name("demo_events.jsonl").unlink()

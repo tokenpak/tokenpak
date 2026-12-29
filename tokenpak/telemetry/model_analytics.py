@@ -232,7 +232,9 @@ class ModelAnalyzer:
     """Aggregate compression events by model."""
 
     def __init__(self, log_path: Optional[str | Path] = None):
-        self.log_path = log_path or default_log_path()
+        # Kept, because the default can change when the log is rotated or removed.
+        self._default_path = default_log_path()
+        self.log_path = log_path or self._default_path
         self.stats_by_model: Dict[str, ModelStats] = {}
 
     def load_from_file(self, limit: int = 1000) -> Dict[str, ModelStats]:
@@ -244,7 +246,7 @@ class ModelAnalyzer:
         """
         self.stats_by_model = {}
         path = Path(self.log_path)
-        if path == default_log_path():
+        if path == self._default_path:
             events = _read_model_events(_default_demo_path(), limit)
             events.extend(_read_model_events(path, limit, demo=False))
         else:
