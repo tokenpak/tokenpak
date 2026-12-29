@@ -10,7 +10,7 @@ The logging system provides:
 - **Request Logging**: Timestamp, request ID, latency, compression ratio, status code
 - **Audit Trails**: Detailed decision records for what was removed and why
 - **Multiple Destinations**: File (daily rotation), stdout, syslog
-- **Async I/O**: Non-blocking logging for minimal performance impact
+- **Async I/O**: Logging does not block the request
 - **Structured Format**: JSON for easy log aggregation, text for human readability
 
 ## Quick Start
@@ -306,10 +306,7 @@ jq -s 'group_by(.endpoint) | map({endpoint: .[0].endpoint, count: length})' ~/.t
 
 ## Performance
 
-- **Latency Overhead**: <5ms per request (target met)
-- **Log Size**: ~500 bytes per request
 - **Async I/O**: Non-blocking with 1000-record buffer
-- **Throughput**: Handles 1000+ requests/sec
 
 ## Troubleshooting
 
