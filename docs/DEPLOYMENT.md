@@ -293,6 +293,80 @@ sudo systemctl status tokenpak
 sudo journalctl -u tokenpak -f
 ```
 
+#### Find out why a stop hangs (optional)
+
+Use this only if the service sometimes does not stop. It changes nothing in TokenPak.
+After a stop signal, these limits apply:
+
+| Phase | Limit | What the journal shows without this setting |
+|---|---|---|
+| Wait for active requests | 30 seconds (`TOKENPAK_SHUTDOWN_TIMEOUT` or `--shutdown-timeout`) | `shutdown step 3/6` |
+| The other shutdown steps | Normally short. The waits with a limit add up to 35 seconds. A blocked lock or disk has no limit | The last `shutdown step`, but no reason |
+| Exit of Python | 10 seconds | `Timeout (0:00:10)!` and the stack of each thread, `status=1/FAILURE` |
+| Last steps of that exit | 15 seconds, from the same start | `status=14/ALRM`, no stack |
+| All together | `TimeoutStopSec` of systemd, often 90 seconds, on some systems less | `timed out. Killing.`, no stack |
+
+If systemd kills the service, the reason is lost. The file below makes systemd send `SIGABRT`
+first. Python then writes the stack of each thread to the journal and ends. A stack has file names,
+line numbers and function names, but no request content. It needs systemd 246 or later
+(`systemctl --version`).
+
+The example is for a user service named `tokenpak`. Clients get no answer while it is stopped.
+Stop it before you add the file, because a process that already runs does not have the new settings:
+
+```bash
+systemctl --user stop tokenpak
+mkdir -p ~/.config/systemd/user/tokenpak.service.d
+```
+
+Save this as `~/.config/systemd/user/tokenpak.service.d/stop-diagnosis.conf`:
+
+```ini
+[Service]
+# Python writes the stacks when it gets SIGABRT.
+Environment=PYTHONFAULTHANDLER=1
+# Longer than all limits of TokenPak together: the wait for active requests + 90 seconds.
+TimeoutStopSec=120
+# Then SIGABRT, and SIGKILL only if the process is still there 10 seconds later.
+TimeoutStopFailureMode=abort
+TimeoutAbortSec=10
+# No core dump: it would hold prompts and keys. Not 0, which Linux ignores
+# when a program such as systemd-coredump collects the dumps.
+LimitCORE=1
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start tokenpak
+systemctl --user show tokenpak -p TimeoutStopUSec -p TimeoutStopFailureMode -p LimitCORE
+```
+
+After a stop that hung, read the journal:
+
+```bash
+journalctl --user -u tokenpak --since "15 min ago" --no-pager
+```
+
+Look for the last `shutdown step`, then `timed out. Aborting.`, `Fatal Python error: Aborted` and the
+stacks. Python shows at most 100 threads, the newest first. The paths can contain your user name.
+A hang in the last steps of the exit still shows only `status=14/ALRM`, because Python has already
+turned the stack output off.
+
+If you set a longer wait for active requests, raise `TimeoutStopSec` with it. When the computer shuts
+down, the user manager has a limit of its own and can end the service earlier.
+
+To remove the setting:
+
+```bash
+systemctl --user stop tokenpak
+rm ~/.config/systemd/user/tokenpak.service.d/stop-diagnosis.conf
+systemctl --user daemon-reload
+systemctl --user start tokenpak
+```
+
+For a system service, use `sudo systemctl` and `sudo journalctl` without `--user`, and the folder
+`/etc/systemd/system/tokenpak.service.d`.
+
 ### Docker Compose
 
 `docker-compose.yml`:
