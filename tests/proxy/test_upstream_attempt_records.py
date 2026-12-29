@@ -8,19 +8,20 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import socket
 import sqlite3
 import struct
 import subprocess
 import sys
 import threading
-import time
 from contextlib import closing
 from pathlib import Path
 
+import httpx
 import pytest
 
-from tokenpak.proxy import circuit_breaker, inflight_registry, monitor, server
+from tokenpak.proxy import circuit_breaker, config, inflight_registry, monitor, server
 
 pytestmark = pytest.mark.needs_proxy
 
@@ -49,19 +50,25 @@ def _reset(connection: socket.socket) -> None:
 class _Provider:
     """Reads each request completely, and then misbehaves as ``mode`` says."""
 
-    def __init__(self) -> None:
-        self.listener = socket.create_server(("127.0.0.1", 0))
+    def __init__(self, listens: bool = True) -> None:
+        # Without ``listen``, the port is taken and refuses each connection.
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
         self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
         self.mode = ""
         self.sends = 0
         self.asked, self.proceed, self.cut_off = (threading.Event() for _ in range(3))
-        threading.Thread(target=self._accept, daemon=True).start()
+        self.closing = False
+        self.accepting = threading.Thread(target=self._accept, daemon=True)
+        if listens:
+            self.listener.listen()
+            self.accepting.start()
 
     def _accept(self) -> None:
         while True:
-            try:
-                connection, _ = self.listener.accept()
-            except OSError:
+            connection, _ = self.listener.accept()
+            if self.closing:
+                connection.close()
                 return
             threading.Thread(target=self._answer, args=(connection,), daemon=True).start()
 
@@ -99,23 +106,28 @@ class _Provider:
 
     def close(self) -> None:
         self.proceed.set()
+        if self.accepting.is_alive():
+            # Closing a socket does not end an ``accept`` of another thread on each system.
+            self.closing = True
+            socket.create_connection(self.listener.getsockname(), timeout=5).close()
+            self.accepting.join(5)
+            assert not self.accepting.is_alive()
         self.listener.close()
 
 
 @pytest.fixture
-def provider():
-    provider = _Provider()
+def provider(request):
+    provider = _Provider(listens=getattr(request, "param", True))
     yield provider
     provider.close()
 
 
-@pytest.fixture
-def loopback_only(monkeypatch):
-    """No request of these tests can leave this computer, whatever its route is."""
+def _allow_loopback_only(patch=setattr) -> list[object]:
+    """Refuse each other address before the lookup or the connection. Returns the refused ones."""
     refused: list[object] = []
 
-    def guard(name, host_of):
-        real = getattr(socket if name == "getaddrinfo" else socket.socket, name)
+    def guard(owner, name, host_of):
+        real = getattr(owner, name)
 
         def call(*args, **kwargs):
             host = host_of(args)
@@ -124,13 +136,23 @@ def loopback_only(monkeypatch):
                 raise OSError("this test allows loopback only")
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(socket if name == "getaddrinfo" else socket.socket, name, call)
+        patch(owner, name, call)
 
-    guard("connect", lambda args: args[1][0])
-    guard("connect_ex", lambda args: args[1][0])
-    guard("getaddrinfo", lambda args: args[0])
+    guard(socket.socket, "connect", lambda args: args[1][0])
+    guard(socket.socket, "connect_ex", lambda args: args[1][0])
+    guard(socket, "getaddrinfo", lambda args: args[0])
+    return refused
+
+
+@pytest.fixture
+def loopback_only(monkeypatch):
+    """No request of these tests can leave this computer, whatever its route is."""
+    refused = _allow_loopback_only(monkeypatch.setattr)
     yield
     assert refused == []
+
+
+PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
 
 
 def _settings(tmp_path: Path, provider: _Provider) -> dict[str, str]:
@@ -141,6 +163,8 @@ def _settings(tmp_path: Path, provider: _Provider) -> dict[str, str]:
     }
     (tmp_path / "config.json").write_text(json.dumps({"spend_guard": guard}))
     return {
+        # Also turns off the proxy in the settings of Windows and macOS.
+        "NO_PROXY": "*",
         "TOKENPAK_HOME": str(tmp_path / "home"),
         "TOKENPAK_COMPANION_JOURNAL_DIR": str(tmp_path / "journal"),
         "TOKENPAK_CONFIG": str(tmp_path / "config.json"),
@@ -158,13 +182,22 @@ def _settings(tmp_path: Path, provider: _Provider) -> dict[str, str]:
 
 @pytest.fixture
 def proxy(tmp_path, monkeypatch, provider, loopback_only, forwarding_proxy):
+    for name in PROXY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
     for name, value in _settings(tmp_path, provider).items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(circuit_breaker, "_registry", circuit_breaker.CircuitBreakerRegistry())
     monkeypatch.setattr("tokenpak.proxy.config.MONITOR_DB", str(tmp_path / "monitor.db"))
     assert monitor._stop_db_write_queue(timeout=3)
     running = forwarding_proxy()
-    running.log_lines, running.traces = [], []
+    running.log_lines, running.traces, running.clients = [], [], []
+    setup = server._ProxyHandler.setup
+    monkeypatch.setattr(
+        server._ProxyHandler,
+        "setup",
+        lambda handler: running.clients.append(handler.request) or setup(handler),
+    )
     monkeypatch.setattr(server, "log_request", lambda **line: running.log_lines.append(line))
     store = running.trace_storage.store
     monkeypatch.setattr(
@@ -244,6 +277,7 @@ def test_a_lost_answer_has_one_record_and_one_end(proxy, provider, tmp_path, mod
         # The status is out. The last event of the stream is the error.
         assert status == 200
         assert body.startswith(EVENT) == (mode != "headers")
+        assert body.count(b"event: error") == 1 and body.endswith(b"\n\n")
         name, data = body.strip().rsplit(b"\n\n", 1)[-1].split(b"\n")
         assert name == b"event: error"
         error = json.loads(data.removeprefix(b"data: "))["error"]
@@ -261,12 +295,12 @@ def test_a_lost_answer_has_one_record_and_one_end(proxy, provider, tmp_path, mod
     }
 
 
+@pytest.mark.parametrize("provider", [False], indirect=True, ids=["not-listening"])
 @pytest.mark.parametrize("stream", [False, True])
 def test_a_refused_connection_has_one_record_and_no_hold(
-    proxy, provider, tmp_path, monkeypatch, stream
+    provider, proxy, tmp_path, monkeypatch, stream
 ):
     monkeypatch.setenv("TOKENPAK_UPSTREAM_RETRIES", "1")
-    provider.listener.close()
     status, body = _read_all(_ask(proxy.port, "/v1/messages", stream))
     assert status == 502
     assert "charged" not in json.loads(body)["error"]["message"]
@@ -285,7 +319,9 @@ def test_a_client_that_leaves_before_the_answer_leaves_one_record(
     client = _ask(proxy.port, path, stream)
     assert provider.asked.wait(10)
     _reset(client)
-    time.sleep(0.2)
+    # The proxy read the whole request, so only the end of the connection is left to read.
+    (connection,) = proxy.clients
+    assert select.select([connection], [], [], 10)[0], "the proxy did not learn of the reset"
     provider.proceed.set()
     records = _records(proxy, tmp_path)
     assert provider.sends == 1
@@ -300,7 +336,9 @@ def test_a_client_that_leaves_a_stream_ends_it_with_one_record(proxy, provider, 
     client = _ask(proxy.port, path, True)
     received = b""
     while EVENT not in received:
-        received += client.recv(4096)
+        piece = client.recv(4096)
+        assert piece, received
+        received += piece
     _reset(client)
     assert provider.cut_off.wait(10)
     assert provider.sends == 1
@@ -313,61 +351,93 @@ def test_a_client_that_leaves_a_stream_ends_it_with_one_record(proxy, provider, 
     }
 
 
-_PROXY_PROCESS = """
-import sys
-from tokenpak.proxy import config
-config.MONITOR_DB = sys.argv[1]
-from tokenpak.proxy.server import ProxyServer
-proxy = ProxyServer(host="127.0.0.1", port=0, shutdown_timeout=0.5)
-proxy.start(blocking=False)
-print("port", proxy.port, flush=True)
-sys.stdin.readline()
-proxy.stop()
-"""
+OUTSIDE = "192.0.2.1"  # Reserved for documentation (RFC 5737).
+
+
+def _proxy_process(monitor_db: str) -> None:
+    """The child process: a proxy that stops after a line on stdin."""
+    refused = _allow_loopback_only()
+    config.MONITOR_DB = monitor_db
+    proxy = server.ProxyServer(host="127.0.0.1", port=0, shutdown_timeout=0.5)
+    # The client of the proxy itself cannot reach another address.
+    try:
+        proxy._connection_pool.request("GET", f"http://{OUTSIDE}/")
+    except httpx.ConnectError:
+        print("refused", *refused, flush=True)
+    refused.clear()
+    proxy.start(blocking=False)
+    print("port", proxy.port, flush=True)
+    sys.stdin.readline()
+    proxy.stop()
+    sys.exit(f"refused: {refused}" if refused else 0)
 
 
 def _start_process(tmp_path: Path, provider: _Provider) -> tuple[subprocess.Popen, int]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith("TOKENPAK_") and name.upper() not in PROXY_VARIABLES
+    }
     env.update(_settings(tmp_path, provider), TOKENPAK_POOL_READ_TIMEOUT="60")
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    program = f"import sys; from {__name__} import _proxy_process; _proxy_process(sys.argv[1])"
     with (tmp_path / "stderr.log").open("ab") as errors:
         process = subprocess.Popen(
-            [sys.executable, "-c", _PROXY_PROCESS, str(tmp_path / "monitor.db")],
+            [sys.executable, "-c", program, str(tmp_path / "monitor.db")],
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=errors,
             text=True,
         )
+    lines = []
     for line in process.stdout:
+        lines.append(line.strip())
         if line.startswith("port "):
             # Read the rest, so that the process never waits for the pipe.
             threading.Thread(target=process.stdout.read, daemon=True).start()
-            return process, int(line.split()[1])
+            if f"refused {OUTSIDE}" in lines:
+                return process, int(line.split()[1])
+            break
     process.kill()
-    raise AssertionError((tmp_path / "stderr.log").read_text())
+    process.wait(10)
+    raise AssertionError((lines, (tmp_path / "stderr.log").read_text()))
+
+
+def _ask_to_stop(process: subprocess.Popen) -> None:
+    process.stdin.write("\n")
+    process.stdin.flush()
+
+
+def _kill(process: subprocess.Popen) -> None:
+    """Leave no process behind, also after a failed test."""
+    process.kill()
+    process.wait(10)
+    process.stdin.close()
 
 
 @pytest.mark.timeout(90)
 @pytest.mark.parametrize("stream", [False, True])
-def test_a_stop_during_a_request_ends_it_and_the_next_start_records_it(tmp_path, provider, stream):
+def test_a_stop_during_a_request_ends_it_and_the_next_start_records_it(
+    tmp_path, provider, monkeypatch, stream
+):
+    # The proxy of the computer that runs the test is not used.
+    monkeypatch.setenv("HTTP_PROXY", f"http://{OUTSIDE}:9")
     provider.mode = "silent"
     plan = {"X-TIP-Plan-ID": "synthetic-plan"}
     process, port = _start_process(tmp_path, provider)
     try:
         client = _ask(port, "/v1/messages", stream, **plan)
         assert provider.asked.wait(20)
-        process.stdin.write("\n")
-        process.stdin.flush()
+        _ask_to_stop(process)
         with client:
             try:
                 assert client.recv(1) == b""
             except ConnectionError:
                 pass  # The end of the process resets the connection.
-        process.wait(20)
+        assert process.wait(20) == 0, (tmp_path / "stderr.log").read_text()
     finally:
-        process.kill()
-        process.wait(10)
+        _kill(process)
     assert _plans(tmp_path) == [("in_flight", "")]
 
     process, port = _start_process(tmp_path, provider)
@@ -376,8 +446,9 @@ def test_a_stop_during_a_request_ends_it_and_the_next_start_records_it(tmp_path,
         status, body = _read_all(_ask(port, "/v1/messages", stream, **plan))
         assert (status, provider.sends) == (502, 1)
         assert json.loads(body)["error"]["type"] == "proxy_restart_detected"
+        _ask_to_stop(process)
+        assert process.wait(20) == 0, (tmp_path / "stderr.log").read_text()
     finally:
-        process.kill()
-        process.wait(10)
+        _kill(process)
     holds = _query(tmp_path / "guard.db", "SELECT status FROM budget_reservations")
     assert holds == [("active",)]
