@@ -116,7 +116,8 @@ window. It can only make the limits stricter, because the window still counts.
 It counts input plus output. Each limit counts on its own: if you set only `block_tokens`, the built-in hard stop of 1,000,000 does
 not apply, and if you set only `hard_block_tokens`, the built-in hold does not. A
 value counts as set also when it is equal to the default. A `hard_block_tokens`
-below 500,000 counts as you wrote it for these models. It refuses a request only if the
+counts as you wrote it for these models, also below 500,000 or below your `block_tokens`; 0
+switches this hard stop off. It refuses a request only if the
 input without encrypted reasoning and the allowance, plus the output, reaches it; else the request is held.
 For a model without a window, `block_tokens` raises a lower `hard_block_tokens` to its own value.
 

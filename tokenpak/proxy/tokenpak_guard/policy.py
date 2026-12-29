@@ -420,7 +420,7 @@ class TokenPakGuardConfig:
     # The limits that config or an env override set, also to the built-in value.
     explicit_limits: tuple[str, ...] = field(default=(), repr=False)
     # ``block_tokens`` and ``hard_block_tokens`` as config or an env override set them,
-    # also to the built-in value; None is not set. A built-in value never changes them.
+    # also to the built-in value; None is not set. No other value changes them.
     user_block_tokens: Optional[int] = field(default=None, repr=False)
     user_hard_block_tokens: Optional[int] = field(default=None, repr=False)
 
@@ -977,9 +977,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
         )
 
     # Sanity: hard_block_tokens must be ≥ block_tokens (token-band fallback).
+    # user_hard_block_tokens stays as written: a lower hard stop is stricter.
     cfg.hard_block_tokens = max(cfg.hard_block_tokens, cfg.block_tokens)
-    if cfg.user_block_tokens is not None and cfg.user_hard_block_tokens is not None:
-        cfg.user_hard_block_tokens = max(cfg.user_hard_block_tokens, cfg.user_block_tokens)
     # When BOTH dollar bands are explicitly engaged, hard_block_cost_usd
     # must be ≥ block_cost_usd. If only one is engaged, the other stays
     # at 0.0 (disabled) and the engaged one keeps its configured value —

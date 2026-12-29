@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ from tokenpak.proxy.tokenpak_guard import orchestrator, usage_anchor
 from tokenpak.proxy.tokenpak_guard._context_window import get_model_max_context
 from tokenpak.proxy.tokenpak_guard._limit_rules import model_limits, recent_model_limits
 from tokenpak.proxy.tokenpak_guard.contracts import _readable_micros
-from tokenpak.proxy.tokenpak_guard.estimator import _CREATES_BATCH, estimate
+from tokenpak.proxy.tokenpak_guard.estimator import _CREATES_BATCH, InputSize, _priced, estimate
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 from tokenpak.proxy.tokenpak_guard.policy import TokenPakGuardConfig, decide, load_config
 
@@ -417,6 +418,81 @@ def test_the_built_in_hold_does_not_raise_a_lower_hard_stop_of_the_user():
     # Without a window, the built-in hold still raises it.
     assert verdict(body(SMALL, 310_000), config).decision in SENT
     assert verdict(body(SMALL, 510_000), config).reason == FIXED_STOP
+
+
+VALUES = (None, 0, 100_000, 300_000, 500_000, 700_000, 1_000_000, 1_200_000)
+
+
+@pytest.mark.parametrize("hold_from", ["file", "env"])
+@pytest.mark.parametrize("stop_from", ["file", "env"])
+@pytest.mark.parametrize("name", ["new", "old"])
+def test_both_fixed_limits_in_each_order_and_from_each_source(
+    monkeypatch, name, hold_from, stop_from
+):
+    """For a model with a window, each number as written. For others, the hold raises the stop."""
+    section, prefix = {
+        "new": ("tokenpak_guard", "TOKENPAK_GUARD_"),
+        "old": ("spend_guard", "TOKENPAK_SPEND_GUARD_"),
+    }[name]
+    for hold, stop in product(VALUES, VALUES):
+        file = {}
+        for key, value, source in (
+            ("block_tokens", hold, hold_from),
+            ("hard_block_tokens", stop, stop_from),
+        ):
+            monkeypatch.delenv(prefix + key.upper(), raising=False)
+            if value is not None and source == "env":
+                monkeypatch.setenv(prefix + key.upper(), str(value))
+                file[key] = 7  # The environment wins.
+            elif value is not None:
+                file[key] = value
+        config = load_config({section: file})
+        case = (hold, stop)
+        assert (config.user_block_tokens, config.user_hard_block_tokens) == case
+        old_hold = 500_000 if hold is None else hold
+        old_stop = max(1_000_000 if stop is None else stop, old_hold)
+        assert (config.block_tokens, config.hard_block_tokens) == (old_hold, old_stop), case
+        for tokens in (50_000, 200_000, 400_000, 600_000, 800_000):
+            expected = {
+                LARGE: _verdict(tokens, hold, stop),
+                SMALL: _verdict(tokens, old_hold, old_stop),
+            }
+            for model, wanted in expected.items():
+                result = decide(
+                    _risk(model, tokens),
+                    config,
+                    model_max_context_tokens=get_model_max_context(model),
+                )
+                shown = "sent" if result.decision in SENT else result.decision
+                assert shown == wanted, (model, tokens, case)
+
+
+def _verdict(tokens, hold, stop):
+    total = tokens + 1_000
+    if stop and total >= stop:  # A hard stop of 0 is off.
+        return "hard_block"
+    return "block" if hold is not None and total >= hold else "sent"
+
+
+def _risk(model, tokens):
+    return _priced({"max_output_tokens": 1_000}, model, InputSize(fresh=tokens))
+
+
+def test_a_hard_stop_below_the_hold_refuses():
+    """The example of the documentation: the hold is the built-in number, but written."""
+    limits = {"block_tokens": 500_000, "hard_block_tokens": 300_000}
+    config = load_config({"tokenpak_guard": limits})
+    refused = verdict(body(LARGE, 310_000), config)
+    assert (refused.reason, refused.requires_approval) == (FIXED_STOP, False)
+    assert refused.threshold_hit == "hard_block_tokens>=300000"
+    # Only encrypted reasoning reaches it: a hold, at the lower one of the two numbers.
+    asked = verdict(body(LARGE, 200_000, 600_000), config)
+    assert (asked.reason, asked.requires_approval) == (FIXED_HOLD, True)
+    assert asked.threshold_hit.startswith("hard_block_tokens>=300000")
+    assert [entry["tokens"] for entry in model_limits(config, LARGE)["hard_stop"]] == [
+        922_000,
+        300_000,
+    ]
 
 
 @pytest.mark.parametrize("value", ["many", None, "", [], "1.5"])
