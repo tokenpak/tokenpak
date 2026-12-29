@@ -33,7 +33,7 @@ class RequestView:
     input_tokens: int
     output_tokens: int
     cache_read: int
-    saved_cost: float
+    saved_cost: float | int
     status: str
     timestamp: str
     session_id: str = ""
@@ -59,9 +59,12 @@ def _safe_int(value: Any) -> int:
     return count if 0 <= count <= _MAX_COUNT else 0
 
 
-def _safe_float(value: Any) -> float:
+def _coerce_saved_cost(value: Any) -> float | int:
     if isinstance(value, bool):
         return 0.0
+    # Integers beyond this magnitude round or overflow as floats, so keep them exact.
+    if type(value) is int and abs(value) > 2**53:
+        return value
     try:
         amount = float(value)
         return amount if math.isfinite(amount) else 0.0
@@ -130,7 +133,7 @@ def to_view(row: dict[str, Any]) -> RequestView:
         input_tokens=_safe_int(_recorded(row, _INPUT_KEYS)),
         output_tokens=_safe_int(_recorded(row, _OUTPUT_KEYS)),
         cache_read=_safe_int(_recorded(row, _CACHE_READ_KEYS)),
-        saved_cost=_safe_float(row.get("saved_cost")),
+        saved_cost=_coerce_saved_cost(row.get("saved_cost")),
         status=_label(row.get("status", "")),
         timestamp=_label(row.get("timestamp", "")),
         session_id=_label(row.get("session_id", "")),

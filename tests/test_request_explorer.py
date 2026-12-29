@@ -4,11 +4,13 @@ from pathlib import Path
 
 import pytest
 
+from tokenpak.cli import request_explorer
 from tokenpak.cli.request_explorer import (
     age_label,
     cache_pct,
     get_request_by_id,
     load_requests,
+    request_metadata,
     status_label,
     to_view,
 )
@@ -70,3 +72,52 @@ def test_age_label_seconds():
 def test_age_label_minutes():
     ts = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat()
     assert age_label(ts).endswith("m")
+
+
+BIG = 10**400
+ODD = 2**53 + 1
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected", "show", "tail"),
+    [
+        pytest.param({"saved_cost": BIG}, BIG, f"${BIG}.0000", f"${BIG}.00", id="overflow"),
+        pytest.param({"saved_cost": -BIG}, -BIG, f"$-{BIG}.0000", f"$-{BIG}.0000", id="-overflow"),
+        pytest.param({"saved_cost": ODD}, ODD, f"${ODD}.0000", f"${ODD}.00", id="rounding"),
+        pytest.param({"saved_cost": -ODD}, -ODD, f"$-{ODD}.0000", f"$-{ODD}.0000", id="-rounding"),
+        ({"saved_cost": 7}, 7.0, "$7.0000", "$7.00"),
+        ({"saved_cost": -7}, -7.0, "$-7.0000", "$-7.0000"),
+        ({"saved_cost": 0.125}, 0.125, "$0.1250", "$0.12"),
+        ({"saved_cost": 0.009}, 0.009, "$0.0090", "$0.0090"),
+        ({"saved_cost": "0.125"}, 0.125, "$0.1250", "$0.12"),
+        ({"saved_cost": "invalid"}, 0.0, "$0.0000", "$0.0000"),
+        ({"saved_cost": []}, 0.0, "$0.0000", "$0.0000"),
+        ({"saved_cost": True}, 0.0, "$0.0000", "$0.0000"),
+        ({"saved_cost": None}, 0.0, "$0.0000", "$0.0000"),
+        ({}, 0.0, "$0.0000", "$0.0000"),
+        ({"saved_cost": float("nan")}, 0.0, "$0.0000", "$0.0000"),
+        ({"saved_cost": float("inf")}, 0.0, "$0.0000", "$0.0000"),
+        ({"saved_cost": float("-inf")}, 0.0, "$0.0000", "$0.0000"),
+    ],
+)
+@pytest.mark.parametrize("surface", ["export", "show", "tail"])
+def test_recorded_saved_cost(tmp_path, monkeypatch, capsys, fields, expected, show, tail, surface):
+    path = tmp_path / "requests.jsonl"
+    _write_jsonl(path, [{"id": "req", "model": "model", **fields}])
+    monkeypatch.setattr(request_explorer, "REQUESTS_PATH", path)
+
+    if surface == "export":
+        saved = request_metadata(load_requests()[0])["saved_cost"]
+        assert type(saved) is type(expected) and saved == expected
+        return
+
+    from tokenpak._cli_core import build_parser
+
+    argv = ["requests", "show", "req"] if surface == "show" else ["requests", "tail", "--once"]
+    args = build_parser().parse_args(argv)
+    args.func(args)
+    lines = capsys.readouterr().out.splitlines()
+    if surface == "show":
+        assert lines[-1] == f"  Saved:   {show}"
+    else:
+        assert lines[-1].split()[-3] == tail

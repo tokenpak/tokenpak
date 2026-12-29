@@ -2442,6 +2442,13 @@ def cmd_requests(args: CommandArgs) -> int | None:
         )
 
 
+def _format_saved_cost(value: float | int, places: int) -> str:
+    # The float format would round or overflow on a very large integer.
+    if isinstance(value, int):
+        return f"${value}." + "0" * places
+    return f"${value:.{places}f}"
+
+
 def _request_report(args: CommandArgs) -> int | None:
     import json as _json
     import time as _time
@@ -2519,11 +2526,7 @@ def _request_report(args: CommandArgs) -> int | None:
             for row in rows:
                 view = to_view(row)
                 cache = f"{cache_pct(view):>5.0f}%"
-                saved = (
-                    f"${view.saved_cost:.2f}"
-                    if view.saved_cost >= 0.01
-                    else f"${view.saved_cost:.4f}"
-                )
+                saved = _format_saved_cost(view.saved_cost, 2 if view.saved_cost >= 0.01 else 4)
                 _report_text(
                     f"{view.request_id[:8]:<10} {view.model:<17} {view.input_tokens:>6}  {view.output_tokens:>6}  {cache:>6}  {saved:>7}  {status_label(view):<8} {age_label(view.timestamp):>4}"
                 )
@@ -2580,7 +2583,7 @@ def _request_report(args: CommandArgs) -> int | None:
     print(f"  Output:  {view.output_tokens:,}")
     if view.cache_read:
         print(f"  Cache:   {view.cache_read:,} (read)")
-    print(f"  Saved:   ${view.saved_cost:.4f}")
+    print(f"  Saved:   {_format_saved_cost(view.saved_cost, 4)}")
     return None
 
 
