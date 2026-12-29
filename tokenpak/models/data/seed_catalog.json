@@ -203,6 +203,18 @@
       {
         "url": "https://ai.google.dev/gemini-api/docs/models",
         "fetched_at": "2026-12-19T11:03:08Z"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "fetched_at": "2026-12-29T19:25:33Z"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/about-claude/models/overview",
+        "fetched_at": "2026-12-29T19:25:34Z"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/pricing",
+        "fetched_at": "2026-12-29T19:25:33Z"
       }
     ],
     "notes": [
@@ -221,7 +233,8 @@
       "2026-12-04 retained pricing review: historical marks documented tariffs, while estimate marks rows with an unverified rate or cache component. Retirement dates refer to the provider API. Gemini 1.5 rates are for prompts up to 128K and original Gemini 3 Pro rates are for prompts up to 200K.",
       "2026-12-19 refresh: every current Claude row and every row of OpenAI's standard text table was compared with the official pricing pages. Claude 5.5 and 5.2, Claude Opus 4.1 and 4, GPT-6 and the GPT-5 pro models got their own rows; long-prompt bands were added where the provider charges more above a prompt size",
       "Gemini (2026-12-19): rows have Google's standard paid price for text. 'gemini-3.8-flash', 'gemini-3.6-flash' and the names that Google sends to them have the price from 2027-01-01 on; until then Google asks half of it. From 2027-01-12 on, Google also charges cache writes of Gemini 4 models with 1.25 times the input price.",
-      "2026-12-21 cache band refresh (PR-C4d): added OpenAI GPT-5.6+ 12h cache-write bands (43200s, 2.5x input; https://developers.openai.com/api/docs/guides/prompt-caching), Gemini 4 dated 2027-01-12T00:00:00Z standard cache-write bands (300s, 1.25x input, batch excluded; https://aistudio.google.com/docs/caching), and refreshed fallback provider_cache_multipliers to current family rates (openai read 0.10 / write 1.25; google read 0.05 / write 1.0)."
+      "2026-12-21 cache band refresh (PR-C4d): added OpenAI GPT-5.6+ 12h cache-write bands (43200s, 2.5x input; https://developers.openai.com/api/docs/guides/prompt-caching), Gemini 4 dated 2027-01-12T00:00:00Z standard cache-write bands (300s, 1.25x input, batch excluded; https://aistudio.google.com/docs/caching), and refreshed fallback provider_cache_multipliers to current family rates (openai read 0.10 / write 1.25; google read 0.05 / write 1.0).",
+      "2026-12-29: Claude Opus 5.6 and Claude Sonnet 5.6 got their own rows. Before, they had the price of Claude Opus 5 and Claude Sonnet 5. GPT-5.6 Cyber got its own row instead of the price of gpt-5."
     ]
   },
   "provider_cache_multipliers": {
@@ -260,7 +273,9 @@
     "claude-fable-5-2": 1000000,
     "claude-mythos-5-2": 1000000,
     "claude-opus-5-5": 1000000,
+    "claude-opus-5-6": 1000000,
     "claude-sonnet-5-5": 1000000,
+    "claude-sonnet-5-6": 1000000,
     "claude-haiku-5-5": 1000000,
     "claude-fable-5-1": 1000000,
     "claude-fable-5": 1000000,
@@ -550,6 +565,82 @@
         }
       ]
     },
+    "claude-opus-5-6": {
+      "provider": "anthropic",
+      "tier": 4,
+      "input": 4.0,
+      "output": 20.0,
+      "cache_read": 0.2,
+      "cache_write": 5.0,
+      "translations": {
+        "bedrock": "global.anthropic.claude-opus-5-6"
+      },
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-300s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 4,
+            "output": 20,
+            "cache_read": 0.2,
+            "cache_write": 5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-29T19:25:33Z"
+          }
+        },
+        {
+          "id": "standard-global-text-3600s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 3600
+          },
+          "rates": {
+            "input": 4,
+            "output": 20,
+            "cache_read": 0.2,
+            "cache_write": 8
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-29T19:25:33Z"
+          }
+        }
+      ]
+    },
     "claude-sonnet-5-5": {
       "provider": "anthropic",
       "tier": 2,
@@ -622,6 +713,82 @@
             "source": "official",
             "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
             "verified_at": "2026-12-19T06:08:42Z"
+          }
+        }
+      ]
+    },
+    "claude-sonnet-5-6": {
+      "provider": "anthropic",
+      "tier": 2,
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.1,
+      "cache_write": 2.5,
+      "translations": {
+        "bedrock": "global.anthropic.claude-sonnet-5-6"
+      },
+      "aliases": [],
+      "pricing_bands": [
+        {
+          "id": "standard-global-text-300s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 300
+          },
+          "rates": {
+            "input": 2,
+            "output": 10,
+            "cache_read": 0.1,
+            "cache_write": 2.5
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-29T19:25:33Z"
+          }
+        },
+        {
+          "id": "standard-global-text-3600s",
+          "selectors": {
+            "min_input_tokens": 0,
+            "max_input_tokens": 1000001,
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ],
+            "service_tiers": [
+              "standard"
+            ],
+            "regions": [
+              "global"
+            ],
+            "cache_ttl_seconds": 3600
+          },
+          "rates": {
+            "input": 2,
+            "output": 10,
+            "cache_read": 0.1,
+            "cache_write": 4
+          },
+          "provenance": {
+            "source": "official",
+            "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+            "verified_at": "2026-12-29T19:25:33Z"
           }
         }
       ]
@@ -3201,6 +3368,16 @@
           }
         }
       ]
+    },
+    "gpt-5.6-cyber": {
+      "provider": "openai",
+      "tier": 4,
+      "input": 12.5,
+      "output": 75.0,
+      "cache_read": 1.25,
+      "cache_write": 15.625,
+      "translations": {},
+      "aliases": []
     },
     "gpt-5.5-pro": {
       "provider": "openai",

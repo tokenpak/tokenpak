@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prices of current models, copied by hand from the official pages of 2026-12-18 and 2026-12-19.
+"""Prices of current models, copied by hand from the official pages of 2026-12-18, 2026-12-19 and 2026-12-29.
 
 https://platform.claude.com/docs/en/about-claude/pricing
 https://developers.openai.com/api/docs/pricing
@@ -41,6 +41,8 @@ from tokenpak.telemetry.pricing import PricingCatalog
 PRICES = {
     "claude-fable-5-2": (8, 40, 0.20, 10),
     "claude-mythos-5-2": (8, 40, 0.20, 10),
+    "claude-opus-5-6": (4, 20, 0.20, 5),
+    "claude-sonnet-5-6": (2, 10, 0.10, 2.50),
     "claude-opus-5-5": (4, 20, 0.20, 5),
     "claude-sonnet-5-5": (2, 10, 0.10, 2.50),
     "claude-haiku-5-5": (0.10, 0.50, 0.01, 0.125),
@@ -52,6 +54,7 @@ PRICES = {
     "gpt-6-sol": (2, 10, 0.20, 2.50),
     "gpt-6.1-terra": (1, 5, 0.05, 1.25),
     "gpt-6-luna": (0.10, 0.50, 0.01, 0.125),
+    "gpt-5.6-cyber": (12.50, 75, 1.25, 15.625),
     # OpenAI lists no cached price for these: a cached token has the input price.
     "gpt-5.5-pro": (30, 180, 30, None),
     "gpt-5.4-pro": (30, 180, 30, None),
@@ -131,6 +134,8 @@ def test_a_long_prompt_has_its_own_price(model):
     [
         ("claude-fable-5-2", 16, None),
         ("claude-mythos-5-2", 16, None),
+        ("claude-opus-5-6", 8, None),
+        ("claude-sonnet-5-6", 4, None),
         ("claude-opus-5-5", 8, None),
         ("claude-sonnet-5-5", 4, None),
         ("claude-haiku-5-5", 0.20, 1),
@@ -184,6 +189,8 @@ def test_each_cost_of_one_request_uses_its_size(tmp_path):
     [
         ("claude-fable-5-2", "global.anthropic.claude-fable-5-2"),
         ("claude-mythos-5-2", "global.anthropic.claude-mythos-5-2"),
+        ("claude-opus-5-6", "global.anthropic.claude-opus-5-6"),
+        ("claude-sonnet-5-6", "global.anthropic.claude-sonnet-5-6"),
         ("claude-opus-5-5", "anthropic.claude-opus-5-5"),
         ("claude-sonnet-5-5", "anthropic.claude-sonnet-5-5"),
         ("claude-haiku-5-5", "anthropic.claude-haiku-5-5"),
@@ -202,6 +209,14 @@ def test_a_current_gemini_model_has_its_window_under_each_name(model):
         assert get_rates(name) == get_rates(model)
 
 
+@pytest.mark.parametrize("model", [name for name in PRICES if name.startswith("claude")])
+def test_a_current_claude_model_has_its_price_under_its_gateway_name(model):
+    for name in (f"anthropic/{model}", f"anthropic/{model}-20261220"):
+        assert get_registry().resolve(name).model_id == model
+        assert get_registry().get_max_context(name) == 1_000_000
+        assert estimate_cost(name, 1_000, 1_000) == estimate_cost(model, 1_000, 1_000)
+
+
 #: A name with a date or another suffix, and the model whose price it has.
 VARIANTS = {
     "gemini-3.1-pro-preview-customtools": "gemini-3.1-pro-preview",
@@ -209,6 +224,7 @@ VARIANTS = {
     "gemini-2.5-pro-preview-03-25": "gemini-2.5-pro",
     "claude-opus-4-5-20251101": "claude-opus-4-5",
     "claude-opus-4-8[1m]": "claude-opus-4-8",
+    "claude-opus-5-6[1m]": "claude-opus-5-6",
     "claude-haiku-5-5[1m]": "claude-haiku-5-5",
     "gpt-5.5-2026-04-23": "gpt-5.5",
     "gpt-5.5-pro-2026-04-23": "gpt-5.5-pro",
