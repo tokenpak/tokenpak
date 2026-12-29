@@ -19,6 +19,7 @@ from __future__ import annotations
 
 __all__: list[str] = []
 
+import json
 import os
 from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
@@ -36,6 +37,7 @@ from tokenpak.security.dlp import (
     VALID_DLP_MODES,
     DLPScanner,
     InvalidDLPModeError,
+    _strict_json,
     high_confidence_rule_ids,
     resolve_dlp_mode,
 )
@@ -53,6 +55,11 @@ _EXTERNAL_SCOPES = frozenset(
 _ARTIFACT_SCOPES = frozenset({"export", "external_export", "backup", "backup_export", "handoff"})
 #: Fields of an exported row that hold a free name. ``agent_id`` is such a name, not a key.
 _EXPORT_NAME_FIELDS = frozenset({"provider", "model", "agent", "agent_id", "status"})
+#: The IDs of a stored trace. An export keeps them: two records with one redacted ID could
+#: not be told apart.
+_EXPORT_ID_FIELDS = frozenset(
+    {"trace_id", "request_id", "session_id", "span_id", "node_id", "segment_id"}
+)
 _VALID_RECIPIENT_SCOPES = (
     frozenset({"external_provider", "local_workspace", "workspace", "team_shared"})
     | _EXTERNAL_SCOPES
@@ -670,8 +677,10 @@ def build_retention_redaction_policy(
             "command_exports": (
                 "`telemetry export` and the CSV export of `cost` replace a high-confidence secret "
                 "in the provider, model, agent and status fields, in every scanner mode. So do "
-                "the CSV and JSON exports of the dashboard and the CSV export of the budget. "
-                "`goals export` and the alert channels replace it in every text. `pak "
+                "the CSV and JSON exports of the dashboard and the CSV exports of the budget and of "
+                "the usage entries. `goals export`, the export of a trace (except its IDs) and "
+                "the alerts replace it in every text. The fingerprint sync replaces it in a message role "
+                "and in the model hint. `pak "
                 "create` and `pak export` refuse a provider key, a cloud key or a private key, "
                 "unless `--allow-secrets` is given, and warn of the others."
             ),
@@ -717,6 +726,35 @@ def _redact_export_row(row: Mapping[str, Any]) -> dict[str, Any]:
         else value
         for key, value in row.items()
     }
+
+
+def _redact_export_value(value: Any, *, keep: Collection[str] = ()) -> Any:
+    """*value* without a secret in any text, also in a list, in an object or in JSON in a text.
+
+    The fields *keep* of the object itself stay as they are.
+    """
+    redact = _high_confidence_scanner().redact
+
+    def clean(item: Any) -> Any:
+        if isinstance(item, str):
+            if item.lstrip()[:1] in ("{", "["):
+                try:
+                    inner = _strict_json(item)
+                    cleaned = clean(inner)
+                    return item if cleaned == inner else json.dumps(cleaned)
+                except (ValueError, RecursionError):
+                    pass  # Not JSON, or JSON that json.dumps would change.
+            return redact(item)
+        if isinstance(item, dict):
+            return {clean(key): clean(entry) for key, entry in item.items()}
+        return [clean(entry) for entry in item] if isinstance(item, (list, tuple)) else item
+
+    if isinstance(value, dict):
+        return {
+            key if key in keep else clean(key): entry if key in keep else clean(entry)
+            for key, entry in value.items()
+        }
+    return clean(value)
 
 
 def check_transfer_allowed(

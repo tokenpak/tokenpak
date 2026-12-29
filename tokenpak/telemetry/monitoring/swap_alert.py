@@ -113,11 +113,13 @@ def _send_telegram(message: str) -> bool:
         logger.warning("[swap_alert] No Telegram bot token found — cannot send alert")
         return False
 
+    from tokenpak.security.retention_policy import _redact_export_text
+
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = json.dumps(
         {
             "chat_id": TELEGRAM_CHAT_ID,
-            "text": message,
+            "text": _redact_export_text(message),
             "parse_mode": "HTML",
         }
     ).encode()

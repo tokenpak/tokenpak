@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import re
 import socketserver
 import threading
@@ -351,6 +352,136 @@ def test_the_budget_csv_export_hides_a_secret(home, dlp):
     names = [rows[key][field] for key in ("r0", "r1") for field in ("model", "agent")]
     assert_same(names, ["[REDACTED:aws-access-key]"] * 2 + [UNCERTAIN] * 2)
     assert rows["r0"]["tokens_input"] == "7" and rows["r0"]["cost_usd"] == "0.25"
+
+
+@pytest.mark.parametrize("keep_clean", [False, True])
+def test_the_trace_bundle_hides_a_secret_and_keeps_its_ids(monkeypatch, dlp, keep_clean):
+    pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
+    from starlette.testclient import TestClient
+
+    from tokenpak.telemetry.models import Segment
+    from tokenpak.telemetry.server import create_app
+    from tokenpak.telemetry.storage import TelemetryDB
+
+    name, key, text = ("é m", "k", UNCERTAIN) if keep_clean else (f"m {AWS}", GITHUB, KEY)
+    monkeypatch.setattr(logging.getLogger("httpx"), "disabled", True)  # It shows the address.
+    trace_id = f"trace-{AWS}"
+    event = {
+        "trace_id": trace_id,
+        "session_id": GITHUB,
+        "provider": name,
+        "model": name,
+        "agent_id": name,
+        "status": name,
+        "messages": [
+            {"role": "user", "content": text},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": text}]},
+        ],
+        "usage": {"input_tokens": 5551234567, "note": {key: name}},
+        "tool_output": json.dumps({"inner": text}),
+    }
+    storage = TelemetryDB(":memory:")
+    with TestClient(create_app(storage=storage)) as client:
+        answer = client.post("/v1/telemetry/ingest", json={"events": [event]})
+        assert answer.json()["processed"] == 1
+        actions = json.dumps([name])
+        storage.insert_segments([Segment(trace_id=trace_id, segment_id="s1", actions=actions)])
+        answer = client.get(f"/v1/exports/trace/{trace_id}")
+    assert answer.status_code == 200
+    bundle = answer.json()
+    ids = [bundle["trace_id"], bundle["event"].pop("trace_id"), bundle["event"].pop("session_id")]
+    assert_same(ids, [trace_id, trace_id, GITHUB])
+    del bundle["trace_id"]
+    for part in (bundle["usage"], bundle["cost"], bundle["segments"][0]):
+        assert_same(part.pop("trace_id"), trace_id)
+    if keep_clean:  # Only the copy of the IDs in the stored event changes.
+        stored = storage.get_trace(trace_id)
+        for part in ("usage", "cost"):
+            assert_same(bundle[part].items() <= stored[part].items(), True)
+        raw = json.loads(bundle["event"]["payload"])["raw"]
+        assert_same([raw[k] for k in ("messages", "usage")], [event["messages"], event["usage"]])
+        assert_same(raw["tool_output"], event["tool_output"])
+        return
+    assert_hidden(json.dumps(bundle))
+    assert_hidden(bundle["event"]["payload"])
+    assert_hidden(bundle["usage"]["provider_usage_raw"])
+    assert_same(json.loads(bundle["segments"][0]["actions"]), ["m [REDACTED:aws-access-key]"])
+    assert bundle["usage"]["input_billed"] == 5551234567
+
+
+def test_the_csv_of_the_usage_entries_hides_a_secret(home, monkeypatch, dlp):
+    pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
+    from starlette.testclient import TestClient
+
+    from tokenpak.dashboard.app import create_combined_app
+    from tokenpak.telemetry.query import api
+
+    monkeypatch.setattr(api, "VAULT_ENTRIES_DIR", home / "entries")
+    (home / "entries").mkdir()
+    rows = [
+        {"id": AWS, "agent": name, "model": name, "provider": name, "tokens": 5551234567}
+        for name in (f"m {AWS}", UNCERTAIN)
+    ]
+    text = "\n".join(json.dumps({**row, "session_id": GITHUB}) for row in rows)
+    (home / "entries" / "2026-01-02.jsonl").write_text(text)
+    with TestClient(create_combined_app()) as client:
+        dates = {"start_date": "2026-01-02", "end_date": "2026-01-02"}
+        answer = client.post("/query/export", json=dates)
+    assert answer.status_code == 200
+    found = list(csv.DictReader(io.StringIO(answer.text)))
+    names = [row[field] for row in found for field in ("agent", "model", "provider")]
+    assert_same(names, ["m [REDACTED:aws-access-key]"] * 3 + [UNCERTAIN] * 3)
+    kept = [(row["id"], row["session_id"], row["tokens"]) for row in found]
+    assert_same(kept, [(AWS, GITHUB, "5551234567")] * 2)
+
+
+# -- Alerts about a sign-in and about memory --------------------------------------------------
+
+
+def test_the_webhook_about_a_sign_in_hides_a_secret(web, dlp):
+    from tokenpak.security.auth_alert import WebhookNotificationHook
+
+    details = {"consecutive_failures": 3, "timestamp": AWS, "more": [{GITHUB: KEY}]}
+    WebhookNotificationHook(web.url)(f"p {AWS}", "auth-failure-detected", details)
+    assert_hidden(web.bodies[0])
+    sent = json.loads(web.bodies[0])
+    assert_same(sent["provider"], "p [REDACTED:aws-access-key]")
+    leaked = AWS.lower() in web.bodies[0].lower()  # The message changes the case of the provider.
+    assert not leaked
+    assert sent["details"]["consecutive_failures"] == 3
+
+
+@pytest.mark.parametrize("about", ["sign-in", "memory"])
+def test_the_telegram_message_outside_the_channels_hides_a_secret(monkeypatch, dlp, about):
+    """Both senders have the address of Telegram in the code, so the request is read here."""
+    import urllib.request
+
+    from tokenpak.security import auth_alert
+    from tokenpak.telemetry.monitoring import swap_alert
+
+    sent = []
+
+    def answer(request, timeout):
+        sent.append(request.data.decode())
+        return io.BytesIO(b'{"ok": true}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", answer)
+    if about == "sign-in":
+        monkeypatch.setattr(auth_alert, "TELEGRAM_BOT_TOKEN", "token")
+        monkeypatch.setattr(auth_alert, "TELEGRAM_CHAT_ID", "chat")
+        auth_alert._on_auth_failure(f"p {AWS}", "auth-failure-detected", {"timestamp": GITHUB})
+    else:
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
+        monkeypatch.setattr(swap_alert.logger, "disabled", True)  # It shows the message.
+        monkeypatch.setattr(swap_alert, "HOSTNAME", AWS)
+        monkeypatch.setattr(swap_alert, "_last_alert_time", 0.0)
+        monkeypatch.setattr(swap_alert, "_get_swap_mb", lambda: (2048.0, 4096.0, 50.0))
+        fired = swap_alert.check_swap_pressure(threshold_mb=1, cooldown_s=0)
+        assert fired
+    assert len(sent) == 1
+    leaked = leaks(sent[0]) or AWS.lower() in sent[0].lower()
+    marked = "[redacted:" in sent[0].lower()
+    assert (leaked, marked) == (False, True)
 
 
 # -- Team templates ------------------------------------------------------------------------

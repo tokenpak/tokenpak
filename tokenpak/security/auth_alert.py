@@ -92,13 +92,17 @@ class WebhookNotificationHook:
     def __call__(self, provider: str, event: str, details: AuthFailureDetails) -> None:
         if event != "auth-failure-detected":
             return
+        from tokenpak.security.retention_policy import _redact_export_value
+
         payload = json.dumps(
-            {
-                "event": event,
-                "provider": provider,
-                "details": details,
-                "message": _build_alert_message(provider, details),
-            }
+            _redact_export_value(
+                {
+                    "event": event,
+                    "provider": provider,
+                    "details": details,
+                    "message": _build_alert_message(provider, details),
+                }
+            )
         ).encode()
         req = urllib.request.Request(
             self.url,
@@ -140,7 +144,10 @@ def _build_alert_message(provider: str, details: AuthFailureDetails) -> str:
     """Build a human-readable alert message for an auth failure event."""
     count = details.get("consecutive_failures", "?")
     ts = details.get("timestamp", "unknown")
-    provider_display = provider.capitalize()
+    from tokenpak.security.retention_policy import _redact_export_text
+
+    # Before capitalize(), which would hide a key from the scanner.
+    provider_display = _redact_export_text(provider).capitalize()
     return (
         f"TokenPak Auth Failure — {provider_display} token is expired or revoked.\n"
         f"Proxy is OFFLINE. Requests now bypass compression (2-3x cost).\n\n"
@@ -175,8 +182,10 @@ def _send_telegram(text: str, chat_id: Optional[str] = None) -> bool:
         logger.warning("auth_alert: no Telegram chat ID configured (TOKENPAK_TELEGRAM_CHAT_ID)")
         return False
 
+    from tokenpak.security.retention_policy import _redact_export_value
+
     try:
-        payload = json.dumps({"chat_id": target_chat, "text": text}).encode()
+        payload = json.dumps({"chat_id": target_chat, "text": _redact_export_value(text)}).encode()
         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
         req = urllib.request.Request(
             url,
