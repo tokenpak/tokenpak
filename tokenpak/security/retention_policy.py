@@ -730,13 +730,14 @@ def _without_escapes(text: str) -> str:
 
 #: A name that makes its value a secret, and ``name: [`` or ``"name": [`` in a text, also
 #: with the escapes of JSON inside JSON, or with a list that is a text itself. A
-#: placeholder after a name is no list.
+#: placeholder after a name is no list. Also ``name: "``, for a value with escapes.
 _SECRET_NAME = re.compile(
     r"(?ai)(?:key|secret(?:_base)?|pass(?:word|wd|phrase)?|pwd|token|authorization)\Z"
 )
 _LIST_START = (
     r"(?<![\w.\-])(?P<name>[\w.\-]{1,128})(?:\\{0,31}['\"])?\s{0,32}(?:=>|:=|[=:])"
-    r"(?:\s|\\{1,31}[nrt]){0,32}(?:\\{0,31}['\"]\s{0,32})?\[(?!REDACTED:)"
+    r"(?:\s|\\{1,31}[nrt]){0,32}"
+    r"(?:(?:\\{0,31}['\"]\s{0,32})?\[(?!REDACTED:)|(?P<single>\\{0,31}['\"]))"
 )
 _NAMED_LIST = re.compile(_LIST_START)
 #: The parts of such a list: another name with a list, a bracket, a quote, a plain value.
@@ -764,6 +765,12 @@ def _end_of_text(text: str, start: int, quote: str) -> int:
 
 def _redact_named(scanner: DLPScanner, name: str, text: str) -> str:
     """*text* without what is a secret because it is the value of *name*."""
+    if "\\" in text and _SECRET_NAME.search(name):
+        plain = _without_escapes(text)
+        for before, after in ((f"{name}: ", ""), (f'"{name}": "', '"')):
+            for found in scanner.scan(before + plain + after):
+                if plain != text and found.end > len(before):
+                    return f"[REDACTED:{found.rule_id}]"  # Its place in *text* is not known.
     spans = []
     for before, after in ((f"{name}: ", ""), (f'"{name}": "', '"')):
         for found in scanner.scan(before + text + after):
@@ -802,7 +809,11 @@ def _redact_lists(scanner: DLPScanner, text: str, name: str = "") -> str:
         at = found.end()
         part = found.groupdict()
         current = around[-1][1] if around else whole
-        if part["name"]:
+        if part["single"]:
+            current = part["name"] if _SECRET_NAME.search(part["name"]) else ""
+            if not (around or whole or current):
+                continue
+        if part["name"] and not part["single"]:
             around.append(("[", part["name"] if _SECRET_NAME.search(part["name"]) else ""))
             if not whole and not around[0][1]:
                 around.clear()  # Not in a list with the name of a secret.
@@ -811,9 +822,9 @@ def _redact_lists(scanner: DLPScanner, text: str, name: str = "") -> str:
                 around.append((bracket, current if bracket == "[" else ""))
             elif around and around[-1][0] == {"]": "[", "}": "{"}[bracket]:
                 around.pop()
-        elif part.get("quote") or part.get("plain"):
+        elif part["single"] or part.get("quote") or part.get("plain"):
             first, last = found.span()
-            if quote := part.get("quote"):
+            if quote := part["single"] or part.get("quote"):
                 first = last
                 last = -1 if quote in not_closed else _end_of_text(text, first, quote)
                 if last < 0:
@@ -825,10 +836,10 @@ def _redact_lists(scanner: DLPScanner, text: str, name: str = "") -> str:
             if last - first < _SHORTEST_SECRET:
                 continue
             value = new = text[first:last]
-            if current:
+            if current and ("\\" in value or not part["single"]):
                 new = _redact_named(scanner, current, value)
-            if "[" in value:
-                new = _redact_lists(scanner, new, current)
+            if "[" in value or "\\" in value:
+                new = _redact_lists(scanner, new, current if "[" in value else "")
             if new != value:
                 parts += [text[done:first], new]
                 done = last
@@ -844,8 +855,8 @@ def _redact_text(scanner: DLPScanner, text: str, name: str = "") -> str:
     text = scanner.redact(text)
     if name:
         text = _redact_named(scanner, name, text)
-    if "[" in text:
-        text = _redact_lists(scanner, text, name)
+    if "[" in text or "\\" in text:
+        text = _redact_lists(scanner, text, name if "[" in text else "")
     if "\\" in text:
         for found in scanner.scan(_without_escapes(text)):
             if found._is_key:  # Its place in *text* is not known.

@@ -523,6 +523,8 @@ def forms():
     Each one goes out alone: a key in the same text can hide that another one is missed.
     """
     inner = {"x-api-key": [OPAQUE]}
+    escaped = "".join(f"\\u{ord(letter):04x}" for letter in OPAQUE)
+    alone, in_list = f'{{"n": 1, "api_key": "{escaped}"}}', f'{{"x-api-key": ["a", "{escaped}"]}}'
     return {
         "list": {"list": ["a", {"deep": [KEY]}]},
         "name": {AWS: "name"},
@@ -541,6 +543,12 @@ def forms():
         "json-in-json": {"json": json.dumps({"json": json.dumps(inner, indent=2)})},
         "yaml": {"text": f"x-api-key: [ {OPAQUE} ]"},
         "python": {"text": str(inner)},
+        "escaped-named": {"api_key": escaped},
+        "escaped-alone": {"text": alone},
+        "escaped-in-list": {"text": in_list},
+        "escaped-alone-in-json": {"json": json.dumps({"json": json.dumps({"json": alone})})},
+        "escaped-in-list-in-json": {"json": json.dumps({"json": in_list})},
+        "escaped-under-a-secret": {"text": json.dumps({"token": alone})},
         "cut-off": {"text": json.dumps(inner)[:-3]},
     }
 
@@ -640,8 +648,12 @@ def test_the_same_structure_leaks_nowhere(home, web, mail, monkeypatch, capsys, 
         json.dumps({"password": [12345678901, 1.5, True, None], "key": ["ctrl+c", "enter"]}),
         json.dumps({"token": ["hello", "wonderful"], "in": json.dumps({"secret": ["change_me"]})}),
         "api_key: [REDACTED:generic-api-key]",
+        json.dumps(
+            {"name": "caf\u00e9 no. 12345", "e": [json.dumps({"dish": ["caf\u00e9 2024"]})]}
+        ),
+        json.dumps({"key": "caf\u00e9", "password": "none\n", "tokens": f"{OPAQUE}\n"}),
     ],
-    ids=["count", "plural", "numbers", "values", "words", "placeholder"],
+    ids=["count", "plural", "numbers", "values", "words", "placeholder", "escapes", "escapes-2"],
 )
 def test_an_ordinary_list_stays_as_it_is(web, text):
     WebhookChannel(web.url).send("e", "info", text, more=[text])
@@ -659,8 +671,9 @@ def test_only_the_secret_in_a_list_changes(web):
 @pytest.mark.parametrize(
     "text",
     ["token:[" * 40_000, 'token: ["' + "['\"" * 60_000, "token: [" + "'a " * 90_000]
-    + ["token: " + "[" * 250_000, "token: [" + "\\" * 250_000, "a-" * 125_000 + "["],
-    ids=["names", "quotes", "open", "brackets", "backslashes", "long-name"],
+    + ["token: " + "[" * 250_000, "token: [" + "\\" * 250_000, "a-" * 125_000 + "["]
+    + ['"token": "' * 40_000 + "\\n"],
+    ids=["names", "quotes", "open", "brackets", "backslashes", "long-name", "texts"],
 )
 def test_a_long_text_does_not_take_long(text):
     from tokenpak.security.retention_policy import _redact_export_value
