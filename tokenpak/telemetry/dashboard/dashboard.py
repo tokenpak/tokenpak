@@ -43,7 +43,12 @@ from fastapi.templating import Jinja2Templates
 from tokenpak import _json_output
 from tokenpak.core._csv_cells import _csv_row
 from tokenpak.core._local_http_guard import _file_name_part
-from tokenpak.security.retention_policy import _redact_export_row, _redact_export_text
+from tokenpak.security.retention_policy import (
+    _EXPORT_ID_FIELDS,
+    _redact_export_row,
+    _redact_export_text,
+    _redact_export_value,
+)
 from tokenpak.telemetry._sqlite_uri import connect_readonly
 from tokenpak.telemetry.rollups import RollupEngine
 from tokenpak.telemetry.storage import TelemetryDB
@@ -120,6 +125,8 @@ try:
 except Exception:
     _GLOSSARY_DATA_GLOBAL = {}
 templates.env.globals["glossary_data"] = _GLOSSARY_DATA_GLOBAL
+# A filter with such a name finds nothing, so a page shows the name without a click.
+templates.env.tests["redacted"] = lambda name: "[REDACTED:" in str(name)
 
 # --- Notification System ---
 _NOTIFICATIONS: deque[Notification] = deque(maxlen=100)
@@ -436,11 +443,11 @@ def create_dashboard_router(
         providers, models, agents = _get_filter_options()
         return {
             "days": days,
-            "filter_provider": provider or "",
-            "filter_model": model or "",
-            "filter_agent": agent or "",
-            "filter_status": status or "all",
-            "filter_compression": compression or "all",
+            "filter_provider": _redact_export_text(provider or ""),
+            "filter_model": _redact_export_text(model or ""),
+            "filter_agent": _redact_export_text(agent or ""),
+            "filter_status": _redact_export_text(status or "all"),
+            "filter_compression": _redact_export_text(compression or "all"),
             "providers": providers,
             "models": models,
             "agents": agents,
@@ -796,7 +803,15 @@ def create_dashboard_router(
         """
         loop = asyncio.get_event_loop()
 
-        trace_data = await loop.run_in_executor(_executor, storage.get_trace, trace_id)
+        def load() -> dict[str, Any]:
+            def clean(record: Any) -> Any:
+                return _redact_export_value(record, keep=_EXPORT_ID_FIELDS)
+
+            stored = storage.get_trace(trace_id)
+            segments = [clean(segment) for segment in stored.get("segments") or []]
+            return {**{key: clean(stored.get(key)) for key in stored}, "segments": segments}
+
+        trace_data = await loop.run_in_executor(_executor, load)
         event = trace_data.get("event") or {}
         usage = trace_data.get("usage") or {}
         cost = trace_data.get("cost") or {}

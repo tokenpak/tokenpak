@@ -13,7 +13,11 @@
 
   const C = window.TokenPakCharts;
 
+  // A filter with a hidden name finds nothing.
+  const isHidden = name => String(name).includes('[REDACTED:');
+
   function applyFilter(key, value) {
+    if (isHidden(value)) return;
     const url = new URL(window.location.href);
     url.searchParams.set(key, value);
     window.history.pushState({}, '', url.toString());
@@ -220,7 +224,9 @@
         <div class="tooltip-row"><span class="tooltip-label">Avg/req:</span><span class="tooltip-value">${C.formatCurrency(avgCost)}</span></div>
         <div class="tooltip-action" style="margin-top:8px;color:var(--color-primary);font-size:11px;cursor:pointer;">Filter to provider →</div>
       `;
-      el.querySelector('.tooltip-action').onclick = () => applyFilter('provider', row.provider || '');
+      const action = el.querySelector('.tooltip-action');
+      if (isHidden(row.provider)) action.remove();
+      else action.onclick = () => applyFilter('provider', row.provider || '');
       el.style.opacity = '1';
       el.style.pointerEvents = 'auto';
       el.style.left = (chart.canvas.offsetLeft + tooltip.caretX + 12) + 'px';
@@ -315,7 +321,9 @@
         ${compression > 0 ? `<div class="tooltip-row positive"><span class="tooltip-label">Compression:</span><span class="tooltip-value">${C.formatPercent(compression * 100)}</span></div>` : ''}
         <div class="tooltip-action" style="margin-top:8px;color:var(--color-primary);font-size:11px;cursor:pointer;">Filter to model →</div>
       `;
-      el.querySelector('.tooltip-action').onclick = () => applyFilter('model', row.model || '');
+      const action = el.querySelector('.tooltip-action');
+      if (isHidden(row.model)) action.remove();
+      else action.onclick = () => applyFilter('model', row.model || '');
       el.style.opacity = '1';
       el.style.pointerEvents = 'auto';
       el.style.left = (chart.canvas.offsetLeft + tooltip.caretX + 12) + 'px';

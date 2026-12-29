@@ -230,7 +230,7 @@
         {% set savings_pct = (row_savings / baseline * 100) if baseline > 0 else 0 %}
         {% set raw_tokens = row.avg_raw_tokens or 0 %}
         {% set final_tokens = row.avg_final_tokens or 0 %}
-        <tr data-click="filter" data-key="provider" data-value="{{ row.provider or '' }}" style="cursor:pointer" title="Click to filter by this provider">
+        <tr{% if row.provider is not redacted %} data-click="filter" data-key="provider" data-value="{{ row.provider or '' }}" style="cursor:pointer" title="Click to filter by this provider"{% endif %}>
           <td class="col-str"><span class="dim-pill">{{ row.provider or 'unknown' }}</span></td>
           <td class="col-num" data-val="{{ row_requests }}">{{ "{:,}".format(row_requests|int) }}</td>
           <td class="col-num" data-val="{{ baseline }}">${{ "%.4f"|format(baseline) }}</td>
@@ -299,7 +299,7 @@
         {% set final_tokens = row.avg_final_tokens or 0 %}
         {% set compression_pct = ((raw_tokens - final_tokens) / raw_tokens * 100) if raw_tokens > 0 else 0 %}
         {% set pct_of_total = (row_cost / total_cost_sum * 100) if total_cost_sum > 0 else 0 %}
-        <tr data-click="filter" data-key="model" data-value="{{ row.model or '' }}" style="cursor:pointer" title="Click to filter by this model">
+        <tr{% if row.model is not redacted %} data-click="filter" data-key="model" data-value="{{ row.model or '' }}" style="cursor:pointer" title="Click to filter by this model"{% endif %}>
           <td class="col-str"><span class="dim-pill">{{ row.model or 'unknown' }}</span></td>
           <td class="col-str">{{ row.provider or '—' }}</td>
           <td class="col-num" data-val="{{ row_requests }}">{{ "{:,}".format(row_requests|int) }}</td>
@@ -372,7 +372,7 @@
         {% set avg_cost = (row_cost / row_requests) if row_requests > 0 else 0 %}
         {% set avg_req_size = final_tokens %}
         {% set compression_pct = ((raw_tokens - final_tokens) / raw_tokens * 100) if raw_tokens > 0 else 0 %}
-        <tr data-click="filter" data-key="agent" data-value="{{ row.agent_id or '' }}" style="cursor:pointer" title="Click to filter by this agent">
+        <tr{% if row.agent_id is not redacted %} data-click="filter" data-key="agent" data-value="{{ row.agent_id or '' }}" style="cursor:pointer" title="Click to filter by this agent"{% endif %}>
           <td class="col-str"><span class="dim-pill">{{ row.agent_id or 'unknown' }}</span></td>
           <td class="col-num" data-val="{{ row_requests }}">{{ "{:,}".format(row_requests|int) }}</td>
           <td class="col-num" data-val="{{ row_cost }}">${{ "%.4f"|format(row_cost) }}</td>
@@ -528,22 +528,6 @@
       return curDir === 'asc' ? aVal - bVal : bVal - aVal;
     });
     rows.forEach(r => tbody.appendChild(r));
-  };
-
-  // CSV export
-  window.exportTableCSV = function(tableId, filename) {
-    const tbl = document.getElementById(tableId);
-    if (!tbl) return;
-    const rows = [];
-    tbl.querySelectorAll('thead tr, tbody tr, tfoot tr').forEach(tr => {
-      const cells = Array.from(tr.querySelectorAll('th, td')).map(c =>
-        TokenPakCharts.csvCell(c.textContent.trim().replace(/[▲▼]/g,'').trim()));
-      rows.push(cells.join(','));
-    });
-    const blob = new Blob([rows.join('\n')], {type:'text/csv'});
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = filename; a.click();
-    URL.revokeObjectURL(a.href);
   };
 })();
 </script>

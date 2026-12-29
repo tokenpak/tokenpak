@@ -418,6 +418,22 @@ function csvCell(value) {
   return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
 }
 
+// The CSV button of a table, on each page.
+window.exportTableCSV = function(tableId, filename) {
+  const tbl = document.getElementById(tableId);
+  if (!tbl) return;
+  const rows = [];
+  tbl.querySelectorAll('thead tr, tbody tr, tfoot tr').forEach(tr => {
+    const cells = Array.from(tr.querySelectorAll('th, td')).map(c =>
+      csvCell(c.textContent.trim().replace(/[▲▼]/g,'').trim()));
+    rows.push(cells.join(','));
+  });
+  const blob = new Blob([rows.join('\n')], {type:'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = filename; a.click();
+  URL.revokeObjectURL(a.href);
+};
+
 document.addEventListener('click', function(e) {
   const btn = e.target.closest('.chart-action[data-action]');
   if (!btn) return;

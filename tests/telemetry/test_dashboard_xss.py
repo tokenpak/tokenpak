@@ -9,6 +9,7 @@ escapes of an attribute before it runs the attribute as a script, so escaped tex
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -349,6 +350,79 @@ def test_each_click_uses_the_exact_text(client):
                 *map(str, args),
             )
     assert seen >= {"filter", "audit", "trace", "copy", "clear-filter", *names} - {"sort"}
+
+
+def test_a_hidden_name_has_no_click(monkeypatch):
+    """A filter with the shown name finds nothing. A failure does not print a name."""
+    monkeypatch.setattr(logging.getLogger("httpx"), "disabled", True)  # It shows the address.
+    secret = "m AKIA" + "QZ7RTYLK3MNBV8WX"
+    storage = TelemetryDB(":memory:")
+    for key, name in (("t0", secret), ("t1", "clean")):
+        event = TelemetryEvent(
+            trace_id=key, request_id=key, ts=time.time(), provider=name, model=name, agent_id=name
+        )
+        storage.insert_trace(event, Usage(trace_id=key), Cost(trace_id=key, cost_total=1.0), [])
+    days = [time.strftime("%Y-%m-%d", time.gmtime(time.time() + n * 86400)) for n in (-1, 1)]
+    with TestClient(create_app(storage=storage)) as test_client:
+        dates = {"from_date": days[0], "to_date": days[1]}
+        assert test_client.post("/v1/rollups/rebuild", params=dates).status_code == 200
+        pages = {
+            page: Page(test_client.get(f"/dashboard/{page}").text)
+            for page in ("finops", "engineering", "audit")
+        }
+        filtered = Page(test_client.get("/dashboard/audit", params={"model": secret}).text)
+    for page, found in pages.items():
+        only_clean = {row["data-value"] for row in found.rows("filter")} == {"clean"}
+        assert only_clean, page
+        options = [attrs for tag, attrs in found.tags if tag == "option"]
+        hidden = [attrs for attrs in options if "[REDACTED:" in attrs["value"]]
+        disabled = [attrs for attrs in options if "disabled" in attrs]
+        same = len(hidden) == 3 and disabled == hidden
+        assert same, page
+    rows = {row["data-trace-id"]: row for row in pages["engineering"].rows("audit")}
+    providers = [
+        rows[key].get("data-provider") == name for key, name in (("t0", None), ("t1", "clean"))
+    ]
+    assert providers == [True, True]
+    # The browser does not keep such a filter in its list of recent filters.
+    (kept,) = [a["data-hidden-filters"] for _tag, a in filtered.tags if "data-hidden-filters" in a]
+    assert kept.split() == ["model"]
+    if NODE:
+        script = (DASHBOARD / "static/js/click-actions.js").read_text(encoding="utf-8")
+        ((_go, address),) = run_node(CLICKS, script, [{"click": "audit", "traceId": "t0"}])
+        assert parse_qs(urlsplit(address).query) == {"search": ["t0"]}
+
+
+RECENT = r"""
+const [script, hiddenFilters] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const kept = {};
+global.localStorage = { getItem: key => kept[key] ?? null, setItem(key, value) { kept[key] = value; } };
+global.window = {};
+global.location = { pathname: '/dashboard/audit', search: '?days=30&model=private' };
+global.document = { readyState: 'complete', body: { addEventListener() {} },
+  getElementById: id => id === 'filter-bar' ? { dataset: { hiddenFilters } } : null };
+eval(script);
+console.log(JSON.stringify(window.TPPrefs.getRecentFilters().map(entry => entry.filters)
+  .concat(JSON.parse(kept.tp_session).filters)));
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node.js")
+def test_the_browser_does_not_keep_a_hidden_filter():
+    script = (DASHBOARD / "static/js/user-prefs.js").read_text(encoding="utf-8")
+    everything = {"days": "30", "model": "private"}
+    assert run_node(RECENT, script, "") == [everything] * 2
+    assert run_node(RECENT, script, "model ") == [{"days": "30"}] * 2
+
+
+def test_each_page_with_a_csv_button_loads_its_function(client):
+    """The engineering page had the button, but only the FinOps page had the function."""
+    for page in ("finops", "engineering"):
+        text = client.get(f"/dashboard/{page}").text
+        assert 'onclick="exportTableCSV(' in text
+        found = [attrs.get("src", "") for tag, attrs in Page(text).tags if tag == "script"]
+        sources = [client.get(src).text for src in found if src]
+        assert any("window.exportTableCSV = " in source for source in [text, *sources]), page
 
 
 EMBED = r"""

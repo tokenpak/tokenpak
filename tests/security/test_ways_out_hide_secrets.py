@@ -328,6 +328,100 @@ def test_the_dashboard_export_hides_a_secret(dlp, fmt):
     assert kept == [3, 0] and found == [1, 1]  # The filter finds the row by its stored name.
 
 
+@pytest.fixture
+def stored_names(home, monkeypatch):
+    """A client of the telemetry server; each name of the first trace has a secret."""
+    pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
+    from starlette.testclient import TestClient
+
+    from tokenpak.telemetry.models import Cost, Segment, TelemetryEvent, Usage
+    from tokenpak.telemetry.server import create_app
+    from tokenpak.telemetry.storage import TelemetryDB
+
+    monkeypatch.setattr(logging.getLogger("httpx"), "disabled", True)  # It shows the address.
+    storage = TelemetryDB(str(home / "telemetry.db"))
+    for number, name in enumerate([f"m {AWS}", *["clean"] * 5]):
+        key = f"trace-{number}"
+        event = TelemetryEvent(
+            trace_id=key,
+            request_id=f"{key}-{GITHUB}",
+            ts=time.time() - number,
+            provider=name,
+            model=name,
+            status=name,
+            payload={"model": name, "text": KEY if number == 0 else "text"},
+        )
+        event.agent_id = name
+        cost = Cost(trace_id=key, cost_total=0.5 if number else 100.0)
+        segment = Segment(trace_id=key, segment_id=key, segment_type=name, tokens_raw=7)
+        storage.insert_trace(event, Usage(trace_id=key, input_billed=5551234567), cost, [segment])
+    # The rollups are for days in UTC.
+    days = [time.strftime("%Y-%m-%d", time.gmtime(time.time() + n * 86400)) for n in (-1, 1)]
+    with TestClient(create_app(db_path=str(home / "telemetry.db"), storage=storage)) as client:
+        dates = {"from_date": days[0], "to_date": days[1]}
+        assert client.post("/v1/rollups/rebuild", params=dates).status_code == 200
+        assert client.post("/v1/rollups/compute").status_code == 200
+        yield client
+    storage.close()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/summary",
+        "/v1/traces",
+        "/v1/trace/trace-0",
+        "/v1/trace/trace-0/segments",
+        "/v1/trace/trace-0/events",
+        "/v1/models",
+        "/v1/providers",
+        "/v1/agents",
+        "/v1/filters/options",
+        "/v1/insights",
+        "/dashboard/audit/trace/trace-0",
+        "/dashboard/audit/trace/trace-0?format=json",
+    ],
+)
+def test_the_telemetry_server_hides_a_secret_in_a_name(stored_names, dlp, path):
+    for _ in range(2):  # The second answer can come from the cache.
+        answer = stored_names.get(path)
+        assert answer.status_code == 200
+        # A request ID stays as it is, as in the trace bundle.
+        assert_hidden(answer.text.replace(f"trace-0-{GITHUB}", ""))
+
+
+def test_the_json_routes_keep_ids_numbers_and_clean_names(stored_names):
+    def get(path, **params):
+        return stored_names.get(path, params=params).json()
+
+    hidden = "m [REDACTED:aws-access-key]"
+    assert_same(get("/v1/models"), {"status": "ok", "count": 2, "models": ["clean", hidden]})
+    (event,) = get("/v1/trace/trace-0/events")["events"]
+    assert_same(event["event_id"], f"trace-0-{GITHUB}")
+    trace = get("/v1/trace/trace-0")["trace"]
+    assert_same(trace["event"]["request_id"], f"trace-0-{GITHUB}")
+    assert trace["usage"]["input_billed"] == 5551234567
+    (segment,) = trace["segments"]
+    assert segment["segment_id"] == "trace-0" and segment["tokens_raw"] == 7
+    clean = get("/v1/trace/trace-1")["trace"]["event"]
+    assert json.loads(clean["payload"]) == {"model": "clean", "text": "text"}
+    # The filter still takes the stored name.
+    found = get("/v1/traces", filter=f"model:m {AWS}")
+    assert_same([row["trace_id"] for row in found["traces"]], ["trace-0"])
+
+
+@pytest.mark.parametrize("partial", [0, 1])
+@pytest.mark.parametrize("page", ["finops", "engineering", "audit"])
+def test_a_page_hides_a_secret_in_its_filters(stored_names, dlp, page, partial):
+    filters = {key: f"m {AWS}" for key in ("provider", "model", "agent", "status", "compression")}
+    answer = stored_names.get(f"/dashboard/{page}", params={**filters, "partial": partial})
+    assert answer.status_code == 200
+    assert_hidden(answer.text)
+    if page != "finops":  # The filter finds the row by its stored name.
+        found = ["trace-0" in answer.text, "trace-1" in answer.text]
+        assert found == [True, False]
+
+
 @pytest.mark.parametrize("fmt", ["full", "simplified"])
 def test_the_proxy_csv_export_hides_a_secret(dlp, fmt):
     traces = [

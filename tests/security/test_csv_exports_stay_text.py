@@ -445,12 +445,6 @@ def browser(how, chart=None, table=None):
     scripts = [(DASHBOARD / "static/js/charts/chart-factory.js").read_text(encoding="utf-8")]
     if how == "polish":
         scripts.append((DASHBOARD / "static/js/chart-polish.js").read_text(encoding="utf-8"))
-    if how == "table":
-        page = (DASHBOARD / "templates/finops_partial.html").read_text(encoding="utf-8")
-        (part,) = re.findall(
-            r"<script>((?:(?!</script>).)*exportTableCSV = .*?)</script>", page, re.S
-        )
-        scripts.append(part)
     done = subprocess.run(
         [NODE, "-e", DRIVER],
         input=json.dumps([scripts, chart, table, how]).encode(),

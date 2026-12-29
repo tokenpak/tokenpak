@@ -14,7 +14,9 @@
      view         — str (finops|engineering|audit)
    ============================================================ #}
 
-<div class="filter-bar" id="filter-bar" data-affected-by-filter role="search" aria-label="Dashboard filters">
+<div class="filter-bar" id="filter-bar" data-affected-by-filter
+     data-hidden-filters="{% for key, value in [('provider', filter_provider), ('model', filter_model), ('agent', filter_agent), ('status', filter_status), ('compression', filter_compression)] if value is redacted %}{{ key }} {% endfor %}"
+     role="search" aria-label="Dashboard filters">
 
   {# ── Time Range ─────────────────────────────── #}
   <div class="filter-group">
@@ -37,7 +39,7 @@
             title="Filter by provider">
       <option value="">All providers</option>
       {% for p in providers %}
-        <option value="{{ p }}" {% if filter_provider == p %}selected{% endif %}>{{ p }}</option>
+        <option value="{{ p }}" {% if p is redacted %}disabled{% endif %} {% if filter_provider == p %}selected{% endif %}>{{ p }}</option>
       {% endfor %}
     </select>
   </div>
@@ -49,7 +51,7 @@
             title="Filter by model">
       <option value="">All models</option>
       {% for m in models %}
-        <option value="{{ m }}" {% if filter_model == m %}selected{% endif %}>{{ m }}</option>
+        <option value="{{ m }}" {% if m is redacted %}disabled{% endif %} {% if filter_model == m %}selected{% endif %}>{{ m }}</option>
       {% endfor %}
     </select>
   </div>
@@ -61,7 +63,7 @@
             title="Filter by agent">
       <option value="">All agents</option>
       {% for a in agents %}
-        <option value="{{ a }}" {% if filter_agent == a %}selected{% endif %}>{{ a }}</option>
+        <option value="{{ a }}" {% if a is redacted %}disabled{% endif %} {% if filter_agent == a %}selected{% endif %}>{{ a }}</option>
       {% endfor %}
     </select>
   </div>

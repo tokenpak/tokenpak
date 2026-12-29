@@ -135,9 +135,12 @@
   function getFiltersFromUrl() {
     var params = new URLSearchParams(location.search);
     var filters = {};
+    // A filter with a secret is not kept in the browser and not shown again.
+    var bar = document.getElementById('filter-bar');
+    var hidden = ((bar && bar.dataset.hiddenFilters) || '').split(' ');
     ['days', 'provider', 'model', 'agent', 'status', 'compression'].forEach(function(k) {
       var v = params.get(k);
-      if (v) filters[k] = v;
+      if (v && hidden.indexOf(k) < 0) filters[k] = v;
     });
     return filters;
   }
