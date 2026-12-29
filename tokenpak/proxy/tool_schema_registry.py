@@ -46,6 +46,29 @@ _KNOWN_LISTS = 64
 # ---------------------------------------------------------------------------
 
 
+def _exact_float(text: str) -> float:
+    """The number, or ValueError if JSON output would write it in another way.
+
+    ``json.dumps`` writes a float as its ``repr``. So this refuses lost digits,
+    a value that is too large (``1e400``) and another spelling (``1e0``, ``0.70``).
+    """
+    value = float(text)
+    if repr(value) != text:
+        raise ValueError("the number would change")
+    return value
+
+
+def _exact_int(text: str) -> int:
+    value = int(text)
+    if not value and text != "0":
+        raise ValueError("the number would change")  # -0
+    return value
+
+
+def _not_json(text: str) -> None:
+    raise ValueError(f"{text} is not JSON")
+
+
 def _normalize_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """Recursively sort dict keys for deterministic JSON output."""
     if isinstance(schema, dict):
@@ -123,8 +146,9 @@ class ToolSchemaRegistry:
         and return (new_body_bytes, changed) where ``changed`` is True if the
         tool schemas differ from the previously frozen version.
 
-        If no ``tools`` key is present, or if the JSON payload has ambiguous
-        duplicate object keys, returns the original body unchanged.
+        If no ``tools`` key is present, if the JSON payload has ambiguous
+        duplicate object keys, or if a number in it would be written in another
+        way, returns the original body unchanged.
         """
 
         def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -138,7 +162,13 @@ class ToolSchemaRegistry:
             shared = shared_json.read(body_bytes)
             if not isinstance(shared, dict) or not shared.get("tools"):
                 return body_bytes, False
-            data = json.loads(body_bytes, object_pairs_hook=_reject_dup_keys)
+            data = json.loads(
+                body_bytes,
+                object_pairs_hook=_reject_dup_keys,
+                parse_float=_exact_float,
+                parse_int=_exact_int,
+                parse_constant=_not_json,
+            )
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
             return body_bytes, False
 

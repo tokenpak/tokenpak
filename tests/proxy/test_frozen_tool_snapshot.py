@@ -297,6 +297,40 @@ def test_the_known_lists_have_a_limit(registry):
     assert send(1) == 200
 
 
+def _with_number(number: str, where: str = "temperature") -> bytes:
+    tool = '{"name":"b","input_schema":{"default":%s}}' % (number if where == "tool" else "1")
+    return (
+        '{ "model":"gpt-4o","temperature":%s,"messages":[{"role":"user","content":"hi"}],'
+        '"tools":[%s,{"name":"a"}]}' % (number if where == "temperature" else "1", tool)
+    ).encode()
+
+
+@pytest.mark.parametrize("where", ["temperature", "tool"])
+@pytest.mark.parametrize(
+    "number",
+    ["1e400", "-1e400", "0.12345678901234567890", "9007199254740993.0", "1e-400"]
+    + ["1e0", "1E5", "0.70", "-0", "NaN", "Infinity", "-Infinity"],
+)
+def test_a_number_that_would_change_leaves_the_body_as_it_is(registry, number, where):
+    body = _with_number(number, where)
+    assert registry.normalize_request(body) == (body, False)
+    assert registry.total_requests == 0
+
+
+@pytest.mark.parametrize("number", ["0", "-1", "1.0", "0.7", "-0.0", "1e-07", "1e+16", "9" * 30])
+def test_a_number_that_stays_the_same_does_not_stop_the_registry(registry, number):
+    sent, _ = registry.normalize_request(_with_number(number))
+    assert b'"temperature":%s,' % number.encode() in sent
+    assert [tool["name"] for tool in json.loads(sent)["tools"]] == ["a", "b"]
+
+
+@pytest.mark.parametrize("number", ["1e400", "0.12345678901234567890", "1e0"])
+def test_the_proxy_sends_the_number_of_the_client_without_the_guard(proxy, monkeypatch, number):
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
+    body = _with_number(number)
+    assert proxy(body) == (200, body)
+
+
 def test_the_estimates_do_not_change_with_normalization(registry):
     from tokenpak.proxy.tokenpak_guard import estimator
 
