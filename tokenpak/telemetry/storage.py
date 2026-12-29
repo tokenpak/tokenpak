@@ -815,6 +815,8 @@ class TelemetryDB:
         model: Optional[str] = None,
         agent_id: Optional[str] = None,
         since_ts: Optional[float] = None,
+        trace_id: Optional[str] = None,
+        for_export: bool = False,
     ) -> list[dict[str, Any]]:
         """Return a paginated list of trace event summaries.
 
@@ -832,6 +834,10 @@ class TelemetryDB:
             Filter by agent identifier.
         since_ts:
             Only return events with ``ts >= since_ts``.
+        trace_id:
+            Only return the events of this trace.
+        for_export:
+            Also return what an export needs to tell a missing value from a 0.
         """
         conditions: list[str] = []
         params: list[Any] = []
@@ -848,8 +854,17 @@ class TelemetryDB:
         if since_ts is not None:
             conditions.append("ts >= ?")
             params.append(since_ts)
+        if trace_id is not None:
+            conditions.append("e.trace_id = ?")
+            params.append(trace_id)
 
         where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        more = """,
+            u.usage_source,
+            c.cost_source,
+            c.baseline_cost,
+            c.actual_input_tokens,
+            c.actual_cost   AS recalculated_cost"""
         sql = f"""
         SELECT
             e.trace_id,
@@ -864,7 +879,7 @@ class TelemetryDB:
             u.output_billed,
             u.total_tokens_billed,
             c.cost_total    AS actual_cost,
-            c.savings_total AS savings_total
+            c.savings_total AS savings_total{more if for_export else ""}
         FROM tp_events e
         LEFT JOIN tp_usage u ON u.trace_id = e.trace_id
         LEFT JOIN tp_costs c ON c.trace_id = e.trace_id

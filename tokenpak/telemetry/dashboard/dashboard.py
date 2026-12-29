@@ -94,10 +94,10 @@ class ExportTokenCounts(TypedDict):
 
 
 class ExportCost(TypedDict):
-    baseline: float
-    actual: float
-    savings: float
-    savings_pct: float
+    baseline: Optional[float]
+    actual: Optional[float]
+    savings: Optional[float]
+    savings_pct: Optional[float]
 
 
 class ExportTrace(TypedDict):
@@ -305,6 +305,7 @@ def _safe_list_traces(
     provider: Optional[str],
     model: Optional[str],
     agent: Optional[str],
+    for_export: bool = False,
 ) -> list[dict[str, object]]:
     """List traces, returning empty list on error. An empty filter is no filter."""
     try:
@@ -315,6 +316,7 @@ def _safe_list_traces(
             model=_stored_name(storage, "model", model) or None,
             agent_id=_stored_name(storage, "agent_id", agent) or None,
             since_ts=None,
+            **({"for_export": True} if for_export else {}),
         )
     except TypeError:
         # Older storage API without all params
@@ -739,6 +741,7 @@ def create_dashboard_router(
             provider if provider else None,
             model if model else None,
             agent if agent else None,
+            True,
         )
 
         filters = {
@@ -781,6 +784,7 @@ def create_dashboard_router(
             provider if provider else None,
             model if model else None,
             agent if agent else None,
+            True,
         )
 
         filters = {
@@ -807,17 +811,18 @@ def create_dashboard_router(
         from fastapi.responses import Response
 
         loop = asyncio.get_event_loop()
-        trace = await loop.run_in_executor(_executor, storage.get_trace, trace_id)
+        traces = await loop.run_in_executor(
+            _executor, lambda: storage.list_traces(limit=1, trace_id=trace_id, for_export=True)
+        )
 
-        if not trace:
+        if not traces:
             return Response(
                 content='{"error": "Trace not found"}',
                 status_code=404,
                 media_type="application/json",
             )
 
-        # The names, the status and the duration are in the event of the trace.
-        trace_data = _format_trace_for_export({**trace, **(trace.get("event") or {})})
+        trace_data = _format_trace_for_export(traces[0])
         json_content = _json_output.dumps(
             {
                 "export_metadata": _export_metadata({"trace_id": trace_id}, 1),
@@ -1179,27 +1184,63 @@ def _as_float(value: object) -> float:
     return 0.0
 
 
-def _format_trace_for_export(event: Mapping[str, object]) -> ExportTrace:
-    """Convert a telemetry event to export-ready dict, without a secret in its names."""
-    event = _redact_export_row(event)
+def _number(value: object) -> Optional[float]:
+    """The stored number, or None when there is none."""
+    if isinstance(value, (str, bytes, int, float)):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _format_trace_for_export(row: Mapping[str, object]) -> ExportTrace:
+    """Convert a row of ``list_traces(for_export=True)``, without a secret in its names.
+
+    The tables have a 0 for a number that nobody stored. The export has None for it.
+    """
+    row = _redact_export_row(row)
+
+    # The same numbers as "Raw Tok", "Out Tok", "Actual $" and "Savings $" on the audit page.
+    raw_input, output = row.get("input_billed"), row.get("output_billed")
+    if not raw_input and not output and row.get("usage_source") == "unknown":
+        raw_input = output = None
+    actual = _number(row.get("actual_cost"))
+    # A recalculation of the costs does not change the total that the page shows.
+    if not actual and (
+        row.get("cost_source") == "unknown" or _number(row.get("recalculated_cost"))
+    ):
+        actual = None
+    savings = _number(row.get("savings_total"))
+    baseline = _number(row.get("baseline_cost")) or None
+    if baseline is None:
+        if not savings:
+            savings = None  # Without a baseline, nobody calculated it.
+        elif actual is not None:
+            baseline = actual + savings  # As on the FinOps page.
+    percent = savings / baseline * 100 if savings is not None and baseline else None
+
+    def rounded(value: Optional[float], digits: int = 4) -> Optional[float]:
+        return None if value is None else round(value, digits)
+
     return {
-        "trace_id": event.get("trace_id", ""),
-        "timestamp": event.get("timestamp", ""),
-        "provider": event.get("provider", ""),
-        "model": event.get("model", ""),
+        "trace_id": row.get("trace_id", ""),
+        "timestamp": row.get("ts_iso") or "",
+        "provider": row.get("provider", ""),
+        "model": row.get("model", ""),
         "tokens": {
-            "raw_input": event.get("total_input_tokens", 0),
-            "compressed_input": event.get("compressed_tokens", 0),
-            "output": event.get("output_tokens", 0),
+            "raw_input": raw_input,
+            "compressed_input": row.get("actual_input_tokens") or None,
+            "output": output,
         },
         "cost": {
-            "baseline": round(_as_float(event.get("baseline_cost_usd", 0)), 4),
-            "actual": round(_as_float(event.get("cost_usd", 0)), 4),
-            "savings": round(_as_float(event.get("savings_usd", 0)), 4),
-            "savings_pct": round(_as_float(event.get("savings_pct", 0)), 1),
+            "baseline": rounded(baseline),
+            "actual": rounded(actual),
+            "savings": rounded(savings),
+            "savings_pct": rounded(percent, 1),
         },
-        "latency_ms": event.get("duration_ms", 0),
-        "status": event.get("status", "unknown"),
+        "latency_ms": row.get("duration_ms") or None,
+        "status": row.get("status", "unknown"),
         "data_source": "estimated",
     }
 

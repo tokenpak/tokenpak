@@ -273,7 +273,7 @@ def test_dashboard_export_keeps_a_number():
     pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
     from tokenpak.telemetry.dashboard.dashboard import _build_csv_export
 
-    event = {"cost_usd": -0.5, "savings_usd": "-0.25", "duration_ms": -3}
+    event = {"actual_cost": -0.5, "savings_total": "-0.25", "duration_ms": -3}
     text = _build_csv_export([event], {})
     (row,) = read(text[text.index("trace_id") :])
     found = [row[field] for field in ("actual_cost", "savings", "latency_ms")]
