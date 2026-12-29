@@ -265,6 +265,16 @@ describe('TIP Control-Plane TypeScript SDK', () => {
     expect(read('tokenpak_spend_guard_rolling_cap_blocked', undefined).retryable).toBe(false);
   });
 
+  test.each([0, 1e-7, 0.004, 0.009, 1.999, 2.5, 100])('sends the cost limit %d as it is', (cost) => {
+    const sent = /^\[TIP: max=\$(\S+)\]$/.exec(tipDirective({ maxCostUsd: cost }));
+    expect(Number(sent?.[1])).toBe(cost);
+  });
+
+  test.each([NaN, Infinity, -Infinity])('refuses the limit %d', (limit) => {
+    expect(() => tipDirective({ maxCostUsd: limit })).toThrow('finite');
+    expect(() => tipDirective({ maxTokens: limit })).toThrow('finite');
+  });
+
   test('parseRerouteHeaders & tipDirective helpers work cleanly', () => {
     const summary = parseRerouteHeaders({
       'X-TokenPak-Reroute': 'warn_reroute',

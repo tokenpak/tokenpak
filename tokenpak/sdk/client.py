@@ -25,6 +25,7 @@ import os
 import re
 import warnings
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Mapping, Optional, Sequence
 
 import httpx
@@ -36,6 +37,7 @@ from tokenpak.protocol.control_plane_contract import _HARD_STOPS
 from tokenpak.sdk.base import (
     TokenPakAdapterError,
     TokenPakAuthError,
+    TokenPakConfigError,
     TokenPakTimeoutError,
 )
 
@@ -48,7 +50,7 @@ DEFAULT_PROXY_URL = "http://127.0.0.1:8766"
 
 
 class SpendGuardBlockedError(TokenPakAdapterError):
-    """Raised when TIP Spend Guard pauses or hard-blocks a request (HTTP 402).
+    """Raised when TokenPakGuard pauses or hard-blocks a request (HTTP 402).
 
     With HTTP 503 the guard could not check the request, for example because it is busy.
 
@@ -419,23 +421,18 @@ class RerouteHeaderSummary:
 
 
 def parse_reroute_headers(headers: Mapping[str, Any]) -> Optional[RerouteHeaderSummary]:
-    """Parse ``X-TokenPak-Reroute*`` headers from an HTTP response mapping."""
+    """Parse ``X-TokenPak-Reroute*`` headers. ``None`` when they have no recommendation."""
     low = {str(k).lower(): str(v) for k, v in headers.items()}
     action = low.get("x-tokenpak-reroute", "").strip()
     if not action:
         return None
-    savings_usd: Optional[float] = None
-    if "x-tokenpak-reroute-savings-usd" in low:
+    savings: list[Optional[float]] = []
+    for unit in ("usd", "pct"):
         try:
-            savings_usd = float(low["x-tokenpak-reroute-savings-usd"])
+            savings.append(_safe_float(low.get(f"x-tokenpak-reroute-savings-{unit}"), default=None))
         except ValueError:
-            pass
-    savings_pct: Optional[float] = None
-    if "x-tokenpak-reroute-savings-pct" in low:
-        try:
-            savings_pct = float(low["x-tokenpak-reroute-savings-pct"])
-        except ValueError:
-            pass
+            savings.append(None)
+    savings_usd, savings_pct = savings
     break_even: Optional[int] = None
     if "x-tokenpak-reroute-break-even-turns" in low:
         try:
@@ -464,6 +461,18 @@ def parse_reroute_headers(headers: Mapping[str, Any]) -> Optional[RerouteHeaderS
     )
 
 
+def _cost_text(limit: float) -> str:
+    """Two decimals, or more when these would change the limit: 0.004 is not 0.00."""
+    try:
+        cost = float(limit)
+    except OverflowError:
+        cost = math.inf
+    if not math.isfinite(cost):  # The guard would find no request above it.
+        raise TokenPakConfigError("The cost limit of a directive must be a finite number.")
+    text = f"{cost:.2f}"
+    return text if float(text) == cost else format(Decimal(repr(cost)), "f")
+
+
 def tip_directive(
     *,
     allow: Optional[str] = None,
@@ -489,7 +498,7 @@ def tip_directive(
         parts.append(f"bypass={'on' if bypass else 'off'}")
     cost_cap = max_cost if max_cost is not None else max_cost_usd
     if cost_cap is not None:
-        parts.append(f"max=${float(cost_cap):.2f}")
+        parts.append(f"max=${_cost_text(cost_cap)}")
     elif max_tokens is not None:
         parts.append(f"max={int(max_tokens)}")
     if reroute:
@@ -545,6 +554,20 @@ def _resolve_proxy_url(base_url: Optional[str]) -> str:
     return url.rstrip("/")
 
 
+def _addresses(base_url: Optional[str], http_client: Any) -> tuple[str, str]:
+    """The address of the proxy, and what to put in front of a path.
+
+    The address of a client that the caller passed wins: its credentials belong there.
+    """
+    if http_client is None:
+        return _resolve_proxy_url(base_url), ""
+    own = str(http_client.base_url).rstrip("/")
+    if own:
+        return own, ""
+    resolved = _resolve_proxy_url(base_url)
+    return resolved, resolved
+
+
 def _base_headers(
     *,
     auth_token: Optional[str],
@@ -582,7 +605,7 @@ def _handle_http_response(resp: httpx.Response) -> dict[str, Any]:
     typed = parse_control_plane_error(resp.status_code, payload)
     if typed is not None:
         raise typed
-    if resp.status_code >= 400:
+    if resp.status_code >= 300:  # A redirect is no answer either.
         raise TokenPakAdapterError(
             f"TokenPak proxy returned HTTP {resp.status_code}.",
             status_code=resp.status_code,
@@ -606,7 +629,7 @@ class TokenPakClient:
         timeout_s: float = 30.0,
         http_client: Optional[httpx.Client] = None,
     ) -> None:
-        self.base_url = _resolve_proxy_url(base_url)
+        self.base_url, self._prefix = _addresses(base_url, http_client)
         self.auth_token = auth_token
         self.session_id = session_id
         self.agent_id = agent_id
@@ -632,13 +655,14 @@ class TokenPakClient:
         params: Optional[Mapping[str, Any]] = None,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None  # Without an answer, nothing of the previous one stays.
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = self._client.get(path, params=params, headers=hdrs)
+            resp = self._client.get(self._prefix + path, params=params, headers=hdrs)
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"GET {path} timed out after {self.timeout_s}s.") from exc
         except httpx.HTTPError as exc:
@@ -653,13 +677,14 @@ class TokenPakClient:
         *,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None  # Without an answer, nothing of the previous one stays.
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = self._client.post(path, json=dict(body), headers=hdrs)
+            resp = self._client.post(self._prefix + path, json=dict(body), headers=hdrs)
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"POST {path} timed out after {self.timeout_s}s.") from exc
         except httpx.HTTPError as exc:
@@ -796,7 +821,7 @@ class AsyncTokenPakClient:
         timeout_s: float = 30.0,
         http_client: Optional[httpx.AsyncClient] = None,
     ) -> None:
-        self.base_url = _resolve_proxy_url(base_url)
+        self.base_url, self._prefix = _addresses(base_url, http_client)
         self.auth_token = auth_token
         self.session_id = session_id
         self.agent_id = agent_id
@@ -822,13 +847,14 @@ class AsyncTokenPakClient:
         params: Optional[Mapping[str, Any]] = None,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None  # Without an answer, nothing of the previous one stays.
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = await self._client.get(path, params=params, headers=hdrs)
+            resp = await self._client.get(self._prefix + path, params=params, headers=hdrs)
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"GET {path} timed out after {self.timeout_s}s.") from exc
         except httpx.HTTPError as exc:
@@ -843,13 +869,14 @@ class AsyncTokenPakClient:
         *,
         session_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        self.last_reroute = None  # Without an answer, nothing of the previous one stays.
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
         )
         try:
-            resp = await self._client.post(path, json=dict(body), headers=hdrs)
+            resp = await self._client.post(self._prefix + path, json=dict(body), headers=hdrs)
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"POST {path} timed out after {self.timeout_s}s.") from exc
         except httpx.HTTPError as exc:

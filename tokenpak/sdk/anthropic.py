@@ -158,6 +158,7 @@ class AnthropicAdapter(TokenPakAdapter):
         }
 
         self.logger.debug("send POST %s model=%s", url, prepared_request.get("model"))
+        self.last_reroute = self.last_request_id = None
         t0 = time.monotonic()
 
         try:

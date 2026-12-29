@@ -200,8 +200,14 @@ function tipDirective(options) {
     if (options.bypass) {
         parts.push('bypass=on');
     }
+    for (const limit of [options.maxCostUsd, options.maxTokens]) {
+        if (limit !== undefined && !Number.isFinite(limit)) {
+            // The guard would find no request above it.
+            throw new Error('tipDirective() requires a finite number as a limit.');
+        }
+    }
     if (options.maxCostUsd !== undefined) {
-        parts.push(`max=$${options.maxCostUsd.toFixed(2).replace(/\.?0+$/, '')}`);
+        parts.push(`max=$${options.maxCostUsd}`);
     }
     if (options.maxTokens !== undefined) {
         parts.push(`max=${Math.trunc(options.maxTokens)}_tokens`);

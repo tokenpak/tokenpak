@@ -159,6 +159,7 @@ class OpenAIAdapter(TokenPakAdapter):
         }
 
         self.logger.debug("%s POST %s model=%s", op_name, url, payload.get("model"))
+        self.last_reroute = self.last_request_id = None
         t0 = time.monotonic()
 
         try:

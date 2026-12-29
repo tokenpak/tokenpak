@@ -66,6 +66,8 @@ const prompt = prependTipDirective('Continue anyway', {
 });
 ```
 
+A cost limit is sent without rounding. `NaN` and infinity are refused.
+
 ### Handling HTTP 402 Interventions
 
 ```typescript
