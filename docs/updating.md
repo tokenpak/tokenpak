@@ -52,6 +52,11 @@ latest public version, and skipped release. The check is a bodyless HTTPS GET to
 completion, usage, credential, file, tool-inventory, vault, or proxy-log data.
 Ordinary network transport metadata remains visible to PyPI.
 
+If the newest release needs a newer Python than yours, TokenPak offers the newest
+release that your Python can install. One line names the release that you cannot
+install and the Python that it needs. The daily check shows this line once for each
+request to PyPI.
+
 Manage the saved preference without making a request:
 
 ```bash
@@ -102,8 +107,9 @@ tokenpak update --core-only # Skip config merge
 
 1. Check PyPI for latest `tokenpak` version
 2. Download and install with the program that installed TokenPak (pip, pipx or uv)
-3. If proxy was running → restart it
-4. Refresh the configured TokenPak version lock with the new version and hash
+3. Read the version that is installed now. If the program changed nothing, say so and stop here
+4. If proxy was running → restart it
+5. Refresh the configured TokenPak version lock with the new version and hash
 
 ## Multi-Agent Environments
 

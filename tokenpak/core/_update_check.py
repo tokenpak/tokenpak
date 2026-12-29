@@ -16,6 +16,29 @@ PYPI_VERSION_METADATA_URL = "https://pypi.org/pypi/tokenpak/json"
 _MAX_RESPONSE_BYTES = 1024 * 1024
 
 
+class LatestVersion(str):
+    """The newest version for this Python, and what is known of a newer one.
+
+    ``newer`` is the newest release of all, if it needs another Python, and
+    ``needs`` is the Python that PyPI names for it. Both are empty if there is none.
+    """
+
+    newer: str = ""
+    needs: str = ""
+
+    @property
+    def notice(self) -> str:
+        """One line for the user about the release that this Python cannot install."""
+        if not self.newer:
+            return ""
+        return _needs_another_python(self.newer, self.needs)
+
+
+def _needs_another_python(version: str, needs: str) -> str:
+    python = ".".join(str(part) for part in sys.version_info[:3])
+    return f"TokenPak {version} exists, but it needs Python {needs}. This is Python {python}."
+
+
 class _RejectRedirects(urllib.request.HTTPRedirectHandler):
     """Keep the constitutionally permitted request on its exact endpoint."""
 
@@ -69,7 +92,7 @@ def _latest_for_this_python(payload: dict[str, Any]) -> str | None:
     return str(max(found)) if found else None
 
 
-def fetch_latest_pypi_version(timeout: float = 5.0) -> str:
+def fetch_latest_pypi_version(timeout: float = 5.0) -> LatestVersion:
     """Fetch and validate the latest public TokenPak version for this Python from PyPI.
 
     The request is a bodyless HTTPS GET to one exact URL. Redirects are
@@ -98,11 +121,19 @@ def fetch_latest_pypi_version(timeout: float = 5.0) -> str:
     if not isinstance(info, dict):
         raise ValueError("PyPI update metadata has no info object")
     value = info.get("version")
-    if not _runs_on_this_python(info.get("requires_python")):
-        value = _latest_for_this_python(payload)
     if not isinstance(value, str) or not value.strip():
         raise ValueError("PyPI update metadata has no version")
     try:
-        return str(Version(value.strip()))
+        newest = str(Version(value.strip()))
     except InvalidVersion as exc:
         raise ValueError("PyPI update metadata has an invalid version") from exc
+    requires = info.get("requires_python")
+    if _runs_on_this_python(requires):
+        return LatestVersion(newest)
+    needs = str(SpecifierSet(requires))
+    installable = _latest_for_this_python(payload)
+    if installable is None:
+        raise ValueError(_needs_another_python(newest, needs))
+    latest = LatestVersion(installable)
+    latest.newer, latest.needs = newest, needs
+    return latest

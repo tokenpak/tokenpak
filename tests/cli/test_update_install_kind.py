@@ -18,6 +18,7 @@ import pytest
 from tokenpak import _cli_core
 from tokenpak._python_spawn import python_module_command
 from tokenpak.cli.commands import uninstall
+from tokenpak.core import _update_check
 from tokenpak.core.runtime import _installation, update_pending
 
 PIP = tuple(python_module_command("pip"))
@@ -33,6 +34,8 @@ class Computer:
         self.options: dict = {}
         self.answer = SimpleNamespace(returncode=0, stdout="", stderr="")
         self.direct_url = None
+        #: What a new process finds after the command of the package manager.
+        self.found = SimpleNamespace(returncode=0, stdout="1.37.0\n", stderr="")
         prefix.mkdir(parents=True)
         monkeypatch.setattr(sys, "prefix", str(prefix))
         monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-m", "tokenpak", "update"])
@@ -54,6 +57,8 @@ class Computer:
         )
 
     def _run(self, command, **options):
+        if "version('tokenpak')" in command[-1]:
+            return self.found
         self.started.append(list(command))
         self.options = options
         return self.answer
@@ -299,7 +304,7 @@ def test_update_uses_uv(computer, monkeypatch, capsys):
     assert update(monkeypatch) is None
     assert computer.started == [command]
     assert computer.options["cwd"] == str(computer.prefix)
-    assert "tokenpak updated with uv tool" in capsys.readouterr().out
+    assert "tokenpak updated with uv tool to 1.37.0" in capsys.readouterr().out
     # A failure of uv is the end. It is no reason to start pip.
     computer.started.clear()
     computer.answer.returncode, computer.answer.stderr = 2, "externally-managed-environment"
@@ -319,6 +324,111 @@ def test_update_changes_nothing_when_pro_would_break(computer, monkeypatch, caps
     assert "Not updated: " in output and "Update complete" not in output
     assert ("Run this yourself" in output) == ("tokenpak==1.37.0" in output) == bool(latest)
     assert computer.started == []
+
+
+def install_kind(computer, monkeypatch, kind):
+    if kind == "uv tool":
+        computer.uv_tool()
+    elif kind == "pipx":
+        (computer.prefix / "pipx_metadata.json").write_text("{}")
+    elif kind == "uv pip":
+        monkeypatch.setattr(_installation.importlib.util, "find_spec", lambda _name: None)
+    assert _installation.manager() == kind
+
+
+@pytest.fixture
+def after(monkeypatch):
+    """What an update does after the package manager: a lock, a cache and a restart."""
+    done = SimpleNamespace(locks=[], caches=[], restarts=[])
+
+    def run(latest="1.37.0", **options):
+        monkeypatch.setattr(update_pending, "detect", update_pending.PendingUpdate)
+        monkeypatch.setattr("tokenpak.__version__", "1.36.1")
+        monkeypatch.setattr(_cli_core, "_get_proxy_version", lambda: {"version": "1.36.1"})
+        monkeypatch.setattr(_cli_core, "_write_update_cache", lambda *a, **k: done.caches.append(a))
+        monkeypatch.setattr(_cli_core, "_save_lock", done.locks.append)
+        monkeypatch.setattr(_cli_core, "_TOKENPAK_CFG", SimpleNamespace(read_text=lambda: "{}"))
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: done.restarts.append(a))
+
+        def ask(timeout):
+            if latest is None:
+                raise OSError("offline")
+            return latest
+
+        monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", ask)
+        return _cli_core.cmd_update(argparse.Namespace(**options))
+
+    done.run = run
+    done.nothing = lambda: (done.locks, done.caches, done.restarts) == ([], [], [])
+    return done
+
+
+@pytest.mark.parametrize("kind", ["pip", "uv pip", "uv tool", "pipx"])
+@pytest.mark.parametrize("stdout", ["1.36.1\n", "1.35.0\n", "", "not a version\n"])
+def test_no_success_without_the_new_version(computer, monkeypatch, capsys, after, kind, stdout):
+    """Each of these programs also ends without an error when it changes nothing."""
+    install_kind(computer, monkeypatch, kind)
+    computer.found.stdout = stdout
+    assert after.run() == 1
+    output = capsys.readouterr().out
+    assert len(computer.started) == 1
+    assert f"{kind} ended without an error, but TokenPak" in output
+    assert "✓" not in output and "Update complete" not in output
+    assert after.nothing()
+
+
+def test_no_success_when_the_version_cannot_be_read(computer, capsys, after):
+    computer.found.returncode = 1
+    assert after.run() == 1
+    assert "cannot read which version" in capsys.readouterr().out
+    assert after.nothing()
+
+
+@pytest.mark.parametrize("kind", ["pip", "uv pip", "uv tool", "pipx"])
+@pytest.mark.parametrize("latest", ["1.37.0", "1.38.0", None])
+def test_success_names_the_installed_version(computer, monkeypatch, capsys, after, kind, latest):
+    """PyPI can name a release that an index of the user does not have yet."""
+    install_kind(computer, monkeypatch, kind)
+    assert after.run(latest) is None
+    output = capsys.readouterr().out
+    assert "✓ tokenpak updated" in output and "to 1.37.0" in output
+    assert [lock["proxyVersion"] for lock in after.locks] == ["1.37.0"]
+    assert len(after.restarts) == 1
+
+
+def test_an_unknown_newest_version_and_no_change(computer, capsys, after):
+    computer.found.stdout = "1.36.1\n"
+    assert after.run(None) is None
+    output = capsys.readouterr().out
+    assert "No change: TokenPak 1.36.1 is still installed." in output
+    assert "Update complete" not in output
+    assert after.nothing()
+
+
+@pytest.mark.parametrize("options", [{}, {"check": True}, {"dry_run": True}])
+def test_a_release_for_a_newer_python_is_named_but_not_offered(computer, capsys, after, options):
+    latest = _update_check.LatestVersion("1.36.1")
+    latest.newer, latest.needs = "1.40.0", ">=3.99"
+    assert after.run(latest, **options) is None
+    output = capsys.readouterr().out
+    assert output.count("TokenPak 1.40.0 exists, but it needs Python >=3.99.") == 1
+    assert "Upgrade available" not in output and "Would run" not in output
+    assert computer.started == []
+    assert after.nothing()
+
+
+def test_the_release_that_fits_is_installed(computer, capsys, after):
+    latest = _update_check.LatestVersion("1.37.0")
+    latest.newer, latest.needs = "1.40.0", ">=3.99"
+    assert after.run(latest) is None
+    output = capsys.readouterr().out
+    assert "Upgrade available: 1.36.1 → 1.37.0" in output
+    assert output.count("1.40.0") == 1
+    assert [lock["proxyVersion"] for lock in after.locks] == ["1.37.0"]
+
+
+def test_the_installed_version_comes_from_a_new_process():
+    assert _cli_core._installed_version() == importlib.metadata.version("tokenpak")
 
 
 def remove(monkeypatch, capsys, tmp_path, *, answers=(), proxy=None, **options):

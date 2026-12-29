@@ -612,17 +612,65 @@ def test_latest_version_is_one_that_this_python_can_install(monkeypatch):
             return _MetadataResponse(payload)
 
     monkeypatch.setattr(_update_check.urllib.request, "build_opener", lambda *a: _Opener())
-    assert _update_check.fetch_latest_pypi_version() == "1.39.1"
+    latest = _update_check.fetch_latest_pypi_version()
+    assert latest == "1.39.1"
+    python = ".".join(str(part) for part in sys.version_info[:3])
+    assert latest.notice == (
+        f"TokenPak 1.40.0 exists, but it needs Python >=99. This is Python {python}."
+    )
 
     for allowed in (">=3.8", None, "", "not a specifier"):
         payload["info"]["requires_python"] = allowed
-        assert _update_check.fetch_latest_pypi_version() == "1.40.0"
+        latest = _update_check.fetch_latest_pypi_version()
+        assert (latest, latest.notice) == ("1.40.0", "")
 
     payload["info"]["requires_python"] = ">=99"
     for releases in ({}, None, [], {"1.40.0": files(">=99")}):
         payload["releases"] = releases
-        with pytest.raises(ValueError, match="no version"):
+        with pytest.raises(
+            ValueError,
+            match=r"TokenPak 1\.40\.0 exists, but it needs Python >=99\. This is Python 3\.",
+        ):
             _update_check.fetch_latest_pypi_version()
+
+
+def _latest(version, newer):
+    latest = _update_check.LatestVersion(version)
+    latest.newer, latest.needs = newer, ">=3.99"
+    return latest
+
+
+def test_daily_notice_names_a_release_for_a_newer_python_once(monkeypatch, tmp_path, capsys):
+    path = _cache_at(monkeypatch, tmp_path)
+    assert _cli_core._set_automatic_update_checks(True)
+    monkeypatch.setattr("tokenpak.__version__", "1.39.1")
+    monkeypatch.setattr(_cli_core, "_update_nudge_allowed", lambda *a, **k: True)
+    monkeypatch.setattr(builtins, "input", lambda _text: pytest.fail("no upgrade to offer"))
+    answer = _latest("1.39.1", "1.40.0")
+    monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", lambda timeout: answer)
+
+    _cli_core._maybe_prompt_for_update("status")
+    shown = capsys.readouterr().out.strip().splitlines()
+    assert shown == [answer.notice]
+    assert "TokenPak 1.40.0 exists, but it needs Python >=3.99." in shown[0]
+    assert json.loads(path.read_text())["latest"] == "1.39.1"
+
+    _cli_core._maybe_prompt_for_update("status")
+    assert capsys.readouterr().out == ""
+
+
+def test_daily_notice_still_offers_the_release_that_fits(monkeypatch, tmp_path, capsys):
+    _cache_at(monkeypatch, tmp_path)
+    assert _cli_core._set_automatic_update_checks(True)
+    monkeypatch.setattr("tokenpak.__version__", "1.39.1")
+    monkeypatch.setattr(_cli_core, "_update_nudge_allowed", lambda *a, **k: True)
+    monkeypatch.setattr(builtins, "input", lambda _text: "s")
+    answer = _latest("1.39.2", "1.40.0")
+    monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", lambda timeout: answer)
+    _cli_core._maybe_prompt_for_update("status")
+    shown = capsys.readouterr().out
+    assert answer.notice in shown
+    assert "TokenPak 1.39.2 is available (you have 1.39.1)" in shown
 
 
 def test_core_redirect_handler_fails_closed():

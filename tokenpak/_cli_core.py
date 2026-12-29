@@ -1689,7 +1689,7 @@ def cmd_logs(args: CommandArgs) -> None:
 
 # ── End Progressive Disclosure ────────────────────────────────────────────────
 
-from ._python_spawn import python_module_command
+from ._python_spawn import python_code_command, python_module_command
 from .compression.processors import get_processor
 from .compression.wire import pack
 from .core.registry import LEGACY_CWD_DB_PATH, Block, BlockRegistry
@@ -6738,6 +6738,18 @@ def _fetch_latest_pypi_version(timeout: float = 5.0) -> str:
     return fetch_latest_pypi_version(timeout=timeout)
 
 
+def _newer_release_notice(latest: Optional[str], current: str) -> str:
+    """One line about a newer release that this Python cannot install, or nothing."""
+    from packaging.version import Version
+
+    from tokenpak.core._update_check import LatestVersion
+
+    if isinstance(latest, LatestVersion) and latest.newer:
+        if Version(latest.newer) > Version(current):
+            return latest.notice
+    return ""
+
+
 def _latest_for_update_nudge(
     now: Optional[float] = None,
 ) -> Tuple[Optional[str], JsonObject]:
@@ -6832,6 +6844,10 @@ def _maybe_prompt_for_update(command: str, machine_output: bool = False) -> None
         from packaging.version import InvalidVersion, Version
 
         from tokenpak import __version__ as current
+
+        # Only the answer of PyPI has this, not the cache, so it shows once per check.
+        if notice := _newer_release_notice(latest, current):
+            print(f"\n{notice}")
 
         try:
             if Version(latest) <= Version(current):
@@ -6932,6 +6948,20 @@ def _pip_upgrade_tokenpak(upgrade: "PackageCommand", verbose: bool = True) -> Tu
     return False, "pip", (result.stderr or result.stdout or "")[:400]
 
 
+def _installed_version() -> Optional[str]:
+    """Return the version that a new process of this Python finds, or None."""
+    import subprocess as _sp
+
+    from packaging.version import InvalidVersion, Version
+
+    code = "from importlib.metadata import version; print(version('tokenpak'))"
+    try:
+        done = _sp.run(python_code_command(code), capture_output=True, text=True, timeout=60)
+        return str(Version(done.stdout.strip())) if done.returncode == 0 else None
+    except (OSError, _sp.SubprocessError, InvalidVersion):
+        return None
+
+
 def cmd_update(args: CommandArgs) -> int | None:
     """Update TokenPak proxy and CLI to latest."""
     import subprocess as _sp
@@ -7009,6 +7039,8 @@ def cmd_update(args: CommandArgs) -> int | None:
     print(f"  Current : {current_ver}")
     if latest:
         print(f"  Latest  : {latest}")
+        if notice := _newer_release_notice(latest, current_ver):
+            print(f"  {notice}")
         if _PV(current_ver) == _PV(latest):
             print("  ✓ Already up to date!")
             if not force:
@@ -7048,13 +7080,35 @@ def cmd_update(args: CommandArgs) -> int | None:
 
     print("\nUpdating TokenPak...")
     ok, method, detail = _pip_upgrade_tokenpak(upgrade)
+    installed = current_ver
     if ok:
-        if method == "pip-bsp":
-            print("  ✓ tokenpak updated (user site, --break-system-packages)")
+        # A package manager also ends without an error when it changes nothing.
+        found = _installed_version()
+        if found is None:
+            print(
+                f"  ✗ {method} ended without an error, but TokenPak cannot read which "
+                "version is installed now."
+            )
+            return 1
+        installed = found
+        unchanged = _PV(installed) == _PV(current_ver)
+        if latest and _PV(installed) < _PV(latest) and _PV(installed) <= _PV(current_ver):
+            print(
+                f"  ✗ Not updated: {method} ended without an error, but TokenPak {installed} "
+                f"is installed, not {latest}."
+            )
+            return 1
+        if unchanged and not latest:
+            print(f"  No change: TokenPak {installed} is still installed.")
+            return None
+        if unchanged:
+            print(f"  ✓ tokenpak {installed} is installed, as before")
+        elif method == "pip-bsp":
+            print(f"  ✓ tokenpak updated (user site, --break-system-packages) to {installed}")
         elif method != "pip":
-            print(f"  ✓ tokenpak updated with {method}")
+            print(f"  ✓ tokenpak updated with {method} to {installed}")
         else:
-            print("  ✓ tokenpak updated")
+            print(f"  ✓ tokenpak updated to {installed}")
     elif method not in ("pip", "pip-bsp"):
         print(f"  ✗ {method} upgrade failed: {detail or 'unknown error'}")
         print(f"    {upgrade.first}Retry with: {upgrade.text}")
@@ -7070,7 +7124,7 @@ def cmd_update(args: CommandArgs) -> int | None:
         )
         return 1
 
-    _write_update_cache(latest or current_ver, skipped_version=None)
+    _write_update_cache(latest or installed, skipped_version=None)
 
     # Restart proxy if it was running
     if proxy_running and not core_only:
@@ -7092,7 +7146,7 @@ def cmd_update(args: CommandArgs) -> int | None:
 
         meta = _json_object(cfg.get("meta"))
         lock: JsonObject = {
-            "proxyVersion": latest or current_ver,
+            "proxyVersion": installed,
             "configVersion": meta.get("configVersion", "unknown"),
             "configHash": _compute_config_hash(cfg),
             "lockedAt": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
