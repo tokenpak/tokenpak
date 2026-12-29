@@ -10393,8 +10393,11 @@ def cmd_demo(args: CommandArgs) -> None:
 
         result = seed_demo_data(count=args.seed_count, hours=args.seed_hours)
         print(f"✅ Seeded {result['events']} demo events")
+        if result["events"] < args.seed_count:
+            print("   Stopped at the size limit. Run `tokenpak demo --clear` to start again.")
         print(f"   Cache hit rate: {result['cache_hit_rate'] * 100:.1f}%")
-        print(f"   Total events now: {result['total_events']}")
+        if result["total_events"] is not None:
+            print(f"   Total events now: {result['total_events']}")
         print(f"   Total cache-read: {result['cache_read_total']:,}")
         print()
         print("Dashboard should now show demo data with realistic patterns.")
@@ -10406,7 +10409,15 @@ def cmd_demo(args: CommandArgs) -> None:
 
         result = clear_demo_data()
         print(f"✅ Cleared {result['deleted_events']} demo events")
-        print(f"   Remaining events: {result['remaining_events']}")
+        if result["remaining_events"] is None:
+            print("   The compression log is at its size limit and was not counted")
+        else:
+            print(f"   Remaining events: {result['remaining_events']}")
+        if result["old_demo_events"]:
+            print(
+                f"   {result['old_demo_events']} demo events of an older version stay in the "
+                "compression log and are left out"
+            )
         if result["remaining_events"] == 0:
             print("   Dashboard is now empty (ready for real traffic)")
         return

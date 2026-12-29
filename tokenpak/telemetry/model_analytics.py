@@ -17,6 +17,7 @@ from typing import Dict, Optional
 
 from tokenpak.telemetry._proxy_stats import (
     CompressionStats,  # noqa: F401 - released module name
+    _default_demo_path,
     default_log_path,
 )
 
@@ -151,8 +152,8 @@ class ModelStats:
         }
 
 
-def _read_model_events(path: Path, limit: int) -> deque[ModelStats]:
-    """Read the latest supported request records from the active log."""
+def _read_model_events(path: Path, limit: int, *, demo: bool = True) -> deque[ModelStats]:
+    """Read the latest supported request records, without demo records if *demo* is false."""
     events: deque[ModelStats] = deque(maxlen=max(0, limit))
     if limit <= 0:
         return events
@@ -166,6 +167,8 @@ def _read_model_events(path: Path, limit: int) -> deque[ModelStats]:
                     continue
 
                 if not isinstance(event, dict) or "event" in event:
+                    continue
+                if not demo and event.get("is_demo") is True:
                     continue
                 if not any(
                     key in event
@@ -233,9 +236,20 @@ class ModelAnalyzer:
         self.stats_by_model: Dict[str, ModelStats] = {}
 
     def load_from_file(self, limit: int = 1000) -> Dict[str, ModelStats]:
-        """Load and aggregate the latest requests from the active stats JSONL file."""
+        """Load and aggregate the latest requests from the active stats JSONL file.
+
+        For the default log, seeded demo records come from their own file and fill
+        only the room that real requests leave. Demo records that an older version
+        wrote into the log itself are left out.
+        """
         self.stats_by_model = {}
-        for event in _read_model_events(Path(self.log_path), limit):
+        path = Path(self.log_path)
+        if path == default_log_path():
+            events = _read_model_events(_default_demo_path(), limit)
+            events.extend(_read_model_events(path, limit, demo=False))
+        else:
+            events = _read_model_events(path, limit)
+        for event in events:
             stats = self.stats_by_model.setdefault(event.model_name, ModelStats(event.model_name))
             stats.requests += event.requests
             stats.input_tokens += event.input_tokens

@@ -187,6 +187,7 @@ _MIGRATION_STATE_FILES: frozenset[str] = frozenset(
         "compression_events.jsonl",
         "dashboard_token",
         "debug.json",
+        "demo_events.jsonl",
         "error_patterns.json",
         "failure_signatures.json",
         "goal_state.json",

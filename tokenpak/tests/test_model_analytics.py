@@ -338,6 +338,10 @@ def test_load_default_log_with_legacy_request_demo_and_shutdown(tmp_path, monkey
             "latency_ms": 10,
         },
     ]
+    # Demo records have a file of their own. One in the log is from an older version.
+    demo = records.pop()
+    log.with_name("demo_events.jsonl").write_text(json.dumps(demo) + "\n", encoding="utf-8")
+    records.append({"model": "old-demo", "input_tokens": 1, "is_demo": True})
     log.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
     assert collector.flush_shutdown_record({"event": "shutdown", "session_requests": 100})
     analyzer = ModelAnalyzer()
@@ -366,14 +370,14 @@ def test_load_default_log_with_legacy_request_demo_and_shutdown(tmp_path, monkey
             "gpt-4o",
             requests=1,
             input_tokens=80,
-            output_tokens=10,
-            cache_hits=1,
-            cache_read_tokens=50,
+            output_tokens=20,
             errors=1,
-            total_latency_ms=10,
+            total_latency_ms=20,
         )
     }
     log.unlink()
+    assert analyzer.load_from_file()["gpt-4o"].requests == 1
+    log.with_name("demo_events.jsonl").unlink()
     assert analyzer.load_from_file() == {}
 
 
