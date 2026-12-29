@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Which token limits of TokenPakGuard apply to a model, for the summary and the doctor."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Optional
+
+from tokenpak.core._ledger_time import requests_since
+from tokenpak.telemetry._sqlite_uri import connect_readonly
+
+from ._context_window import get_model_max_context
+from .policy import SpendGuardConfig, _user_fixed_limits
+
+__all__: list[str] = []
+
+WINDOW, USER, BUILT_IN = "window_percent", "user_fixed_limit", "default_fixed_limit"
+_COUNTS = {WINDOW: "input", USER: "input + output", BUILT_IN: "input + output"}
+_NAMES = {USER: "your fixed limit", BUILT_IN: "default fixed limit"}
+
+
+def model_limits(cfg: SpendGuardConfig, model: str) -> dict[str, Any]:
+    """The rules that hold or refuse a request of this model by its tokens.
+
+    ``hold`` and ``hard_stop`` have one entry for each rule. The first one that a
+    request reaches counts.
+    """
+    window = get_model_max_context(model)
+    hold: list[tuple[str, int]] = []
+    hard: list[tuple[str, int]] = []
+    if window:
+        hold.append((WINDOW, int(window * cfg.default_context_window_percent / 100.0)))
+        hard.append((WINDOW, int(window * cfg.hard_stop_context_window_percent / 100.0)))
+        user_hold, user_hard = _user_fixed_limits(cfg, model, window)
+        hold += [(USER, user_hold)] if user_hold is not None else []
+        hard += [(USER, user_hard)] if user_hard is not None else []
+    else:
+        user = cfg.user_block_tokens is not None
+        hold.append((USER if user else BUILT_IN, min(cfg.block_tokens, cfg.hard_block_tokens)))
+        if cfg.hard_block_tokens > 0:
+            user = cfg.user_hard_block_tokens is not None
+            hard.append((USER if user else BUILT_IN, cfg.hard_block_tokens))
+    rules = [rule for rule in (WINDOW, USER, BUILT_IN) if rule in {name for name, _ in hold + hard}]
+    percents = {
+        "hold": cfg.default_context_window_percent,
+        "hard stop": cfg.hard_stop_context_window_percent,
+    }
+    return {
+        "model": model,
+        "context_window": window,
+        "rules": rules,
+        "hold": [_entry(*limit) for limit in hold],
+        "hard_stop": [_entry(*limit) for limit in hard],
+        "text": "; ".join(
+            f"{label} at {tokens:,} {_COUNTS[rule]} tokens ("
+            + (f"{percents[label]}% of the window" if rule == WINDOW else _NAMES[rule])
+            + ")"
+            for label, limits in (("hold", hold), ("hard stop", hard))
+            for rule, tokens in limits
+        ),
+    }
+
+
+def _entry(rule: str, tokens: int) -> dict[str, Any]:
+    return {"rule": rule, "tokens": tokens, "counts": _COUNTS[rule]}
+
+
+def recent_model_limits(
+    cfg: SpendGuardConfig, db_path: str | Path, hours: Optional[int], *, most: int = 10
+) -> list[dict[str, Any]]:
+    """:func:`model_limits` of the models in the request ledger, the last used one first.
+
+    ``hours`` None is all time. A ledger that cannot be read gives an empty list.
+    """
+    where, params = requests_since(hours * 3600.0) if hours else ("1", [])
+    try:
+        if not Path(db_path).is_file():
+            return []
+        with closing(connect_readonly(str(db_path), timeout=2.0)) as conn:
+            rows = conn.execute(
+                "SELECT model FROM requests "  # nosec B608 - fixed text
+                f"WHERE {where} AND model NOT IN ('', 'unknown')"
+                " GROUP BY model ORDER BY MAX(rowid) DESC LIMIT ?",
+                [*params, most],
+            ).fetchall()
+    except (sqlite3.Error, OSError, OverflowError):
+        return []
+    return [model_limits(cfg, str(model)) for (model,) in rows]

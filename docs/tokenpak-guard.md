@@ -32,7 +32,7 @@ tokenpak_guard:  # legacy alias: spend_guard:
  hard_stop_context_window_percent: 100 # terminal block at or above this point
  warn_tokens: 100000 # advisory only — no UX surface yet
  warn_cost_usd: 2.0
- block_tokens: 500000 # hold when the context window is unavailable
+ block_tokens: 500000 # hold when the context window is unavailable (see "Fixed token limits")
  hard_block_tokens: 1000000 # hard stop when the context window is unavailable
  block_cost_usd: 0.0 # opt-in per-request hold
  hard_block_cost_usd: 0.0 # opt-in per-request hard stop
@@ -61,7 +61,9 @@ directive can release the request.
 |---|---|---|
 | 128,000 | 115,200 | 128,000 |
 | 200,000 | 180,000 | 200,000 |
+| 272,000 | 244,800 | 272,000 |
 | 500,000 | 450,000 | 500,000 |
+| 922,000 | 829,800 | 922,000 |
 | 1,000,000 | 900,000 | 1,000,000 |
 | 2,000,000 | 1,800,000 | 2,000,000 |
 
@@ -69,13 +71,49 @@ The audit field `threshold_hit` identifies the context check with
 `default_context_window_percent>=90` or `hard_stop_context_window_percent>=100`
 and includes the window size and projected input count.
 
-### Legacy token fallback
+For GPT-5 and later models, TokenPak has a window only if OpenAI's page of the
+model states a maximum input: 922,000 tokens for the GPT-6 and GPT-5.6 models
+(`gpt-5.6-cyber`: 272,000), and 272,000 for `gpt-5.4-mini`, `gpt-5.4-nano`,
+`gpt-5.3-codex`, `gpt-5.2-codex`, `gpt-5`, `gpt-5-mini` and `gpt-5-nano`. Other
+GPT-5 models, such as `gpt-5.5` and `gpt-5.4`, have only a published total
+of input and output, so the fixed limits below apply to them. A window counts for the exact name
+and its dated versions. A new name that only starts like a known one has none.
+
+### Encrypted reasoning
+
+Codex sends the encrypted reasoning of earlier turns back to OpenAI. Its size in
+tokens is not visible, so TokenPakGuard takes one token for each 4 characters. That is
+most often too high. This part of the estimate can hold a request, and you can
+answer `yes`, but it never causes a hard stop by tokens. Limits in dollars, rolling caps and
+the session cap count it. The answer to a held request shows the number in
+`input_breakdown.encrypted_reasoning_tokens`. Its message says so when the request would stay
+below the limit without this part. On a model with a window of 272,000 tokens, a long session
+with much reasoning can be held at less than half of its window, and then for each request.
+`[TPK: allow=session]` in front of a message approves the window hold for the session. The
+hard stop and all other limits still apply.
+
+### Fixed token limits
 
 When the model's context window is unavailable, the proxy uses the **sum of
 projected input and output tokens**. By default it holds at 500,000 tokens
 (`block_tokens_fallback>=500000`) and hard-stops at 1,000,000
-(`hard_block_tokens>=1000000`). The hard stop takes precedence. These fixed
-limits apply only to requests without a known context window.
+(`hard_block_tokens>=1000000`). The hard stop takes precedence.
+
+For GPT-5 and later models **with** a known window, a fixed limit that you set
+yourself, in the config file or the environment, applies in addition to the
+window. The stricter one wins. It counts input plus output. Each limit counts on
+its own: if you set only `block_tokens`, the built-in hard stop of 1,000,000 does
+not apply, and if you set only `hard_block_tokens`, the built-in hold does not. A
+value counts as set also when it is equal to the default. A `hard_block_tokens`
+below 500,000 counts as you wrote it for these models. For a model without a window,
+the hold raises it.
+
+For all other models with a known window, such as Claude and Gemini, the fixed
+limits do not apply, also when you set them.
+
+`tokenpak doctor`, the dashboard (TokenPakGuard tab) and `model_limits` in
+`GET /v1/guard/summary` show which rules apply to the models that you used last:
+`window_percent`, `user_fixed_limit` (yours) or `default_fixed_limit`.
 
 The legacy `derive_block_threshold()` helper still exposes the 0.80 ratio
 through `DEFAULT_BLOCK_RATIO` for custom integrations. The proxy uses the
@@ -354,7 +392,7 @@ To override locally without waiting for the next default-tuning rollout: set the
 **"My request was hard-blocked but I really need to send it."**
 Check `threshold_hit` to see which limit fired. For a context-window hard stop,
 reduce the input or select a model with a larger context window. For an
-unknown-window token stop or an opt-in dollar stop, check
+fixed token stop or an opt-in dollar stop, check
 `hard_block_tokens` or `hard_block_cost_usd` in your TokenPak config. A hard
 stop cannot be bypassed at request time.
 

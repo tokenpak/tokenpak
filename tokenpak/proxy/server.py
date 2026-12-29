@@ -2387,10 +2387,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             import sqlite3 as _sq_sg
             from contextlib import closing as _closing_sg
 
+            from tokenpak.proxy.tokenpak_guard._limit_rules import recent_model_limits
             from tokenpak.proxy.tokenpak_guard.policy import load_config as _sg_load_cfg
 
             summary = self._dashboard_summary()
             hours_sg = cast("int | None", summary["window_hours"])
+            model_limits: list[dict[str, Any]] = []
 
             try:
                 sg_cfg = _sg_load_cfg()
@@ -2412,6 +2414,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     "session_block_cost_usd": float(getattr(sg_cfg, "session_block_cost_usd", 0.0)),
                 }
                 audit_path = Path(os.path.expanduser(str(getattr(sg_cfg, "audit_db_path", ""))))
+                model_limits = recent_model_limits(sg_cfg, _handler_monitor_db_path(self), hours_sg)
             except Exception:
                 cfg_out = {"enabled": True, "default_basis": "context_window_percent"}
                 audit_path = Path(_paths.write_home() / "spend_guard.db")
@@ -2470,6 +2473,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     "window": summary["window"],
                     "counts": counts,
                     "recent_events": recent_events,
+                    "model_limits": model_limits,
                 }
             )
             return

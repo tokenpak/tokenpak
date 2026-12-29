@@ -66,7 +66,7 @@ from tokenpak.core.contracts.session_economics import (
     ValueState,
 )
 from tokenpak.proxy.tokenpak_guard._context_window import get_model_max_context
-from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig, load_config
+from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig, _user_fixed_limits, load_config
 from tokenpak.proxy.tokenpak_guard.session_state import (
     _read_completed_session_rows,
     _reasoning_effort_cell,
@@ -761,30 +761,37 @@ def _resolve_runway(
                 hard, context_current, context_growth, BindingConstraint.CONTEXT_HARD, 10, hard=True
             )
             add(soft, context_current, context_growth, BindingConstraint.CONTEXT_SOFT, 20)
-    else:
+    # Without a window, the fixed limits count. With one, only those that the user
+    # set for a GPT-5 or later model.
+    fixed_soft: int | None = config.block_tokens
+    fixed_hard: int | None = config.hard_block_tokens
+    if model_context is not None and model_context > 0:
+        fixed_soft, fixed_hard = _user_fixed_limits(config, model, model_context)
+    fixed_soft, fixed_hard = fixed_soft or 0, fixed_hard or 0
+    if model_context is None or model_context <= 0 or fixed_soft > 0 or fixed_hard > 0:
         if token_current is None:
             unavailable.append("fallback request-token measurement is unavailable")
-        elif token_current >= config.hard_block_tokens > 0:
+        elif token_current >= fixed_hard > 0:
             candidates.append(
                 _RunwayCandidate(0, BindingConstraint.CONTEXT_HARD, 1, hard_stop=True)
             )
-        elif token_current >= config.block_tokens > 0:
+        elif token_current >= fixed_soft > 0:
             candidates.append(_RunwayCandidate(0, BindingConstraint.CONTEXT_SOFT, 21))
         elif token_growth is None:
             learning.append("request-token growth needs at least two completed turns")
         else:
-            if config.hard_block_tokens > 0:
+            if fixed_hard > 0:
                 add(
-                    float(config.hard_block_tokens),
+                    float(fixed_hard),
                     token_current,
                     token_growth,
                     BindingConstraint.CONTEXT_HARD,
                     11,
                     hard=True,
                 )
-            if config.block_tokens > 0:
+            if fixed_soft > 0:
                 add(
-                    float(config.block_tokens),
+                    float(fixed_soft),
                     token_current,
                     token_growth,
                     BindingConstraint.CONTEXT_SOFT,

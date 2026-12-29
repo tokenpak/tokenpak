@@ -67,6 +67,9 @@ class Projection:
     # What the provider counted for the earlier part of this conversation. No
     # more than this can come from the cache.
     counted_tokens: int | None = None
+    # Share of input_tokens that is only the estimate of encrypted reasoning. The
+    # provider has not counted it yet.
+    encrypted_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -317,6 +320,13 @@ def _size(parsed: dict[str, Any], model: str) -> tuple[int, int, int]:
     return size.cached + size.fresh, size.files, size.unreadable
 
 
+def _encrypted(parsed: dict[str, Any], model: str) -> int:
+    """Estimated tokens of the encrypted reasoning."""
+    from .estimator import encrypted_reasoning
+
+    return encrypted_reasoning(parsed, model)
+
+
 def _continues_stored_history(parsed: dict[str, Any]) -> bool:
     """Whether the provider adds history that this request does not carry."""
     return bool(parsed.get("previous_response_id") or parsed.get("conversation"))
@@ -535,7 +545,11 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
     parsed, field, history = _shape(body)
     if _continues_stored_history(parsed):
         current, _, unreadable = _size(parsed, model)
-        return Projection(anchors[-1].input_tokens + current, unreadable)
+        return Projection(
+            anchors[-1].input_tokens + current,
+            unreadable,
+            encrypted_tokens=_encrypted(parsed, model),
+        )
     stored = _stored_input(parsed, history)
     # A count with stored content says nothing about a request without it.
     anchors = tuple(item for item in anchors if not item.stored_input or item.stored_input & stored)
@@ -553,13 +567,21 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
         added, files, unreadable = _size({field: rest}, model)
         overhead, _, _ = _size({**parsed, field: []}, model)
         added += max(0, overhead - anchor.overhead_tokens)
+        plain = added - _encrypted({field: rest}, model)
+        plain, _ = _appended(anchors, anchor, plain, allowance=unreadable, refers=refers)
         added, uncertain = _appended(anchors, anchor, added, allowance=unreadable, refers=refers)
         return Projection(
-            anchor.input_tokens + added, unreadable + uncertain, files, anchor.input_tokens
+            anchor.input_tokens + added,
+            unreadable + uncertain,
+            files,
+            anchor.input_tokens,
+            encrypted_tokens=added - plain,
         )
     current, _, unreadable = _size(parsed, model)
+    plain = current - _encrypted(parsed, model)
+    plain, _ = _other_history(anchors[-1], plain, refers=refers)
     expected, uncertain = _other_history(anchors[-1], current, refers=refers)
-    return Projection(expected, unreadable + uncertain)
+    return Projection(expected, unreadable + uncertain, encrypted_tokens=expected - plain)
 
 
 def project_or_none(body: bytes, model: str, session_id: str) -> Projection | None:

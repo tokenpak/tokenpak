@@ -34,6 +34,9 @@ env vars (or sets ``dollar_cap_enabled_by_default: true`` on the profile).
 Per-request token bands (``warn_tokens``, ``block_tokens``,
 ``hard_block_tokens``) remain as advisory guardrails against
 single-runaway-prompt cases where the model's max context is unknown.
+For GPT-5 and later models with a known window, ``block_tokens`` and
+``hard_block_tokens`` also count beside the window, but only as far as the
+user set them.
 """
 
 from __future__ import annotations
@@ -45,7 +48,14 @@ from typing import Any, Callable, Optional
 
 from tokenpak import _paths
 
-from .contracts import PreflightDecision, RiskEstimate, TIPDirective, _micros, _readable_micros
+from .contracts import (
+    PreflightDecision,
+    RiskEstimate,
+    TIPDirective,
+    _cost,
+    _micros,
+    _readable_micros,
+)
 
 # The helpers that merge the old and new setting names stay out of the public API.
 __all__ = [
@@ -147,6 +157,9 @@ _LIMIT_FIELDS: tuple[str, ...] = (
     "rolling_caps_per_fleet_max_tokens_total",
     "rolling_caps_per_fleet_max_cache_read_tokens",
 )
+
+# The fixed limits in tokens. ``user_<name>`` of the config says if the user set one.
+_FIXED_LIMITS: tuple[str, ...] = ("block_tokens", "hard_block_tokens")
 
 # Nested ``rolling_caps:`` sub-block keys.
 _ROLLING_CAPS_KNOWN_KEYS: frozenset[str] = frozenset(
@@ -406,6 +419,10 @@ class TokenPakGuardConfig:
     explicit_fleet_caps: tuple[str, ...] = field(default=(), repr=False)
     # The limits that config or an env override set, also to the built-in value.
     explicit_limits: tuple[str, ...] = field(default=(), repr=False)
+    # ``block_tokens`` and ``hard_block_tokens`` as config or an env override set them,
+    # also to the built-in value; None is not set. A built-in value never changes them.
+    user_block_tokens: Optional[int] = field(default=None, repr=False)
+    user_hard_block_tokens: Optional[int] = field(default=None, repr=False)
 
     def fleet_cap(self, name: str, *, tagged: bool) -> float:
         """Return per-fleet cap ``name`` as it applies to a request; 0 is off.
@@ -693,6 +710,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 continue
             try:
                 setattr(cfg, k, int(sg[k]))
+                if k in _FIXED_LIMITS:
+                    setattr(cfg, f"user_{k}", getattr(cfg, k))
             except (TypeError, ValueError):
                 pass
 
@@ -899,6 +918,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 continue
             try:
                 setattr(cfg, attr, env_caster(env[env_key]))
+                if attr in _FIXED_LIMITS:
+                    setattr(cfg, f"user_{attr}", getattr(cfg, attr))
                 if attr in _LEGACY_DOLLAR_FIELDS:
                     # Env override of a legacy dollar field also engages
                     # the dollar plane and emits the deprecation warning.
@@ -957,6 +978,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
 
     # Sanity: hard_block_tokens must be ≥ block_tokens (token-band fallback).
     cfg.hard_block_tokens = max(cfg.hard_block_tokens, cfg.block_tokens)
+    if cfg.user_block_tokens is not None and cfg.user_hard_block_tokens is not None:
+        cfg.user_hard_block_tokens = max(cfg.user_hard_block_tokens, cfg.user_block_tokens)
     # When BOTH dollar bands are explicitly engaged, hard_block_cost_usd
     # must be ≥ block_cost_usd. If only one is engaged, the other stays
     # at 0.0 (disabled) and the engaged one keeps its configured value —
@@ -1022,6 +1045,24 @@ def _effective_warn_tokens(cfg: SpendGuardConfig, model_max_context_tokens: Opti
     return model_max_context_tokens * numerator // denominator
 
 
+def _user_fixed_limits(
+    cfg: SpendGuardConfig, model: str, window: Optional[int]
+) -> tuple[Optional[int], Optional[int]]:
+    """The hold and the hard stop of the user that count beside a known window.
+
+    Each is None when it does not count. They are limits of input plus output. A
+    hard stop of 0 is off.
+    """
+    from ._context_window import keeps_fixed_limits
+
+    hold, hard = cfg.user_block_tokens, cfg.user_hard_block_tokens
+    if hard is not None and hard <= 0:
+        hard = None
+    if (hold is None and hard is None) or not window or window <= 0:
+        return None, None
+    return (hold, hard) if keeps_fixed_limits(model) else (None, None)
+
+
 def decide(
     estimate: RiskEstimate,
     cfg: Optional[SpendGuardConfig] = None,
@@ -1041,6 +1082,9 @@ def decide(
     for approval, but it may not refuse a request with no way to send it. A
     request that reaches a hard stop only with its allowance asks instead.
 
+    The estimate of encrypted reasoning is most often too high. It counts in all
+    checks of this function but one kind: a hard stop by tokens leaves it out.
+
     Order of checks (most specific first):
 
     1. **Context-window-% hard stop** (canonical) — projected
@@ -1048,7 +1092,8 @@ def decide(
        NOT bypassable. Fires regardless of any ``[TIP: ...]`` directive.
     2. Legacy hard-block bands (dollar + token-fallback) — when the dollar
        plane is engaged or the model's context window is unknown. Also
-       immutable.
+       immutable. For GPT-5 and later models with a known window, the
+       token limits that the user set count here and in 5 too.
     3. Session-cumulative cap, then any TIP-declared ceiling. Approval
        never lifts the session cap.
     4. **Context-window-% soft block** (canonical) — projected
@@ -1106,6 +1151,15 @@ def decide(
     # produced by the model and don't push past the context window.
     input_tokens = one.projected_input_tokens
     allowance = one.unreadable_input_tokens
+    encrypted = getattr(one, "encrypted_reasoning_tokens", 0)
+    # What a hard stop by tokens compares leaves out both.
+    uncertain = allowance + encrypted
+    cost_without = cost
+    if encrypted:
+        cost_without -= _micros(
+            _cost((estimate.encrypted_reasoning_tokens, estimate.rates.get("input", 0.0)))
+        )
+    user_hold, user_hard = _user_fixed_limits(cfg, one.model, model_max_context_tokens)
 
     # Resolve the effective LEGACY block-tokens band (advisory fallback for
     # the case where the model's max context window is unknown).
@@ -1139,7 +1193,7 @@ def decide(
 
     # 1. Context-window-% hard stop — canonical absolute ceiling.
     #    No TIP/Yes/bypass crosses it. Fires before any TIP processing.
-    if pct_hard_stop_tokens is not None and input_tokens - allowance >= pct_hard_stop_tokens:
+    if pct_hard_stop_tokens is not None and input_tokens - uncertain >= pct_hard_stop_tokens:
         return PreflightDecision(
             decision="hard_block",
             reason="projected_exceeds_context_window_hard_stop",
@@ -1170,17 +1224,15 @@ def decide(
     # single-runaway-prompt case the % basis can't see. For frontier
     # models with known contexts, the % basis is the canonical defense
     # and the token-band ceiling would otherwise pin the user to a
-    # sub-context cap.
-    if (
-        pct_hard_stop_tokens is None
-        and cfg.hard_block_tokens > 0
-        and tokens - allowance >= cfg.hard_block_tokens
-    ):
+    # sub-context cap. A limit that the user set for a GPT-5 or later model
+    # is that cap on purpose.
+    hard_tokens = cfg.hard_block_tokens if pct_hard_stop_tokens is None else user_hard
+    if hard_tokens is not None and hard_tokens > 0 and tokens - uncertain >= hard_tokens:
         return PreflightDecision(
             decision="hard_block",
             reason="projected_tokens_exceed_hard_block",
             requires_approval=False,
-            threshold_hit=f"hard_block_tokens>={cfg.hard_block_tokens}",
+            threshold_hit=f"hard_block_tokens>={hard_tokens}",
             risk=estimate,
         )
 
@@ -1218,6 +1270,12 @@ def decide(
                 requires_approval=True,
                 threshold_hit="tip_ceiling",
                 risk=estimate,
+                held_by_encrypted_reasoning=bool(encrypted)
+                and (tip.max_tokens is None or total_tokens - encrypted <= tip.max_tokens)
+                and (
+                    tip.max_cost_usd is None
+                    or (priced and cost_without <= _micros(tip.max_cost_usd))
+                ),
             )
         context_scope = not tip.limit_only
 
@@ -1230,7 +1288,7 @@ def decide(
 
     # 4. Context-window-% soft block (canonical). An operator can set it above
     #    the hard stop; then an allowance asks at the hard stop.
-    if pct_block_tokens is not None and pct_hard_stop_tokens is not None and allowance:
+    if pct_block_tokens is not None and pct_hard_stop_tokens is not None and uncertain:
         pct_block_tokens = min(pct_block_tokens, pct_hard_stop_tokens)
     over = pct_block_tokens is not None and input_tokens >= pct_block_tokens
     approved = over
@@ -1245,6 +1303,7 @@ def decide(
                 f" projected_input={input_tokens}"
             ),
             risk=estimate,
+            held_by_encrypted_reasoning=input_tokens - encrypted < (pct_block_tokens or 0),
         )
 
     # 5a'. The hard dollar stop, reached only with the allowance.
@@ -1257,6 +1316,7 @@ def decide(
             requires_approval=True,
             threshold_hit=f"hard_block_cost_usd>={cfg.hard_block_cost_usd}",
             risk=estimate,
+            held_by_encrypted_reasoning=cost_without < _micros(cfg.hard_block_cost_usd),
         )
 
     # 5b. Legacy dollar block band (opt-in).
@@ -1269,12 +1329,19 @@ def decide(
             requires_approval=True,
             threshold_hit=f"block_cost_usd>={cfg.block_cost_usd}",
             risk=estimate,
+            held_by_encrypted_reasoning=cost_without < _micros(cfg.block_cost_usd),
         )
 
     # 5c. Legacy token-band block — advisory fallback. Engaged only when
     #     the context-window-% basis didn't have a known max-context to
-    #     denominate against (otherwise pct_block_tokens above handles it).
-    over = pct_block_tokens is None and tokens >= effective_block_tokens
+    #     denominate against (otherwise pct_block_tokens above handles it),
+    #     or with a limit that the user set for a GPT-5 or later model. An
+    #     uncertain part that reaches the user's hard stop asks here too.
+    hold_tokens: Optional[int] = effective_block_tokens
+    if pct_block_tokens is not None:
+        hold_tokens = min((n for n in (user_hold, user_hard) if n is not None), default=None)
+        threshold_source = "block_tokens" if hold_tokens == user_hold else "hard_block_tokens"
+    over = hold_tokens is not None and tokens >= hold_tokens
     approved = approved or over
     if over and not request_soft_approved:
         return PreflightDecision(
@@ -1282,10 +1349,11 @@ def decide(
             reason="projected_tokens_exceeded",
             requires_approval=True,
             threshold_hit=(
-                f"{threshold_source}>={effective_block_tokens}"
+                f"{threshold_source}>={hold_tokens}"
                 + (f" max_context={model_max_context_tokens}" if model_max_context_tokens else "")
             ),
             risk=estimate,
+            held_by_encrypted_reasoning=tokens - encrypted < (hold_tokens or 0),
         )
 
     if context_scope:

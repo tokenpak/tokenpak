@@ -393,3 +393,13 @@ def test_only_the_values_of_the_settings_make_the_policy():
     assert written.explicit_limits and not built_in.explicit_limits
     assert _effective_policy(written) == _effective_policy(built_in)
     assert _effective_policy(other)[1] != _effective_policy(built_in)[1]
+
+
+def test_a_fixed_token_limit_that_somebody_set_is_a_part_of_the_policy():
+    """It also counts for GPT-5 and later models with a window; a built-in one does not."""
+    built_in, written = (
+        load_config(raw_config={"tokenpak_guard": section})
+        for section in ({}, {"block_tokens": 500_000})
+    )
+    assert _effective_policy(written)[0] == _effective_policy(built_in)[0]
+    assert _effective_policy(written)[1] != _effective_policy(built_in)[1]

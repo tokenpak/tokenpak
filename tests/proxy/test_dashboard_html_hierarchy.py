@@ -80,6 +80,14 @@ class TestExecutiveKPIs:
         assert "—</div>" not in kpi_block
 
 
+class TestGuardTab:
+    def test_shows_the_token_limits_of_each_model(self, html):
+        tab = html[html.find('id="main-tab-guard"') :]
+        assert 'id="guard-model-limits"' in tab
+        assert "sg.model_limits" in html
+        assert "esc(m.model)" in html and "esc(m.text)" in html
+
+
 class TestStatusStripOAuthAware:
     def test_all_four_signal_states_styled(self, html):
         for state in ("healthy", "idle", "degraded", "error"):

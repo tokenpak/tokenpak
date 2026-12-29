@@ -83,6 +83,10 @@ def _effective_policy(config=None) -> tuple[dict[str, Any], str]:
     # Which values the user wrote is no part of the policy: the proxy and a command can
     # have the same limits from different places.
     del resolved["explicit_limits"]
+    # A fixed limit that somebody set also counts for models with a window.
+    for name in ("user_block_tokens", "user_hard_block_tokens"):
+        if resolved[name] is None:
+            del resolved[name]
     digest = hashlib.sha256(
         json.dumps(resolved, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     ).hexdigest()

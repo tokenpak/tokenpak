@@ -794,6 +794,8 @@
             <!-- Tab 3: TokenPakGuard Policy & Audit Log -->
             <div id="main-tab-guard" hidden>
                 <div class="kv-grid" id="guard-policy-grid"></div>
+                <div class="section-divider">Token limits of the models used last</div>
+                <div class="table-wrap" id="guard-model-limits"></div>
                 <div class="section-divider">Quick Inline Directives (click to copy)</div>
                 <div class="chip-row">
                     <button class="directive-chip" type="button" data-copy="[TPK: allow=once]">[TPK: allow=once]</button>
@@ -1117,6 +1119,7 @@
                 document.getElementById('kpi-guard-value').textContent = 'Unavailable';
                 document.getElementById('kpi-guard-sub').textContent = 'Could not read guard settings.';
                 document.getElementById('guard-policy-grid').textContent = 'Policy unavailable.';
+                document.getElementById('guard-model-limits').textContent = 'Limits unavailable.';
                 document.getElementById('guard-events-wrap').textContent = 'Guard events unavailable.';
                 return;
             }
@@ -1145,6 +1148,12 @@
                 `<div class="kv-box"><div class="kv-box-label">Fallback Token Caps</div><div class="kv-box-val">${fmtNum(cfg.warn_tokens || 100000)} warn · ${fmtNum(cfg.block_tokens || 500000)} block</div></div>`,
                 `<div class="kv-box"><div class="kv-box-label">Optional USD Caps</div><div class="kv-box-val">${dollarCap > 0 ? fmtUsd(dollarCap) : 'Not set (context-% mode)'}</div></div>`,
             ].join('');
+
+            const modelLimits = Array.isArray(sg.model_limits) ? sg.model_limits : [];
+            document.getElementById('guard-model-limits').innerHTML = modelLimits.length === 0
+                ? `<p class="empty-state">No requests in the last ${esc(winLbl)}.</p>`
+                : `<table class="data-table"><thead><tr><th>Model</th><th>Rule</th></tr></thead><tbody>${modelLimits.map((m) =>
+                    `<tr><td class="mono">${esc(m.model)}</td><td>${esc(m.text)}</td></tr>`).join('')}</tbody></table>`;
 
             const eventsWrap = document.getElementById('guard-events-wrap');
             if (sg.audit_available === false) {

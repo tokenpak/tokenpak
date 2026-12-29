@@ -949,8 +949,7 @@ def test_shadow_non_interference_with_live_guard_admission_and_anchors(tmp_path)
     live_outcome_after = orchestrator.evaluate(
         codex_case.body, codex_case.route.model, "live-session", {}, config=cfg_after
     )
-    # The live guard applies the window of the model, 272,000 tokens.
-    assert live_outcome_after.kind == live_outcome_before.kind == "hard_block"
+    assert live_outcome_after.kind == live_outcome_before.kind == "block"
     assert live_outcome_after.http_status == live_outcome_before.http_status == 402
     assert live_outcome_after.decision.risk == live_outcome_before.decision.risk
 

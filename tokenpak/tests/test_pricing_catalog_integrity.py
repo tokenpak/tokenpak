@@ -153,13 +153,36 @@ class TestAnthropicSeedModelsHaveContextWindows:
         assert checked > 0, "no dateless Anthropic seed rows found to check"
 
 
-#: Priced models without a context window, and why. Every other priced model
-#: needs its own ``context_windows`` entry: without one, TokenPakGuard cannot
-#: apply its percentage limits to the model.
+#: Models without a context window, and why. Every other priced model needs its
+#: own ``context_windows`` entry: without one, TokenPakGuard cannot apply its
+#: percentage limits to the model.
+_ONLY_TOTAL = "its page states a total context window ({}) and no maximum input"
 _NO_WINDOW = {
     "codex": "not a provider model id; its alias codex-mini-latest retired on 2026-02-12",
     "gemini-2-flash": "not a provider model id; its alias gemini-2.0-flash has the window",
     "gemini-3-pro": "not a provider model id; its alias gemini-3-pro-preview retired on 2026-03-09",
+    "gpt-5.5": _ONLY_TOTAL.format("1,050,000"),
+    "gpt-5.5-pro": _ONLY_TOTAL.format("1,050,000"),
+    "gpt-5.4": _ONLY_TOTAL.format("1,050,000"),
+    "gpt-5.4-pro": _ONLY_TOTAL.format("1,050,000"),
+    "gpt-5.3": "its alias gpt-5.3-chat-latest has only a total context window (128,000)",
+    "gpt-5.3-chat-latest": _ONLY_TOTAL.format("128,000"),
+    "gpt-5.3-codex-spark": "its announcement states 128,000 tokens of context, no maximum input",
+    "gpt-5.2": _ONLY_TOTAL.format("400,000"),
+    "gpt-5.2-pro": _ONLY_TOTAL.format("400,000"),
+    "gpt-5.2-chat-latest": _ONLY_TOTAL.format("128,000"),
+    "gpt-5.1": _ONLY_TOTAL.format("400,000"),
+    "gpt-5.1-chat-latest": _ONLY_TOTAL.format("128,000"),
+    "gpt-5-pro": _ONLY_TOTAL.format("400,000"),
+    "gpt-5-chat-latest": _ONLY_TOTAL.format("128,000"),
+}
+
+#: "Maximum input tokens" on developers.openai.com/api/docs/models/<model>, 2026-12-29.
+_PUBLISHED_INPUT = {
+    922_000: "gpt-6.3-astra gpt-6.2-astra gpt-6-astra gpt-6.2-sol gpt-6.1-sol gpt-6-sol "
+    "gpt-6.1-terra gpt-6-luna gpt-5.6 gpt-5.6-sol gpt-5.6-terra gpt-5.6-luna",
+    272_000: "gpt-5.4-mini gpt-5.4-nano gpt-5.3-codex gpt-5.2-codex gpt-5 gpt-5-mini "
+    "gpt-5-nano gpt-5.6-cyber",
 }
 
 
@@ -169,15 +192,16 @@ class TestPricedModelsHaveContextWindows:
         A window from the longest-prefix rule can be that of another model."""
         raw = _seed_catalog_raw()
         windows = raw["context_windows"]
-        missing = [
+        missing = {
             model_id
             for model_id in raw["models"]
             if model_id not in windows and _DATE_SUFFIX_RE.sub("", model_id) not in windows
-        ]
-        assert sorted(missing) == sorted(_NO_WINDOW), (
+        }
+        assert missing <= _NO_WINDOW.keys(), (
             "add the maximum input tokens that the provider publishes to context_windows, "
             "or add the model to _NO_WINDOW with the reason"
         )
+        assert not windows.keys() & _NO_WINDOW.keys(), "a model with a window needs no reason"
 
     def test_a_model_without_a_window_does_not_get_that_of_another_model(self):
         registry = get_registry()
@@ -185,20 +209,42 @@ class TestPricedModelsHaveContextWindows:
             assert registry.get_max_context(model_id) is None, model_id
 
     def test_current_openai_windows_are_the_published_input_limits(self):
-        """From developers.openai.com/api/docs/models/<model> on 2026-12-29. The
-        names in the last rows have no price; a prefix would give them the
-        window of another model."""
         registry = get_registry()
-        for window, names in {
-            922_000: "gpt-6.3-astra gpt-6.2-astra gpt-6-astra gpt-6.2-sol gpt-6.1-sol gpt-6-sol "
-            "gpt-6.1-terra gpt-6-luna gpt-5.6 gpt-5.6-sol gpt-5.6-terra gpt-5.6-luna",
-            1_050_000: "gpt-5.5 gpt-5.5-pro gpt-5.4 gpt-5.4-pro",
-            400_000: "gpt-5.2 gpt-5.2-pro gpt-5.1 gpt-5.1-codex gpt-5-pro",
-            272_000: "gpt-5.4-mini gpt-5.4-nano gpt-5.3-codex gpt-5.2-codex gpt-5 gpt-5-mini "
-            "gpt-5-nano gpt-5-codex gpt-5.6-cyber",
-            128_000: "gpt-5.3 gpt-5.3-codex-spark gpt-5.3-chat-latest gpt-5.2-chat-latest "
-            "gpt-5.1-chat-latest gpt-5-chat-latest",
+        listed = {
+            name: window for window, names in _PUBLISHED_INPUT.items() for name in names.split()
+        }
+        for name, window in listed.items():
+            for known in (name, f"openai/{name}", name.upper(), f" {name} "):
+                assert registry.get_max_context(known) == window, known
+            for date_ in ("2026-02-05", "20260205"):
+                assert registry.get_max_context(f"{name}-{date_}") == window, name
+                assert registry.get_max_context(f"openai/{name}-{date_}") == window, name
+        newer = re.compile(r"gpt-([5-9]|[1-9][0-9])")
+        in_catalog = {
+            name: window
+            for name, window in _seed_catalog_raw()["context_windows"].items()
+            if newer.match(name)
+        }
+        assert in_catalog == listed
+
+    def test_an_unknown_gpt_name_has_no_window(self):
+        registry = get_registry()
+        for name in (
+            "gpt-5.7 gpt-5.9-codex gpt-5-new gpt-5.6-nova gpt-5.60 gpt-50 gpt-6 gpt-6.3 gpt-7 "
+            "gpt-6.3-astra-mini gpt-5.3-codex-max gpt-5.3-codex-latest gpt-5-20269999 "
+            "gpt-5-2026-13-01 gpt-6.3-astra[1m] openai/gpt-5.7 gpt-5.5-2026-04-23"
+        ).split():
+            assert registry.get_max_context(name) is None, name
+
+    def test_other_models_keep_the_prefix_rule(self):
+        registry = get_registry()
+        for name, window in {
+            "claude-opus-5-9": 1_000_000,
+            "claude-sonnet-4-5-latest": 200_000,
+            "claude-sonnet-4-5[1m]": 1_000_000,
+            "gemini-2.5-pro-preview-06-05": 1_048_576,
+            "gpt-4o-2024-08-06": 128_000,
+            "gpt-4.1-2025-04-14": 1_047_576,
+            "o3-pro": 200_000,
         }.items():
-            for name in names.split():
-                assert registry.get_max_context(name) == window, name
-                assert registry.get_max_context(f"openai/{name}") == window, name
+            assert registry.get_max_context(name) == window, name

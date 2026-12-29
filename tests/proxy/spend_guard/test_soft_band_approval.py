@@ -15,7 +15,7 @@ from tokenpak.proxy.spend_guard.pending import PendingStore
 from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
 from tokenpak.proxy.spend_guard.rolling_caps import CapBreach
 
-MODEL = "gpt-unlisted-codex"  # in no catalog table, so its window is unknown
+MODEL = "gpt-5.5-codex"
 HEADERS = {"X-TokenPak-Agent": "fixture"}
 APPROVALS = [
     "yes",

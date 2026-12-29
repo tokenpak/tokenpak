@@ -143,6 +143,12 @@ encoding, so one token per 19,200 bytes counts as known, and the rest up to one
 token per 125 bytes as an allowance. Audio that is not in the request gets an
 allowance of 200,000 tokens.
 
+Encrypted reasoning in the input of an OpenAI Responses request counts as one token
+for each 4 characters, most often more than its real size. It counts in every hold and every limit in
+dollars, but not in a hard stop by tokens. `input_breakdown` shows it as
+`encrypted_reasoning_tokens`. It is a part of `estimated_input_without_allowance`,
+not of the allowance. After an answer, the provider's count has its real size.
+
 Thinking and redacted-thinking content also count. Other text, including code
 and tool JSON, uses a character heuristic and may undercount without a usage
 anchor. Estimates are not a substitute for measured provider usage or bills.
@@ -221,13 +227,15 @@ observed input.
 
 Every approval, including a bare `yes`, re-checks the request against current
 limits before sending. A one-request approval lifts the context-percent soft
-block, the token soft band used when the model's window is unknown, and the
+block, the token soft band (used when the model's window is unknown, or when you
+set it for a GPT-5 or later model), and the
 opt-in `block_cost_usd` soft band. Context and token hard stops,
 `hard_block_cost_usd`, the session cap and rolling caps remain binding. These
 unliftable blocks return `requires_approval: false`, offer no approval prompt
 and store no hold. The exception is a request that reaches a hard stop or
 `hard_block_cost_usd` only with its
-[allowance](#sizes-that-the-request-does-not-show): it is held, and a one-request
+[allowance](#sizes-that-the-request-does-not-show), or a token hard stop only with
+its [encrypted reasoning](#other-content): it is held, and a one-request
 approval releases it. An estimator error blocks the request before provider send.
 
 Put a TIP directive at the start of the first text segment in the **latest user

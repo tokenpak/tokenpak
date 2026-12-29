@@ -266,3 +266,34 @@ def test_doctor_names_a_port_that_is_not_the_saved_one(
     check = _find_check(_doctor_json(monkeypatch, tmp_path), "env_conflicts")
     assert check["status"] == ("warn" if issue else "pass")
     assert (check.get("detail") or None) == issue
+
+
+def test_doctor_shows_the_token_limits_of_the_models_used_last(monkeypatch, tmp_path):
+    from tokenpak.proxy.monitor import Monitor
+
+    _prepare_doctor(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_TOKENS", "300000")
+    home = tmp_path / "home" / ".tpk"
+    monitor = Monitor(db_path=str(home / "monitor.db"))
+    try:
+        for model in ("claude-sonnet-4-5", "gpt-6.3-astra"):
+            monitor.log(
+                model=model,
+                input_tokens=10,
+                output_tokens=1,
+                cost=0.01,
+                latency_ms=5,
+                status_code=200,
+                endpoint="local",
+            )
+        assert monitor.flush()
+    finally:
+        monitor.stop()
+    monkeypatch.setattr("tokenpak._paths.monitor_db", lambda *a, **k: home / "monitor.db")
+    payload = _doctor_json(monkeypatch, tmp_path)
+    shown = [c for c in payload["checks"] if c["check"] == "spend_guard_model_limits"]
+    assert [c["status"] for c in shown] == ["pass", "pass"]
+    both, window = (c["message"] for c in shown)
+    assert "gpt-6.3-astra" in both and "hold at 829,800 input tokens (90% of the window)" in both
+    assert "hold at 300,000 input + output tokens (your fixed limit)" in both
+    assert "claude-sonnet-4-5" in window and "your fixed limit" not in window

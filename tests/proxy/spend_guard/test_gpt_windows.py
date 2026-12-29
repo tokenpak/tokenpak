@@ -1,0 +1,396 @@
+# SPDX-License-Identifier: Apache-2.0
+"""GPT-5 and later models: their windows, encrypted reasoning, and the user's fixed limits."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tokenpak.proxy.tokenpak_guard import orchestrator, usage_anchor
+from tokenpak.proxy.tokenpak_guard._context_window import get_model_max_context
+from tokenpak.proxy.tokenpak_guard._limit_rules import model_limits, recent_model_limits
+from tokenpak.proxy.tokenpak_guard.contracts import _readable_micros
+from tokenpak.proxy.tokenpak_guard.estimator import _CREATES_BATCH, estimate
+from tokenpak.proxy.tokenpak_guard.pending import PendingStore
+from tokenpak.proxy.tokenpak_guard.policy import TokenPakGuardConfig, decide, load_config
+
+from . import decision_grid
+
+SMALL, LARGE = "gpt-5.3-codex", "gpt-6.3-astra"  # 272,000 and 922,000
+WINDOW_HOLD = "projected_exceeds_context_window_percent"
+WINDOW_STOP = "projected_exceeds_context_window_hard_stop"
+FIXED_HOLD, FIXED_STOP = "projected_tokens_exceeded", "projected_tokens_exceed_hard_block"
+SENT = ("allow", "warn")
+DOLLAR_STOP = "projected_cost_exceeds_hard_block"
+HEADERS = {"X-TokenPak-Agent": "fixture"}
+FIXTURE = Path(__file__).parents[2] / "fixtures" / "guard_decisions_c3465925.json"
+
+
+@pytest.fixture(autouse=True)
+def clean(monkeypatch):
+    for prefix in ("TOKENPAK_GUARD_", "TOKENPAK_SPEND_GUARD_"):
+        for name in ("BLOCK_TOKENS", "HARD_BLOCK_TOKENS"):
+            monkeypatch.delenv(prefix + name, raising=False)
+    usage_anchor.reset_for_testing()
+    yield
+    usage_anchor.reset_for_testing()
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    return TokenPakGuardConfig(audit_db_path=str(tmp_path / "guard.db"), rolling_caps_enabled=False)
+
+
+def wire(body):
+    return json.dumps(body).encode()
+
+
+def reasoning(chars):
+    return {"type": "reasoning", "summary": [], "encrypted_content": "E" * chars}
+
+
+def body(model, visible, encrypted=0, **more):
+    items = [{"role": "user", "content": "x" * (4 * visible)}]
+    if encrypted:
+        items.append(reasoning(encrypted))
+    return {"model": model, "input": [*items, {"role": "user", "content": "go on"}], **more}
+
+
+def run(request, cfg, session="s"):
+    return orchestrator.evaluate(
+        wire(request),
+        request["model"],
+        session,
+        HEADERS,
+        target_url="https://example.invalid/v1/responses",
+        config=cfg,
+    )
+
+
+def verdict(request, cfg=None, **more):
+    model = request["model"]
+    raw = wire(request)
+    risk = estimate(raw, model, projection=usage_anchor.project(raw, model, "s"))
+    window = get_model_max_context(model)
+    return decide(risk, cfg or TokenPakGuardConfig(), model_max_context_tokens=window, **more)
+
+
+def counted(request, items, tokens):
+    """The provider counted the first items of the request."""
+    usage_anchor.record_completed(
+        wire({**request, "input": request["input"][:items]}),
+        request["model"],
+        "s",
+        {"input_tokens": tokens},
+        provider="openai",
+        started_at=1.0,
+    )
+
+
+# -- 5a: encrypted reasoning asks, and never refuses by tokens ---------------------------
+
+
+@pytest.mark.parametrize("approval", ["yes", "[TPK: allow=once]"])
+@pytest.mark.parametrize(
+    "request_body", [body(SMALL, 90_000, 1_080_000), body(LARGE, 400_000, 2_200_000)]
+)
+def test_encrypted_reasoning_above_the_window_is_a_hold_that_yes_releases(
+    cfg, request_body, approval
+):
+    held = run(request_body, cfg)
+    assert (held.kind, held.decision.reason) == ("block", WINDOW_HOLD)
+    assert held.decision.requires_approval and held.decision.held_by_encrypted_reasoning
+    error = json.loads(held.response_body)["error"]
+    tokens = held.decision.risk.encrypted_reasoning_tokens
+    assert error["input_breakdown"]["encrypted_reasoning_tokens"] == tokens
+    assert f"{tokens:,} tokens for encrypted reasoning" in error["message"]
+    assert "Without them, the request stays below this limit." in error["message"]
+    sent = run({"model": request_body["model"], "input": approval}, cfg)
+    assert (sent.kind, sent.body) == ("replay", wire(request_body))
+    assert PendingStore(cfg.audit_db_path).get_by_id(held.pending_id).status == "consumed"
+
+
+@pytest.mark.parametrize("model", ["gpt-5.5", "gpt-unlisted"])
+def test_encrypted_reasoning_does_not_reach_the_fixed_hard_stop_either(model):
+    result = verdict(body(model, 90_000, 4_400_000))
+    assert (result.decision, result.reason) == ("block", FIXED_HOLD)
+    assert result.requires_approval and result.held_by_encrypted_reasoning
+
+
+def test_an_earlier_provider_count_does_not_turn_the_hold_into_a_refusal():
+    request = body(SMALL, 90_000, 1_080_000)
+    counted(request, 2, 120_000)
+    result = verdict(request)
+    assert (result.decision, result.requires_approval) == ("block", True)
+    # The provider has counted this reasoning. Its real size is in the 120,000.
+    known = result.risk.projected_input_tokens - result.risk.encrypted_reasoning_tokens
+    assert 120_000 < known < 120_010
+
+
+def test_new_reasoning_behind_a_provider_count_is_uncertain():
+    request = body(SMALL, 200_000, 400_000)
+    counted(request, 1, 200_000)
+    result = verdict(request)
+    assert result.risk.encrypted_reasoning_tokens == 100_000
+    assert (result.decision, result.requires_approval) == ("block", True)
+
+
+def test_reasoning_behind_stored_or_rewritten_history_is_uncertain():
+    counted(body(SMALL, 200_000), 1, 200_000)
+    stored = {**body(SMALL, 10, 400_000), "previous_response_id": "resp_1"}
+    result = verdict(stored)
+    assert result.risk.encrypted_reasoning_tokens == 100_000
+    assert (result.decision, result.requires_approval) == ("block", True)
+    other = {**body(SMALL, 20_000, 1_080_000)}  # not a continuation
+    result = verdict(other)
+    assert result.risk.encrypted_reasoning_tokens >= 270_000
+    assert (result.decision, result.requires_approval) == ("block", True)
+
+
+@pytest.mark.parametrize("model, window", [(SMALL, 272_000), (LARGE, 922_000)])
+@pytest.mark.parametrize("encrypted", [0, 400_000])
+def test_a_visible_overrun_is_still_refused(cfg, model, window, encrypted):
+    refused = run(body(model, window, encrypted), cfg)
+    assert (refused.kind, refused.decision.reason) == ("hard_block", WINDOW_STOP)
+    assert refused.decision.requires_approval is False
+    message = json.loads(refused.response_body)["error"]["message"]
+    assert ("reaches the hard limit even without them" in message) is bool(encrypted)
+    assert run({"model": model, "input": "[TPK: allow=once] go"}, cfg).kind != "replay"
+    # Below it, a "yes" can send the request.
+    assert verdict(body(model, window - 100, encrypted)).requires_approval
+
+
+def test_a_provider_count_above_the_window_is_refused_whatever_the_reasoning_is():
+    request = body(SMALL, 90_000, 800_000)
+    counted(request, 2, 273_000)
+    assert verdict(request).reason == WINDOW_STOP
+
+
+def test_the_same_shape_in_a_tool_result_is_text():
+    output = {"type": "function_call_output", "call_id": "c", "output": [reasoning(1_200_000)]}
+    request = {"model": SMALL, "input": [{"role": "user", "content": "go"}, output]}
+    result = verdict(request)
+    assert result.risk.encrypted_reasoning_tokens == 0
+    assert result.reason == WINDOW_STOP
+
+
+@pytest.mark.parametrize("value", [None, 7, ["x"], {"a": "b"}, ""])
+def test_a_malformed_reasoning_item_is_no_reasoning(value):
+    request = body(SMALL, 10)
+    request["input"].append({"type": "reasoning", "encrypted_content": value})
+    assert verdict(request).risk.encrypted_reasoning_tokens == 0
+
+
+def test_reasoning_counts_in_the_limit_of_a_directive():
+    from tokenpak.proxy.tokenpak_guard.contracts import TIPDirective
+
+    tip = TIPDirective(allow_scope="once", max_tokens=150_000)
+    result = verdict(body(SMALL, 90_000, 400_000), tip=tip)
+    assert (result.reason, result.requires_approval) == ("projected_exceeds_tip_ceiling", True)
+    assert result.held_by_encrypted_reasoning
+
+
+def test_a_batch_leaves_reasoning_out_of_its_hard_stops_only():
+    requests = [{"params": body(SMALL, 90_000, 1_080_000)}, {"params": body(SMALL, 10)}]
+    token = _CREATES_BATCH.set(True)
+    try:
+        risk = estimate(wire({"requests": requests}), "")
+    finally:
+        _CREATES_BATCH.reset(token)
+    assert risk.encrypted_reasoning_tokens == 270_000
+    result = decide(risk, TokenPakGuardConfig(block_tokens=9_000_000, hard_block_tokens=9_000_000))
+    assert (result.reason, result.requires_approval) == (WINDOW_HOLD, True)
+
+
+# -- 5b: the hard dollar limit is as strong as before ------------------------------------
+
+
+@pytest.mark.parametrize("request_body", [r for _, r in decision_grid.reasoning_examples()])
+def test_reasoning_alone_over_the_hard_dollar_limit_is_refused_for_good(cfg, request_body):
+    risk = verdict(request_body).risk
+    rate = risk.rates["input"]
+    without = risk._readable_cost_usd - risk.encrypted_reasoning_tokens * rate / 1_000_000
+    cfg.hard_block_cost_usd = (without + risk._readable_cost_usd) / 2
+    assert verdict(request_body).requires_approval  # its tokens alone: a hold
+    refused = run(request_body, cfg)
+    assert (refused.kind, refused.decision.reason) == ("hard_block", DOLLAR_STOP)
+    assert refused.decision.requires_approval is False and refused.pending_id is None
+    assert "This dollar limit counts them." in json.loads(refused.response_body)["error"]["message"]
+    for approval in ("yes", "[TPK: allow=once] go on", "[TPK: bypass=on] go on"):
+        first = {**request_body, "input": [*request_body["input"][:-1]]}
+        first["input"].append({"role": "user", "content": approval})
+        assert run(first, cfg).kind == "hard_block"
+
+
+def test_the_examples_have_the_same_cost_and_hard_dollar_result_as_before():
+    before = json.loads(FIXTURE.read_text(encoding="utf-8"))["dollar_limits"]
+    now = json.loads(json.dumps(decision_grid.dollar_limits()))
+    assert now == before
+    assert {hit for *_, refused in now for hit in refused.values()} == {True, False}
+
+
+def test_the_allowance_for_unreadable_content_is_the_same_field_as_before():
+    request = body(SMALL, 90_000, 400_000)
+    url = {"type": "input_image", "image_url": "https://example.invalid/a.png"}
+    request["input"].append({"role": "user", "content": [url]})
+    risk = verdict(request).risk
+    alone = verdict({**request, "input": [request["input"][-1]]}).risk
+    assert risk.unreadable_input_tokens == alone.unreadable_input_tokens > 0
+    assert risk.encrypted_reasoning_tokens == 100_000
+    assert _readable_micros(risk) < round(risk.projected_cost_usd * 1_000_000)
+
+
+# -- 5c: other models are as before ------------------------------------------------------
+
+
+@pytest.mark.parametrize("part", ["decisions", "estimates"])
+def test_models_that_had_a_window_get_the_decisions_of_the_last_commit_before(part):
+    before = json.loads(FIXTURE.read_text(encoding="utf-8"))[part]
+    now = json.loads(json.dumps(getattr(decision_grid, part)()))
+    if part == "decisions":
+        names = decision_grid.case_names()
+        assert len(names) == len(before["cases"]) == len(now["cases"])
+        for case, old_row, new_row in zip(names, before["cases"], now["cases"]):
+            old = [before["outcomes"][n] for n in before["rows"][old_row]]
+            new = [now["outcomes"][n] for n in now["rows"][new_row]]
+            assert new == old, case
+        kinds = {outcome[0] for outcome in now["outcomes"]}
+        assert kinds == {"allow", "warn", "block", "hard_block"}
+    else:
+        assert now == before
+
+
+# -- Point 3: the fixed limits of the user -----------------------------------------------
+
+
+def configured(monkeypatch, source, **limits):
+    if source.startswith("TOKENPAK"):
+        for name, value in limits.items():
+            monkeypatch.setenv(source + name.upper(), str(value))
+        return load_config({})
+    return load_config({source: limits})
+
+
+SOURCES = ["tokenpak_guard", "spend_guard", "TOKENPAK_GUARD_", "TOKENPAK_SPEND_GUARD_"]
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_a_fixed_limit_of_the_user_counts_input_and_output(monkeypatch, source):
+    config = configured(monkeypatch, source, block_tokens=300_000, hard_block_tokens=600_000)
+    small = body(LARGE, 290_000, max_output_tokens=5_000)
+    assert verdict(small, config).decision in SENT
+    held = verdict({**small, "max_output_tokens": 20_000}, config)
+    assert (held.reason, held.requires_approval) == (FIXED_HOLD, True)
+    assert held.threshold_hit == "block_tokens>=300000 max_context=922000"
+    refused = verdict({**small, "max_output_tokens": 310_000}, config)
+    assert (refused.reason, refused.requires_approval) == (FIXED_STOP, False)
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_each_fixed_limit_counts_only_if_the_user_set_it(monkeypatch, source):
+    """Also when the value is the built-in one."""
+    above_hold, above_stop = body(LARGE, 510_000), body(LARGE, 100, max_output_tokens=1_000_000)
+    assert verdict(above_hold, load_config({})).decision in SENT
+    assert verdict(above_stop, load_config({})).decision in SENT
+    hold = configured(monkeypatch, source, block_tokens=500_000)
+    assert (hold.user_block_tokens, hold.user_hard_block_tokens) == (500_000, None)
+    assert verdict(above_hold, hold).reason == FIXED_HOLD
+    assert verdict(above_stop, hold).requires_approval  # held, not refused
+    for prefix in ("TOKENPAK_GUARD_", "TOKENPAK_SPEND_GUARD_"):
+        monkeypatch.delenv(prefix + "BLOCK_TOKENS", raising=False)
+    stop = configured(monkeypatch, source, hard_block_tokens=1_000_000)
+    assert (stop.user_block_tokens, stop.user_hard_block_tokens) == (None, 1_000_000)
+    assert verdict(above_hold, stop).decision in SENT
+    assert verdict(above_stop, stop).reason == FIXED_STOP
+
+
+def test_the_built_in_hold_does_not_raise_a_lower_hard_stop_of_the_user():
+    config = load_config({"tokenpak_guard": {"hard_block_tokens": 300_000}})
+    assert verdict(body(LARGE, 310_000), config).reason == FIXED_STOP
+    # Reasoning that reaches it asks.
+    result = verdict(body(LARGE, 200_000, 600_000), config)
+    assert (result.reason, result.requires_approval) == (FIXED_HOLD, True)
+    assert result.threshold_hit.startswith("hard_block_tokens>=300000")
+
+
+@pytest.mark.parametrize("value", ["many", None, "", [], "1.5"])
+def test_a_value_that_is_no_number_is_not_a_limit_of_the_user(value):
+    config = load_config({"tokenpak_guard": {"block_tokens": value, "hard_block_tokens": value}})
+    assert (config.user_block_tokens, config.user_hard_block_tokens) == (None, None)
+    assert verdict(body(LARGE, 510_000), config).decision in SENT
+
+
+def test_the_environment_wins_over_the_file_and_the_new_name_over_the_old(monkeypatch):
+    file = {"tokenpak_guard": {"block_tokens": 1}}
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_BLOCK_TOKENS", "200000")
+    assert load_config(file).user_block_tokens == 200_000
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_TOKENS", "300000")
+    assert load_config(file).user_block_tokens == 300_000
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_TOKENS", "many")
+    assert load_config(file).user_block_tokens == 200_000
+
+
+@pytest.mark.parametrize("model", ["claude-opus-4-8", "gemini-3.6-flash", "gpt-4.1", "o3"])
+def test_other_models_with_a_window_still_ignore_the_fixed_limits(model):
+    config = load_config({"tokenpak_guard": {"block_tokens": 1, "hard_block_tokens": 2}})
+    request = {"model": model, "messages": [{"role": "user", "content": "x" * 40_000}]}
+    assert verdict(request, config).decision == "allow"
+
+
+def test_the_stricter_of_window_and_fixed_limit_wins():
+    config = load_config({"tokenpak_guard": {"block_tokens": 400_000}})
+    assert verdict(body(SMALL, 250_000), config).reason == WINDOW_HOLD
+    assert verdict(body(LARGE, 410_000), config).reason == FIXED_HOLD
+    assert verdict(body(LARGE, 922_000), config).reason == WINDOW_STOP
+    # A lasting grant is for the window only, as for a model without a window.
+    assert verdict(body(LARGE, 410_000), config, context_soft_approved=True).reason == FIXED_HOLD
+    assert verdict(body(LARGE, 410_000), config, request_soft_approved=True).approved
+
+
+def test_a_batch_checks_the_request_with_the_largest_sum_too():
+    requests = [
+        {"params": body(LARGE, 50_000, max_output_tokens=1_000)},
+        {"params": body(LARGE, 40_000, max_output_tokens=128_000)},
+    ]
+    config = load_config({"tokenpak_guard": {"block_tokens": 160_000}})
+    token = _CREATES_BATCH.set(True)
+    try:
+        risk = estimate(wire({"requests": requests}), "")
+    finally:
+        _CREATES_BATCH.reset(token)
+    risk._whole = None  # the sum over the batch is another check
+    assert decide(risk, config).reason == FIXED_HOLD
+
+
+# -- Point 4: which rule applies ---------------------------------------------------------
+
+
+def test_the_rules_of_a_model():
+    default = load_config({})
+    limits = model_limits(default, LARGE)
+    assert limits["rules"] == ["window_percent"]
+    assert limits["hold"] == [{"rule": "window_percent", "tokens": 829_800, "counts": "input"}]
+    assert limits["text"] == (
+        "hold at 829,800 input tokens (90% of the window); "
+        "hard stop at 922,000 input tokens (100% of the window)"
+    )
+    limits = model_limits(default, "gpt-5.5")
+    assert (limits["context_window"], limits["rules"]) == (None, ["default_fixed_limit"])
+    user = load_config({"tokenpak_guard": {"block_tokens": 300_000}})
+    limits = model_limits(user, LARGE)
+    assert limits["rules"] == ["window_percent", "user_fixed_limit"]
+    assert [entry["tokens"] for entry in limits["hold"]] == [829_800, 300_000]
+    assert [entry["tokens"] for entry in limits["hard_stop"]] == [922_000]
+    assert "hold at 300,000 input + output tokens (your fixed limit)" in limits["text"]
+    limits = model_limits(user, "gpt-5.5")
+    assert limits["rules"] == ["user_fixed_limit", "default_fixed_limit"]
+    assert model_limits(user, "claude-opus-4-8")["rules"] == ["window_percent"]
+
+
+def test_a_ledger_that_cannot_be_read_gives_no_models(tmp_path):
+    broken = tmp_path / "monitor.db"
+    assert recent_model_limits(load_config({}), broken, 24) == []
+    broken.write_bytes(b"no database")
+    assert recent_model_limits(load_config({}), broken, 24) == []

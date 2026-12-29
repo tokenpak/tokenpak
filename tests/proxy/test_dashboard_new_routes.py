@@ -333,6 +333,26 @@ class TestSpendGuardSummaryRoute:
         assert "config" in body
         assert isinstance(body["recent_events"], list)
 
+    def test_shows_the_rules_of_the_models_used_last(self, tmp_path, monkeypatch):
+        """One rule, the other one, and both when both apply."""
+        monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_TOKENS", "300000")
+        ps = _make_server(tmp_path)
+        for model in ("gpt-5.5", "claude-sonnet-4-5", "gpt-6.3-astra", "gpt-5.5", "unknown"):
+            _insert_request(ps.monitor.db_path, model=model)
+        old = {"timestamp": "2020-01-01T00:00:00", "model": "gpt-4o"}
+        _insert_request(ps.monitor.db_path, **old)
+        body = _get(ps, "/v1/guard/summary?hours=24")
+        rules = {limits["model"]: limits["rules"] for limits in body["model_limits"]}
+        assert rules == {
+            "gpt-5.5": ["user_fixed_limit", "default_fixed_limit"],
+            "gpt-6.3-astra": ["window_percent", "user_fixed_limit"],
+            "claude-sonnet-4-5": ["window_percent"],
+        }
+        assert list(rules)[0] == "gpt-5.5"  # the last one used
+        assert body["config"]["block_tokens"] == 300_000
+        everything = _get(ps, "/v1/guard/summary?hours=all")["model_limits"]
+        assert "gpt-4o" in {limits["model"] for limits in everything}
+
 
 def test_cache_audit_uses_provider_totals_with_missing_observations(tmp_path):
     ps = _make_server(tmp_path)

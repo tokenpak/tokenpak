@@ -1411,11 +1411,11 @@ def _refuse_rolling_cap(
         projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
         tip=tip,
     )
-    # Keep the 1-arg call when neither an allowance nor a prior count exists so
+    # Keep the 1-arg call when no part of the estimate needs an explanation, so
     # callers or tests that stub ``build_rolling_cap_block(breach)`` remain compatible.
     response_body = (
         build_rolling_cap_block(breach, risk=est, prior_count=prior_count)
-        if est.unreadable_input_tokens or prior_count is not None
+        if est.unreadable_input_tokens or est.encrypted_reasoning_tokens or prior_count is not None
         else build_rolling_cap_block(breach)
     )
     return GuardOutcome(

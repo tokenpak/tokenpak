@@ -2013,6 +2013,15 @@ def run_doctor(
                     f"audit_db={sg.audit_db_path}"
                 ),
             )
+            from tokenpak.proxy.tokenpak_guard._limit_rules import recent_model_limits
+
+            for used in recent_model_limits(sg, db_path, 7 * 24, most=5):
+                _record(
+                    "spend_guard_model_limits",
+                    "pass",
+                    f"Guard limits        {used['model']} — {used['text']}",
+                    detail=f"rules={', '.join(used['rules'])} window={used['context_window']}",
+                )
         else:
             _record(
                 "spend_guard",

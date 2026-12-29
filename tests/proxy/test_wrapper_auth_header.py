@@ -234,7 +234,7 @@ def stored(home: Path, text: str) -> list[str]:
 
 
 def test_no_file_holds_the_token_of_a_held_request(recording_proxy, tmp_path, monkeypatch):
-    guard = {"enabled": True, "default_context_window_percent": 1}
+    guard = {"enabled": True, "block_tokens": 1_000, "warn_tokens": 500}
     (tmp_path / "config.json").write_text(json.dumps({"spend_guard": guard}))
     monkeypatch.setattr(config_loader, "_config", None)
     long = {**CHAT, "messages": [{"role": "user", "content": "some words " * 20_000}]}

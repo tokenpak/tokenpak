@@ -79,17 +79,25 @@ _HARD_LIMIT_WITHOUT_ALLOWANCE_REASONS = frozenset(
 )
 
 
-def _describe_input(response: dict, risk: RiskEstimate | None, prior_count: int | None) -> None:
+def _describe_input(
+    response: dict,
+    risk: RiskEstimate | None,
+    prior_count: int | None,
+    decision: PreflightDecision | None = None,
+) -> None:
     """Explain an existing projection without looking at request data or counting again."""
     if not isinstance(response, dict) or risk is None:
         return
     total = risk.projected_input_tokens
     allowance = risk.unreadable_input_tokens
+    encrypted = getattr(risk, "encrypted_reasoning_tokens", 0)
+    if type(encrypted) is not int or encrypted < 0:
+        encrypted = 0
     if (
         type(total) is not int
         or type(allowance) is not int
         or not 0 <= allowance <= total
-        or (not allowance and prior_count is None)
+        or (not allowance and not encrypted and prior_count is None)
     ):
         return
 
@@ -101,6 +109,8 @@ def _describe_input(response: dict, risk: RiskEstimate | None, prior_count: int 
         "allowance_tokens": allowance,
         "prior_provider_input_tokens": prior_count,
     }
+    if encrypted:
+        response["input_breakdown"]["encrypted_reasoning_tokens"] = encrypted
     msg = response.get("message")
     if not isinstance(msg, str):
         return
@@ -108,6 +118,8 @@ def _describe_input(response: dict, risk: RiskEstimate | None, prior_count: int 
         msg += (
             f" The provider counted {prior_count:,} input tokens for the matching earlier request."
         )
+    if encrypted:
+        msg += _describe_encrypted(encrypted, response, decision)
     if not allowance:
         response["message"] = msg
         return
@@ -137,6 +149,26 @@ def _describe_input(response: dict, risk: RiskEstimate | None, prior_count: int 
             " For a document, try a shorter text extract."
         )
     response["message"] = msg
+
+
+def _describe_encrypted(encrypted: int, response: dict, decision: PreflightDecision | None) -> str:
+    """What the estimate of encrypted reasoning did to this answer."""
+    text = (
+        f" The estimate has {encrypted:,} tokens for encrypted reasoning, taken from its length."
+        " The real number is most often lower."
+    )
+    reason = response.get("reason")
+    if response.get("type") == ERR_HARD_BLOCKED:
+        if reason == "projected_cost_exceeds_hard_block":
+            return text + " This dollar limit counts them."
+        return text + " The request reaches the hard limit even without them."
+    if decision is not None and decision.held_by_encrypted_reasoning:
+        return text + " Without them, the request stays below this limit."
+    if response.get("type") == ERR_ROLLING_CAP_BLOCKED or reason == (
+        "session_cumulative_cost_exceeded"
+    ):
+        return text + " The cap counts them."
+    return text
 
 
 def block(
@@ -192,7 +224,7 @@ def block(
             else "operator_action_required",
         }
     }
-    _describe_input(payload["error"], risk, prior_count)
+    _describe_input(payload["error"], risk, prior_count, decision)
     return _json_output.dumps(payload).encode()
 
 
@@ -245,7 +277,7 @@ def block_subagent(
             "recovery_status": "operator_action_required",
         }
     }
-    _describe_input(payload["error"], risk, prior_count)
+    _describe_input(payload["error"], risk, prior_count, decision)
     return _json_output.dumps(payload).encode()
 
 
@@ -270,7 +302,7 @@ def hard_block(decision: PreflightDecision, *, prior_count: int | None = None) -
             "recovery_status": "terminally_blocked",
         }
     }
-    _describe_input(payload["error"], risk, prior_count)
+    _describe_input(payload["error"], risk, prior_count, decision)
     return _json_output.dumps(payload).encode()
 
 
@@ -308,7 +340,7 @@ def block_store_unavailable(
             "recovery_status": "operator_action_required",
         }
     }
-    _describe_input(payload["error"], risk, prior_count)
+    _describe_input(payload["error"], risk, prior_count, decision)
     return _json_output.dumps(payload).encode()
 
 
@@ -346,7 +378,7 @@ def block_session_identity_unavailable(
             "recovery_status": "client_action_required",
         }
     }
-    _describe_input(payload["error"], risk, prior_count)
+    _describe_input(payload["error"], risk, prior_count, decision)
     return _json_output.dumps(payload).encode()
 
 

@@ -48,6 +48,10 @@ class RiskEstimate:
     _whole: RiskEstimate | None = field(default=None, repr=False, compare=False)
     # The cost without the allowance for unreadable input. Only a hard limit compares it.
     _readable_cost_usd: float | None = field(default=None, repr=False, compare=False)
+    # Share of projected_input_tokens that only the length of encrypted reasoning
+    # gives, most often too high. It is not in unreadable_input_tokens: it counts in
+    # each hold and each dollar limit, but not in a hard stop by tokens.
+    encrypted_reasoning_tokens: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +119,8 @@ class PreflightDecision:
     threshold_hit: Optional[str] = None  # the named threshold, for logging
     risk: Optional[RiskEstimate] = None
     approved: bool = False  # Only an approval released this request.
+    # Without its encrypted reasoning, the request stays below the limit that held it.
+    held_by_encrypted_reasoning: bool = False
 
 
 # ---------------------------------------------------------------------------
