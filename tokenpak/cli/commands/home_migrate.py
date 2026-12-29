@@ -14,7 +14,9 @@ Rules, in one place:
   private temporary directory first, so a database with un-checkpointed WAL
   rows is read completely and no ``-wal``/``-shm`` file is touched in place.
 * Symbolic links are never followed or copied through; they are recreated as
-  links with the same target.
+  links with the same target. A junction in the legacy home is reported instead.
+* New content is written to a new, private file beside the target and then moved
+  there, so nothing that already has a temporary-looking name is used or replaced.
 * Nothing is copied byte-for-byte onto a live database. A missing database is
   created from a snapshot through the SQLite backup API; an existing one gets
   rows merged in a transaction. Two request ledgers of different versions get the
@@ -371,6 +373,26 @@ def _sizes(src: Path) -> tuple[int, int]:
 # --------------------------------------------------------------------------
 
 
+@contextmanager
+def _staged(dest: Path) -> Iterator[Path]:
+    """A new file (0600) beside *dest* that replaces it when the block succeeds.
+
+    A fixed name could already belong to a link, and a write would go through it.
+    """
+    fd, name = tempfile.mkstemp(
+        prefix=f".{dest.name[:60]}.", suffix=".migrate-tmp", dir=dest.parent
+    )
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        yield tmp
+        os.replace(tmp, dest)
+    except BaseException:
+        with suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def _backup(dest: Path, ctx: _Ctx) -> None:
     """Back up *dest* (once) before it is modified. Apply mode only."""
     if not ctx.apply or dest in ctx.backed_up or _write_stat(dest) is None:
@@ -665,6 +687,11 @@ def _digest_path(path: Path) -> dict[str, tuple[Any, ...]]:
         conn.close()
 
 
+def _write_db(snap: Path, tmp: Path) -> None:
+    with closing(sqlite3.connect(str(snap))) as reader, closing(sqlite3.connect(str(tmp))) as out:
+        reader.backup(out)
+
+
 def _database_beside(snap: Path, dest: Path, rel: str, ctx: _Ctx, reason: str) -> Item:
     """Keep the canonical database and save the legacy one beside it.
 
@@ -678,18 +705,8 @@ def _database_beside(snap: Path, dest: Path, rel: str, ctx: _Ctx, reason: str) -
         return Item(rel, CONFLICT, detail, side=side.name)
     if ctx.apply:
         _backup(side, ctx)
-        reader = sqlite3.connect(str(snap))
-        try:
-            tmp = side.with_name(f".{side.name}.migrate-tmp")
-            writer = sqlite3.connect(str(tmp))
-            try:
-                reader.backup(writer)
-            finally:
-                writer.close()
-        finally:
-            reader.close()
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, side)
+        with _staged(side) as tmp:
+            _write_db(snap, tmp)
     return Item(rel, CONFLICT, detail, side=side.name)
 
 
@@ -856,18 +873,9 @@ def _process_sqlite(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     if not dest.exists():
         if ctx.apply:
             _mkdirs(dest.parent)
-            tmp = dest.with_name(f".{dest.name}.migrate-tmp")
-            reader = sqlite3.connect(str(snap))
-            try:
-                writer = sqlite3.connect(str(tmp))
-                try:
-                    reader.backup(writer)
-                finally:
-                    writer.close()
-            finally:
-                reader.close()
-            os.chmod(tmp, _private_mode(src))
-            os.replace(tmp, dest)
+            with _staged(dest) as tmp:
+                _write_db(snap, tmp)
+                os.chmod(tmp, _private_mode(src))
         count = _count_rows(snap)
         return Item(rel, COPY, f"{count} {_plural(count, 'row')}", count)
     if not _is_sqlite(dest):
@@ -937,27 +945,36 @@ def _copy_file(src: Path, dest: Path, ctx: _Ctx, *, force_private: bool = False)
     if not ctx.apply:
         return
     _mkdirs(dest.parent)
-    tmp = dest.with_name(f".{dest.name}.migrate-tmp")
-    shutil.copyfile(src, tmp)
-    os.chmod(tmp, 0o600 if force_private else _private_mode(src))
-    os.replace(tmp, dest)
+    with _staged(dest) as tmp:
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o600 if force_private else _private_mode(src))
 
 
 _SPECIAL = "is a FIFO, socket or device; nothing copied"
 _BROKEN_LINK = "canonical entry is a broken symbolic link"
+_WINDOWS_LOOP = 1921  # ERROR_CANT_RESOLVE_FILENAME
 _DANGLING_ENTRY = "canonical entry is a dangling junction or link; nothing copied"
 
 
 def _is_dangling(path: Path) -> bool:
-    """Detect an existing directory entry whose target is missing."""
+    """Detect an existing directory entry whose target is missing or a link loop."""
     try:
         path.stat()
     except (FileNotFoundError, NotADirectoryError):
         return os.path.lexists(path)
-    except OSError:
+    except OSError as error:
         # Let the normal migration path handle errors other than a missing target.
-        pass
+        return error.errno == errno.ELOOP or getattr(error, "winerror", None) == _WINDOWS_LOOP
     return False
+
+
+def _is_junction(path: Path) -> bool:
+    """An NTFS junction or mounted folder, which Python does not report as a link."""
+    try:
+        tag = getattr(path.lstat(), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return bool(tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None))
 
 
 def _process_file(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
@@ -1422,10 +1439,9 @@ def _merge_settings(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item
             _copy_file(src, side, ctx)
     if ctx.apply:
         _backup(dest, ctx)
-        tmp = dest.with_name(f".{dest.name}.migrate-tmp")
-        tmp.write_bytes(merged.encode("utf-8"))
-        os.chmod(tmp, _private_mode(dest))
-        os.replace(tmp, dest)
+        with _staged(dest) as tmp:
+            tmp.write_bytes(merged.encode("utf-8"))
+            os.chmod(tmp, _private_mode(dest))
     return Item(rel, MERGE, detail, len(missing), side=side_name, unresolved=bool(differ))
 
 
@@ -1476,6 +1492,12 @@ def _process_entry(src: Path, dest: Path, rel: str, ctx: _Ctx) -> None:
         return
     if src.is_symlink():
         ctx.items.append(_process_link(src, dest, rel, ctx))
+        return
+    if _is_junction(src):
+        detail = "legacy entry is a dangling junction or link"
+        if not _is_dangling(src):
+            detail = f"legacy entry is a junction -> {os.readlink(src)}; not followed"
+        ctx.items.append(Item(rel, CONFLICT, detail))
         return
     if src.is_dir():
         if _is_dangling(dest):
@@ -1875,7 +1897,10 @@ def _run(args: Any) -> int:
         )
         return EXIT_FAILURE
 
-    if not legacy.is_dir():
+    # An entry that leads nowhere is not an absent home: its data may be elsewhere.
+    blocked_root = next((home for home in (legacy, canonical) if _is_dangling(home)), None)
+
+    if not legacy.is_dir() and blocked_root != legacy:
         if as_json:
             print(json.dumps({"applied": False, "items": [], "message": "nothing to migrate"}))
         else:
@@ -1885,9 +1910,9 @@ def _run(args: Any) -> int:
     notes: list[str] = []
     idle_check_error = None
     probe_error = None
-    blocked_root = _is_dangling(canonical)
-    if blocked_root:
-        items = [Item(".", CONFLICT, "canonical home is a dangling link or junction")]
+    if blocked_root is not None:
+        which = "legacy" if blocked_root == legacy else "canonical"
+        items = [Item(".", CONFLICT, f"{which} home is a dangling link or junction")]
         backup_dir = None
     elif apply:
         try:
@@ -1930,7 +1955,7 @@ def _run(args: Any) -> int:
     if probe_error is not None:
         items = [Item(".", CONFLICT, f"the idle check could not complete: {probe_error}")]
         backup_dir = None
-    elif not blocked_root:
+    elif blocked_root is None:
         try:
             items, backup_dir = build(legacy, canonical, apply=apply)
         except _Busy as error:
@@ -1952,7 +1977,7 @@ def _run(args: Any) -> int:
     receipt_error = ""
     receipt = None
     if apply:
-        if not blocked_root:
+        if blocked_root is None:
             try:
                 _write_receipt(legacy, canonical, counts, unresolved)
             except OSError as error:
@@ -1989,8 +2014,8 @@ def _run(args: Any) -> int:
         print(json.dumps(_shown_tree(report), indent=2))
         return code
 
-    if blocked_root:
-        _emit(f"CONFLICT  {canonical}  {items[0].detail}. Nothing was changed.")
+    if blocked_root is not None:
+        _emit(f"CONFLICT  {blocked_root}  {items[0].detail}. Nothing was changed.")
         _emit("Restore the target or repair the link before retrying.")
         return code
 
@@ -2137,8 +2162,9 @@ def _write_receipt(
             except FileExistsError:
                 pass
             except PermissionError:
-                # Windows can report EACCES for an existing directory with O_EXCL.
-                if os.name != "nt" or not os.path.isdir(affected):
+                # Windows can report EACCES with O_EXCL for an existing directory or
+                # for a junction whose target is gone.
+                if os.name != "nt" or not os.path.lexists(affected):
                     raise
             else:
                 tmp = affected
