@@ -78,6 +78,81 @@ def test_lint_contract_rejects_a_weaker_job(old: str, new: str) -> None:
         _assert_lint_job(_load(source.replace(old, new, 1)))
 
 
+def _assert_wrapper_job(workflow: dict) -> None:
+    assert set(workflow) == {"name", "on", "concurrency", "permissions", "jobs"}
+    job = workflow["jobs"]["ruff-wrapper"]
+    uses = [step.get("uses", "") for step in job["steps"][:2]]
+    assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", uses[0])
+    assert re.fullmatch(r"actions/setup-python@[0-9a-f]{40}", uses[1])
+    assert job == {
+        "name": "Ruff wrapper (${{ matrix.os }})",
+        "runs-on": "${{ matrix.os }}",
+        "timeout-minutes": "10",
+        "strategy": {
+            "fail-fast": "false",
+            "matrix": {"os": ["ubuntu-latest", "windows-latest"]},
+        },
+        "steps": [
+            {"name": "Checkout repository", "uses": uses[0]},
+            {"name": "Set up Python", "uses": uses[1], "with": {"python-version": "3.11"}},
+            {
+                "name": "Run the wrapper with a temporary environment",
+                "run": "python scripts/ci_ruff.py --runner venv",
+            },
+            {"name": "Install uv", "run": 'python -m pip install "uv==0.9.30"'},
+            {
+                "name": "Run the wrapper with uvx",
+                "run": "python scripts/ci_ruff.py --runner uvx",
+            },
+        ],
+    }
+
+
+def test_wrapper_runs_on_linux_and_windows() -> None:
+    _assert_wrapper_job(_load(WORKFLOW.read_text(encoding="utf-8")))
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("os: [ubuntu-latest, windows-latest]", "os: [ubuntu-latest]"),
+        ("--runner venv\n", "--runner venv || true\n"),
+        ("--runner uvx\n", "--runner uvx; exit 0\n"),
+        ("--runner uvx\n", "--runner venv\n"),
+        ("  ruff-wrapper:\n", "  ruff-wrapper:\n    continue-on-error: true\n"),
+        ("  ruff-wrapper:\n", "  ruff-wrapper:\n    if: ${{ false }}\n"),
+        ("jobs:\n", "defaults: {run: {shell: 'bash {0}'}}\njobs:\n"),
+    ],
+)
+def test_wrapper_contract_rejects_a_weaker_job(old: str, new: str) -> None:
+    source = WORKFLOW.read_text(encoding="utf-8")
+    assert old in source
+    with pytest.raises(AssertionError):
+        _assert_wrapper_job(_load(source.replace(old, new, 1)))
+
+
+@pytest.mark.parametrize("uvx", [None, "uvx"])
+@pytest.mark.parametrize("runner", ["uvx", "venv"])
+def test_wrapper_uses_only_the_requested_runner(monkeypatch, runner, uvx) -> None:
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append([str(part) for part in command])
+        return CompletedProcess(command, 1 if command[0] == "uvx" else 0)
+
+    monkeypatch.setattr(ci_ruff.shutil, "which", lambda _name: uvx)
+    monkeypatch.setattr(ci_ruff.subprocess, "run", run)
+    if runner == "uvx":
+        # A missing or failing uvx must not pass through the other way.
+        with pytest.raises(SystemExit, match="uvx is missing or could not run"):
+            ci_ruff.main(runner)
+        assert all(command[0] == "uvx" for command in commands)
+    else:
+        assert ci_ruff.main(runner) == 0
+        assert [command[1:3] for command in commands[:2]] == [["-m", "venv"], ["-m", "pip"]]
+        assert len(commands) == 2 + len(ci_ruff.CHECKS)
+
+
 def test_wrapper_keeps_the_complete_checks() -> None:
     assert sorted(ci_ruff.CHECKS) == [
         (

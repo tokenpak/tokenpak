@@ -1,5 +1,6 @@
 """Run the Ruff checks of CI with the version pinned in the dev extra."""
 
+import argparse
 import os
 import re
 import shutil
@@ -27,7 +28,8 @@ def run_checks(command):
     return next((code for code in results if code), 0)
 
 
-def main():
+def main(runner=None):
+    """Run the checks. ``runner`` is "uvx" or "venv"; by default uvx when it works."""
     pins = re.findall(
         r"^\s+[\"'](ruff\b(?!-)[^\"']*)[\"'],?\s*(?:#.*)?$",
         PROJECT.read_text(encoding="utf-8"),
@@ -38,10 +40,13 @@ def main():
     (pin,) = pins
     print(f"Running CI checks with {pin}", flush=True)
 
-    if uvx := shutil.which("uvx"):
+    uvx = shutil.which("uvx") if runner != "venv" else None
+    if uvx:
         command = [uvx, "--from", pin, "ruff"]
         if subprocess.run([*command, "--version"], cwd=ROOT).returncode == 0:
             return run_checks(command)
+    if runner == "uvx":
+        sys.exit("uvx is missing or could not run the pinned Ruff.")
 
     with tempfile.TemporaryDirectory(prefix="tokenpak-ruff-") as directory:
         subprocess.run([sys.executable, "-m", "venv", directory], check=True, cwd=ROOT)
@@ -56,7 +61,9 @@ def main():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runner", choices=("uvx", "venv"), help="use only this way to get Ruff")
     try:
-        sys.exit(main())
+        sys.exit(main(parser.parse_args().runner))
     except subprocess.CalledProcessError as error:
         sys.exit(f"Could not install the pinned Ruff in a temporary environment: {error}")
