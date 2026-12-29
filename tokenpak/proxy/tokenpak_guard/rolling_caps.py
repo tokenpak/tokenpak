@@ -442,11 +442,11 @@ def _query_recorded_usage(
     Token totals leave cache reads out. The reservation store asks for
     ``all_input``, because its projections hold the whole input.
     """
-    from .session_state import _sum_in_micros
+    from .session_state import _MICROS_SUM
 
     input_sql = _all_input_sql(conn) if all_input else _new_input_sql(conn)
     columns = (
-        f"{_sum_in_micros(conn)}, "
+        f"{_MICROS_SUM}, "
         f"COALESCE(SUM({input_sql}), 0) + COALESCE(SUM(output_tokens), 0), "
         "COALESCE(SUM(cache_read_tokens), 0)"
     )

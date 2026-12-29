@@ -461,8 +461,7 @@ class ContextApprovals:
                 return False
             expires, tokens, remaining = row
             cost = _micros(risk.projected_cost_usd)
-            # An older version stored the error of binary fractions, which is no money.
-            left = None if remaining is None else _micros(remaining, least=0)
+            left = None if remaining is None else _micros(remaining)
             if (
                 (expires is not None and time.time() >= expires)
                 or (

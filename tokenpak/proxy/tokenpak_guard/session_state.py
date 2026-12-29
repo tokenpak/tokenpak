@@ -30,7 +30,7 @@ from tokenpak.core._ledger_time import local_cutoff
 from tokenpak.core.reasoning import REASONING_EFFORTS
 from tokenpak.telemetry._sqlite_uri import readonly_uri
 
-from .contracts import _micros, _usd
+from .contracts import _usd
 
 _log = logging.getLogger(__name__)
 
@@ -220,17 +220,15 @@ def _is_new_ledger(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
 
 
-def _sum_in_micros(conn: sqlite3.Connection) -> str:
-    """The SQL sum of the recorded costs, each as whole micro-dollars."""
-
-    def micros(cost: object) -> int | float | None:
-        try:
-            return None if cost is None else _micros(float(cost))  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            return 0  # As ``SUM`` reads a text.
-
-    conn.create_function("tokenpak_micros", 1, micros, deterministic=True)
-    return "COALESCE(SUM(tokenpak_micros(estimated_cost)), 0)"
+#: The recorded costs in whole micro-dollars, each rounded as :func:`.contracts._micros`
+#: does. In SQL, because the caps read up to 100,000 rows in a limited time. 5e-13
+#: dollars is a half of the 12th decimal. An amount above a million dollars, which no
+#: request costs, stays a float: the largest integer of SQLite is too small for some.
+_MICROS_SUM = (
+    "COALESCE(SUM(CASE WHEN estimated_cost BETWEEN 0 AND 1e6 "
+    "THEN MAX(CAST(estimated_cost * 1e6 + 0.5000005 AS INTEGER), estimated_cost >= 5e-13) "
+    "ELSE estimated_cost * 1e6 END), 0) AS tokenpak_micros"
+)
 
 
 def session_cumulative_cost(
@@ -273,7 +271,7 @@ def session_cumulative_cost(
             # "+" keeps the search on the timestamp index: the window is short
             # and a session can be long.
             row = conn.execute(
-                f"""SELECT {_sum_in_micros(conn)}
+                f"""SELECT {_MICROS_SUM}
                    FROM requests
                    WHERE +session_id = ?
                      AND timestamp >= ?""",

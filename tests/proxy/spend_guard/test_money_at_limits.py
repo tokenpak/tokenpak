@@ -19,6 +19,8 @@ import pytest
 
 from tests.proxy.spend_guard.conftest import insert_request
 from tests.proxy.spend_guard.test_durable_reservations import _caps, _reserve, domain
+from tokenpak.models import known_models
+from tokenpak.proxy._cache_attribution import price_request
 from tokenpak.proxy.tokenpak_guard import estimator, orchestrator, rolling_caps
 from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals
 from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
@@ -30,7 +32,7 @@ from tokenpak.proxy.tokenpak_guard.estimator import (
 )
 from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig, decide
 from tokenpak.proxy.tokenpak_guard.reservation import Projection
-from tokenpak.proxy.tokenpak_guard.session_state import session_cumulative_cost
+from tokenpak.proxy.tokenpak_guard.session_state import _MICROS_SUM, session_cumulative_cost
 
 _FIXTURES = (domain,)
 HAIKU, OPUS, SONNET = "claude-3-5-haiku-20241022", "claude-opus-4-8", "claude-sonnet-4-6"
@@ -171,6 +173,79 @@ def test_recorded_requests_below_one_micro_dollar_add_up_in_a_session(tmp_monito
         decision = decide(_risk(TINY), config, session_running_cost_usd=running)
         assert (decision.reason == "session_cumulative_cost_exceeded") is (sent == 9)
         insert_request(tmp_monitor_db, "s", TINY)
+
+
+def _settled(model: str, tokens: int, output: int) -> float:
+    """What the ledger records for an answer with this usage and no cache."""
+    return price_request(
+        model,
+        prompt_tokens=tokens,
+        output_tokens=output,
+        read=0,
+        written=0,
+        written_5m=0,
+        written_1h=0,
+        removed=0,
+    ).cost
+
+
+def test_a_recorded_request_counts_as_its_estimate_did(tmp_monitor_db):
+    risk, settled = _fresh("gpt-4o-mini", 446, 1), _settled("gpt-4o-mini", 446, 1)
+    assert (risk.projected_cost_usd, settled) == (0.000068, 0.00006749999999999999)
+    insert_request(tmp_monitor_db, "s", settled)
+    running = session_cumulative_cost("s", monitor_db_path=tmp_monitor_db)
+    config = SpendGuardConfig(session_block_cost_usd=0.000136)
+    decision = decide(risk, config, session_running_cost_usd=running)
+    assert decision.reason == "session_cumulative_cost_exceeded"
+    cap = rolling_caps.RollingCapsConfig(per_agent_max_cost_usd=0, per_fleet_max_cost_usd=0.000135)
+    assert rolling_caps.check_rolling_caps("a", risk.projected_cost_usd, 446, 1, 0, cap)
+
+
+def test_every_model_counts_the_same_before_and_after_the_answer(tmp_monitor_db):
+    usages = [(tokens, output) for tokens in range(1, 1_000, 37) for output in (1, 10, 333)]
+    usages += [(tokens, 4_096) for tokens in (99_999, 199_999, 200_001, 272_001, 900_001)]
+    with sqlite3.connect(tmp_monitor_db) as db:
+        for model in known_models():
+            for tokens, output in usages:
+                shown = _fresh(model, tokens, output).projected_cost_usd
+                settled = _settled(model, tokens, output)
+                counted = db.execute(
+                    f"SELECT {_MICROS_SUM} FROM (SELECT ? AS estimated_cost)", (settled,)
+                ).fetchone()[0]
+                assert counted == round(shown * 1_000_000), (model, tokens, output, settled)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "counted"),
+    [
+        (0.0000674999, 0.000067),  # Below the half by an amount that a price can have.
+        (0.000067499999, 0.000067),
+        (0.0000675, 0.000068),
+        (0.00006750000000000001, 0.000068),
+        (0.000067, 0.000067),  # 1.38.0 and 1.39.0 write some costs with 6 decimals.
+        (0.1 + 0.2, 0.3),
+        (12.3456785, 12.345679),
+        (5.5e-17, 0.0),
+        (0.00000001, 0.000001),
+    ],
+)
+def test_a_recorded_cost_loses_only_the_error_of_binary_fractions(
+    tmp_monitor_db, recorded, counted
+):
+    insert_request(tmp_monitor_db, "s", recorded)
+    assert session_cumulative_cost("s", monitor_db_path=tmp_monitor_db) == counted
+
+
+@pytest.mark.parametrize("cost", [9.3e12, 1e200])
+def test_a_recorded_cost_beyond_the_integers_of_sqlite_still_counts(tmp_monitor_db, cost):
+    for _ in range(3):
+        insert_request(tmp_monitor_db, "s", cost)
+    insert_request(tmp_monitor_db, "s", 0.5)
+    total = session_cumulative_cost("s", monitor_db_path=tmp_monitor_db)
+    assert total == pytest.approx(3 * cost)
+    cap = rolling_caps.RollingCapsConfig(per_agent_max_cost_usd=0, per_fleet_max_cost_usd=60)
+    breach = rolling_caps.check_rolling_caps("a", 0.1, 1, 1, 0, cap)
+    assert breach is not None and breach.cap_dimension == "per_fleet_cost_usd"
 
 
 # --- rolling caps --------------------------------------------------------------------

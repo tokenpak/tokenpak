@@ -59,17 +59,20 @@ class RiskEstimate:
 # ---------------------------------------------------------------------------
 
 
-def _micros(usd: float | Decimal, *, least: int = 1) -> int | float:
+def _micros(usd: float | Decimal) -> int | float:
     """The nearest whole micro-dollar, read from the decimal text of a float.
 
-    An amount above zero is at least ``least``, so that nothing is free. An infinite
-    amount and one that is not a number stay as they are.
+    A half goes up. What comes after 12 decimals is the error of binary fractions: a
+    recorded 0.00006749999999999999 is 67.5 micro-dollars, as in the estimate. An amount
+    above zero is at least 1, so that nothing is free. An infinite amount and one that
+    is not a number stay as they are.
     """
     if not math.isfinite(usd):
         return float(usd)
     exact = usd if isinstance(usd, Decimal) else Decimal(repr(float(usd)))
-    whole = int(exact.scaleb(6).to_integral_value(ROUND_HALF_UP))
-    return max(whole, least) if exact > 0 else whole
+    exact = exact.scaleb(12).to_integral_value().scaleb(-6)  # In micro-dollars.
+    whole = int(exact.to_integral_value(ROUND_HALF_UP))
+    return max(whole, 1) if exact > 0 else whole
 
 
 def _usd(micros: int | float) -> float:
