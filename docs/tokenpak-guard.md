@@ -138,8 +138,9 @@ limits do not apply, also when you set them.
 `window_percent`, `user_fixed_limit` (yours) or `default_fixed_limit`. A secret in the name of a
 model is hidden. The dashboard and the summary use the settings that decide a request at that
 time: with `reservations_enabled`, the current config file, else the settings from the start of
-the proxy. `tokenpak doctor` asks the running proxy for the rules. If it gets no answer, it uses the config file
-and its own environment. `model_limits` is
+the proxy. `tokenpak doctor` asks the running proxy for the rules. If it gets no answer, or
+if the proxy is an older version without `model_limits`, it uses the config file and its own environment.
+If the running proxy says that the guard is off, doctor says so and shows no rules. `model_limits` is
 `null` if the request ledger cannot be read, or if the settings do not work and the proxy refuses requests.
 
 The legacy `derive_block_threshold()` helper still exposes the 0.80 ratio

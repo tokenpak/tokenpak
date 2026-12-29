@@ -30,7 +30,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from os import PathLike
 from pathlib import Path
@@ -117,17 +117,38 @@ def _proxy_get(path: str, port: int | None = None, timeout: int = 3) -> dict[str
         return None
 
 
-def _model_limits_of_proxy(port: int) -> list[dict[str, Any]] | None:
-    """``model_limits`` of the running proxy, or None if it does not give them."""
-    limits = (_proxy_get(f"/v1/guard/summary?hours={7 * 24}", port=port) or {}).get("model_limits")
-    if not isinstance(limits, list):
-        return None
-    for used in limits:
-        if not isinstance(used, dict) or not isinstance(used.get("rules"), list):
-            return None
-        if not {"model", "text", "context_window"} <= used.keys():
-            return None
-    return limits
+def _printable(text: str) -> str:
+    """``text`` of a ledger or another program, without characters that control a terminal."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def _guard_of_proxy(
+    port: int,
+) -> tuple[bool | None, dict[str, Any], list[dict[str, Any]] | None, bool]:
+    """What the running proxy says about its guard.
+
+    Whether it is on (None: not said), its fixed limits, ``model_limits``, and whether the
+    proxy says that it cannot read those. An older proxy does not have ``model_limits``,
+    which is no such answer.
+    """
+    summary = _proxy_get(f"/v1/guard/summary?hours={7 * 24}", port=port) or {}
+    config = summary.get("config")
+    config = config if isinstance(config, dict) else {}
+    enabled = config.get("enabled")
+    kinds = dict.fromkeys(("warn_tokens", "block_tokens", "hard_block_tokens"), (int,))
+    for name in ("warn", "block", "hard_block", "session_block"):
+        kinds[f"{name}_cost_usd"] = (int, float)
+    fixed = {name: config[name] for name in kinds if type(config.get(name)) in kinds[name]}
+    limits = summary.get("model_limits")
+    unreadable = "model_limits" in summary and limits is None
+    if not isinstance(limits, list) or not all(
+        isinstance(used, dict)
+        and isinstance(used.get("rules"), list)
+        and {"model", "text", "context_window"} <= used.keys()
+        for used in limits
+    ):
+        limits = None
+    return enabled if isinstance(enabled, bool) else None, fixed, limits, unreadable
 
 
 def _proxy_problems(proxy_base: str) -> list[tuple[str, str]]:
@@ -1999,53 +2020,82 @@ def run_doctor(
 
     # Spend Guard (TIP Spend Guard — proxy-side circuit breaker)
     # Ref: standards/29-spend-guard-agent-contract.md, docs/spend-guard.md
+    # A running proxy can have other settings than the file and this environment. What it
+    # says goes first, because it is the one that checks the requests.
+    served, served_fixed, served_limits, limits_unreadable = (
+        _guard_of_proxy(proxy_port) if health is not None else (None, {}, None, False)
+    )
     try:
         from tokenpak.proxy.tokenpak_guard.request_accounting import _admission_config
 
-        sg = _admission_config()
-        if sg.enabled:
-            sg_audit = Path(os.path.expanduser(sg.audit_db_path))
-            audit_present = "audit-db present" if sg_audit.exists() else "audit-db not yet created"
+        sg = None if served is False else _admission_config()
+        if sg is None:
             _record(
                 "spend_guard",
-                "pass",
-                (
-                    f"Spend Guard         enabled — block=${sg.block_cost_usd:g}/"
-                    f"{sg.block_tokens // 1000}K, hard=${sg.hard_block_cost_usd:g}/"
-                    f"{sg.hard_block_tokens // 1000_000}M, "
-                    f"session=${sg.session_block_cost_usd:g}/"
-                    f"{sg.session_window_seconds // 60}min ({audit_present})"
-                ),
-                detail=(
-                    f"warn={sg.warn_tokens}/${sg.warn_cost_usd}, "
-                    f"block={sg.block_tokens}/${sg.block_cost_usd}, "
-                    f"hard_block={sg.hard_block_tokens}/${sg.hard_block_cost_usd}, "
-                    f"session_block_cost_usd=${sg.session_block_cost_usd} "
-                    f"window={sg.session_window_seconds}s, "
-                    f"pending_ttl={sg.pending_ttl_seconds}s, "
-                    f"audit_db={sg.audit_db_path}"
-                ),
+                "warn",
+                "Spend Guard         disabled in the running proxy — "
+                "runaway requests will not be blocked pre-send",
+                detail="Enable it in the configuration and the environment of the proxy, "
+                "then run tokenpak restart",
             )
+        elif sg.enabled or served:
+            if sg.enabled:
+                here, sg = sg, replace(sg, **served_fixed)
+                sg_audit = Path(os.path.expanduser(sg.audit_db_path))
+                audit_present = (
+                    "audit-db present" if sg_audit.exists() else "audit-db not yet created"
+                )
+                _record(
+                    "spend_guard",
+                    "pass",
+                    (
+                        f"Spend Guard         enabled — block=${sg.block_cost_usd:g}/"
+                        f"{sg.block_tokens // 1000}K, hard=${sg.hard_block_cost_usd:g}/"
+                        f"{sg.hard_block_tokens // 1000_000}M, "
+                        f"session=${sg.session_block_cost_usd:g}/"
+                        f"{sg.session_window_seconds // 60}min ({audit_present})"
+                    ),
+                    detail=(
+                        f"warn={sg.warn_tokens}/${sg.warn_cost_usd}, "
+                        f"block={sg.block_tokens}/${sg.block_cost_usd}, "
+                        f"hard_block={sg.hard_block_tokens}/${sg.hard_block_cost_usd}, "
+                        f"session_block_cost_usd=${sg.session_block_cost_usd} "
+                        f"window={sg.session_window_seconds}s, "
+                        f"pending_ttl={sg.pending_ttl_seconds}s, "
+                        f"audit_db={sg.audit_db_path}"
+                    ),
+                )
+            else:
+                _record(
+                    "spend_guard",
+                    "pass",
+                    "Spend Guard         enabled in the running proxy",
+                    detail="It is disabled in the configuration or the environment of this "
+                    "terminal. That counts after a restart from here.",
+                )
             from tokenpak.proxy._guard_limit_rules import recent_model_limits
 
-            # A running proxy can have other settings than the file and this environment.
-            shown = _model_limits_of_proxy(proxy_port) if health is not None else None
-            source = "configuration" if shown is None else "running proxy"
-            if shown is None:
-                shown = recent_model_limits(sg, db_path, 7 * 24, most=5)
+            shown, source = served_limits, "running proxy"
+            unknown = "the running proxy could not read its settings or its request ledger"
+            if shown is None and not limits_unreadable:
+                if sg.enabled:
+                    shown = recent_model_limits(here, db_path, 7 * 24, most=5)
+                    source, unknown = "configuration", f"could not read {db_path}"
+                else:
+                    unknown = "the running proxy is an older version that does not show them"
             if shown is None:
                 _record(
                     "spend_guard_model_limits",
                     "warn",
                     "Guard limits        unknown — could not read the models used last",
-                    detail=f"could not read {db_path}",
+                    detail=unknown,
                 )
             for used in (shown or [])[:5]:
                 _record(
                     "spend_guard_model_limits",
                     "pass",
-                    f"Guard limits        {used['model']} — {used['text']}",
-                    detail=(
+                    _printable(f"Guard limits        {used['model']} — {used['text']}"),
+                    detail=_printable(
                         f"rules={', '.join(map(str, used['rules']))} "
                         f"window={used['context_window']} "
                         f"source={source}"

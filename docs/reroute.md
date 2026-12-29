@@ -25,6 +25,10 @@ Prompt caching reduces repeated prefix reads by up to 90%, so continuing a warm 
 
 ## Modes (mirrors TokenPakGuard)
 
+> **GPT-6 and GPT-5.6:** TokenPak now knows the context window of these models. From 70% of it,
+> a cold start that meets your savings limits is a `reroute`. Before, without another reason, it was only a
+> `warn_reroute`. So `enforce` can now pause a request that it only warned about.
+
 | Mode | Behavior |
 |------|----------|
 | `advise` *(default)* | Evaluates every proxied request locally with zero upstream calls, emits `X-TokenPak-Reroute*` response headers, and writes a ready-to-paste Handoff Pak when cold-starting wins. Never blocks traffic. |

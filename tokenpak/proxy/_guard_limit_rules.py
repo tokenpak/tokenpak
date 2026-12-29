@@ -26,11 +26,13 @@ def model_limits(cfg: SpendGuardConfig, model: str) -> dict[str, Any]:
     """The rules that hold or refuse a request of this model by its tokens.
 
     ``hold`` and ``hard_stop`` have one entry for each rule. The first one that a
-    request reaches counts.
+    request reaches counts. Each ``tokens`` is the value in force. The text also names
+    the hard stop that the user wrote, if the hold raised it.
     """
     window = get_model_max_context(model)
     hold: list[tuple[str, int]] = []
     hard: list[tuple[str, int]] = []
+    raised = ""
     if window:
         hold.append((WINDOW, int(window * cfg.default_context_window_percent / 100.0)))
         hard.append((WINDOW, int(window * cfg.hard_stop_context_window_percent / 100.0)))
@@ -47,6 +49,9 @@ def model_limits(cfg: SpendGuardConfig, model: str) -> dict[str, Any]:
         if cfg.hard_block_tokens > 0:
             user = cfg.user_hard_block_tokens is not None
             hard.append((USER if user else BUILT_IN, cfg.hard_block_tokens))
+        written = cfg.user_hard_block_tokens
+        if written is not None and written < cfg.hard_block_tokens:
+            raised = f" of {written:,}, raised to block_tokens"
     rules = [rule for rule in (WINDOW, USER, BUILT_IN) if rule in {name for name, _ in hold + hard}]
     percents = {
         "hold": cfg.default_context_window_percent,
@@ -61,6 +66,7 @@ def model_limits(cfg: SpendGuardConfig, model: str) -> dict[str, Any]:
         "text": "; ".join(
             f"{label} at {tokens:,} {_COUNTS[rule]} tokens ("
             + (f"{percents[label]}% of the window" if rule == WINDOW else _NAMES[rule])
+            + (raised if label == "hard stop" else "")
             + ")"
             for label, limits in (("hold", hold), ("hard stop", hard))
             for rule, tokens in limits

@@ -102,6 +102,12 @@ def test_without_a_valid_value_the_built_in_limits_count(monkeypatch, caplog, na
     assert verdict(cfg, 610_000, "claude-opus-5-5") == "allow"
 
 
+@pytest.mark.parametrize("name", ["block_tokens", "hard_block_tokens"])
+def test_an_infinite_token_limit_does_not_stop_the_load(name):
+    cfg = policy.load_config({"tokenpak_guard": {name: float("inf")}})
+    assert cfg.fixed_limit_unreadable and verdict(cfg, 610_000) == "block"
+
+
 @pytest.mark.parametrize("empty", [None, "", " "])
 def test_an_empty_value_sets_no_limit(empty):
     cfg = policy.load_config({"tokenpak_guard": {"hard_block_tokens": empty}})

@@ -736,7 +736,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 setattr(cfg, k, int(sg[k]))
                 if k in _FIXED_LIMITS:
                     setattr(cfg, f"user_{k}", getattr(cfg, k))
-            except (TypeError, ValueError):
+            except (OverflowError, TypeError, ValueError):
                 ignore(k, sg[k])
 
     # Rolling caps — bool + float fields

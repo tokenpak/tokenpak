@@ -573,6 +573,20 @@ def test_the_rules_of_a_model():
     assert model_limits(user, "claude-opus-4-8")["rules"] == ["window_percent"]
 
 
+def test_the_limit_list_names_the_hard_stop_that_the_user_wrote():
+    """Without a window, the hold raises a lower hard stop to its own value."""
+    config = load_config({"tokenpak_guard": {"hard_block_tokens": 300_000}})
+    limits = model_limits(config, "gpt-5.5")
+    assert [entry["tokens"] for entry in limits["hard_stop"]] == [500_000]
+    assert limits["text"].endswith(
+        "hard stop at 500,000 input + output tokens "
+        "(your fixed limit of 300,000, raised to block_tokens)"
+    )
+    assert "raised" not in model_limits(config, LARGE)["text"]
+    config = load_config({"tokenpak_guard": {"hard_block_tokens": 600_000}})
+    assert "raised" not in model_limits(config, "gpt-5.5")["text"]
+
+
 def ledger(path, models):
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("CREATE TABLE requests (timestamp TEXT, model TEXT)")
