@@ -353,6 +353,13 @@ class TestSpendGuardSummaryRoute:
         everything = _get(ps, "/v1/guard/summary?hours=all")["model_limits"]
         assert "gpt-4o" in {limits["model"] for limits in everything}
 
+    def test_hides_a_secret_in_the_name_of_a_model(self, tmp_path):
+        secret = "AKIA" + "QZ7RTYLK3MNBV8WX"
+        ps = _make_server(tmp_path)
+        _insert_request(ps.monitor.db_path, model=f"claude-sonnet-4-5-{secret}")
+        shown = _get(ps, "/v1/guard/summary?hours=24")["model_limits"]
+        assert (secret in json.dumps(shown), shown[0]["context_window"]) == (False, 200_000)
+
 
 def test_cache_audit_uses_provider_totals_with_missing_observations(tmp_path):
     ps = _make_server(tmp_path)

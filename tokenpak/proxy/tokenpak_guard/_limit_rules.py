@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tokenpak.core._ledger_time import requests_since
+from tokenpak.security.retention_policy import _redact_export_text
 from tokenpak.telemetry._sqlite_uri import connect_readonly
 
 from ._context_window import get_model_max_context
@@ -73,7 +74,12 @@ def recent_model_limits(
     """:func:`model_limits` of the models in the request ledger, the last used one first.
 
     ``hours`` None is all time. A ledger that cannot be read gives an empty list.
+
+    A client can write a secret into the name of a model. The rule is that of the
+    stored name, and the entry shows the name without the secret. Names that are equal
+    then have one entry for each different rule, so none hides a stricter one.
     """
+    found: list[dict[str, Any]] = []
     where, params = requests_since(hours * 3600.0) if hours else ("1", [])
     try:
         if not Path(db_path).is_file():
@@ -82,9 +88,16 @@ def recent_model_limits(
             rows = conn.execute(
                 "SELECT model FROM requests "  # nosec B608 - fixed text
                 f"WHERE {where} AND model NOT IN ('', 'unknown')"
-                " GROUP BY model ORDER BY MAX(rowid) DESC LIMIT ?",
-                [*params, most],
-            ).fetchall()
+                " GROUP BY model ORDER BY MAX(rowid) DESC",
+                params,
+            )
+            for (model,) in rows:
+                limits = model_limits(cfg, str(model))
+                limits["model"] = _redact_export_text(str(model))
+                if limits not in found:
+                    found.append(limits)
+                if len(found) >= most:
+                    break
     except (sqlite3.Error, OSError, OverflowError):
         return []
-    return [model_limits(cfg, str(model)) for (model,) in rows]
+    return found

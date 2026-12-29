@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from itertools import product
 from pathlib import Path
 
@@ -567,6 +569,38 @@ def test_the_rules_of_a_model():
     limits = model_limits(user, "gpt-5.5")
     assert limits["rules"] == ["user_fixed_limit", "default_fixed_limit"]
     assert model_limits(user, "claude-opus-4-8")["rules"] == ["window_percent"]
+
+
+def ledger(path, models):
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE requests (timestamp TEXT, model TEXT)")
+        conn.executemany("INSERT INTO requests VALUES ('2026-12-29', ?)", [(m,) for m in models])
+        conn.commit()
+    return path
+
+
+def test_a_secret_in_the_name_of_a_model_is_hidden_and_the_rule_is_that_of_the_name(tmp_path):
+    secret = "AKIA" + "QZ7RTYLK3MNBV8WX"
+    names = [f"claude-sonnet-4-5-{secret}", secret]
+    found = recent_model_limits(load_config({}), ledger(tmp_path / "a.db", names), None)
+    assert not any(secret in str(entry) for entry in found)
+    assert [entry["context_window"] for entry in found] == [None, 200_000]
+    assert found[1]["model"].startswith("claude-sonnet-4-5-[REDACTED")
+
+
+def test_names_that_become_equal_do_not_hide_a_stricter_rule(tmp_path, monkeypatch):
+    from tokenpak.proxy.tokenpak_guard import _limit_rules
+
+    first, second = ("AKIA" + "QZ7RTYLK3MNBV8W" + last for last in "XY")
+    windows = {first: 1_000_000, second: 200_000}
+    monkeypatch.setattr(_limit_rules, "get_model_max_context", windows.get)
+    same = ["AKIA" + "QZ7RTYLK3MNBV8" + last for last in ("AA", "AB", "AC")]
+    path = ledger(tmp_path / "a.db", ["gpt-5.5", second, first, *same])
+    found = recent_model_limits(load_config({}), path, None, most=4)
+    # The three without a window are one entry and do not take the place of the others.
+    assert [entry["context_window"] for entry in found] == [None, 1_000_000, 200_000, None]
+    assert len({entry["model"] for entry in found[:3]}) == 1
+    assert found[3]["model"] == "gpt-5.5"
 
 
 def test_a_ledger_that_cannot_be_read_gives_no_models(tmp_path):

@@ -304,6 +304,32 @@ def test_doctor_shows_the_token_limits_of_the_models_used_last(monkeypatch, tmp_
     assert "claude-sonnet-4-5" in window and "your fixed limit" not in window
 
 
+def test_doctor_hides_a_secret_in_the_name_of_a_model(monkeypatch, tmp_path):
+    from tokenpak.proxy.monitor import Monitor
+
+    secret = "AKIA" + "QZ7RTYLK3MNBV8WX"
+    _prepare_doctor(monkeypatch, tmp_path)
+    path = tmp_path / "home" / ".tpk" / "monitor.db"
+    monitor = Monitor(db_path=str(path))
+    try:
+        monitor.log(
+            model=f"claude-sonnet-4-5-{secret}",
+            input_tokens=10,
+            output_tokens=1,
+            cost=0.01,
+            latency_ms=5,
+            status_code=200,
+            endpoint="local",
+        )
+        assert monitor.flush()
+    finally:
+        monitor.stop()
+    monkeypatch.setattr("tokenpak._paths.monitor_db", lambda *a, **k: path)
+    payload = _doctor_json(monkeypatch, tmp_path)
+    (check,) = [c for c in payload["checks"] if c["check"] == "spend_guard_model_limits"]
+    assert (secret in json.dumps(check), "window=200000" in check["detail"]) == (False, True)
+
+
 @pytest.mark.parametrize("version,ok", [((3, 10, 14), False), ((3, 11, 0), True)])
 def test_doctor_requires_the_python_version_of_the_package(monkeypatch, tmp_path, version, ok):
     class _Sys:
