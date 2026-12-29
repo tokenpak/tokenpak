@@ -7798,6 +7798,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(resp_body)
 
+    #: Each evaluation reads the ledger. Callers that gave up and asked again would pile up.
+    _economics_slots = threading.BoundedSemaphore(2)
+    _economics_body_seconds = 5.0
+
     def _handle_session_economics(self) -> None:
         """Serve deterministic completed-session economics without upstream I/O."""
         from tokenpak._paths import monitor_db
@@ -7812,6 +7816,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             *,
             status: int = 400,
             error_type: str = "invalid_request_error",
+            retry_after: int | None = None,
         ) -> None:
             body = json.dumps(
                 {"error": {"type": error_type, "message": message}},
@@ -7820,6 +7825,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            if retry_after is not None:
+                self.send_header("Retry-After", str(retry_after))
             self.end_headers()
             self.wfile.write(body)
 
@@ -7828,7 +7835,28 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             _send_err("Content-Length must be an integer")
             return
-        raw_body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+        raw_body = bytearray() if content_length > 0 else bytearray(b"{}")
+        deadline = time.monotonic() + self._economics_body_seconds
+        before = self.connection.gettimeout()
+        try:
+            while len(raw_body) < content_length:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise _ClientStalled
+                self.connection.settimeout(left)
+                piece = self.rfile.read1(min(content_length - len(raw_body), 65536))
+                if not piece:
+                    break
+                raw_body += piece
+        except _ClientStalled:
+            if time.monotonic() < deadline:
+                raise  # The general limit for clients has its own answer.
+            self._send_policy_refusal(
+                408, "request_timeout", "The request body did not arrive in time."
+            )
+            return
+        finally:
+            self.connection.settimeout(before)
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
@@ -7874,28 +7902,39 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _send_err("now must include a timezone")
                 return
 
-        db_path = monitor_db(mode="read")
-        selection_note = ""
-        if not session_id:
-            # Proxy-owned default: latest completed non-empty ledger session.
-            session_id, selection_note = resolve_default_session_id(db_path)
-
-        try:
-            economics = _build_session_economics_response(
-                session_id,
-                db_path,
-                model_hint=model_hint,
-                now=frozen_now,
-            )
-            response_body = economics.to_json().encode()
-        except Exception:
-            logger.exception("session-economics local ledger evaluation failed")
+        if not self._economics_slots.acquire(blocking=False):
             _send_err(
-                "Session economics could not be computed from the local ledger",
-                status=500,
-                error_type="api_error",
+                "Other session-economics requests are still being computed. Try again later.",
+                status=503,
+                error_type="session_economics_busy",
+                retry_after=5,
             )
             return
+        try:
+            db_path = monitor_db(mode="read")
+            selection_note = ""
+            if not session_id:
+                # Proxy-owned default: latest completed non-empty ledger session.
+                session_id, selection_note = resolve_default_session_id(db_path)
+
+            try:
+                economics = _build_session_economics_response(
+                    session_id,
+                    db_path,
+                    model_hint=model_hint,
+                    now=frozen_now,
+                )
+                response_body = economics.to_json().encode()
+            except Exception:
+                logger.exception("session-economics local ledger evaluation failed")
+                _send_err(
+                    "Session economics could not be computed from the local ledger",
+                    status=500,
+                    error_type="api_error",
+                )
+                return
+        finally:
+            self._economics_slots.release()
 
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

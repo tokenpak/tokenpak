@@ -172,6 +172,24 @@ paths:
                 $ref: "#/components/schemas/SessionEconomicsResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "408":
+          description: The request body did not arrive within 5 seconds
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: |
+            Two of these requests are already being computed
+            (`session_economics_busy`), or the proxy stops. Retry later.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Local ledger evaluation failed
           content:

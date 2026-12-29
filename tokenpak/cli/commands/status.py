@@ -44,6 +44,7 @@ from contextlib import closing
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, cast
+from urllib.error import HTTPError
 
 from tokenpak import _json_output, _paths
 from tokenpak.core._ledger_rows import answered_only
@@ -254,6 +255,10 @@ def _fetch_session_economics(proxy_base: str) -> tuple[Optional["SessionEconomic
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             payload = json.loads(r.read())
+    except HTTPError as exc:
+        with exc:
+            busy = exc.code == 503
+        return None, "proxy is busy, try again later" if busy else "proxy not reachable"
     except Exception:
         return None, "proxy not reachable"
     if not isinstance(payload, dict):

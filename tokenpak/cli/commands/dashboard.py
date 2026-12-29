@@ -26,6 +26,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from tokenpak import _json_output, _paths
@@ -107,7 +108,7 @@ def _http_get(path: str, port: int | None = None, timeout: float = 3.0) -> Optio
 def _http_post(
     path: str, body: Dict[str, Any], port: int | None = None, timeout: float = 3.0
 ) -> Optional[Dict[str, Any]]:
-    """POST JSON to a proxy endpoint. Returns the JSON object or None."""
+    """POST JSON to a proxy endpoint. Returns the JSON object, ``proxy_busy`` for a 503, or None."""
     try:
         url = f"{_base(port)}{path}"
         req = urllib.request.Request(
@@ -121,6 +122,9 @@ def _http_post(
             if isinstance(payload, dict):
                 return payload
             return None
+    except HTTPError as exc:
+        with exc:
+            return {"proxy_busy": True} if exc.code == 503 else None
     except Exception:
         return None
 
@@ -136,6 +140,8 @@ def _collect_session_economics(port: int) -> Dict[str, Any]:
     payload = _http_post("/v1/messages/session-economics", {}, port=port)
     if payload is None:
         return {"unavailable": True, "reason": "proxy not reachable"}
+    if payload.get("proxy_busy") is True:
+        return {"unavailable": True, "reason": "proxy is busy, try again later"}
     try:
         from tokenpak.core.contracts.session_economics import SessionEconomics
 
