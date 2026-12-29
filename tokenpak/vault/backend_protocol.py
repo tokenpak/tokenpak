@@ -37,7 +37,8 @@ from __future__ import annotations
 import importlib
 import logging
 from collections.abc import Callable, Mapping
-from typing import Dict, List, Protocol, Tuple, cast, runtime_checkable
+from types import MethodType
+from typing import Dict, List, Optional, Protocol, Tuple, runtime_checkable
 
 logger = logging.getLogger("tokenpak.vault.backend_protocol")
 
@@ -216,57 +217,54 @@ class RetrievalBackendBase:
         """Search and compile injection text within token budget.
 
         Uses ``self.search()`` to get results, then formats them with source
-        path and relevance headers, respecting the token budget.
+        path and relevance headers. The budget covers the complete text,
+        including the heading, labels, separators and truncation marks.
 
         Returns:
             Tuple of (injection_text, tokens_used, source_refs).
             Returns ("", 0, []) if no relevant results found.
         """
-        results = self.search(query, top_k=top_k, min_score=min_score)
-        if not results:
-            return "", 0, []
+        return _compile_measured(self, query, budget, top_k, min_score, _get_count_tokens_fn())
 
-        # Lazy import to avoid circular imports
-        count_tokens_fn = _get_count_tokens_fn()
 
-        injection_parts: List[str] = []
-        tokens_used = 0
-        source_refs: List[str] = []
+def _compile_measured(
+    index: RetrievalBackend,
+    query: str,
+    budget: int,
+    top_k: int,
+    min_score: float,
+    count: Callable[[str], int],
+) -> Tuple[str, int, List[str]]:
+    """Compile with *count*, which gives the cost of a text where it is sent."""
+    # Lazy import to avoid circular imports
+    from tokenpak.vault.search import _render_injection
 
-        for block, score in results:
-            content_value = block.get("content", "")
-            content = content_value if isinstance(content_value, str) else str(content_value)
-            raw_tokens = block.get("raw_tokens", 0)
-            block_tokens = (
-                raw_tokens
-                if isinstance(raw_tokens, int) and raw_tokens > 0
-                else count_tokens_fn(content)
-            )
+    if budget <= 0 or top_k <= 0:
+        return "", 0, []
+    results = index.search(query, top_k=top_k, min_score=min_score)
+    return _render_injection(results, budget, count)
 
-            remaining = budget - tokens_used
-            if remaining <= 100:
-                break
 
-            if block_tokens > remaining:
-                # Truncate to fit within budget (char-based approximation)
-                char_limit = remaining * 4
-                content = content[:char_limit].rsplit("\n", 1)[0]
-                block_tokens = count_tokens_fn(content)
+# The public compiler of each built-in backend, and the same compiler with the
+# counter as its last parameter. Each built-in backend module adds its own.
+_MEASURED_COMPILERS: Dict[Callable[..., object], Callable[..., Tuple[str, int, List[str]]]] = {
+    RetrievalBackendBase.compile_injection: _compile_measured
+}
 
-            source_value = block.get("source_path", block.get("block_id", "unknown"))
-            source_path = source_value if isinstance(source_value, str) else str(source_value)
-            injection_parts.append(f"--- [{source_path}] (relevance: {score:.1f}) ---\n{content}")
-            tokens_used += block_tokens
-            source_refs.append(source_path)
 
-        if not injection_parts:
-            return "", 0, []
+def _measured_compiler(
+    index: object,
+) -> Optional[Callable[..., Tuple[str, int, List[str]]]]:
+    """The measured compiler of *index*, or None if it has a compiler of its own.
 
-        header = "\n\n## Retrieved Context\n"
-        injection_text = header + "\n\n".join(injection_parts)
-        tokens_used = count_tokens_fn(injection_text)
-
-        return injection_text, tokens_used, source_refs
+    A subclass, an instance attribute or a wrapper can change the text, for
+    example to remove private parts, so such a compiler must never be bypassed.
+    """
+    public = getattr(index, "compile_injection", None)
+    # The exact type: a transparent wrapper can show the attributes of a method.
+    if type(public) is not MethodType or public.__self__ is not index:
+        return None
+    return _MEASURED_COMPILERS.get(public.__func__)
 
 
 # ---------------------------------------------------------------------------
@@ -402,14 +400,9 @@ def load_custom_scorer(config_value: str) -> SemanticScorer:
 
 
 def _get_count_tokens_fn() -> Callable[[str], int]:
-    """Lazily import the token counting function."""
-    try:
-        from tokenpak.tokens import count_tokens
+    """Return the retrieval counter: the tokenizer when installed, else 4 chars ≈ 1 token."""
+    # ``tokenpak.tokens`` never existed, so an earlier import here always fell
+    # back to characters. Use the counter that the other vault backends use.
+    from tokenpak.vault.search import _default_counter
 
-        return cast(Callable[[str], int], count_tokens)
-    except ImportError:
-        # Rough fallback: 4 chars ≈ 1 token
-        def _fallback_count(text: str) -> int:
-            return max(1, len(text) // 4)
-
-        return _fallback_count
+    return _default_counter()

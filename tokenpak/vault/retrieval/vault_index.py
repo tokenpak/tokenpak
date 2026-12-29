@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, TypedDict, cast
 
 from tokenpak.vault._atomic import _atomic_write, _read_published_text
+from tokenpak.vault.backend_protocol import _MEASURED_COMPILERS
 from tokenpak.vault.walker import _secret_entry
 
 
@@ -114,9 +115,10 @@ def _fallback_count_tokens(text: str) -> int:
 
 _count_tokens_impl: Callable[[str], int]
 try:
-    from tokenpak.core.tokens import count_tokens as _cached_count_tokens
+    from tokenpak.core.tokens import count_tokens_uncached as _count_tokens_uncached
 
-    _count_tokens_impl = _cached_count_tokens
+    # Full documents and overlapping budget probes must not outlive a request.
+    _count_tokens_impl = _count_tokens_uncached
 except ImportError:
     _count_tokens_impl = _fallback_count_tokens
 
@@ -707,42 +709,36 @@ class VaultIndex:
         Search vault and compile injection text within budget.
         Returns (injection_text, tokens_used, source_refs).
         """
-        results = self.search(query, top_k=top_k, min_score=min_score)
-        if not results:
-            return "", 0, []
+        return _compile_measured(self, query, budget, top_k, min_score, count_tokens)
 
-        injection_parts: List[str] = []
-        tokens_used = 0
-        source_refs: List[str] = []
 
-        for block, score in results:
-            # Fetch content from LRU cache (Tier 2) or disk (Tier 3) — never from block dict
-            content = self._get_content(block["block_id"])
-            block_tokens = block["raw_tokens"]
+def _compile_measured(
+    index: VaultIndex,
+    query: str,
+    budget: int,
+    top_k: int,
+    min_score: float,
+    count: Callable[[str], int],
+) -> Tuple[str, int, List[str]]:
+    """Compile with *count*, which gives the cost of a text where it is sent."""
+    from tokenpak.vault.search import _render_injection
 
-            # Budget check
-            remaining = budget - tokens_used
-            if remaining <= 100:
-                break
+    if budget <= 0 or top_k <= 0:
+        return "", 0, []
+    results = index.search(query, top_k=top_k, min_score=min_score)
+    # Index rows only hold metadata. Hydrate each ranked block lazily and
+    # never add plaintext to the persistent block dictionaries.
+    rows = (
+        (
+            {
+                "source_path": block["source_path"],
+                "content": index._get_content(block["block_id"]),
+            },
+            score,
+        )
+        for block, score in results
+    )
+    return _render_injection(rows, budget, count)
 
-            # Truncate if needed
-            if block_tokens > remaining:
-                # Rough char-to-token truncation
-                char_limit = remaining * 4
-                content = content[:char_limit].rsplit("\n", 1)[0]
-                block_tokens = count_tokens(content)
 
-            source_path = block["source_path"]
-            injection_parts.append(f"--- [{source_path}] (relevance: {score:.1f}) ---\n{content}")
-            tokens_used += block_tokens
-            source_refs.append(source_path)
-
-        if not injection_parts:
-            return "", 0, []
-
-        header = "\n\n## Retrieved Context\n"  # fixed header for cache stability
-        injection_text = header + "\n\n".join(injection_parts)
-        # Recount with header
-        tokens_used = count_tokens(injection_text)
-
-        return injection_text, tokens_used, source_refs
+_MEASURED_COMPILERS[VaultIndex.compile_injection] = _compile_measured

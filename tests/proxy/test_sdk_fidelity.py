@@ -2138,7 +2138,8 @@ def test_r7_p1_direct_inject_vault_context_detects_adapter_from_request_snapshot
         raw_body, adapter=None, request=req
     )
     assert new_body != raw_body
-    assert tokens == 16
+    expected = vault_bridge.count_tokens("## Vault\nDirect helper snippet.")
+    assert tokens == expected
     assert sources == ["vault:direct"]
     parsed = json.loads(new_body)
     assert any("Direct helper snippet." in str(b) for b in parsed["system"])
@@ -2149,7 +2150,7 @@ def test_r7_p1_direct_inject_vault_context_detects_adapter_from_request_snapshot
     marked_body, tokens2, sources2 = vault_bridge.inject_vault_context(
         raw_body, adapter=None, request=req
     )
-    assert tokens2 == 16 and sources2 == ["vault:direct"]
+    assert tokens2 == expected and sources2 == ["vault:direct"]
     parsed_marked = json.loads(marked_body)
     assert parsed_marked["system"][0].get("cache_control") == {"type": "ephemeral"}
     assert "cache_control" not in parsed_marked["system"][1]
@@ -2250,7 +2251,8 @@ def test_r9_p1_p2_direct_vault_helper_claude_code_preserved_and_requestless_thre
             ("request-present", {"adapter": None, "request": sdk_req}),
         ):
             out_body, out_tok, out_src = vault_bridge.inject_vault_context(raw_body, **call_kwargs)
-            assert out_tok == 12 and out_src == ["vault:r9"], (label, mode_name)
+            assert out_tok == vault_bridge.count_tokens("## Vault\nDirect R9 snippet.")
+            assert out_src == ["vault:r9"], (label, mode_name)
             parsed = json.loads(out_body)
             assert any("Direct R9 snippet." in str(b) for b in parsed["system"]), (label, mode_name)
             if expect_marker:

@@ -48,6 +48,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Dict, List, Tuple, TypedDict, cast
 
+from tokenpak.vault.backend_protocol import _MEASURED_COMPILERS, _compile_measured
+
 
 class VaultBlock(TypedDict):
     block_id: str
@@ -182,52 +184,13 @@ class SQLiteRetrievalBackend:
         """Search and compile injection text within token budget.
 
         Returns (injection_text, tokens_used, source_refs).
-        Mirrors VaultIndex.compile_injection exactly for cache stability.
+        Uses the renderer shared with VaultIndex, which measures the complete
+        text, including the heading, labels, separators and truncation marks.
         """
-        results = self.search(query, top_k=top_k, min_score=min_score)
-        if not results:
-            return "", 0, []
+        # Import lazily to avoid circular imports.
+        from tokenpak.vault.search import _default_counter
 
-        # Import count_tokens lazily to avoid circular imports
-        try:
-            from tokenpak.core.tokens import count_tokens as _count_tokens
-
-            count_tokens_fn = _count_tokens
-        except ImportError:
-
-            def count_tokens_fn(t: str) -> int:  # type: ignore[misc]  # heuristic fallback redefines count_tokens_fn with a simpler signature when the core tokens import fails
-                return max(1, len(t) // 4)
-
-        injection_parts: List[str] = []
-        tokens_used = 0
-        source_refs: List[str] = []
-
-        for block, score in results:
-            content = block["content"]
-            block_tokens = block.get("raw_tokens", count_tokens_fn(content))
-
-            remaining = budget - tokens_used
-            if remaining <= 100:
-                break
-
-            if block_tokens > remaining:
-                char_limit = remaining * 4
-                content = content[:char_limit].rsplit("\n", 1)[0]
-                block_tokens = count_tokens_fn(content)
-
-            source_path = block["source_path"]
-            injection_parts.append(f"--- [{source_path}] (relevance: {score:.1f}) ---\n{content}")
-            tokens_used += block_tokens
-            source_refs.append(source_path)
-
-        if not injection_parts:
-            return "", 0, []
-
-        header = "\n\n## Retrieved Context\n"
-        injection_text = header + "\n\n".join(injection_parts)
-        tokens_used = count_tokens_fn(injection_text)
-
-        return injection_text, tokens_used, source_refs
+        return _compile_measured(self, query, budget, top_k, min_score, _default_counter())
 
     # ------------------------------------------------------------------
     # Internal — DB init + schema
@@ -601,3 +564,6 @@ class SQLiteRetrievalBackend:
             }
         except sqlite3.Error:
             return {}
+
+
+_MEASURED_COMPILERS[SQLiteRetrievalBackend.compile_injection] = _compile_measured
