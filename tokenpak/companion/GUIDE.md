@@ -453,7 +453,7 @@ cost estimation and budget enforcement out-of-band in all profiles.
 | `session_info` | Return companion version, session ID, call count, config summary, and session cost/request counts. |
 | `vault_search` | Search indexed vault blocks with BM25 and return block IDs, relevance scores, paths, and token metadata. |
 | `vault_retrieve` | Fetch full vault block content and metadata by exact `block_id` or by path substring. |
-| `check_reroute` | Evaluate continue-vs-cold-start session economics (cache warmth, TTL cliff, topic drift) via `/v1/messages/reroute` and optionally emit a TIP Handoff Pak. |
+| `check_reroute` | Evaluate continue-vs-cold-start session economics (cache warmth, TTL cliff, topic drift) via `/v1/messages/reroute` and optionally emit a Handoff Pak. |
 | `cache_audit` | Run read-only prompt-cache forensics over recent proxy traffic (`/v1/cache-audit`): hit rate, net savings, and top invalidation causes. |
 | `resolve_ctx` | Tier-1 selective pull for a content-addressed `ctx://<sha256>` artifact from the local TokenPak `ContextStore` with recipient ACL and SHA-256 verification. `offset` and `length` read a large one in parts. |
 

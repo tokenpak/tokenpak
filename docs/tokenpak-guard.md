@@ -2,7 +2,7 @@
 
 The **TokenPakGuard** is TokenPak's proxy-side circuit breaker. It blocks risky requests *before* they reach the upstream LLM provider — preventing runaway tool loops, accidental large prompts, and the death-by-1000-cuts pattern that killed two real-world sessions in early May 2026 ($101 and $99 in 88 minutes each, on what looked like normal coding traffic).
 
-This is the canonical pre-send budget defense. Pair it with **[TIP Session Reroute](reroute.md)** (`tokenpak reroute`) to automatically detect when continuing a bloated or off-topic session costs more than cold-starting fresh with a compact TIP Handoff Pak.
+This is the canonical pre-send budget defense. Pair it with **[Session Reroute](reroute.md)** (`tokenpak reroute`) to automatically detect when continuing a bloated or off-topic session costs more than cold-starting fresh with a compact Handoff Pak.
 
 > **Status:** Available since TokenPak v1.5.1.
 
@@ -54,7 +54,7 @@ continue to apply to approved requests.
 When the selected model has a known context window, TokenPakGuard compares the
 **projected input token count** with the configured percentages of that window,
 rounded down to whole tokens. At **90%** by default, the proxy holds the request
-for approval. At **100%**, the hard stop takes precedence and no reply or TIP
+for approval. At **100%**, the hard stop takes precedence and no reply or
 directive can release the request.
 
 | Model context window | Hold at 90% | Hard stop at 100% |
@@ -92,7 +92,7 @@ bands when the window is unavailable.
 {
  "error": {
  "type": "tokenpak_spend_guard_blocked",
- "message": "TokenPakGuard blocked this request before provider send. Reply 'yes' to proceed, 'no' to cancel, or prepend '[TIP: allow=once]' to bypass.",
+ "message": "TokenPakGuard blocked this request before provider send. Reply 'yes' to proceed, 'no' to cancel, or prepend '[TPK: allow=once]' to bypass.",
  "reason": "projected_exceeds_context_window_percent",
  "threshold_hit": "default_context_window_percent>=90 max_context=200000 projected_input=184000",
  "projected_input_tokens": 184000,
@@ -108,7 +108,7 @@ bands when the window is unavailable.
 }
 ```
 
-HTTP status: **402 Payment Required**. Your client must surface the prompt to the operator (or pre-declare via `[TPK: ...]` if running headless; the proxy accepts both `[TPK: ...]` and the legacy prefix shown in the live 402 message above) and **must not auto-retry** the same request body. The proxy enforces anti-loop dedup on the request hash for 30 seconds.
+HTTP status: **402 Payment Required**. Your client must surface the prompt to the operator (or pre-declare via `[TPK: ...]` if running headless; the proxy accepts both `[TPK: ...]` and the earlier prefix `TIP:`, which messages before 1.40 show) and **must not auto-retry** the same request body. The proxy enforces anti-loop dedup on the request hash for 30 seconds.
 
 ### Guard state unavailable (operator repair)
 
@@ -240,7 +240,7 @@ Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the firs
 
 Mid-sentence `[TPK: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
 
-Unknown directives are gracefully ignored (warning row in the audit log) so future TIP revisions remain backwards-compatible.
+Unknown directives are gracefully ignored (warning row in the audit log) so future TokenPak Protocol revisions remain backwards-compatible.
 
 ### Examples
 

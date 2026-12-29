@@ -181,7 +181,7 @@ cache; it warms on subsequent completed requests. Existing held-request storage 
 Matching history prefixes identify appended content without storing history.
 Cache-control markers and their placement do not affect that match. Neither does
 the shape in which a client sends the same content: text as a string or as a
-block, a reply on its own or merged into the message that was held, and a TIP
+block, a reply on its own or merged into the message that was held, and a
 directive that the proxy removed before the send. Moving a marker never adds the
 full history to the previous usage again. Only the part that the provider has
 already counted can be priced as cached.
@@ -230,7 +230,7 @@ and store no hold. The exception is a request that reaches a hard stop or
 [allowance](#sizes-that-the-request-does-not-show): it is held, and a one-request
 approval releases it. An estimator error blocks the request before provider send.
 
-Put a TIP directive at the start of the first text segment in the **latest user
+Put a `[TPK: ...]` directive at the start of the first text segment in the **latest user
 turn**. Segments with only `<system-reminder>` or `<task-notification>` content do
 not count. This applies to Anthropic messages, Responses input and Gemini contents. If the client
 merges your message into the held question, the start of your message counts.

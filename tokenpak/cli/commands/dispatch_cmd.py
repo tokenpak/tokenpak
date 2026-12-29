@@ -239,7 +239,7 @@ def build_dispatch_parser(
         "--late",
         dest="late",
         action="store_true",
-        help="Include late results (post-cancellation TIP output)",
+        help="Include late results (post-cancellation output)",
     )
     _add_json(p_inspect)
     p_inspect.set_defaults(func=cmd_dispatch_inspect)
@@ -960,7 +960,7 @@ def cmd_dispatch_cancel(args: argparse.Namespace) -> int:
         "prior_status": prior,
         "status": "cancelled",
         "note": (
-            "New stations are prevented from starting. Late TIP output is "
+            "New stations are prevented from starting. Late output is "
             "captured as a LateResult and never applied. No token refund."
         ),
     }
@@ -968,7 +968,7 @@ def cmd_dispatch_cancel(args: argparse.Namespace) -> int:
     def render(_payload: object) -> int:
         print(f"Job {args.job_id} cancelled: {prior} → cancelled")
         print(
-            "  New stations are prevented from starting. Late TIP output is "
+            "  New stations are prevented from starting. Late output is "
             "captured as a LateResult and never applied. No token refund."
         )
         return 0

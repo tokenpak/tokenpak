@@ -723,7 +723,7 @@
 
                 <div id="rr-tab-paks" hidden>
                     <div class="table-wrap" id="handoff-paks-wrap" tabindex="-1" role="region" aria-label="Saved handoff paks">
-                        <p class="empty-state">No saved TIP Handoff Paks yet.</p>
+                        <p class="empty-state">No saved Handoff Paks yet.</p>
                     </div>
                 </div>
             </div>
@@ -1384,7 +1384,7 @@
                 paksWrap.innerHTML = '<p class="empty-state">Saved paks unavailable.</p>';
             } else if (items.length === 0) {
                 paksWrap.innerHTML =
-                    '<p class="empty-state">No saved TIP Handoff Paks on disk yet. Paks are written automatically when Session Reroute triggers, or on demand via <code>tokenpak reroute pack</code>.</p>';
+                    '<p class="empty-state">No saved Handoff Paks on disk yet. Paks are written automatically when Session Reroute triggers, or on demand via <code>tokenpak reroute pack</code>.</p>';
             } else {
                 const pRows = items.slice(0, 10).map((h, i) => {
                     const title = h.omitted ? `Not shown: ${h.omitted}` : String(h.title || h.pak_id || 'Handoff Pak');

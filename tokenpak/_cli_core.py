@@ -687,7 +687,7 @@ def _print_quick_help() -> None:
     print(
         "Usage: tokenpak <command> [options]\n"
         "\n"
-        "TokenPak — TIP Control Plane for Coding Agents\n"
+        "TokenPak — TPK Control Plane for Coding Agents\n"
         "  Spend Guard • Automatic Session Reroute • Prompt-Cache Forensics • Portable Paks\n"
         "\n"
         "Quick Start:\n"
@@ -743,7 +743,7 @@ def _print_full_help() -> None:
         print_full_help()
     except Exception:
         # Fallback to static help
-        print("TokenPak — TIP Control Plane for Coding Agents\n")
+        print("TokenPak — TPK Control Plane for Coding Agents\n")
         print("All Commands:\n")
         for group_name, commands in _COMMAND_GROUPS.items():
             print(f"  {group_name}:")
@@ -1185,13 +1185,13 @@ def cmd_setup(args: CommandArgs) -> int:
         return 2
 
     # Ask for profile
-    print("\nChoose a TIP Control-Plane profile:")
+    print("\nChoose a TPK Control-Plane profile:")
     # No savings percentages here. TokenPak cannot know what a given
     # workload will save before measuring it, and a number printed at the
     # moment of choice is read as a promise. Savings are reported only
     # after measurement, with the input and configuration identified.
     print("  [1] minimal    — passthrough proxy + Spend Guard + Session Reroute (advise)")
-    print("  [2] balanced   — TIP Control Plane + prompt-cache forensics + routing (recommended)")
+    print("  [2] balanced   — TPK Control Plane + prompt-cache forensics + routing (recommended)")
     print("  [3] aggressive — balanced + shorter long text outside conversation turns")
     print()
     print("  Savings depend on your traffic. Measure yours with `tokenpak savings`")
@@ -4441,7 +4441,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         choices=["minimal", "balanced", "aggressive"],
         default=None,
-        help="TIP Control-Plane profile to use, instead of prompting",
+        help="TPK Control-Plane profile to use, instead of prompting",
     )
     p_setup.add_argument(
         "--port",
@@ -4454,7 +4454,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="reroute_mode",
         choices=["off", "advise", "enforce"],
         default=None,
-        help="TIP Session Reroute mode to write into config.yaml (off, advise, enforce)",
+        help="Session Reroute mode to write into config.yaml (off, advise, enforce)",
     )
     p_setup.add_argument(
         "--budget-daily",
@@ -4479,9 +4479,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_start = sub.add_parser(
         "start",
-        help="Start the local TIP proxy (localhost:8766)",
+        help="Start the local TPK proxy (localhost:8766)",
         description=(
-            "Start the TokenPak local TIP Control-Plane proxy on localhost:PORT.\n"
+            "Start the TokenPak local TPK Control-Plane proxy on localhost:PORT.\n"
             "Provides pre-send Spend Guard, automatic Session Reroute, prompt-cache\n"
             "forensics, calibrated forecasting, and optional context compaction.\n\n"
             "Example:\n"
@@ -4760,7 +4760,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--conformance",
         dest="conformance",
         action="store_true",
-        help="Run TIP self-conformance checks (alias for `tokenpak tip conformance`)",
+        help="Run TokenPak Protocol self-conformance checks (alias for `tokenpak protocol conformance`)",
     )
     p_doctor.add_argument(
         "--lifecycle",
@@ -5915,12 +5915,12 @@ def _build_status_parser(sub: Subparsers) -> None:
         "--tip-cache",
         dest="tip_cache",
         action="store_true",
-        help="Show compact TIP cache attribution only",
+        help="Show compact TPK cache attribution only",
     )
     p_status.add_argument(
         "--watch",
         action="store_true",
-        help="Live split-pane TIP Control-Plane HUD (refreshes every 2s)",
+        help="Live split-pane TPK Control-Plane HUD (refreshes every 2s)",
     )
     p_status.add_argument(
         "--interval",

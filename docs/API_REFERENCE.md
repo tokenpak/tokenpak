@@ -824,7 +824,7 @@ Property of type `bool`.
 
 Also available as `tokenpak.SessionRerouteError`.
 
-Raised when TIP Session Reroute (`enforce` mode) recommends cold-starting (HTTP 402).
+Raised when Session Reroute (`enforce` mode) recommends cold-starting (HTTP 402).
 
 ```text
 SessionRerouteError(
@@ -842,7 +842,7 @@ SessionRerouteError(
     reasons: Sequence[str] = (),
     handoff_pak_path: Optional[str] = None,
     seed_prompt: Optional[str] = None,
-    bypass_directive: str = ...,
+    bypass_directive: str = '[TPK: reroute=skip]',
     raw: Any = None,
 )
 ```

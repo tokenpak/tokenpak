@@ -169,7 +169,7 @@ def cmd_cache_audit(args: Any) -> int | None:
                 "find sessions where cold-starting beats cached continuation",
             ),
             ("tokenpak status --watch", "live split-pane Spend Guard & cache HUD"),
-            ("tokenpak dashboard", "open visual TIP Control Plane in your browser"),
+            ("tokenpak dashboard", "open visual TPK Control Plane in your browser"),
         ]
     ):
         print(line)

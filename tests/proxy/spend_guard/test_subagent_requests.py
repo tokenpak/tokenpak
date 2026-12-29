@@ -81,7 +81,7 @@ def test_a_blocked_subagent_is_not_held(ask):
     assert (outcome.kind, outcome.http_status, outcome.pending_id) == ("block", 402, None)
     assert not any(error[name] for name in ("requires_approval", "approval_prompt", "retryable"))
     assert error["recovery_status"] == "operator_action_required"
-    assert "subagent" in error["message"] and "[TIP: allow=15m]" in error["message"]
+    assert "subagent" in error["message"] and "[TPK: allow=15m]" in error["message"]
     assert "'yes'" not in error["message"]
     assert ask(LARGE, ANSWER, "yes", subagent=True).kind == "block"
     ask(LARGE, session="other")
@@ -138,13 +138,13 @@ def test_the_text_offers_a_directive_only_when_it_helps(ask, percent, session):
     if session:
         ask.config.block_cost_usd = 0.01
     outcome = ask(LARGE, subagent=True, session=session)
-    assert (outcome.kind, "TIP:" in text(outcome)) == ("block", False)
+    assert (outcome.kind, "TPK:" in text(outcome)) == ("block", False)
     assert "Raise the limit" in text(outcome)
 
 
 def test_a_warning_about_the_cost_does_not_change_the_advice(ask):
     ask.config.warn_cost_usd = 0.01
-    assert "[TIP: allow=15m]" in text(ask(LARGE, subagent=True))
+    assert "[TPK: allow=15m]" in text(ask(LARGE, subagent=True))
     assert ask("[TIP: allow=15m] try again").kind == "forward_modified"
     assert ask(LARGE, subagent=True).kind == "forward"
 
