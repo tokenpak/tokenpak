@@ -11,9 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from tokenpak.proxy._guard_limit_rules import model_limits, recent_model_limits
 from tokenpak.proxy.tokenpak_guard import orchestrator, usage_anchor
 from tokenpak.proxy.tokenpak_guard._context_window import get_model_max_context
-from tokenpak.proxy.tokenpak_guard._limit_rules import model_limits, recent_model_limits
 from tokenpak.proxy.tokenpak_guard.contracts import _readable_micros
 from tokenpak.proxy.tokenpak_guard.estimator import _CREATES_BATCH, InputSize, _priced, estimate
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
@@ -114,7 +114,7 @@ def test_encrypted_reasoning_above_the_hard_stop_is_a_hold_that_yes_releases(
     tokens = held.decision.risk.encrypted_reasoning_tokens
     assert error["input_breakdown"]["encrypted_reasoning_tokens"] == tokens
     assert f"{tokens:,} tokens for encrypted reasoning" in error["message"]
-    assert "Without them, the request stays below this limit." in error["message"]
+    assert "Without them, the request stays below the limit that holds it." in error["message"]
     sent = run({"model": request_body["model"], "input": approval}, cfg)
     assert (sent.kind, sent.body) == ("replay", wire(request_body))
     assert PendingStore(cfg.audit_db_path).get_by_id(held.pending_id).status == "consumed"
@@ -589,11 +589,11 @@ def test_a_secret_in_the_name_of_a_model_is_hidden_and_the_rule_is_that_of_the_n
 
 
 def test_names_that_become_equal_do_not_hide_a_stricter_rule(tmp_path, monkeypatch):
-    from tokenpak.proxy.tokenpak_guard import _limit_rules
+    from tokenpak.proxy import _guard_limit_rules
 
     first, second = ("AKIA" + "QZ7RTYLK3MNBV8W" + last for last in "XY")
     windows = {first: 1_000_000, second: 200_000}
-    monkeypatch.setattr(_limit_rules, "get_model_max_context", windows.get)
+    monkeypatch.setattr(_guard_limit_rules, "get_model_max_context", windows.get)
     same = ["AKIA" + "QZ7RTYLK3MNBV8" + last for last in ("AA", "AB", "AC")]
     path = ledger(tmp_path / "a.db", ["gpt-5.5", second, first, *same])
     found = recent_model_limits(load_config({}), path, None, most=4)
@@ -603,8 +603,44 @@ def test_names_that_become_equal_do_not_hide_a_stricter_rule(tmp_path, monkeypat
     assert found[3]["model"] == "gpt-5.5"
 
 
-def test_a_ledger_that_cannot_be_read_gives_no_models(tmp_path):
-    broken = tmp_path / "monitor.db"
-    assert recent_model_limits(load_config({}), broken, 24) == []
-    broken.write_bytes(b"no database")
-    assert recent_model_limits(load_config({}), broken, 24) == []
+def test_a_ledger_that_cannot_be_read_is_not_one_without_requests(tmp_path):
+    path = tmp_path / "monitor.db"
+    assert recent_model_limits(load_config({}), path, 24) == []
+    path.write_bytes(b"no database")
+    assert recent_model_limits(load_config({}), path, 24) is None
+
+
+# -- Older OpenAI models with a window ---------------------------------------------------
+
+
+def test_reasoning_alone_holds_an_older_openai_model_with_a_window_too():
+    before = json.loads(FIXTURE.read_text(encoding="utf-8"))["windowed_reasoning"]
+    now = json.loads(json.dumps(decision_grid.windowed_reasoning()))
+    assert now.keys() == before.keys()
+    changed = set()
+    for case, old in before.items():
+        if now[case] != old:
+            changed.add(case.split(", ", 1)[1])
+            assert old[:3] == ["hard_block", WINDOW_STOP, False], case
+            assert now[case][:3] == ["block", WINDOW_HOLD, True], case
+    # In windows. A visible overrun (1.05) stays refused.
+    assert changed == {
+        "visible=0.5, reasoning=0.7",
+        *(f"visible=0.95, reasoning={share}" for share in (0.1, 0.42, 0.7)),
+    }
+
+
+def test_a_rolling_cap_refuses_an_estimate_without_the_new_field(cfg):
+    from types import SimpleNamespace
+
+    from tokenpak.proxy.tokenpak_guard.rolling_caps import CapBreach
+
+    risk = SimpleNamespace(
+        projected_cost_usd=1.0,
+        projected_input_tokens=10,
+        projected_output_tokens=1,
+        unreadable_input_tokens=0,
+    )
+    breach = CapBreach("per_fleet_tokens_total", "", 3600, 1, 1, 11, 60)
+    refused = orchestrator._refuse_rolling_cap(cfg, "s", breach, risk, None)
+    assert (refused.kind, refused.http_status) == ("block", 402)

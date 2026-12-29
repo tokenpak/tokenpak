@@ -2026,14 +2026,21 @@ def run_doctor(
                     f"audit_db={sg.audit_db_path}"
                 ),
             )
-            from tokenpak.proxy.tokenpak_guard._limit_rules import recent_model_limits
+            from tokenpak.proxy._guard_limit_rules import recent_model_limits
 
             # A running proxy can have other settings than the file and this environment.
             shown = _model_limits_of_proxy(proxy_port) if health is not None else None
             source = "configuration" if shown is None else "running proxy"
             if shown is None:
                 shown = recent_model_limits(sg, db_path, 7 * 24, most=5)
-            for used in shown[:5]:
+            if shown is None:
+                _record(
+                    "spend_guard_model_limits",
+                    "warn",
+                    "Guard limits        unknown — could not read the models used last",
+                    detail=f"could not read {db_path}",
+                )
+            for used in (shown or [])[:5]:
                 _record(
                     "spend_guard_model_limits",
                     "pass",

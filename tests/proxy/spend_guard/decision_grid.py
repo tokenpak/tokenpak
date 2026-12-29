@@ -248,6 +248,29 @@ def dollar_limits():
     return found
 
 
+def windowed_reasoning():
+    """Encrypted reasoning for the OpenAI models that had a window before."""
+    from tokenpak.proxy.tokenpak_guard._context_window import get_model_max_context
+    from tokenpak.proxy.tokenpak_guard.estimator import estimate
+    from tokenpak.proxy.tokenpak_guard.policy import decide
+
+    config, found = _config({}, {}), {}
+    for model, visible, reasoning in product(
+        ("o3", "o4-mini", "gpt-4o", "gpt-4.1", "openai/gpt-4.1-mini"),
+        (0.5, 0.95, 1.05),
+        (0, 0.1, 0.42, 0.7),
+    ):
+        window = get_model_max_context(model)
+        items = [{"role": "user", "content": "x" * int(4 * window * visible)}]
+        if reasoning:
+            encrypted = "E" * int(4 * window * reasoning)
+            items.append({"type": "reasoning", "summary": [], "encrypted_content": encrypted})
+        risk = estimate(json.dumps({"model": model, "input": items}).encode(), model)
+        verdict = decide(risk, config, model_max_context_tokens=window)
+        found[f"{model}, visible={visible}, reasoning={reasoning}"] = _show(verdict)
+    return found
+
+
 # Every GPT-5 or later model of the catalog that has no window, and names it does not know.
 FIXED_MODELS = tuple(
     "gpt-5.6-cyber gpt-5.5 gpt-5.5-pro gpt-5.4 gpt-5.4-pro gpt-5.4-mini gpt-5.4-nano gpt-5.3 "
@@ -319,6 +342,7 @@ def everything():
         "estimates": estimates(),
         "dollar_limits": dollar_limits(),
         "sessions": sessions(),
+        "windowed_reasoning": windowed_reasoning(),
     }
 
 

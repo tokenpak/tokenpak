@@ -1145,12 +1145,14 @@
             policyGrid.innerHTML = [
                 `<div class="kv-box"><div class="kv-box-label">Guard Status</div><div class="kv-box-val">${enabled ? 'Enabled (pre-send)' : 'Disabled'}</div></div>`,
                 `<div class="kv-box"><div class="kv-box-label">Context Window Bands</div><div class="kv-box-val">${softPct}% soft · ${hardPct}% hard stop</div></div>`,
-                `<div class="kv-box"><div class="kv-box-label">Fallback Token Caps</div><div class="kv-box-val">${fmtNum(cfg.warn_tokens || 100000)} warn · ${fmtNum(cfg.block_tokens || 500000)} block</div></div>`,
+                `<div class="kv-box"><div class="kv-box-label">Fallback Token Caps</div><div class="kv-box-val">${fmtNum(cfg.warn_tokens || 100000)} warn · ${fmtNum(cfg.block_tokens ?? 500000)} block</div></div>`,
                 `<div class="kv-box"><div class="kv-box-label">Optional USD Caps</div><div class="kv-box-val">${dollarCap > 0 ? fmtUsd(dollarCap) : 'Not set (context-% mode)'}</div></div>`,
             ].join('');
 
-            const modelLimits = Array.isArray(sg.model_limits) ? sg.model_limits : [];
-            document.getElementById('guard-model-limits').innerHTML = modelLimits.length === 0
+            const modelLimits = Array.isArray(sg.model_limits) ? sg.model_limits : null;
+            document.getElementById('guard-model-limits').innerHTML = !modelLimits
+                ? '<p class="empty-state">Limits unavailable. Could not read the guard settings or the request ledger.</p>'
+                : modelLimits.length === 0
                 ? `<p class="empty-state">No requests in the last ${esc(winLbl)}.</p>`
                 : `<table class="data-table"><thead><tr><th>Model</th><th>Rule</th></tr></thead><tbody>${modelLimits.map((m) =>
                     `<tr><td class="mono">${esc(m.model)}</td><td>${esc(m.text)}</td></tr>`).join('')}</tbody></table>`;

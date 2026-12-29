@@ -762,20 +762,21 @@ def _resolve_runway(
             )
             add(soft, context_current, context_growth, BindingConstraint.CONTEXT_SOFT, 20)
     # Without a window, the fixed limits count. With one, only those that the user
-    # set for a GPT-5 or later model.
+    # set for a GPT-5 or later model. As in the guard, a hold of 0 holds each request, and
+    # a hard stop of 0 is off.
     fixed_soft: int | None = config.block_tokens
     fixed_hard: int | None = config.hard_block_tokens
     if model_context is not None and model_context > 0:
         fixed_soft, fixed_hard = _user_fixed_limits(config, model, model_context)
-    fixed_soft, fixed_hard = fixed_soft or 0, fixed_hard or 0
-    if model_context is None or model_context <= 0 or fixed_soft > 0 or fixed_hard > 0:
+    fixed_hard = fixed_hard or 0
+    if fixed_soft is not None or fixed_hard > 0:
         if token_current is None:
             unavailable.append("fallback request-token measurement is unavailable")
         elif token_current >= fixed_hard > 0:
             candidates.append(
                 _RunwayCandidate(0, BindingConstraint.CONTEXT_HARD, 1, hard_stop=True)
             )
-        elif token_current >= fixed_soft > 0:
+        elif fixed_soft is not None and token_current >= fixed_soft:
             candidates.append(_RunwayCandidate(0, BindingConstraint.CONTEXT_SOFT, 21))
         elif token_growth is None:
             learning.append("request-token growth needs at least two completed turns")
@@ -789,7 +790,7 @@ def _resolve_runway(
                     11,
                     hard=True,
                 )
-            if fixed_soft > 0:
+            if fixed_soft is not None:
                 add(
                     float(fixed_soft),
                     token_current,

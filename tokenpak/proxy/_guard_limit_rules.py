@@ -12,8 +12,8 @@ from tokenpak.core._ledger_time import requests_since
 from tokenpak.security.retention_policy import _redact_export_text
 from tokenpak.telemetry._sqlite_uri import connect_readonly
 
-from ._context_window import get_model_max_context
-from .policy import SpendGuardConfig, _user_fixed_limits
+from .tokenpak_guard._context_window import get_model_max_context
+from .tokenpak_guard.policy import SpendGuardConfig, _user_fixed_limits
 
 __all__: list[str] = []
 
@@ -70,10 +70,11 @@ def _entry(rule: str, tokens: int) -> dict[str, Any]:
 
 def recent_model_limits(
     cfg: SpendGuardConfig, db_path: str | Path, hours: Optional[int], *, most: int = 10
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     """:func:`model_limits` of the models in the request ledger, the last used one first.
 
-    ``hours`` None is all time. A ledger that cannot be read gives an empty list.
+    ``hours`` None is all time. A ledger that cannot be read gives None. One that does not
+    exist yet has no models.
 
     A client can write a secret into the name of a model. The rule is that of the
     stored name, and the entry shows the name without the secret. Names that are equal
@@ -99,5 +100,5 @@ def recent_model_limits(
                 if len(found) >= most:
                     break
     except (sqlite3.Error, OSError, OverflowError):
-        return []
+        return None
     return found

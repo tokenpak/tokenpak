@@ -336,6 +336,15 @@ def test_doctor_shows_the_token_limits_that_the_running_proxy_uses(monkeypatch, 
         assert check["detail"] == "rules=window_percent window=7 source=running proxy"
 
 
+def test_doctor_says_when_it_cannot_read_the_models_used_last(monkeypatch, tmp_path):
+    path = tmp_path / "home" / ".tpk" / "monitor.db"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"no database")
+    monkeypatch.setattr("tokenpak._paths.monitor_db", lambda *a, **k: path)
+    check = _find_check(_doctor_json(monkeypatch, tmp_path), "spend_guard_model_limits")
+    assert check["status"] == "warn" and "could not read the models" in check["message"]
+
+
 def test_doctor_hides_a_secret_in_the_name_of_a_model(monkeypatch, tmp_path):
     from tokenpak.proxy.monitor import Monitor
 

@@ -147,6 +147,11 @@ def test_unknown_model_fallback_uses_total_request_token_growth(
         ("gpt-6.3-astra", {"user_hard_block_tokens": 350}, 2),
         ("gpt-6.3-astra", {"block_tokens": 350}, 8_296),  # nobody set it: 829,800
         ("claude-sonnet-4-5", {"user_block_tokens": 350}, 1_798),  # 180,000
+        # As the guard decides: a hold of 0 holds each request, a hard stop of 0 is off.
+        ("gpt-6.3-astra", {"user_block_tokens": 0}, 0),
+        ("gpt-5.5", {"block_tokens": 0}, 0),
+        ("gpt-6.3-astra", {"user_hard_block_tokens": 0}, 8_296),
+        ("claude-sonnet-4-5", {"user_block_tokens": 0}, 1_798),
     ],
 )
 def test_a_fixed_limit_of_the_user_counts_beside_the_window(tmp_path, model, limits, turns):

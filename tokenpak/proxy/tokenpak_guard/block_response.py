@@ -163,7 +163,7 @@ def _describe_encrypted(encrypted: int, response: dict, decision: PreflightDecis
             return text + " This dollar limit counts them."
         return text + " The request reaches the hard limit even without them."
     if decision is not None and decision.held_by_encrypted_reasoning:
-        return text + " Without them, the request stays below this limit."
+        return text + " Without them, the request stays below the limit that holds it."
     if response.get("type") == ERR_ROLLING_CAP_BLOCKED or reason == (
         "session_cumulative_cost_exceeded"
     ):

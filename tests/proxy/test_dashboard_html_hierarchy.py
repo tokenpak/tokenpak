@@ -86,6 +86,7 @@ class TestGuardTab:
         assert 'id="guard-model-limits"' in tab
         assert "sg.model_limits" in html
         assert "esc(m.model)" in html and "esc(m.text)" in html
+        assert "Could not read the guard settings or the request ledger." in html
 
 
 class TestStatusStripOAuthAware:

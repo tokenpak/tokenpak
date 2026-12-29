@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import json
+import sqlite3
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
@@ -418,7 +419,14 @@ class TestSpendGuardSummaryRoute:
         write_audit(audit, event_type="block", session_id="s", decision_str="block")
         path.write_text(f"tokenpak_guard: {{{section}, no_such_name: 1}}\n", encoding="utf-8")
         body = _get(ps, "/v1/guard/summary?hours=24")
-        assert (body["model_limits"], body["counts"]["blocks"]) == ([], 1)
+        assert (body["model_limits"], body["counts"]["blocks"]) == (None, 1)
+
+    def test_a_ledger_without_requests_is_not_one_that_cannot_be_read(self, tmp_path):
+        ps = _make_server(tmp_path)
+        assert _get(ps, "/v1/guard/summary?hours=24")["model_limits"] == []
+        with sqlite3.connect(ps.monitor.db_path) as conn:
+            conn.execute("ALTER TABLE requests RENAME TO other")
+        assert _get(ps, "/v1/guard/summary?hours=24")["model_limits"] is None
 
 
 def test_cache_audit_uses_provider_totals_with_missing_observations(tmp_path):

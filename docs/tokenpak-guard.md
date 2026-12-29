@@ -91,11 +91,12 @@ Limits in dollars, rolling caps and the session cap count it.
 It is the `encrypted_content` of each item with `"type": "reasoning"` in the `input` list of a
 Responses request to an OpenAI model (a name that starts with `gpt-`, `chatgpt-`, `codex-`, or `o` and
 a number). Other encrypted items, such as `"type": "compaction"`, count as normal input, also for
-a hard stop.
+a hard stop. The rule is the same for older OpenAI models with a window, such as `o3` and `gpt-4o`:
+encrypted reasoning alone can hold a request at their window, but does not refuse it.
 
 The answer to a held request shows the number in
 `input_breakdown.encrypted_reasoning_tokens`. Its message says so when the request would stay
-below the limit without this part. A long session with much reasoning can be held before its real
+below the limit that holds it without this part. A long session with much reasoning can be held before its real
 size needs it, and then for each request. For a model with a window, `[TPK: allow=session]` in front of
 a message approves the window hold for the session. The hard stop and all other limits still apply.
 
@@ -120,6 +121,7 @@ counts as you wrote it for these models, also below 500,000 or below your `block
 switches this hard stop off. It refuses a request only if the
 input without encrypted reasoning and the allowance, plus the output, reaches it; else the request is held.
 For a model without a window, `block_tokens` raises a lower `hard_block_tokens` to its own value.
+A `block_tokens` of 0 holds each request that it applies to.
 
 For all other models with a known window, such as Claude and Gemini, the fixed
 limits do not apply, also when you set them.
@@ -130,8 +132,8 @@ limits do not apply, also when you set them.
 model is hidden. The dashboard and the summary use the settings that decide a request at that
 time: with `reservations_enabled`, the current config file, else the settings from the start of
 the proxy. `tokenpak doctor` asks the running proxy for the rules. If it gets no answer, it uses the config file
-and its own environment. If the settings do not work, the proxy refuses requests, and the
-summary shows no rules.
+and its own environment. `model_limits` is
+`null` if the request ledger cannot be read, or if the settings do not work and the proxy refuses requests.
 
 The legacy `derive_block_threshold()` helper still exposes the 0.80 ratio
 through `DEFAULT_BLOCK_RATIO` for custom integrations. The proxy uses the

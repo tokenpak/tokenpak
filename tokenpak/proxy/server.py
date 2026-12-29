@@ -2387,13 +2387,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             import sqlite3 as _sq_sg
             from contextlib import closing as _closing_sg
 
-            from tokenpak.proxy.tokenpak_guard._limit_rules import recent_model_limits
+            from tokenpak.proxy._guard_limit_rules import recent_model_limits
             from tokenpak.proxy.tokenpak_guard.policy import load_config as _sg_load_cfg
             from tokenpak.proxy.tokenpak_guard.request_accounting import _admission_config
 
             summary = self._dashboard_summary()
             hours_sg = cast("int | None", summary["window_hours"])
-            model_limits: list[dict[str, Any]] = []
+            # None: the settings or the ledger cannot be read.
+            model_limits: list[dict[str, Any]] | None = None
 
             try:
                 sg_cfg = _admission_config(getattr(ps, "_guard_serving_basis", None))
