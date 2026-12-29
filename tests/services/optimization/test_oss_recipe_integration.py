@@ -49,6 +49,18 @@ def test_routes_without_a_shipped_recipe_leave_the_text_unchanged(route):
     assert apply_policy(text, route_class=route, engine=engine).text == text
 
 
+def test_every_default_policy_recipe_is_bundled():
+    engine = CompressionRecipeEngine()
+    engine.load_from_dir()  # only the bundled recipes
+    bundled = set(engine.list_recipes())
+    missing = {
+        route: sorted(set(policy.recipe_names) - bundled)
+        for route, policy in DEFAULT_POLICIES.items()
+        if set(policy.recipe_names) - bundled
+    }
+    assert not missing, f"policies name recipes that are not bundled: {missing}"
+
+
 def test_no_optimize_returns_empty_for_unknown_route():
     policy = DEFAULT_POLICIES[RouteClass.UNKNOWN]
     assert select_recipes(policy, content_sample="") == []
