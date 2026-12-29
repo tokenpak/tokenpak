@@ -77,8 +77,13 @@ python --version
 If the interpreter is older, create a virtual environment with a supported
 Python version. Run `python -m pip install tokenpak` in that environment.
 
-On Python 3.10, `pip` installs or keeps the newest 1.39 release and does not
-report an error. TokenPak 1.39 is the last minor version for Python 3.10.
+TokenPak 1.39 is the last minor version for Python 3.10. On Python 3.10, `pip`
+reports no error:
+
+- A new installation with `python -m pip install tokenpak` gets the newest 1.39
+  release.
+- An existing installation keeps its version with that command. To get the newest
+  1.39 release, run `python -m pip install --upgrade tokenpak`.
 
 ### `tokenpak: command not found` after install
 
