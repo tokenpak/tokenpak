@@ -182,7 +182,7 @@ def block(
     message = (
         "TokenPakGuard blocked this request before provider send. "
         "Reply 'yes' to proceed, 'no' to cancel, or prepend "
-        "'[TIP: allow=once]' to bypass."
+        "'[TPK: allow=once]' to bypass."
         if decision.requires_approval
         else "TokenPakGuard blocked this request before provider send. "
         "The configured limit cannot be overridden by approval. "
@@ -242,7 +242,7 @@ def block_subagent(
         "An answer in the subagent cannot approve it. "
     )
     if decision.reason == "projected_exceeds_tip_ceiling":
-        message += "It is above the 'max' limit of the [TIP: ...] directive in its prompt."
+        message += "It is above the 'max' limit of the directive in its prompt."
     elif decision.reason == "tip_dollar_limit_unavailable":
         message += (
             "The directive in its prompt has a limit in dollars, and this setup counts only"
@@ -250,7 +250,7 @@ def block_subagent(
         )
     elif grant_helps:
         message += (
-            "Raise the limit in the TokenPakGuard settings, or write '[TIP: allow=15m]' in front"
+            "Raise the limit in the TokenPakGuard settings, or write '[TPK: allow=15m]' in front"
             " of a message in the main conversation. Then let the subagent try again. The"
             " directive counts for subagents on the model of that conversation."
         )
@@ -325,7 +325,7 @@ def block_store_unavailable(
                 "but could not persist it for later approval (the guard "
                 "state store is unavailable). Reply-to-approve is not "
                 "possible for this request. Repair the guard state store, "
-                "or prepend '[TIP: allow=once]' to bypass once."
+                "or prepend '[TPK: allow=once]' to bypass once."
             ),
             "reason": decision.reason,
             "threshold_hit": decision.threshold_hit,
@@ -362,7 +362,7 @@ def block_session_identity_unavailable(
                 "but the client did not provide a stable session identity. "
                 "Reply-to-approve cannot be scoped safely, so this request "
                 "was not stored. Retry the original request with a session "
-                "identifier, or prepend '[TIP: allow=once]' to that request."
+                "identifier, or prepend '[TPK: allow=once]' to that request."
             ),
             "reason": decision.reason,
             "threshold_hit": decision.threshold_hit,
@@ -388,9 +388,9 @@ def pending_waiting(pending: PendingRequest) -> bytes:
         "error": {
             "type": ERR_PENDING_WAITING,
             "message": (
-                "A previous request from this session is held by the Spend "
-                "Guard awaiting approval. Reply 'yes' to proceed, 'no' to "
-                "cancel, or '[TIP: cancel]' to discard."
+                "A previous request from this session is held by TokenPakGuard "
+                "and waits for approval. Reply 'yes' to proceed, 'no' to "
+                "cancel, or '[TPK: cancel]' to discard."
             ),
             "pending_id": pending.pending_id,
             "expires_at": pending.expires_at,
@@ -439,7 +439,7 @@ def reprompt(pending: PendingRequest) -> bytes:
 
 
 def estimate_only(risk: RiskEstimate, *, prior_count: int | None = None) -> bytes:
-    """[TIP: estimate=on] — return the risk estimate without forwarding."""
+    """[TPK: estimate=on] — return the risk estimate without forwarding."""
     payload = {
         "spend_guard": {
             "type": INFO_ESTIMATE,

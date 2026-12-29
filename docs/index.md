@@ -6,7 +6,7 @@ TokenPak is a local proxy for Claude Code, Codex, and SDK-driven coding agents. 
 
 **Know how far your agent can go — and exactly when to start fresh.** Forecasts are empirical ranges derived from your own local history, not guarantees, and models without enough local history report `learning`. Provider-bound requests travel directly to your configured provider with no TokenPak cloud relay.
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://python.org)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://python.org)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 ---

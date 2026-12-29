@@ -493,6 +493,7 @@ class BudgetTracker:
         import csv
         import io
 
+        from tokenpak.core._csv_cells import _csv_row
         from tokenpak.security.retention_policy import _redact_export_row
 
         condition, params = self._period_filter(period)
@@ -504,7 +505,7 @@ class BudgetTracker:
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow(COLUMNS)
-        writer.writerows(_redact_export_row(dict(row)).values() for row in rows)
+        writer.writerows(_csv_row(_redact_export_row(dict(row)).values()) for row in rows)
         return buf.getvalue()
 
     def prune(self, days: int = 90) -> int:

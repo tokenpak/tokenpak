@@ -1,5 +1,5 @@
 # TokenPak Makefile
-# Requires: Python 3.10+, pip
+# Requires: Python 3.11+, pip
 # Usage: make dev && make test
 
 .DEFAULT_GOAL := help

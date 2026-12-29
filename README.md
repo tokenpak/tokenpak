@@ -1,7 +1,7 @@
 # TokenPak — The TPK Control Plane for Coding Agents
 
 [![PyPI version](https://img.shields.io/pypi/v/tokenpak.svg)](https://pypi.org/project/tokenpak/)
-[![Python 3.10+](https://img.shields.io/pypi/pyversions/tokenpak.svg)](https://pypi.org/project/tokenpak/)
+[![Python 3.11+](https://img.shields.io/pypi/pyversions/tokenpak.svg)](https://pypi.org/project/tokenpak/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-green.svg)](LICENSE)
 
 **See what your coding agent sends, how much context it reuses, and when
@@ -26,7 +26,7 @@ Codex and SDK clients keep their own authentication and model selection.
 
 ## Try it without a provider account
 
-Install with Python 3.10 or newer. Use `uv` to install the CLI in its own
+Install with Python 3.11 or newer. Use `uv` to install the CLI in its own
 environment. For a project that imports
 TokenPak, use `python -m pip install tokenpak` in its virtual environment.
 

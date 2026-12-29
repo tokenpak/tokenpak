@@ -5,11 +5,16 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+from collections import namedtuple
+from contextlib import suppress
 from io import StringIO
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
+from tokenpak.cli import cli_doctor
 from tokenpak.cli.commands import doctor
 
 
@@ -297,3 +302,24 @@ def test_doctor_shows_the_token_limits_of_the_models_used_last(monkeypatch, tmp_
     assert "gpt-6.3-astra" in both and "hold at 829,800 input tokens (90% of the window)" in both
     assert "hold at 300,000 input + output tokens (your fixed limit)" in both
     assert "claude-sonnet-4-5" in window and "your fixed limit" not in window
+
+
+@pytest.mark.parametrize("version,ok", [((3, 10, 14), False), ((3, 11, 0), True)])
+def test_doctor_requires_the_python_version_of_the_package(monkeypatch, tmp_path, version, ok):
+    class _Sys:
+        version_info = namedtuple("version_info", "major minor micro")(*version)
+
+        def __getattr__(self, name):
+            return getattr(sys, name)
+
+    monkeypatch.setattr(doctor, "sys", _Sys())
+    check = _find_check(_doctor_json(monkeypatch, tmp_path), "python_version")
+    assert check["status"] == ("pass" if ok else "fail")
+    assert ok or "requires ≥3.11" in json.dumps(check, ensure_ascii=False)
+
+    monkeypatch.setattr(cli_doctor, "sys", _Sys())
+    monkeypatch.setattr("urllib.request.urlopen", Mock(side_effect=OSError("no proxy")))
+    captured = StringIO()
+    with patch("sys.stdout", captured), suppress(SystemExit):
+        cli_doctor.cmd_doctor(SimpleNamespace(fix=False))
+    assert ("requires ≥3.11" in captured.getvalue()) is not ok

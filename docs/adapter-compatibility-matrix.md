@@ -24,9 +24,12 @@ The OpenAI adapter routes `chat.completions.create` requests through TokenPak wh
 
 | TokenPak | OpenAI SDK | Python | Status | Notes |
 |----------|-----------|--------|--------|-------|
-| v1.0+ | 1.0–1.x | 3.10+ | ✅ | Stable. Tested with 1.x; API stable since v1.0 |
-| v1.0+ | 2.0–2.x | 3.10+ | ✅ | Stable. Tested with 2.26.0 (current). Function calling, vision support |
-| v1.0+ | 0.28–0.45 | 3.10+ | 🔲 | Not tested but likely works; API shape stable across v0/v1 |
+| v1.40+ | 1.0–1.x | 3.11+ | ✅ | Stable. Tested with 1.x; API stable since v1.0 |
+| v1.0–v1.39 | 1.0–1.x | 3.10+ | ✅ | Stable. Tested with 1.x; API stable since v1.0 |
+| v1.40+ | 2.0–2.x | 3.11+ | ✅ | Stable. Tested with 2.26.0 (current). Function calling, vision support |
+| v1.0–v1.39 | 2.0–2.x | 3.10+ | ✅ | Stable. Tested with 2.26.0 (current). Function calling, vision support |
+| v1.40+ | 0.28–0.45 | 3.11+ | 🔲 | Not tested but likely works; API shape stable across v0/v1 |
+| v1.0–v1.39 | 0.28–0.45 | 3.10+ | 🔲 | Not tested but likely works; API shape stable across v0/v1 |
 | v0.9.x | 0.28–1.x | 3.8+ | ⚠️ | Legacy. No longer tested; may have subtle issues |
 
 ### Implementation Notes
@@ -51,8 +54,10 @@ The Anthropic adapter routes `messages.create` requests through TokenPak while p
 
 | TokenPak | Anthropic SDK | Python | Status | Notes |
 |----------|---------------|--------|--------|-------|
-| v1.0+ | 0.28–0.x | 3.10+ | ✅ | Stable. Tested with current SDK; Messages API stable |
-| v1.0+ | 0.24–0.27 | 3.8+ | 🔲 | Not tested; API shape compatible, but older tokens reporting |
+| v1.40+ | 0.28–0.x | 3.11+ | ✅ | Stable. Tested with current SDK; Messages API stable |
+| v1.0–v1.39 | 0.28–0.x | 3.10+ | ✅ | Stable. Tested with current SDK; Messages API stable |
+| v1.40+ | 0.24–0.27 | 3.11+ | 🔲 | Not tested; API shape compatible, but older tokens reporting |
+| v1.0–v1.39 | 0.24–0.27 | 3.10+ | 🔲 | Not tested; API shape compatible, but older tokens reporting |
 | v0.9.x | 0.24–0.x | 3.8+ | ⚠️ | Legacy. No longer tested |
 
 ### Implementation Notes
@@ -77,8 +82,10 @@ The `langchain-tokenpak` package provides a TokenPak callback handler for LangCh
 
 | TokenPak | LangChain | Python | Status | Notes |
 |----------|-----------|--------|--------|-------|
-| v1.0+ | 0.1+ | 3.10+ | ✅ | Stable. Tested with langchain-core 1.2.17 |
-| v1.0+ | 0.0.x | 3.9+ | 🔲 | Not tested; likely works with adapters |
+| v1.40+ | 0.1+ | 3.11+ | ✅ | Stable. Tested with langchain-core 1.2.17 |
+| v1.0–v1.39 | 0.1+ | 3.10+ | ✅ | Stable. Tested with langchain-core 1.2.17 |
+| v1.40+ | 0.0.x | 3.11+ | 🔲 | Not tested; likely works with adapters |
+| v1.0–v1.39 | 0.0.x | 3.10+ | 🔲 | Not tested; likely works with adapters |
 | v0.9.x | 0.1+ | 3.10+ | ⚠️ | Legacy. Callback interface may have changed |
 
 ### Implementation Notes
@@ -102,8 +109,10 @@ The `tokenpak/integrations/litellm/` module provides TokenPak adapter for LiteLL
 
 | TokenPak | LiteLLM | Python | Status | Notes |
 |----------|---------|--------|--------|-------|
-| v1.0+ | 1.0+ | 3.10+ | ✅ | Stable. Tested via adapter interface; works with 1.x+ models |
-| v1.0+ | 0.9.x | 3.10+ | 🔲 | Not tested; likely works; API stable |
+| v1.40+ | 1.0+ | 3.11+ | ✅ | Stable. Tested via adapter interface; works with 1.x+ models |
+| v1.0–v1.39 | 1.0+ | 3.10+ | ✅ | Stable. Tested via adapter interface; works with 1.x+ models |
+| v1.40+ | 0.9.x | 3.11+ | 🔲 | Not tested; likely works; API stable |
+| v1.0–v1.39 | 0.9.x | 3.10+ | 🔲 | Not tested; likely works; API stable |
 | v0.9.x | 0.9+ | 3.10+ | ⚠️ | Legacy. No longer tested |
 
 ### Implementation Notes
@@ -127,8 +136,10 @@ TokenPak includes proxy-mode support for Google Vertex AI via the generative AI 
 
 | TokenPak | Google SDK | Python | Status | Notes |
 |----------|-----------|--------|--------|-------|
-| v1.0+ | 0.45+ | 3.10+ | ⚠️ | Beta. Implemented in tokenpak.proxy.py; limited real-world testing |
-| v1.0+ | <0.45 | 3.10+ | 🔲 | Not tested; API shape may differ |
+| v1.40+ | 0.45+ | 3.11+ | ⚠️ | Beta. Implemented in tokenpak.proxy.py; limited real-world testing |
+| v1.0–v1.39 | 0.45+ | 3.10+ | ⚠️ | Beta. Implemented in tokenpak.proxy.py; limited real-world testing |
+| v1.40+ | <0.45 | 3.11+ | 🔲 | Not tested; API shape may differ |
+| v1.0–v1.39 | <0.45 | 3.10+ | 🔲 | Not tested; API shape may differ |
 
 ### Implementation Notes
 
@@ -149,7 +160,8 @@ TokenPak includes proxy-mode support for Google Vertex AI via the generative AI 
 
 | TokenPak | AutoGen | Python | Status | Notes |
 |----------|---------|--------|--------|-------|
-| v1.0+ | 0.2+ | 3.10+ | 🔲 | Not tested; supports custom client override |
+| v1.40+ | 0.2+ | 3.11+ | 🔲 | Not tested; supports custom client override |
+| v1.0–v1.39 | 0.2+ | 3.10+ | 🔲 | Not tested; supports custom client override |
 
 **Location:** Example in docs or framework-adapter ecosystem
 **Integration:** Use OpenAI/Anthropic adapters as custom client
@@ -159,7 +171,8 @@ TokenPak includes proxy-mode support for Google Vertex AI via the generative AI 
 
 | TokenPak | CrewAI | Python | Status | Notes |
 |----------|--------|--------|--------|-------|
-| v1.0+ | 0.27+ | 3.10+ | 🔲 | Not tested; uses LangChain/LiteLLM underneath |
+| v1.40+ | 0.27+ | 3.11+ | 🔲 | Not tested; uses LangChain/LiteLLM underneath |
+| v1.0–v1.39 | 0.27+ | 3.10+ | 🔲 | Not tested; uses LangChain/LiteLLM underneath |
 
 **Location:** Via LangChain or LiteLLM adapter
 **Integration:** Override LLM provider with TokenPak-wrapped client
@@ -169,7 +182,8 @@ TokenPak includes proxy-mode support for Google Vertex AI via the generative AI 
 
 | TokenPak | LlamaIndex | Python | Status | Notes |
 |----------|-----------|--------|--------|-------|
-| v1.0+ | 0.9+ | 3.10+ | 🔲 | Not tested; use OpenAI/Anthropic adapters as custom LLM |
+| v1.40+ | 0.9+ | 3.11+ | 🔲 | Not tested; use OpenAI/Anthropic adapters as custom LLM |
+| v1.0–v1.39 | 0.9+ | 3.10+ | 🔲 | Not tested; use OpenAI/Anthropic adapters as custom LLM |
 
 **Location:** Via custom LLM callback
 **Integration:** Override default LLM with TokenPak wrapper
@@ -179,7 +193,8 @@ TokenPak includes proxy-mode support for Google Vertex AI via the generative AI 
 
 | TokenPak | Langfuse | Python | Status | Notes |
 |----------|----------|--------|--------|-------|
-| v1.0+ | 2.0+ | 3.10+ | 🔲 | Not tested; telemetry integration possible |
+| v1.40+ | 2.0+ | 3.11+ | 🔲 | Not tested; telemetry integration possible |
+| v1.0–v1.39 | 2.0+ | 3.10+ | 🔲 | Not tested; telemetry integration possible |
 
 **Location:** Observability layer on top of adapters
 **Integration:** Combine with any TokenPak adapter for telemetry
@@ -189,13 +204,14 @@ TokenPak includes proxy-mode support for Google Vertex AI via the generative AI 
 
 ## Python Version Support
 
-TokenPak requires **Python 3.10+** (as of v1.0).
+TokenPak requires **Python 3.11+** (as of v1.40).
 
 **Tested versions:**
-- ✅ Python 3.10
 - ✅ Python 3.11
 - ✅ Python 3.12
 - ✅ Python 3.13
+
+**Python 3.10:** TokenPak v1.0 to v1.39 support it. On Python 3.10, a new installation with `pip install tokenpak` gets the newest v1.39 release. An existing installation keeps its version until you run `pip install --upgrade tokenpak`, which also stops at the newest v1.39 release.
 
 **Older Python (3.8–3.9):** Not supported by TokenPak v1.0+. Use v0.9.x if needed.
 

@@ -346,6 +346,7 @@
     if (!chart || !chart.data) return;
     meta = meta || {};
     const { labels, datasets } = chart.data;
+    const { csvCell } = window.TokenPakCharts;
     const lines = [
       '# TokenPak Export: '+(title||'Chart'),
       meta.dateRange ? '# Date Range: '+meta.dateRange : null,
@@ -354,10 +355,10 @@
       meta.pricingVersion ? '# Pricing Version: '+meta.pricingVersion : null,
       '# Exported: '+new Date().toISOString(),
       '',
-      ['Date', ...datasets.map(d=>d.label||'Value')].join(','),
-    ].filter(l => l !== null);
+    ].filter(l => l !== null).map(csvCell);
+    lines.push(['Date', ...datasets.map(d=>d.label||'Value')].map(csvCell).join(','));
     (labels||[]).forEach((label, i) => {
-      lines.push([label, ...datasets.map(d => { const v=d.data[i]; return v===null||v===undefined?'':v; })].join(','));
+      lines.push([label, ...datasets.map(d => d.data[i])].map(csvCell).join(','));
     });
     const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const a = document.createElement('a');

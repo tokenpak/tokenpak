@@ -4139,7 +4139,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _retry_policy.approved_once = True
                         if _rr_has_skip(_rr_payload):
                             # TokenPakGuard was disabled or did not strip the leading
-                            # [TIP: reroute=skip] directive; strip it before upstream send.
+                            # [TPK: reroute=skip] directive; strip it before upstream send.
                             try:
                                 from tokenpak.proxy.tokenpak_guard.tip_header import (
                                     parse_and_strip_tip_header as _rr_strip_tip,
@@ -5952,6 +5952,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _slot_at = time.perf_counter()
         _last_upstream_attempt = 0
         _send = Send()
+        # What a write of a finished answer raised, because the client is gone.
+        _client_left: OSError | None = None
         try:
             if (
                 _reroute_handoff is not None
@@ -6496,7 +6498,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     self._send_token_count_source_headers(resp.headers)
                 for _rk, _rv in _reroute_response_headers.items():
                     self.send_header(_rk, _rv)
-                self.end_headers()
+                try:
+                    self.end_headers()
+                except OSError as _write_exc:
+                    _client_left = _write_exc
 
                 # Optional, default-off client-return decoration: a SEPARATE
                 # copy for the client write only. resp_body itself is never
@@ -6508,6 +6513,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     and not is_streaming
                     and not _is_upstream_error
                     and not _is_byte_preserved
+                    and _client_left is None
                 ):
                     try:
                         from tokenpak.proxy.request_pipeline import (
@@ -6532,8 +6538,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     except Exception:
                         client_resp_body = resp_body  # fail-open
 
-                self.wfile.write(client_resp_body)
-                self.wfile.flush()
+                if _client_left is None:
+                    try:
+                        self.wfile.write(client_resp_body)
+                        self.wfile.flush()
+                    except OSError as _write_exc:
+                        _client_left = _write_exc
 
                 if should_log and is_model_request:
                     # An error used no tokens, also when its body has a count.
@@ -6571,6 +6581,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             )
                     except Exception:
                         pass
+                # The provider charges for a finished answer, also when the client
+                # does not get it. Without its counts the charge stays unknown: no
+                # row, and the spend that this request held stays until its time limit.
+                if _client_left is not None and not (
+                    resp.status_code == 200 and _has_token_counts(provider_usage_object)
+                ):
+                    raise _client_left
             latency_ms = int((time.time() - t0) * 1000)
             # "No exception escaped" is NOT "provider healthy": a retryable
             # 5xx that exhausted its retries still flows through the normal
@@ -6605,20 +6622,21 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _uid = getattr(self, "_tokenpak_user_id", None)
                 if _uid:
                     _log_extra["user_id"] = _uid
-                log_request(
-                    request_id=_req_id,
-                    client_ip=self.client_address[0] if self.client_address else "",
-                    method=method,
-                    endpoint=parsed.path,
-                    request_body_size=_req_body_sz,
-                    response_status=_resp_status,
-                    response_body_size=_resp_body_sz,
-                    compression_ratio=_comp_ratio,
-                    latency_ms=latency_ms,
-                    model=model,
-                    provider=_provider_name,
-                    extra=_log_extra or None,
-                )
+                if _client_left is None:  # Else the line of the disconnect below.
+                    log_request(
+                        request_id=_req_id,
+                        client_ip=self.client_address[0] if self.client_address else "",
+                        method=method,
+                        endpoint=parsed.path,
+                        request_body_size=_req_body_sz,
+                        response_status=_resp_status,
+                        response_body_size=_resp_body_sz,
+                        compression_ratio=_comp_ratio,
+                        latency_ms=latency_ms,
+                        model=model,
+                        provider=_provider_name,
+                        extra=_log_extra or None,
+                    )
             except Exception:
                 pass  # logging must never break the proxy
 
@@ -7083,7 +7101,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # `X-TokenPak-Capture: opt-in`. Fully fail-silent — cannot break
                 # a request or touch the byte-preserved response.
                 try:
-                    if not is_streaming and "body_for_metrics" in dir():
+                    if not is_streaming and _client_left is None and "body_for_metrics" in dir():
                         from tokenpak.proxy.capture_intake import maybe_forward_capture
 
                         maybe_forward_capture(self.headers, body_for_metrics, model)
@@ -7189,6 +7207,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         type(exc).__name__,
                     )
 
+            if _client_left is not None:
+                raise _client_left  # The cost is recorded. Now record the disconnect.
+
             # ── Circuit breaker: record outcome ───────────────────────────
             if _cb_registry is not None and _cb_provider is not None:
                 if _cb_success:
@@ -7206,7 +7227,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             # separately, then leave the generic proxy-error path untouched for
             # genuine upstream/internal failures. The status of the provider still
             # counts.
-            if _is_client_disconnect_error(exc):
+            if _client_left is not None or _is_client_disconnect_error(exc):
                 if _retry_policy.status_outcome_unknown(_final_upstream_status):
                     _tip_plan_failure = "upstream_outcome_unknown"
                 if (
@@ -7229,7 +7250,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         extra={
                             "outcome": "client_disconnect",
                             "client_disconnected": True,
-                            "disconnect_type": type(exc).__name__,
+                            "disconnect_type": type(_client_left or exc).__name__,
+                            **(
+                                {"accounting_error": type(exc).__name__}
+                                if _client_left not in (None, exc)
+                                else {}
+                            ),
                         },
                     )
                 except Exception:
@@ -7435,6 +7461,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         finally:
+            _client_left = None  # Its traceback keeps this frame, and so the bodies.
             # Observation only: a dispatched request can exit outside the HTTP
             # failure path without storing an outcome. This does not prove a
             # connection was established, and cannot observe process death.
@@ -8233,6 +8260,25 @@ def _extract_response_tokens(body: bytes) -> int:
         "candidates_token_count",
     )
     return value if value is not None else 0
+
+
+def _has_token_counts(usage: Mapping[str, object] | None) -> bool:
+    """Whether a provider usage object states both the input and the output."""
+    return (
+        usage is not None
+        and _mapping_int(
+            usage, "input_tokens", "prompt_tokens", "promptTokenCount", "prompt_token_count"
+        )
+        is not None
+        and _mapping_int(
+            usage,
+            "output_tokens",
+            "completion_tokens",
+            "candidatesTokenCount",
+            "candidates_token_count",
+        )
+        is not None
+    )
 
 
 def _extract_request_reasoning_effort(body: bytes | None) -> tuple[str, str]:

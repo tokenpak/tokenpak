@@ -141,7 +141,7 @@ def assert_unliftable(result):
     error = json.loads(result.response_body)["error"]
     assert error["requires_approval"] is False
     assert "reply 'yes'" not in error["message"].lower()
-    assert "[TIP:" not in error["message"]
+    assert "[TPK:" not in error["message"] and "[TIP:" not in error["message"]
     assert not error.get("approval_prompt")
     assert not error.get("bypass_directive")
     assert not error.get("pending_id")

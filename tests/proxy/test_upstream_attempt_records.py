@@ -6,6 +6,7 @@ The provider is a plain socket on loopback, so the errors are those of the real 
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import selectors
@@ -15,6 +16,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -57,6 +59,7 @@ class _Provider:
         self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
         self.mode = ""
         self.sends = 0
+        self.answer, self.encoding = b"{}", ""
         self.asked, self.proceed, self.cut_off = (threading.Event() for _ in range(3))
         self.closing = False
         self.accepting = threading.Thread(target=self._accept, daemon=True)
@@ -84,6 +87,8 @@ class _Provider:
             self.asked.set()
             kind = b"text/event-stream" if stream else b"application/json"
             head = b"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n"
+            if self.encoding:
+                kind += b"\r\nContent-Encoding: " + self.encoding.encode()
             head, part = head % kind, EVENT if stream else b'{"id": "m", "typ'
             try:
                 if self.mode == "silent":
@@ -96,7 +101,9 @@ class _Provider:
                     connection.sendall(head + _chunk(part) + b"ZZ\r\nnot a chunk\r\n")
                 elif self.mode == "whole":
                     self.proceed.wait(30)
-                    connection.sendall(head + _chunk(EVENT if stream else b"{}") + b"0\r\n\r\n")
+                    connection.sendall(
+                        head + _chunk(EVENT if stream else self.answer) + b"0\r\n\r\n"
+                    )
                 elif self.mode == "endless":
                     connection.sendall(head)
                     while not self.proceed.wait(0.02):
@@ -331,6 +338,181 @@ def test_a_client_that_leaves_before_the_answer_leaves_one_record(
     assert [plan[0] for plan in records["plans"]] == ["failed"]
     assert records["holds"] == [("active",)]
     assert (records["log"], records["trace"]) == (0, "error")
+
+
+USAGE = {
+    "/v1/messages": {
+        "input_tokens": 50,
+        "output_tokens": 7,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    },
+    "/v1/chat/completions": {
+        "prompt_tokens": 50,
+        "completion_tokens": 7,
+        "total_tokens": 57,
+        "prompt_tokens_details": {"cached_tokens": 0},
+    },
+    "/v1/responses": {
+        "input_tokens": 50,
+        "output_tokens": 7,
+        "total_tokens": 57,
+        "input_tokens_details": {"cached_tokens": 0},
+    },
+}
+COST_ROW = "SELECT status_code, input_tokens, output_tokens, estimated_cost FROM requests"
+HOLD = "SELECT status, actual_cost_usd, actual_tokens FROM budget_reservations"
+
+
+def _leave_before_the_answer(proxy, provider, path: str) -> None:
+    provider.mode = "whole"
+    client = _ask(proxy.port, path, False)
+    assert provider.asked.wait(10)
+    _reset(client)
+    with selectors.DefaultSelector() as selector:
+        selector.register(proxy.clients[-1], selectors.EVENT_READ)
+        assert selector.select(10), "the proxy did not learn of the reset"
+    provider.proceed.set()
+
+
+def _breaker_counts() -> tuple[int, int]:
+    states = circuit_breaker.get_circuit_breaker_registry().all_statuses().values()
+    return tuple(sum(s[f"total_{kind}"] for s in states) for kind in ("failures", "successes"))
+
+
+@pytest.mark.parametrize("encoding", ["", "gzip"])
+@pytest.mark.parametrize("path", ROUTES)
+def test_a_finished_answer_costs_the_same_without_its_client(
+    proxy, provider, tmp_path, path, encoding
+):
+    answer = json.dumps({"id": "m", "usage": USAGE[path]}).encode()
+    provider.answer = gzip.compress(answer) if encoding else answer
+    provider.encoding = encoding
+    _leave_before_the_answer(proxy, provider, path)
+    assert _records(proxy, tmp_path) == {
+        "plans": [("completed", "")],
+        "holds": [("settled",)],
+        "usage rows": [(200,)],
+        "log": 0,
+        "trace": "complete",
+    }
+    assert proxy.log_lines[0]["extra"]["outcome"] == "client_disconnect"
+    assert "accounting_error" not in proxy.log_lines[0]["extra"]
+    assert _breaker_counts() == (0, 0)
+    assert (proxy.session["requests"], proxy.session["errors"]) == (1, 0)
+
+    # A client that stays gets the same row and the same settlement.
+    assert _read_all(_ask(proxy.port, path, False))[0] == 200
+    assert proxy.shutdown.wait_for_drain(timeout=10) and proxy.monitor.flush(timeout=5)
+    left, stayed = _query(tmp_path / "monitor.db", COST_ROW)
+    assert left == stayed and left[2] == 7 and left[3] > 0
+    left, stayed = _query(tmp_path / "guard.db", HOLD)
+    assert left == stayed and left[0] == "settled"
+    assert provider.sends == proxy.session["requests"] == 2
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        None,
+        {},
+        [],
+        "50",
+        {"input_tokens": 50},
+        {"output_tokens": 7},
+        {"input_tokens": None, "output_tokens": 7},
+        {"input_tokens": 50, "output_tokens": -7},
+        {"input_tokens": 50, "output_tokens": 7.5},
+        {"input_tokens": 50, "output_tokens": True},
+        {"input_tokens": float("nan"), "output_tokens": float("inf")},
+    ],
+    ids=str,
+)
+def test_a_finished_answer_without_its_counts_keeps_the_hold(proxy, provider, tmp_path, usage):
+    provider.answer = json.dumps({"id": "m", "usage": usage}).encode()
+    _leave_before_the_answer(proxy, provider, "/v1/messages")
+    records = _records(proxy, tmp_path)
+    assert (records["holds"], records["usage rows"]) == ([("active",)], [])
+    assert (records["log"], records["trace"]) == (0, "error")
+    assert provider.sends == 1 and _breaker_counts() == (0, 0)
+
+
+def test_counts_that_no_price_can_use_are_no_failure_of_the_provider(proxy, provider, tmp_path):
+    usage = {**USAGE["/v1/messages"], "output_tokens": 10**400}
+    provider.answer = json.dumps({"id": "m", "usage": usage}).encode()
+    _leave_before_the_answer(proxy, provider, "/v1/messages")
+    records = _records(proxy, tmp_path)
+    assert (records["holds"], records["usage rows"], records["log"]) == ([("active",)], [], 0)
+    assert _breaker_counts() == (0, 0) and proxy.session["errors"] == 0
+
+
+@pytest.mark.parametrize("error", [BrokenPipeError, ConnectionAbortedError, TimeoutError, OSError])
+@pytest.mark.parametrize("point", ["headers", "body"])
+def test_a_write_that_fails_halfway_records_the_cost_once(
+    proxy, provider, tmp_path, monkeypatch, point, error
+):
+    provider.mode = "whole"
+    provider.proceed.set()
+    provider.answer = json.dumps({"id": "m", "usage": USAGE["/v1/messages"]}).encode()
+    writes = []
+    setup = server._ProxyHandler.setup
+
+    class Half:
+        """Sends a half of the headers or of the body, and then fails."""
+
+        def __init__(self, target):
+            self.target = target
+
+        def write(self, data):
+            writes.append(bytes(data))
+            if len(writes) == (1 if point == "headers" else 2):
+                self.target.write(data[: len(data) // 2])
+                raise error("synthetic")
+            return self.target.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self.target, name)
+
+    def half_setup(handler):
+        setup(handler)
+        handler.wfile = Half(handler.wfile)
+
+    monkeypatch.setattr(server._ProxyHandler, "setup", half_setup)
+    with _ask(proxy.port, "/v1/messages", False) as client:
+        received = b"".join(iter(lambda: client.recv(65536), b""))
+    assert provider.answer not in received
+    # Nothing follows the half that was written.
+    assert len(writes) == (1 if point == "headers" else 2)
+    assert _records(proxy, tmp_path) == {
+        "plans": [("completed", "")],
+        "holds": [("settled",)],
+        "usage rows": [(200,)],
+        "log": 0,
+        "trace": "complete",
+    }
+    assert proxy.log_lines[0]["extra"]["disconnect_type"] == error.__name__
+    assert provider.sends == 1 and _breaker_counts() == (0, 0)
+
+
+def test_a_client_that_leaves_while_the_proxy_stops_is_counted(proxy, provider, tmp_path):
+    provider.mode = "whole"
+    provider.answer = json.dumps({"id": "m", "usage": USAGE["/v1/messages"]}).encode()
+    client = _ask(proxy.port, "/v1/messages", False)
+    assert provider.asked.wait(10)
+    stopping = threading.Thread(target=proxy.stop, daemon=True)
+    stopping.start()
+    deadline = time.monotonic() + 10
+    while not proxy.shutdown.is_shutting_down and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert proxy.shutdown.is_shutting_down
+    _reset(client)
+    provider.proceed.set()
+    stopping.join(20)
+    assert not stopping.is_alive()
+    # The stop itself wrote the row.
+    assert _query(tmp_path / "monitor.db", "SELECT status_code FROM requests") == [(200,)]
+    holds = _query(tmp_path / "guard.db", "SELECT status FROM budget_reservations")
+    assert holds == [("settled",)] and provider.sends == 1
 
 
 @pytest.mark.parametrize("path", ROUTES)

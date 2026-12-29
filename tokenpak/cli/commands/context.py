@@ -130,7 +130,7 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
             "--adaptive", action="store_true", help="Compare forecast methods on earlier sessions"
         )
     for name, help_text in (
-        ("verify", "Check required TIP facts against a trusted manifest"),
+        ("verify", "Check required TokenPak Protocol facts against a trusted manifest"),
         ("advise", "Compare cache-weighted inputs without switching"),
     ):
         command = commands.add_parser(name, help=help_text)

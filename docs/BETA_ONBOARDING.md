@@ -4,7 +4,7 @@ Welcome to the TokenPak Beta. This guide walks you from a fresh
 machine to a working install with the canonical roundtrip exercised
 end-to-end. It assumes only:
 
-- Python 3.10+ (`python --version`)
+- Python 3.11+ (`python --version`)
 - `pip` available
 - A terminal you're comfortable in
 

@@ -536,11 +536,8 @@
     if (!tbl) return;
     const rows = [];
     tbl.querySelectorAll('thead tr, tbody tr, tfoot tr').forEach(tr => {
-      const cells = Array.from(tr.querySelectorAll('th, td')).map(c => {
-        let v = c.textContent.trim().replace(/[▲▼]/g,'').trim();
-        if (v.includes(',') || v.includes('"')) v = '"' + v.replace(/"/g,'""') + '"';
-        return v;
-      });
+      const cells = Array.from(tr.querySelectorAll('th, td')).map(c =>
+        TokenPakCharts.csvCell(c.textContent.trim().replace(/[▲▼]/g,'').trim()));
       rows.push(cells.join(','));
     });
     const blob = new Blob([rows.join('\n')], {type:'text/csv'});

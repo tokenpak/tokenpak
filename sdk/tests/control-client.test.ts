@@ -265,6 +265,17 @@ describe('TIP Control-Plane TypeScript SDK', () => {
     expect(read('tokenpak_spend_guard_rolling_cap_blocked', undefined).retryable).toBe(false);
   });
 
+  test('a reroute answer keeps its directive, and the default has the official form', () => {
+    const read = (fields: object) =>
+      parseControlPlaneError(402, {
+        error: { type: 'tokenpak_reroute_recommended', ...fields },
+      }) as SessionRerouteError;
+    expect(read({}).bypassDirective).toBe('[TPK: reroute=skip]');
+    for (const sent of ['[TIP: reroute=skip]', '[TPK: reroute=skip]']) {
+      expect(read({ bypass_directive: sent }).bypassDirective).toBe(sent);
+    }
+  });
+
   test.each([0, 1e-7, 0.004, 0.009, 1.999, 2.5, 100])('sends the cost limit %d as it is', (cost) => {
     const sent = /^\[TIP: max=\$(\S+)\]$/.exec(tipDirective({ maxCostUsd: cost }));
     expect(Number(sent?.[1])).toBe(cost);

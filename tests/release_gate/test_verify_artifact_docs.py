@@ -26,7 +26,7 @@ REVISION = "1" * 40
 DOCS = "v1.18.5-docs@" + "2" * 40
 RELEASE = {"tokenpak_version": "1.37.1", "pinned_docs_revision": DOCS}
 BASE = "tokenpak-1.37.1"
-META = b"Name: tokenpak\nVersion: 1.37.1\nRequires-Python: >=3.10\n"
+META = b"Name: tokenpak\nVersion: 1.37.1\nRequires-Python: >=3.11\n"
 SCRIPTS = b"[console_scripts]\ntokenpak=tokenpak.cli:main\ntokenpak-main=tokenpak.cli.main:main\n"
 GUIDE = "tokenpak doctor\n"
 REMOVE = "tokenpak uninstall --soft\npython -m pip uninstall tokenpak\n"
@@ -42,7 +42,7 @@ ADAPTERS = "| Package | Framework | Status |\n|---|---|---|\n" + "".join(
 )
 
 PYPROJECT = (
-    b'[project]\nname = "tokenpak"\nrequires-python = ">=3.10"\n\n'
+    b'[project]\nname = "tokenpak"\nrequires-python = ">=3.11"\n\n'
     b'[tool.setuptools.packages.find]\nwhere = ["."]\ninclude = ["tokenpak*"]\n'
     b'exclude = ["tokenpak.tests*", "tokenpak.sdk.*.tests*", "*.tests*"]\n\n'
     b"[tool.setuptools.package-data]\n"
@@ -101,7 +101,7 @@ def _fixture(
         "docs/roadmap.md": "## Latest published release: v1.37.0\n",
         "pyproject.toml": pyproject_bytes.decode(),
         "version.json": json.dumps(RELEASE),
-        ".github/workflows/release.yml": ' shape: [slim, dev, full]\n python-version: ["3.10", "3.11", "3.12", "3.13"]',
+        ".github/workflows/release.yml": ' shape: [slim, dev, full]\n python-version: ["3.11", "3.12", "3.13"]',
         "packages/README.md": ADAPTERS,
         **{f"packages/{name}/README.md": "Not published.\n" for name in gate.UNPUBLISHED},
         "sdk/package.json": npm,
@@ -198,7 +198,7 @@ def test_failed_checks_do_not_write_a_valid_receipt(tmp_path, monkeypatch, optio
         {"sdist_delta": {"tokenpak/__init__.py": b"different code"}},
         {"sdist_delta": {"tokenpak/version.json": None}},
         {"sdist_delta": {"PKG-INFO": META.replace(b"1.37.1", b"1.37.0")}},
-        {"sdist_delta": {"PKG-INFO": META.replace(b">=3.10", b">=3.12")}},
+        {"sdist_delta": {"PKG-INFO": META.replace(b">=3.11", b">=3.12")}},
         {"sdist_delta": {"PKG-INFO": b"Name: tokenpak\nVersion: 1.37.1\n"}},
         {
             "wheel_delta": {"tokenpak/cli.py": None},
@@ -208,7 +208,7 @@ def test_failed_checks_do_not_write_a_valid_receipt(tmp_path, monkeypatch, optio
             "wheel_delta": {"tokenpak/models/data/seed_catalog.json": None},
             "sdist_delta": {"tokenpak/models/data/seed_catalog.json": None},
         },
-        {"pyproject_bytes": PYPROJECT.replace(b">=3.10", b">=3.12")},
+        {"pyproject_bytes": PYPROJECT.replace(b">=3.11", b">=3.12")},
         {"sdist_delta": {"setup.py": b"different build"}},
         {"sdist_delta": {"../bad": b""}},
     ],
@@ -216,6 +216,23 @@ def test_failed_checks_do_not_write_a_valid_receipt(tmp_path, monkeypatch, optio
 def test_same_name_or_new_pin_does_not_hide_an_archive_mismatch(tmp_path, monkeypatch, delta):
     argv, _, out = _fixture(tmp_path, monkeypatch, **delta)
     assert gate.main(argv) == 2
+    assert not out.exists()
+
+
+def test_python_support_that_ended_needs_a_review(tmp_path, monkeypatch, capsys):
+    argv, _, out = _fixture(
+        tmp_path, monkeypatch, pyproject_bytes=PYPROJECT.replace(b">=3.11", b">=3.10")
+    )
+    assert gate.main(argv) == 2
+    assert "review Python support" in "".join(capsys.readouterr())
+    assert not out.exists()
+
+    (tmp_path / "matrix").mkdir()
+    argv, files, out = _fixture(tmp_path / "matrix", monkeypatch)
+    workflow = ".github/workflows/release.yml"
+    files[workflow] = files[workflow].replace('["3.11"', '["3.10", "3.11"')
+    assert gate.main(argv) == 2
+    assert "review test matrix" in "".join(capsys.readouterr())
     assert not out.exists()
 
 
@@ -845,7 +862,7 @@ def _probe(tmp_path, monkeypatch, changes):
 
     monkeypatch.setattr(subprocess, "check_output", child)
     return gate._probe(
-        python, archive, {"sha256": "1" * 64}, "1.37.1", ">=3.10", {}, [("guide:1", ["doctor"])]
+        python, archive, {"sha256": "1" * 64}, "1.37.1", ">=3.11", {}, [("guide:1", ["doctor"])]
     )
 
 
@@ -858,6 +875,14 @@ def test_subprocess_has_nothing_from_operator_env(tmp_path, monkeypatch):
 def test_malformed_or_skipped_evidence(tmp_path, monkeypatch, bad, field):
     with pytest.raises(ValueError, match="installed probe"):
         _probe(tmp_path, monkeypatch, {field: bad})
+
+
+def test_the_probe_ran_on_a_supported_python(tmp_path, monkeypatch):
+    for python in ("3.11.0", "3.13.9"):
+        assert _probe(tmp_path, monkeypatch, {"python": python})[1] == []
+    for python in ("3.10.14", "3.14.0"):
+        with pytest.raises(ValueError, match="installed probe"):
+            _probe(tmp_path, monkeypatch, {"python": python})
 
 
 @pytest.mark.parametrize("bad", [[-1], [False], [1], [1.5], None, {}])
@@ -913,7 +938,7 @@ def test_mismatched_install_is_rejected(tmp_path, monkeypatch, failure):
     if failure == "duplicate":
         entries.append(entries[0])
     meta = Message()
-    meta["Requires-Python"] = ">=3.12" if failure == "requires_python" else ">=3.10"
+    meta["Requires-Python"] = ">=3.12" if failure == "requires_python" else ">=3.11"
     dist = SimpleNamespace(
         version="1.37.0" if failure == "version" else "1.37.1",
         metadata=meta,
@@ -926,7 +951,7 @@ def test_mismatched_install_is_rejected(tmp_path, monkeypatch, failure):
         worker._installed(
             {
                 "version": "1.37.1",
-                "requires_python": ">=3.10",
+                "requires_python": ">=3.11",
                 "artifact": str(archive),
                 "sha256": "1" * 64,
                 "payload": {"tokenpak/__init__.py": hashlib.sha256(b"").hexdigest()},

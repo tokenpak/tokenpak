@@ -15,6 +15,7 @@ from datetime import date, datetime
 from typing import Any, Iterator
 
 from tokenpak.cli.exit_codes import EXIT_CORRUPT_STATE
+from tokenpak.core._csv_cells import _csv_row
 from tokenpak.telemetry._budget_settings import BudgetSettingsError, compare_share
 from tokenpak.telemetry._spend_report import COLUMNS, PeriodSpend, SpendView, spend_view
 from tokenpak.telemetry.budget import load_budget_config
@@ -169,12 +170,6 @@ def _tokens(value: int | None) -> str:
     return f"{value:,}" if value is not None else "-"
 
 
-def _export_cell(value: Any) -> Any:
-    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
-        return "'" + value
-    return value
-
-
 def _csv(rows: Iterator[dict[str, Any]], columns: tuple[str, ...] = COLUMNS) -> None:
     from tokenpak.proxy._retention_policy import _redact_export_row
 
@@ -193,7 +188,7 @@ def _csv(rows: Iterator[dict[str, Any]], columns: tuple[str, ...] = COLUMNS) -> 
         stream.truncate()
 
     for row in map(_redact_export_row, rows):
-        writer.writerow(_export_cell(row[key]) for key in columns)
+        writer.writerow(_csv_row(row[key] for key in columns))
         if stream.tell() >= 65536:
             flush()
     flush()

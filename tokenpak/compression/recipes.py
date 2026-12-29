@@ -210,6 +210,58 @@ class RecipeEngine:
 _OSS_RECIPES_DIR = Path(__file__).parent.parent / "recipes_oss"
 _USER_RECIPES_SUBDIR = "recipes"
 
+# Recipes that older versions shipped although no code carries out their operations.
+_REMOVED_RECIPES = frozenset(
+    {
+        "cfg-cicd-compression",
+        "cfg-docker-trimming",
+        "cfg-env-dedup",
+        "cfg-json-whitespace-normalization",
+        "cfg-yaml-comment-stripping",
+        "cp-api-response-trimming",
+        "cp-csv-sample-only",
+        "cp-git-diff-compression",
+        "cp-log-output-compression",
+        "cp-repeated-json-dedup",
+        "cp-sql-normalization",
+        "cp-stack-trace-trimming",
+        "gen-boilerplate-removal",
+        "gen-duplicate-line-removal",
+        "gen-empty-block-pruning",
+        "gen-repeated-instruction-dedup",
+        "gen-trailing-context-truncation",
+        "js-async-await-compression",
+        "js-import-dedup",
+        "js-jsx-component-signature",
+        "js-package-json-trimming",
+        "js-require-dedup",
+        "js-test-skeleton",
+        "md-bullet-list-dedup",
+        "md-code-block-compression",
+        "md-heading-hierarchy-normalization",
+        "md-link-reference-consolidation",
+        "md-table-compression",
+        "py-class-hierarchy-flatten",
+        "py-decorator-body-removal",
+        "py-exception-handler-compression",
+        "py-import-dedup-sort",
+        "py-init-dedup",
+        "py-test-skeleton",
+        "py-type-hint-body-removal",
+        "ts-interface-extraction",
+    }
+)
+
+
+def _removed_recipe_message(name: str) -> str | None:
+    """Explain why the bundled recipe *name* is gone; None if it was not removed."""
+    if name not in _REMOVED_RECIPES:
+        return None
+    return (
+        f"Recipe '{name}' is no longer included in TokenPak: "
+        "it used operations that TokenPak does not support."
+    )
+
 
 def user_recipes_dir() -> Path:
     """Return the user recipe overlay directory under the resolved TokenPak home."""

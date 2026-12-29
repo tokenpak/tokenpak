@@ -18,6 +18,8 @@ from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from tokenpak.core._csv_cells import _csv_row
+
 if TYPE_CHECKING:
     from _csv import writer as CsvWriter
 else:
@@ -158,7 +160,7 @@ class CSVExporter:
         writer = _make_writer(buf)
         writer.writerow(_STATS_COLUMNS)
         for key, value in self._session_stats.items():
-            writer.writerow([key, value])
+            writer.writerow(_csv_row([key, value]))
 
     # ------------------------------------------------------------------
     # Row transformers
@@ -187,4 +189,4 @@ class CSVExporter:
         from tokenpak.proxy._retention_policy import _redact_export_row
 
         mapping = _redact_export_row(mapping)
-        return [mapping[col] for col in columns]
+        return _csv_row(mapping[col] for col in columns)

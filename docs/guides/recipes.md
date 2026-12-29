@@ -8,7 +8,7 @@ Build custom compression recipes to squeeze more savings from your specific doma
 
 Recipes are declarative YAML files that tell TokenPak how to compress content. They're matched by file type, extension, or content pattern, then apply a sequence of operations to reduce token count while preserving semantics.
 
-TokenPak ships with built-in recipes for Python, JavaScript, Markdown, JSON, YAML, SQL, and more. Custom recipes let you target your own conventions.
+TokenPak ships with built-in recipes for Python, JavaScript, Go, Rust, HTML, shell scripts, TOML, and more. Custom recipes let you target your own conventions.
 
 ---
 

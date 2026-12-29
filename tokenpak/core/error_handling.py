@@ -147,9 +147,9 @@ class CircuitOpenError(ProxyError):
 
 
 class SpendGuardBlocked(ProxyError):
-    """Request held by TIP Spend Guard before provider send. (TP-ESG01)
+    """Request held by TokenPakGuard before provider send. (TP-ESG01)
 
-    Recoverable — the caller can release with Yes/No or ``[TIP: allow=once]``.
+    Recoverable — the caller can release with Yes/No or ``[TPK: allow=once]``.
     See standards/29-spend-guard-agent-contract.md for the structured-error
     contract agents must honor.
     """
@@ -158,7 +158,7 @@ class SpendGuardBlocked(ProxyError):
 
     def __init__(
         self,
-        message: str = "TIP Spend Guard blocked this request before provider send.",
+        message: str = "TokenPakGuard blocked this request before provider send.",
         *,
         pending_id: str | None = None,
         projected_cost_usd: float | None = None,
@@ -183,7 +183,7 @@ class SpendGuardHardBlocked(ProxyError):
 
     def __init__(
         self,
-        message: str = "TIP Spend Guard hard-blocked this request.",
+        message: str = "TokenPakGuard hard-blocked this request.",
         *,
         projected_cost_usd: float | None = None,
         projected_tokens: int | None = None,

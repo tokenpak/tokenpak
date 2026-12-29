@@ -1793,13 +1793,13 @@ def run_doctor(
     # Python version
     v = sys.version_info
     py_version = f"{v.major}.{v.minor}.{v.micro}"
-    if v >= (3, 10):
+    if v >= (3, 11):
         _record("python_version", "pass", f"Python version      {py_version} — OK")
     else:
         _record(
             "python_version",
             "fail",
-            f"Python version      {py_version} — requires ≥3.10",
+            f"Python version      {py_version} — requires ≥3.11",
         )
 
     # Config file — resolved through the shared resolver so this check agrees

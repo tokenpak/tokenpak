@@ -25,6 +25,7 @@ from typing import Optional
 # DB helpers
 # ---------------------------------------------------------------------------
 from tokenpak import _json_output
+from tokenpak.core._csv_cells import _csv_row
 from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core.paths import get_db_path as _get_db_path
 
@@ -217,7 +218,7 @@ def export_csv_data(period: str = "today") -> str:
     w = csv.writer(buf)
     w.writerow(["timestamp", "model", "input_tokens", "output_tokens", "estimated_cost"])
     for r in rows:
-        w.writerow(_redact_export_row(dict(r)).values())
+        w.writerow(_csv_row(_redact_export_row(dict(r)).values()))
     return buf.getvalue()
 
 

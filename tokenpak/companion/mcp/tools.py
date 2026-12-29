@@ -1467,7 +1467,7 @@ TOOLS: list[ToolDef] = [
     ToolDef(
         name="check_reroute",
         description=(
-            "Evaluate whether continuing this session or cold-starting with a compact TIP Handoff Pak "
+            "Evaluate whether continuing this session or cold-starting with a compact Handoff Pak "
             "is cheaper over the next turns (cache warmth, TTL cliff, and topic drift)."
         ),
         input_schema={
@@ -1496,7 +1496,7 @@ TOOLS: list[ToolDef] = [
                 "emit_handoff_pak": {
                     "type": "boolean",
                     "default": True,
-                    "description": "Write a TIP Handoff Pak if cold-starting wins",
+                    "description": "Write a Handoff Pak if cold-starting wins",
                 },
                 "cache_warmth": {
                     "type": "string",

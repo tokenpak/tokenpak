@@ -8,14 +8,13 @@ version = "0.1.0"
 description = "TokenPak integration for LlamaIndex — automatic context compression for RAG pipelines"
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
   { name = "TokenPak Team" }
 ]
 keywords = ["llamaindex", "llama-index", "rag", "compression", "context", "tokens"]
 classifiers = [
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "License :: OSI Approved :: Apache Software License",

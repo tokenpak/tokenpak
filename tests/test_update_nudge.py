@@ -71,7 +71,11 @@ def test_update_cache_write_is_atomic_private_and_backward_compatible(monkeypatc
     lock_path = path.with_suffix(".lock")
     assert home.is_dir()
     assert _cli_core._read_update_cache() == (123.0, "2.0.0")
-    assert json.loads(path.read_text()) == {"checked_at": 123.0, "latest": "2.0.0"}
+    assert json.loads(path.read_text()) == {
+        "checked_at": 123.0,
+        "latest": "2.0.0",
+        "latest_requires_python": "==" + ".".join(map(str, sys.version_info[:3])),
+    }
     assert lock_path.is_file()
     if os.name != "nt":
         assert stat.S_IMODE(home.stat().st_mode) == 0o700
@@ -585,6 +589,155 @@ def test_core_metadata_rejects_redirects_and_invalid_versions(monkeypatch):
     opener.response = _MetadataResponse({"info": {"version": "not a version"}})
     with pytest.raises(ValueError, match="invalid version"):
         _update_check.fetch_latest_pypi_version()
+
+
+def test_latest_version_is_one_that_this_python_can_install(monkeypatch):
+    """pip keeps an older release when the newest one needs another Python."""
+
+    def files(requires, yanked=False):
+        return [{"requires_python": requires, "yanked": yanked}]
+
+    payload = {
+        "info": {"version": "1.40.0", "requires_python": ">=99"},
+        "releases": {
+            "1.9.3": files(">=3.8"),
+            "1.39.1": files(">=3.8"),
+            "1.39.2rc1": files(">=3.8"),
+            "1.39.3": files(">=3.8", yanked=True),
+            "1.39.4": [],
+            "1.39.5": None,
+            "not a version": files(">=3.8"),
+            "1.40.0": files(">=99"),
+        },
+    }
+
+    class _Opener:
+        def open(self, request, timeout):
+            return _MetadataResponse(payload)
+
+    monkeypatch.setattr(_update_check.urllib.request, "build_opener", lambda *a: _Opener())
+    latest = _update_check.fetch_latest_pypi_version()
+    assert (latest, latest.requires) == ("1.39.1", ">=3.8")
+    python = ".".join(str(part) for part in sys.version_info[:3])
+    assert latest.notice == (
+        f"TokenPak 1.40.0 exists, but it needs Python >=99. This is Python {python}."
+    )
+
+    for allowed in (">=3.8", None, "", "not a specifier"):
+        payload["info"]["requires_python"] = allowed
+        latest = _update_check.fetch_latest_pypi_version()
+        assert (latest, latest.notice) == ("1.40.0", "")
+
+    payload["info"]["requires_python"] = ">=99"
+    for releases in ({}, None, [], {"1.40.0": files(">=99")}):
+        payload["releases"] = releases
+        with pytest.raises(
+            _update_check.NoReleaseForThisPython,
+            match=r"TokenPak 1\.40\.0 exists, but it needs Python >=99\. This is Python 3\.",
+        ):
+            _update_check.fetch_latest_pypi_version()
+
+
+def _latest(version, newer):
+    latest = _update_check.LatestVersion(version)
+    latest.newer, latest.needs = newer, ">=3.99"
+    return latest
+
+
+def test_daily_notice_names_a_release_for_a_newer_python_once(monkeypatch, tmp_path, capsys):
+    path = _cache_at(monkeypatch, tmp_path)
+    assert _cli_core._set_automatic_update_checks(True)
+    monkeypatch.setattr("tokenpak.__version__", "1.39.1")
+    monkeypatch.setattr(_cli_core, "_update_nudge_allowed", lambda *a, **k: True)
+    monkeypatch.setattr(builtins, "input", lambda _text: pytest.fail("no upgrade to offer"))
+    answer = _latest("1.39.1", "1.40.0")
+    monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", lambda timeout: answer)
+
+    _cli_core._maybe_prompt_for_update("status")
+    shown = capsys.readouterr().out.strip().splitlines()
+    assert shown == [answer.notice]
+    assert "TokenPak 1.40.0 exists, but it needs Python >=3.99." in shown[0]
+    assert json.loads(path.read_text())["latest"] == "1.39.1"
+
+    _cli_core._maybe_prompt_for_update("status")
+    assert capsys.readouterr().out == ""
+
+
+def test_daily_notice_still_offers_the_release_that_fits(monkeypatch, tmp_path, capsys):
+    _cache_at(monkeypatch, tmp_path)
+    assert _cli_core._set_automatic_update_checks(True)
+    monkeypatch.setattr("tokenpak.__version__", "1.39.1")
+    monkeypatch.setattr(_cli_core, "_update_nudge_allowed", lambda *a, **k: True)
+    monkeypatch.setattr(builtins, "input", lambda _text: "s")
+    answer = _latest("1.39.2", "1.40.0")
+    monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", lambda timeout: answer)
+    _cli_core._maybe_prompt_for_update("status")
+    shown = capsys.readouterr().out
+    assert answer.notice in shown
+    assert "TokenPak 1.39.2 is available (you have 1.39.1)" in shown
+
+
+def _shared_home(monkeypatch, tmp_path, **entry):
+    """The cache as another installation of TokenPak left it, and the requests to PyPI."""
+    path = _cache_at(monkeypatch, tmp_path)
+    path.write_text(json.dumps({"checked_at": 1000.0, "automatic_checks": True, **entry}))
+    monkeypatch.setattr("tokenpak.__version__", "1.39.2")
+    monkeypatch.setattr(_cli_core, "_update_nudge_allowed", lambda *a, **k: True)
+    monkeypatch.setattr(_cli_core.time, "time", lambda: 1100.0)
+    monkeypatch.setattr(builtins, "input", lambda _text: pytest.fail("a version was offered"))
+    requests = []
+
+    def fetch(timeout):
+        requests.append(timeout)
+        return _latest("1.39.2", "1.40.0")
+
+    monkeypatch.setattr(_cli_core, "_fetch_latest_pypi_version", fetch)
+    return path, requests
+
+
+def test_a_version_cached_by_a_newer_python_is_not_offered(monkeypatch, tmp_path, capsys):
+    """Two Pythons can share one TokenPak home."""
+    entry = {"latest": "1.40.0", "latest_requires_python": ">=3.99"}
+    path, requests = _shared_home(monkeypatch, tmp_path, **entry)
+    before = path.read_text()
+    _cli_core._maybe_prompt_for_update("status")
+    assert capsys.readouterr().out == ""
+    # One request a day is what the user allowed, also for two installations.
+    assert requests == [] and path.read_text() == before
+    # Doctor and --check-status read the same entry.
+    assert _update_cache._read_update_cache() == (1000.0, None)
+
+
+def test_an_entry_of_an_older_tokenpak_counts_as_no_check(monkeypatch, tmp_path, capsys):
+    path, requests = _shared_home(monkeypatch, tmp_path, latest="1.40.0")
+    assert _update_cache._read_update_cache() == (1000.0, None)
+    _cli_core._maybe_prompt_for_update("status")
+    assert "is available" not in capsys.readouterr().out
+    assert len(requests) == 1
+    entry = json.loads(path.read_text())
+    assert (entry["latest"], entry["latest_requires_python"]) == ("1.39.2", "")
+    _cli_core._maybe_prompt_for_update("status")
+    assert len(requests) == 1
+
+
+def test_a_failed_check_of_an_older_tokenpak_still_counts(monkeypatch, tmp_path):
+    _, requests = _shared_home(monkeypatch, tmp_path, latest=None)
+    _cli_core._maybe_prompt_for_update("status")
+    assert requests == []
+
+
+def test_a_new_preference_does_not_vouch_for_an_old_entry(monkeypatch, tmp_path):
+    path, _ = _shared_home(monkeypatch, tmp_path, latest="1.40.0")
+    assert _cli_core._set_automatic_update_checks(False)
+    assert "latest_requires_python" not in json.loads(path.read_text())
+
+
+def test_a_skip_keeps_the_python_of_the_version(monkeypatch, tmp_path):
+    entry = {"latest": "1.40.0", "latest_requires_python": ">=3.8"}
+    path, _ = _shared_home(monkeypatch, tmp_path, **entry)
+    _cli_core._mark_update_skipped("1.40.0")
+    saved = json.loads(path.read_text())
+    assert (saved["skipped_version"], saved["latest_requires_python"]) == ("1.40.0", ">=3.8")
 
 
 def test_core_redirect_handler_fails_closed():

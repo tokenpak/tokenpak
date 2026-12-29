@@ -133,7 +133,7 @@ def test_tip_cache_compact_output_renders_four_lanes(tmp_path, monkeypatch):
         status.run(tip_cache=True, db_path=str(db), no_meme=True)
 
     out = captured.getvalue()
-    assert "TIP cache attribution" in out
+    assert "TPK cache attribution" in out
     assert "Platform cache" in out
     assert "TokenPak compression" in out
     assert "TokenPak managed-cache" in out

@@ -74,7 +74,7 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
         "runs-on": "ubuntu-latest",
         "strategy": {
             "fail-fast": "false",
-            "matrix": {"python-version": ["3.10", "3.11", "3.12"]},
+            "matrix": {"python-version": ["3.11", "3.12"]},
         },
     }
 
