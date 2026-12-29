@@ -14,7 +14,7 @@ from typing import Optional
 
 from . import _sqlite
 from ._transition import Turn, published_turns
-from .contracts import RiskEstimate, TIPDirective
+from .contracts import RiskEstimate, TIPDirective, _micros, _usd
 from .pending import HELD_ROUTE, _asked, _close_hold, _forget
 
 __all__: list[str] = []
@@ -287,7 +287,7 @@ class ContextApprovals:
         remaining = (
             None
             if tip.max_cost_usd is None
-            else max(0.0, tip.max_cost_usd - risk.projected_cost_usd)
+            else _usd(max(0, _micros(tip.max_cost_usd) - _micros(risk.projected_cost_usd)))
         )
         if (
             turn
@@ -459,22 +459,25 @@ class ContextApprovals:
             ).fetchone()
             if row is None:
                 return False
-            expires, tokens, cost = row
+            expires, tokens, remaining = row
+            cost = _micros(risk.projected_cost_usd)
+            # An older version stored the error of binary fractions, which is no money.
+            left = None if remaining is None else _micros(remaining, least=0)
             if (
                 (expires is not None and time.time() >= expires)
                 or (
                     tokens is not None
                     and risk.projected_input_tokens + risk.projected_output_tokens > tokens
                 )
-                or (cost is not None and risk.projected_cost_usd > cost)
+                or (left is not None and cost > left)
             ):
                 if not keep:
                     conn.execute("DELETE FROM context_approvals WHERE scope_key = ?", (key,))
                 return False
-            if cost is not None:
+            if left is not None:
                 conn.execute(
                     "UPDATE context_approvals SET remaining_cost = ? WHERE scope_key = ?",
-                    (max(0.0, cost - risk.projected_cost_usd), key),
+                    (_usd(max(0, left - cost)), key),
                 )
             return True
 

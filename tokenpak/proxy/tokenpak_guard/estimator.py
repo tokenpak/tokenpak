@@ -13,11 +13,12 @@ from __future__ import annotations
 import json
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from tokenpak.core import shared_json
 
-from .contracts import RiskEstimate
+from .contracts import RiskEstimate, _cost, _micros, _usd
 
 if TYPE_CHECKING:
     from .usage_anchor import Projection
@@ -299,7 +300,7 @@ def _batch(requests: list[Any], whole: RiskEstimate) -> RiskEstimate:
     total = replace(whole, current_context_tokens=0, request_tokens=0, projected_input_tokens=0)
     total.projected_output_tokens = total.unreadable_input_tokens = 0
     total.cache_hit_ratio = 0.0
-    allowance_cost = input_cost = output_cost = 0.0
+    allowance_cost = input_cost = output_cost = Decimal()
     windows: dict[str, int | None] = {}
     largest: dict[tuple[str, bool], tuple[int, RiskEstimate]] = {}
     for request in requests:
@@ -314,9 +315,9 @@ def _batch(requests: list[Any], whole: RiskEstimate) -> RiskEstimate:
         total.projected_input_tokens += one.projected_input_tokens
         total.projected_output_tokens += one.projected_output_tokens
         total.unreadable_input_tokens += one.unreadable_input_tokens
-        allowance_cost += one.unreadable_input_tokens * one.rates["input"]
-        input_cost += one.projected_input_tokens * one.rates["input"]
-        output_cost += one.projected_output_tokens * one.rates["output"]
+        allowance_cost += _cost((one.unreadable_input_tokens, one.rates["input"]))
+        input_cost += _cost((one.projected_input_tokens, one.rates["input"]))
+        output_cost += _cost((one.projected_output_tokens, one.rates["output"]))
         if model not in windows:
             windows[model] = get_model_max_context(model)
         tokens = one.projected_input_tokens
@@ -327,17 +328,20 @@ def _batch(requests: list[Any], whole: RiskEstimate) -> RiskEstimate:
                 tokens -= one.unreadable_input_tokens
             if tokens > largest.get((model, readable), (-1, one))[0]:
                 largest[model, readable] = (tokens, one)
-    # The limits read the cost of the allowance from these average rates.
+    # The average rates, for each million tokens.
     if total.unreadable_input_tokens:
-        input_rate = allowance_cost / total.unreadable_input_tokens
+        input_rate = allowance_cost * 1_000_000 / total.unreadable_input_tokens
     else:
-        input_rate = input_cost / max(1, total.projected_input_tokens)
+        input_rate = input_cost * 1_000_000 / max(1, total.projected_input_tokens)
     total.rates = {
-        "input": input_rate,
-        "output": output_cost / max(1, total.projected_output_tokens),
+        "input": float(input_rate),
+        "output": float(output_cost * 1_000_000 / max(1, total.projected_output_tokens)),
         "cached": whole.rates["cached"],
     }
-    total.projected_cost_usd = round((input_cost + output_cost) / 1_000_000, 6)
+    # The whole batch is one amount, rounded once.
+    cost = input_cost + output_cost
+    total.projected_cost_usd = _usd(_micros(cost))
+    total._readable_cost_usd = _usd(_micros(cost - allowance_cost))
     total._largest = tuple({id(one): one for _, one in largest.values()}.values())
     total._whole = whole
     return total
@@ -398,11 +402,7 @@ def _priced(
     out_per_mtok = float(rates.get("output", 15.0))
     cached_per_mtok = float(rates.get("cached", in_per_mtok * 0.1))
 
-    cost = (
-        cached * cached_per_mtok / 1_000_000
-        + fresh * in_per_mtok / 1_000_000
-        + projected_output * out_per_mtok / 1_000_000
-    )
+    cost = _cost((cached, cached_per_mtok), (fresh, in_per_mtok), (projected_output, out_per_mtok))
 
     return RiskEstimate(
         model=model,
@@ -410,7 +410,7 @@ def _priced(
         request_tokens=fresh,
         projected_input_tokens=projected_input,
         projected_output_tokens=projected_output,
-        projected_cost_usd=round(cost, 6),
+        projected_cost_usd=_usd(_micros(cost)),
         cache_hit_ratio=round(hit_ratio, 4),
         rates={
             "input": in_per_mtok,
@@ -418,4 +418,5 @@ def _priced(
             "cached": cached_per_mtok,
         },
         unreadable_input_tokens=unreadable,
+        _readable_cost_usd=_usd(_micros(cost - _cost((unreadable, in_per_mtok)))),
     )
