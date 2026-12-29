@@ -197,7 +197,10 @@ _REGEX_FLAG_NAMES = ("IGNORECASE", "MULTILINE", "DOTALL", "ASCII", "UNICODE", "V
 def _read_recipe(path: Path) -> object:
     """Parse *path*, reporting an unreadable file as a validation error."""
     if not path.exists():
-        raise RecipeValidationError(f"File not found: {path}")
+        from tokenpak.compression.recipes import _removed_recipe_message
+
+        removed = _removed_recipe_message(path.stem)
+        raise RecipeValidationError(f"File not found: {path}" + (f". {removed}" if removed else ""))
     try:
         return yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError) as exc:

@@ -2,7 +2,6 @@
 
 Covers: loading, schema validation, category counts, file matching,
 and per-category sample recipe content checks.
-At least 2 tests per category (10 categories × 2+ = 20+ tests).
 
 The recipes under test are the ones the package ships, in
 ``tokenpak/recipes_oss/``: that directory is what the loader reads and what
@@ -22,8 +21,12 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from tokenpak import _cli_core
+from tokenpak.compression import recipes
+from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError, _apply_operations
 from tokenpak.compression.recipes import (
     _OSS_RECIPES_DIR,
+    _REMOVED_RECIPES,
     CompressionRecipe,
     CompressionRecipeEngine,
 )
@@ -58,11 +61,11 @@ def test_recipes_dir_is_the_directory_the_loader_reads():
 
 def test_shipped_yaml_file_count():
     files = list(RECIPES_DIR.glob("*.yaml")) + list(RECIPES_DIR.glob("*.yml"))
-    assert len(files) == 57, f"Expected 57 recipe files, found {len(files)}"
+    assert len(files) == 21, f"Expected 21 recipe files, found {len(files)}"
 
 
 def test_engine_loads_all_shipped_recipes(engine):
-    assert len(engine.list_recipes()) == 57
+    assert len(engine.list_recipes()) == 21
 
 
 def _recipe_bytes(root: Path) -> dict[str, bytes]:
@@ -111,7 +114,7 @@ def test_no_duplicate_names(engine):
 
 def test_summary_total(engine):
     s = engine.summary()
-    assert s["total"] == 57
+    assert s["total"] == 21
 
 
 def _write_user_recipe(path: Path, *, name: str, ext: str = ".user") -> None:
@@ -142,7 +145,7 @@ def test_default_engine_loads_tokenpak_home_recipes(tmp_path, monkeypatch):
     eng = CompressionRecipeEngine()
 
     assert "zz-user-local" in eng.list_recipes()
-    assert len(eng.list_recipes()) == 58
+    assert len(eng.list_recipes()) == 22
     assert "zz-user-local" in [r.name for r in eng.recipes_for_file("sample.zz")]
 
 
@@ -169,27 +172,23 @@ def test_user_recipes_shadow_packaged_names(tmp_path, monkeypatch):
 
 
 def test_category_general_count(engine):
-    assert len(engine.by_category("general")) == 10
+    assert len(engine.by_category("general")) == 5
 
 
 def test_category_python_count(engine):
-    assert len(engine.by_category("python")) == 10
+    assert len(engine.by_category("python")) == 3
 
 
 def test_category_javascript_count(engine):
-    assert len(engine.by_category("javascript")) == 10
-
-
-def test_category_markdown_count(engine):
-    assert len(engine.by_category("markdown")) == 5
+    assert len(engine.by_category("javascript")) == 3
 
 
 def test_category_config_count(engine):
-    assert len(engine.by_category("config")) == 7
+    assert len(engine.by_category("config")) == 2
 
 
 def test_category_common_patterns_count(engine):
-    assert len(engine.by_category("common_patterns")) == 13
+    assert len(engine.by_category("common_patterns")) == 6
 
 
 def test_category_go_count(engine):
@@ -207,7 +206,6 @@ def test_categories_cover_every_shipped_recipe(engine):
         "general",
         "go",
         "javascript",
-        "markdown",
         "python",
         "rust",
     ]
@@ -239,103 +237,13 @@ def test_py_docstring_to_signature_matches_py(engine):
     assert not r.matches(filename="index.html")
 
 
-def test_py_import_dedup_sort_has_operations(engine):
-    r = engine.get_recipe("py-import-dedup-sort")
-    assert r is not None
-    assert len(r.operations) >= 1
-
-
-def test_py_test_skeleton_matches_py(engine):
-    r = engine.get_recipe("py-test-skeleton")
-    assert r is not None
-    assert r.matches(filename="test_models.py")
-
-
 # ─── JAVASCRIPT recipes ───────────────────────────────────────────────────────
-
-
-def test_js_import_dedup_matches_js_ts(engine):
-    r = engine.get_recipe("js-import-dedup")
-    assert r is not None
-    assert r.matches(filename="app.js")
-    assert r.matches(filename="app.ts")
-    assert not r.matches(filename="app.py")
-
-
-def test_js_package_json_matches_filename(engine):
-    r = engine.get_recipe("js-package-json-trimming")
-    assert r is not None
-    assert r.matches(filename="/project/package.json")
-    assert not r.matches(filename="requirements.txt")
-
-
-def test_ts_interface_extraction_matches_ts(engine):
-    r = engine.get_recipe("ts-interface-extraction")
-    assert r is not None
-    assert r.matches(filename="types.d.ts")
-    assert r.matches(filename="api.ts")
-
-
-# ─── MARKDOWN recipes ─────────────────────────────────────────────────────────
-
-
-def test_md_code_block_compression_matches_md(engine):
-    r = engine.get_recipe("md-code-block-compression")
-    assert r is not None
-    assert r.matches(filename="README.md")
-    assert r.matches(filename="docs/guide.markdown")
-
-
-def test_md_table_compression_exists(engine):
-    r = engine.get_recipe("md-table-compression")
-    assert r is not None
-    assert r.compression_hint > 0
 
 
 # ─── CONFIG recipes ───────────────────────────────────────────────────────────
 
 
-def test_cfg_json_matches_json(engine):
-    r = engine.get_recipe("cfg-json-whitespace-normalization")
-    assert r is not None
-    assert r.matches(filename="config.json")
-    assert not r.matches(filename="config.yaml")
-
-
-def test_cfg_env_dedup_matches_dotenv(engine):
-    r = engine.get_recipe("cfg-env-dedup")
-    assert r is not None
-    assert r.matches(filename=".env")
-    assert r.matches(filename=".env.local")
-
-
-def test_cfg_docker_matches_dockerfile(engine):
-    r = engine.get_recipe("cfg-docker-trimming")
-    assert r is not None
-    assert r.matches(filename="Dockerfile")
-    assert r.matches(filename="docker-compose.yml")
-
-
 # ─── COMMON PATTERNS recipes ─────────────────────────────────────────────────
-
-
-def test_cp_stack_trace_matches_content(engine):
-    r = engine.get_recipe("cp-stack-trace-trimming")
-    assert r is not None
-    assert r.matches(content_sample="Traceback (most recent call last)\n  File")
-
-
-def test_cp_log_output_matches_log_content(engine):
-    r = engine.get_recipe("cp-log-output-compression")
-    assert r is not None
-    assert r.matches(content_sample="2024-01-01 INFO Starting service\n")
-
-
-def test_cp_csv_sample_matches_csv(engine):
-    r = engine.get_recipe("cp-csv-sample-only")
-    assert r is not None
-    assert r.matches(filename="data.csv")
-    assert r.matches(filename="export.tsv")
 
 
 def test_cp_html_to_text_matches_html(engine):
@@ -343,6 +251,68 @@ def test_cp_html_to_text_matches_html(engine):
     assert r is not None
     assert r.matches(filename="index.html")
     assert r.matches(filename="page.htm")
+
+
+def test_js_console_log_removal_matches_js_ts(engine):
+    r = engine.get_recipe("js-console-log-removal")
+    assert r is not None
+    assert r.matches(filename="app.js")
+    assert r.matches(filename="app.ts")
+    assert not r.matches(filename="app.py")
+
+
+def test_cfg_toml_matches_toml(engine):
+    r = engine.get_recipe("cfg-toml-comment-stripping")
+    assert r is not None
+    assert r.matches(filename="config.toml")
+    assert not r.matches(filename="config.yaml")
+
+
+# ─── Operations and removed recipes ──────────────────────────────────────────
+
+
+def test_every_shipped_operation_is_carried_out(engine):
+    """A bundled recipe may only use operations that the recipe code runs."""
+    not_run = [
+        f"{name}: {op.get('type')}"
+        for name in engine.list_recipes()
+        for op in engine.get_recipe(name).operations
+        # An operation that runs reports its type; some need valid JSON input.
+        if not any(op.get("type") in _apply_operations(text, [op])[1] for text in ("a\n", "{}"))
+    ]
+    assert not not_run, f"operations that nothing carries out: {not_run}"
+
+
+def test_removed_recipes_are_not_shipped(engine):
+    assert len(_REMOVED_RECIPES) == 36
+    assert not _REMOVED_RECIPES & set(engine.list_recipes())
+
+
+def test_demo_explains_a_removed_recipe(capsys, monkeypatch, tmp_path):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setattr(recipes, "_oss_engine", None)
+    for name, expected in (
+        ("cp-git-diff-compression", "no longer included in TokenPak"),
+        ("no-such-recipe", "Recipe 'no-such-recipe' not found."),
+    ):
+        args = _cli_core.build_parser().parse_args(["demo", "--recipe", name])
+        args.func(args)
+        assert expected in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("action", ["validate", "test", "benchmark"])
+def test_sdk_explains_a_removed_recipe_file(action):
+    with pytest.raises(RecipeValidationError, match="File not found.*no longer included"):
+        getattr(RecipeSDK(), action)(RECIPES_DIR / "cp-git-diff-compression.yaml")
+
+
+def test_own_recipe_may_use_a_removed_name(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    (tmp_path / "recipes").mkdir()
+    name = "cp-git-diff-compression"
+    _write_user_recipe(tmp_path / "recipes" / f"{name}.yaml", name=name)
+    recipe = CompressionRecipeEngine().get_recipe(name)
+    assert recipe is not None and recipe.category == "user"
 
 
 # ─── recipes_for_file ordering ───────────────────────────────────────────────
@@ -359,7 +329,7 @@ def test_recipes_for_file_python(engine):
     recipes = engine.recipes_for_file("utils.py")
     names = [r.name for r in recipes]
     assert "py-docstring-to-signature" in names
-    assert "py-import-dedup-sort" in names
+    assert "py-comment-density-reduction" in names
 
 
 def test_recipes_for_file_html(engine):

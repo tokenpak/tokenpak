@@ -10145,7 +10145,7 @@ def _build_demo_parser(sub: Subparsers) -> None:
     p_rlist.add_argument(
         "--category",
         default=None,
-        help="Filter by category (common_patterns, config, general, go, javascript, markdown, python, rust)",
+        help="Filter by category (common_patterns, config, general, go, javascript, python, rust)",
     )
     p_rlist.set_defaults(func=cmd_recipe_list)
 
@@ -10228,12 +10228,12 @@ def _build_demo_parser(sub: Subparsers) -> None:
     p_demo.add_argument(
         "--list",
         action="store_true",
-        help="List the 57 baked-in recipes, plus any custom recipes you have added",
+        help="List the 21 baked-in recipes, plus any custom recipes you have added",
     )
     p_demo.add_argument(
         "--category",
         default=None,
-        help="Filter by category (common_patterns, config, general, go, javascript, markdown, python, rust)",
+        help="Filter by category (common_patterns, config, general, go, javascript, python, rust)",
     )
     p_demo.add_argument("--recipe", default=None, help="Show details for a specific recipe by name")
     p_demo.add_argument("--file", default=None, help="Show which recipes match a given file path")
@@ -10480,7 +10480,7 @@ def _print_oss_recipe_catalog(
 
 def cmd_demo(args: CommandArgs) -> None:
     """Show OSS compression recipes and demonstrate recipe selection."""
-    from tokenpak.compression.recipes import get_oss_engine
+    from tokenpak.compression.recipes import _removed_recipe_message, get_oss_engine
 
     engine = get_oss_engine()
 
@@ -10533,7 +10533,7 @@ def cmd_demo(args: CommandArgs) -> None:
     if args.recipe:
         recipe = engine.get_recipe(args.recipe)
         if recipe is None:
-            print(f"Recipe '{args.recipe}' not found.")
+            print(_removed_recipe_message(args.recipe) or f"Recipe '{args.recipe}' not found.")
             print(f"Available: {', '.join(engine.list_recipes()[:5])} ...")
             return
         print(f"┌─ Recipe: {recipe.name}")
