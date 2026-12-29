@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """How often would a shared Pak be refused for a harmless text, or pass with a secret?
 
-``pak create`` and ``pak export`` refuse a value that only looks like a secret if it looks
-random enough. This script measures that rule. The rule, its numbers, this set and the gate
-were fixed before the first measurement:
+``pak create`` and ``pak export`` refuse a complete key and only warn of a password or a
+token. This script measures a rule that would also refuse a password or a token that looks
+random. The rule failed its gate, so TokenPak does not use it: see
+``docs/pak-secret-check.md``. The rule, its numbers, this set and the gate were fixed before
+the first measurement:
 
 * The rule looks only at a finding of the existing rules ``http-auth-header``, ``password``,
   ``generic-secret`` and ``access-token``. All other findings stay as they were.
@@ -31,7 +33,9 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import random
+import re
 import string
 import subprocess
 import sys
@@ -51,7 +55,6 @@ OWN_FILES = frozenset(
     {
         "scripts/eval/pak_secret_set.py",
         "tests/eval/test_pak_secret_set.py",
-        "tests/cli/test_pak_refuses_random_values.py",
         "docs/pak-secret-check.md",
     }
 )
@@ -385,19 +388,49 @@ def installed_files(folder: Path) -> Iterator[Case]:
 # ---------------------------------------------------------------------------
 
 
+_SCHEME = re.compile(r"(?i)\A(?:bearer|basic|token|apikey)\s+")
+#: A part of a mask, of a template, or a word that only an example has.
+_EXAMPLE_PART = re.compile(
+    r"[*\u2022\u2026]{3}|\.{3}|[xX]{4}|(.)\1{4}"
+    r"|\$\{|\$\(|%\(|\{\{|\{[A-Za-z_][\w.]*\}|<[A-Za-z][\w \-]*>|\$[A-Z_]{3}"
+    r"|(?i:example|placeholder|dummy|fake|redacted|change[-_]?me|your[-_])"
+)
+_ONE_KIND = re.compile(r"[A-Z]?[a-z]+|[A-Z]+|[0-9]+|[^A-Za-z0-9]")
+
+
+def looks_random(found: str) -> bool:
+    """Whether the value *found* by one of ``RULES`` looks random enough to refuse a Pak."""
+    value = _SCHEME.sub("", found[:4096])
+    if len(value) < 20 or not (re.search("[0-9]", value) and re.search("[A-Za-z]", value)):
+        return False
+    if re.search(r"\s", value) or _EXAMPLE_PART.search(value):
+        return False
+    shares = [value.count(char) / len(value) for char in set(value)]
+    if -sum(share * math.log2(share) for share in shares) < 3.0:
+        return False
+    # `com.acme.v2.TokenFactory`, `test-token-12345`: words and numbers do not count.
+    parts = [part for part in re.split(r"[-_./:\\]", value) if len(part) >= 5]
+    parts = [part for part in parts if not _ONE_KIND.fullmatch(part)]
+    rest = "".join(parts)
+    if len(rest) < 16 or len(rest) > 4.0 * sum(len(_ONE_KIND.findall(part)) for part in parts):
+        return False
+    codes = [ord(char) for char in rest.lower()]
+    return all(  # `abcd1234`, and with a step of two `a1b2c3d4`.
+        2 * sum(abs(a - b) <= 1 for a, b in zip(codes, codes[step:])) < len(codes) - step
+        for step in (1, 2)
+    )
+
+
 class Result(NamedTuple):
     case: Case
     number: int
     rules: tuple[str, ...]  # The rules of the set that find something, as today.
-    refused: tuple[tuple[str, int], ...]  # Rule and line of each value now refused.
+    refused: tuple[tuple[str, int], ...]  # Rule and line of each value that looks random.
 
 
 def measure(cases: Iterable[Case]) -> Iterator[Result]:
-    from tokenpak.security import dlp
     from tokenpak.security.retention_policy import _high_confidence_scanner
 
-    # Without the rule, nothing is refused: this is how the set runs on its own base.
-    refuses = getattr(dlp, "_is_random_secret", lambda match: False)
     scanner = _high_confidence_scanner()
     for number, case in enumerate(cases, 1):
         found = [m for m in scanner.scan_request_text(case.text) if m.rule_id in RULES]
@@ -405,7 +438,11 @@ def measure(cases: Iterable[Case]) -> Iterator[Result]:
             case,
             number,
             tuple(sorted({m.rule_id for m in found})),
-            tuple((m.rule_id, case.text.count("\n", 0, m.start) + 1) for m in found if refuses(m)),
+            tuple(
+                (m.rule_id, case.text.count("\n", 0, m.start) + 1)
+                for m in found
+                if looks_random(m.match_text)
+            ),
         )
 
 

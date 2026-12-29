@@ -91,7 +91,7 @@ A key with a fixed format stops the command: a provider key (such as Anthropic, 
    Remove them, or use --allow-secrets to write the Pak with them.
 ```
 
-A name or a text that only starts like a key, such as `en-SG.validation-messages.json`, gives only a warning with the file and the rule. The same is true for what looks like a secret without a fixed format: `password=…`, a token, a sign-in header or a US social security number. The Pak is written.
+A name or a text that only starts like a key, such as `en-SG.validation-messages.json`, gives only a warning with the file and the rule. The same is true for what looks like a secret without a fixed format: `password=…`, a token, a sign-in header or a US social security number. The Pak is written. [Why a shared Pak only warns of a password](pak-secret-check.md) has the measurement behind this.
 
 - The value is never shown. An example key in a document or a test counts too, except the two example values that AWS publishes: they give only a warning.
 - `--allow-secrets` writes the Pak without this check. `--no-include-content` leaves all file contents out.
