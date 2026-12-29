@@ -311,21 +311,30 @@ first. Python then writes the stack of each thread to the journal and ends. A st
 line numbers and function names, but no request content. It needs systemd 246 or later
 (`systemctl --version`).
 
-The example is for a user service named `tokenpak`. Clients get no answer while it is stopped.
+The commands use `tokenpak-proxy`, the user service that the installer of TokenPak creates. The
+system service in the example above is named `tokenpak`. If you made your own service, find its name:
+
+```bash
+systemctl --user list-unit-files '*tokenpak*'
+systemctl list-unit-files '*tokenpak*'
+```
+
+Use your name in each command and in the folder name. Clients get no answer while it is stopped.
 Stop it before you add the file, because a process that already runs does not have the new settings:
 
 ```bash
-systemctl --user stop tokenpak
-mkdir -p ~/.config/systemd/user/tokenpak.service.d
+systemctl --user stop tokenpak-proxy
+mkdir -p ~/.config/systemd/user/tokenpak-proxy.service.d
 ```
 
-Save this as `~/.config/systemd/user/tokenpak.service.d/stop-diagnosis.conf`:
+Save this as `~/.config/systemd/user/tokenpak-proxy.service.d/stop-diagnosis.conf`:
 
 ```ini
 [Service]
 # Python writes the stacks when it gets SIGABRT.
 Environment=PYTHONFAULTHANDLER=1
 # Longer than all limits of TokenPak together: the wait for active requests + 90 seconds.
+# Add the seconds by which you raised TOKENPAK_POOL_CLOSE_TIMEOUT_SECS (default 1).
 TimeoutStopSec=120
 # Then SIGABRT, and SIGKILL only if the process is still there 10 seconds later.
 TimeoutStopFailureMode=abort
@@ -337,14 +346,14 @@ LimitCORE=1
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user start tokenpak
-systemctl --user show tokenpak -p TimeoutStopUSec -p TimeoutStopFailureMode -p LimitCORE
+systemctl --user start tokenpak-proxy
+systemctl --user show tokenpak-proxy -p TimeoutStopUSec -p TimeoutStopFailureMode -p LimitCORE
 ```
 
 After a stop that hung, read the journal:
 
 ```bash
-journalctl --user -u tokenpak --since "15 min ago" --no-pager
+journalctl --user -u tokenpak-proxy --since "15 min ago" --no-pager
 ```
 
 Look for the last `shutdown step`, then `timed out. Aborting.`, `Fatal Python error: Aborted` and the
@@ -352,20 +361,21 @@ stacks. Python shows at most 100 threads, the newest first. The paths can contai
 A hang in the last steps of the exit still shows only `status=14/ALRM`, because Python has already
 turned the stack output off.
 
-If you set a longer wait for active requests, raise `TimeoutStopSec` with it. When the computer shuts
-down, the user manager has a limit of its own and can end the service earlier.
+If you raise `TOKENPAK_SHUTDOWN_TIMEOUT` (or `--shutdown-timeout`) or
+`TOKENPAK_POOL_CLOSE_TIMEOUT_SECS`, raise `TimeoutStopSec` by the same number of seconds.
+When the computer shuts down, the user manager has a limit of its own and can end the service earlier.
 
 To remove the setting:
 
 ```bash
-systemctl --user stop tokenpak
-rm ~/.config/systemd/user/tokenpak.service.d/stop-diagnosis.conf
+systemctl --user stop tokenpak-proxy
+rm ~/.config/systemd/user/tokenpak-proxy.service.d/stop-diagnosis.conf
 systemctl --user daemon-reload
-systemctl --user start tokenpak
+systemctl --user start tokenpak-proxy
 ```
 
-For a system service, use `sudo systemctl` and `sudo journalctl` without `--user`, and the folder
-`/etc/systemd/system/tokenpak.service.d`.
+For the system service `tokenpak`, use `sudo systemctl` and `sudo journalctl` without `--user`, that
+name, and the folder `/etc/systemd/system/tokenpak.service.d` (`sudo` to write there).
 
 ### Docker Compose
 

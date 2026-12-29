@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from tokenpak.cli.commands.install import _systemd_unit_path
 from tokenpak.core.runtime import lifecycle
 from tokenpak.platform import process
 from tokenpak.proxy import server
@@ -24,10 +25,13 @@ from tokenpak.proxy.memory_guard import MemoryGuard
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _settings() -> dict[str, str]:
+def _section() -> str:
     text = (ROOT / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
-    section = text.split("#### Find out why a stop hangs", 1)[1].split("\n### ", 1)[0]
-    block = section.split("```ini\n", 1)[1].split("```", 1)[0]
+    return text.split("#### Find out why a stop hangs", 1)[1].split("\n### ", 1)[0]
+
+
+def _settings() -> dict[str, str]:
+    block = _section().split("```ini\n", 1)[1].split("```", 1)[0]
     lines = [line for line in block.splitlines() if line and line[0] not in "#["]
     return dict(line.split("=", 1) for line in lines)
 
@@ -67,10 +71,23 @@ def test_systemd_waits_longer_than_all_limits_of_the_proxy(tmp_path, monkeypatch
     assert settings["LimitCORE"] == "1"
 
 
+def test_the_commands_use_the_service_of_the_installer():
+    unit = _systemd_unit_path().name
+    section = _section()
+    folders = re.findall(r"~/\.config/systemd/user/([^/\s`]+)", section)
+    named = re.findall(r"--user (?:stop|start|show|-u) (\S+)", section)
+    assert set(folders) == {f"{unit}.d"}
+    assert len(named) == 6 and {f"{name}.service" for name in named} == {unit}
+
+
 # The proxy imports an optional module ``db_migrations`` and finds this one. The stop then hangs
 # before the exit limit starts. Windows has no signal from outside, so the proxy sends its own.
 _HANGS_IN_THE_STOP = """
 import os, signal, socketserver, threading
+
+if os.name != "nt":  # No core dump, as with LimitCORE=1 in the guide.
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
 
 def hold(self):
     text = "PROMPT" + "-CONTENT"
