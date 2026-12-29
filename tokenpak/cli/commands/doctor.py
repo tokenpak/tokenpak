@@ -1045,13 +1045,28 @@ def run_doctor(
     if not _paths.is_legacy_active() and not os.environ.get(_paths.ENV_VAR, "").strip():
         import tempfile
 
-        from tokenpak.cli.commands.home_migrate import MERGE, _Ctx, _process, shadowed_settings
+        from tokenpak.cli.commands.home_migrate import (
+            MERGE,
+            _Ctx,
+            _process,
+            _YamlLimit,
+            shadowed_settings,
+        )
         from tokenpak.core.config_loader import config_read_path
 
         legacy = _paths.legacy_home()
         canonical = _paths.canonical_home()
-        shadowed = shadowed_settings(legacy, canonical)
         config_name = _paths.CONFIG_CANONICAL
+        try:
+            shadowed = shadowed_settings(legacy, canonical)
+        except _YamlLimit as error:
+            shadowed = []
+            _record(
+                "home_config",
+                "warn",
+                f"Settings of the two homes were not compared: {error}",
+                detail=f"Compare {config_name} in {legacy} and {canonical} yourself.",
+            )
         if shadowed and (
             not _paths.is_migrated_home()
             or (config_writes := _paths.legacy_written_since_migration(config_only=True)) is None

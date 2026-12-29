@@ -1053,20 +1053,62 @@ def _merge_lines(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
 # --------------------------------------------------------------------------
 
 
+#: YAML aliases let a small file describe an endless or exponential amount of
+#: settings. Work on one document, or on one pair of them, stops at these limits.
+_YAML_WORK = 100_000
+_YAML_DEPTH = 64
+
+
+class _YamlLimit(Exception):
+    def __init__(self) -> None:
+        super().__init__("too many or too deeply nested YAML settings to compare")
+
+
+class _YamlWork:
+    """Counts the entries visited and refuses to go on past the limit."""
+
+    def __init__(self) -> None:
+        self.left = _YAML_WORK
+
+    def charge(self, entries: int) -> None:
+        self.left -= entries
+        if self.left < 0:
+            raise _YamlLimit()
+
+
 def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
     """The settings in one YAML document, or ``None`` when *text* is not exactly that.
 
     An empty, comment-only or null document holds no settings. Anything else
     that is not a single mapping (a list, a scalar, several documents, invalid
     YAML), or has distinct key types that Python dictionaries conflate, is
-    ``None``.
+    ``None``. Raises :class:`_YamlLimit` for a document past the limits.
     """
     try:
         import yaml
     except ImportError:
         return None
 
+    composed, merged = _YamlWork(), _YamlWork()
+
     class _SettingsLoader(yaml.SafeLoader):
+        depth = 0
+
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            composed.charge(1)
+            if self.depth >= _YAML_DEPTH:
+                raise _YamlLimit()
+            self.depth += 1
+            try:
+                return super().compose_node(parent, index)
+            finally:
+                self.depth -= 1
+
+        def flatten_mapping(self, node: Any) -> None:
+            # Runs for each source of a merge key, before its entries are copied.
+            super().flatten_mapping(node)
+            merged.charge(len(node.value))
+
         def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
             mapping = super().construct_mapping(node, deep=deep)
             key_types: dict[Any, type] = {}
@@ -1085,6 +1127,8 @@ def _parse_mapping(text: str) -> Optional[dict[Any, Any]]:
             data = loader.get_single_data()
         finally:
             loader.dispose()
+    except RecursionError as error:
+        raise _YamlLimit() from error
     except (ValueError, yaml.YAMLError, AttributeError, LookupError, TypeError):
         return None  # The last three come from a value that does not fit its tag.
     if data is None:
@@ -1101,27 +1145,45 @@ def _load_mapping(path: Path) -> Optional[dict[Any, Any]]:
     return _parse_mapping(text)
 
 
-def _same(a: Any, b: Any, seen: Optional[set[tuple[int, int]]] = None) -> bool:
+def _same(a: Any, b: Any, work: Optional[_YamlWork] = None) -> bool:
     """Equal values of the same types: ``1`` is not ``True`` or ``1.0`` here.
 
     A setting is carried over only when its own value arrives, not one that
     merely compares equal. Mappings and lists YAML anchors share are compared
-    once per pair.
+    once per pair. Aliases can nest without end in a flat text, so no recursion.
     """
-    if type(a) is not type(b):
-        return False
-    if not isinstance(a, (dict, list)):
-        return bool(a == b)
-    seen = set() if seen is None else seen
-    pair = (id(a), id(b))
-    if pair in seen:
-        return True
-    seen.add(pair)
-    if isinstance(a, list):
-        return len(a) == len(b) and all(_same(x, y, seen) for x, y in zip(a, b))
-    if {(type(k), k) for k in a} != {(type(k), k) for k in b}:
-        return False
-    return all(_same(value, b[key], seen) for key, value in a.items())
+    work = _YamlWork() if work is None else work
+    seen: set[tuple[int, int]] = set()
+    pending = [(a, b)]
+    while pending:
+        a, b = pending.pop()
+        if type(a) is not type(b):
+            return False
+        if not isinstance(a, (dict, list, tuple)):
+            work.charge(1 + _size(a) + _size(b))
+            if a != b:
+                return False
+            continue
+        work.charge(1 + len(a) + len(b))
+        if (id(a), id(b)) in seen:
+            continue
+        seen.add((id(a), id(b)))
+        if len(a) != len(b):
+            return False
+        if isinstance(a, (list, tuple)):  # ``!!omap`` and ``!!pairs`` give tuples.
+            pending += zip(a, b)
+        elif {(type(k), k) for k in a} != {(type(k), k) for k in b}:
+            return False
+        else:
+            pending += [(value, b[key]) for key, value in a.items()]
+    return True
+
+
+def _size(value: Any) -> int:
+    """Work that one scalar or set adds: aliases can repeat a long text many times."""
+    if isinstance(value, (str, bytes)):
+        return len(value) // 64
+    return len(value) if isinstance(value, (set, frozenset)) else 0
 
 
 def _compare_settings(
@@ -1129,6 +1191,7 @@ def _compare_settings(
     legacy: dict[Any, Any],
     prefix: str = "",
     ancestors: Optional[set[tuple[int, int]]] = None,
+    work: Optional[_YamlWork] = None,
 ) -> tuple[list[str], list[str]]:
     """Dotted names of settings only in *legacy*, and of those set differently.
 
@@ -1139,19 +1202,24 @@ def _compare_settings(
     ancestors = set() if ancestors is None else ancestors
     if pair in ancestors:
         return [], []
+    if len(ancestors) >= _YAML_DEPTH:
+        raise _YamlLimit()
+    work = _YamlWork() if work is None else work
+    work.charge(1 + len(canonical) + len(legacy))
     ancestors = ancestors | {pair}
     keys = {(type(k), k) for k in canonical}
     missing: list[str] = []
     differ: list[str] = []
     for key, value in legacy.items():
         name = f"{prefix}{key}"
+        work.charge(_size(name))
         if (type(key), key) not in keys:
             missing.append(name)
         elif isinstance(canonical[key], dict) and isinstance(value, dict):
-            more, other = _compare_settings(canonical[key], value, name + ".", ancestors)
+            more, other = _compare_settings(canonical[key], value, name + ".", ancestors, work)
             missing += more
             differ += other
-        elif not _same(canonical[key], value):
+        elif not _same(canonical[key], value, work):
             differ.append(name)
     return missing, differ
 
@@ -1160,6 +1228,7 @@ def _with_missing(
     canonical: dict[Any, Any],
     legacy: dict[Any, Any],
     ancestors: Optional[dict[tuple[int, int], dict[Any, Any]]] = None,
+    work: Optional[_YamlWork] = None,
 ) -> dict[Any, Any]:
     """*canonical* plus the settings only *legacy* has, canonical values winning.
 
@@ -1173,6 +1242,10 @@ def _with_missing(
     ancestors = {} if ancestors is None else ancestors
     if pair in ancestors:
         return ancestors[pair]
+    if len(ancestors) >= _YAML_DEPTH:
+        raise _YamlLimit()
+    work = _YamlWork() if work is None else work
+    work.charge(1 + len(canonical) + len(legacy))
     out = dict(canonical)
     ancestors = {**ancestors, pair: out}
     keys = {(type(k), k) for k in canonical}
@@ -1182,7 +1255,7 @@ def _with_missing(
                 raise ValueError("distinct YAML key types collide")
             out[key] = value
         elif isinstance(canonical[key], dict) and isinstance(value, dict):
-            out[key] = _with_missing(canonical[key], value, ancestors)
+            out[key] = _with_missing(canonical[key], value, ancestors, work)
     return out
 
 
@@ -1219,6 +1292,17 @@ def _merged_text(
     """
     import yaml
 
+    work = _YamlWork()
+
+    class _SettingsDumper(yaml.SafeDumper):
+        def represent_data(self, data: Any) -> Any:
+            # Shared mappings and lists become aliases; shared texts are written out.
+            work.charge(1 + _size(data))
+            return super().represent_data(data)
+
+    def dump(data: dict[Any, Any]) -> str:
+        return str(yaml.dump(data, Dumper=_SettingsDumper, sort_keys=False, line_break=newline))
+
     try:
         expected = _with_missing(canonical, legacy)
     except ValueError:
@@ -1231,10 +1315,10 @@ def _merged_text(
     try:
         if len(top) == len(missing):
             head = text if not text or text.endswith(("\r", "\n")) else text + newline
-            chunk = yaml.safe_dump({k: legacy[k] for k in top}, sort_keys=False, line_break=newline)
+            chunk = dump({k: legacy[k] for k in top})
             tries.append((head + chunk, False))
         if not _uses_references(text):
-            tries.append((yaml.safe_dump(expected, sort_keys=False, line_break=newline), True))
+            tries.append((dump(expected), True))
     except yaml.YAMLError:
         pass  # a value safe_dump cannot write: nothing written is tried
     for candidate, rewrite in tries:
@@ -1248,7 +1332,8 @@ def shadowed_settings(legacy: Path, canonical: Path) -> list[str]:
     """Settings in the legacy ``config.yaml`` that the canonical one lacks.
 
     Only the canonical file is read once both exist, so these are ignored.
-    Empty when either file is missing or does not parse.
+    Empty when either file is missing or does not parse. Raises :class:`_YamlLimit`
+    when the two files are past the limits of a comparison.
     """
     from tokenpak import _paths
 
@@ -1257,7 +1342,10 @@ def shadowed_settings(legacy: Path, canonical: Path) -> list[str]:
     new = _load_mapping(canonical / name) if (canonical / name).is_file() else None
     if old is None or new is None:
         return []
-    return _compare_settings(new, old)[0]
+    try:
+        return _compare_settings(new, old)[0]
+    except RecursionError as error:
+        raise _YamlLimit() from error
 
 
 def _preview(names: list[str], limit: int = 3) -> str:
@@ -1280,7 +1368,15 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     but values differ, so the caller keeps the legacy copy beside the canonical one.
     A canonical file that is a link, or whose settings no write would keep exactly,
     is kept as it is with the legacy copy beside it, and the item stays unresolved.
+    So are two files past the limits of a comparison.
     """
+    try:
+        return _merge_settings(src, dest, rel, ctx)
+    except (_YamlLimit, RecursionError):  # Only raised before the first write.
+        return _keep_beside(src, dest, rel, ctx, kept=f"{_YamlLimit()}; canonical kept")
+
+
+def _merge_settings(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
     old = _load_mapping(src)
     try:
         text = dest.read_bytes().decode("utf-8")
@@ -1426,6 +1522,96 @@ def _open_by_others(roots: list[Path]) -> list[str]:
     return sorted(held)
 
 
+def _written_ports(text: str) -> list[int]:
+    """Values of ``port`` and ``proxy.port`` in *text*, without building its settings."""
+    from tokenpak.core.runtime._proxy_port import SavedPortError, checked_port
+
+    try:
+        import yaml
+    except ImportError:
+        return []
+    ports: list[int] = []
+    open_maps: list[Optional[list[Any]]] = []  # [key, whether a key is next]; None: a list
+    try:
+        for event in yaml.parse(text, Loader=yaml.SafeLoader):
+            if isinstance(event, yaml.CollectionEndEvent):
+                open_maps.pop()
+                continue
+            if not isinstance(event, yaml.NodeEvent):
+                continue
+            value = event.value if isinstance(event, yaml.ScalarEvent) else None
+            top = open_maps[-1] if open_maps else None
+            if top is not None and top[1]:
+                top[:] = [value, False]
+            elif top is not None:
+                names = [m and m[0] for m in open_maps] if len(open_maps) < 3 else []
+                if value is not None and names in (["port"], ["proxy", "port"]):
+                    with suppress(SavedPortError):
+                        ports.append(checked_port(value, "port"))
+                top[1] = True
+            if isinstance(event, yaml.MappingStartEvent):
+                open_maps.append([None, True])
+            elif isinstance(event, yaml.SequenceStartEvent):
+                open_maps.append(None)
+    except (ValueError, yaml.YAMLError):
+        pass  # What was found before the damage is still worth asking.
+    return ports
+
+
+def _ports_to_ask() -> Optional[list[int]]:
+    """Where the proxy may listen when the saved port cannot be looked up safely.
+
+    The lookup reads each settings file that may hold the port. A special file
+    would block it for good, and a file past the YAML limits can keep it busy
+    without end. Then every port the other files name is asked, and the default.
+    ``None`` when the normal lookup is safe.
+    """
+    from tokenpak import _paths
+    from tokenpak.core import config_loader
+    from tokenpak.core.runtime._proxy_port import DEFAULT_PORT
+
+    if os.environ.get("TOKENPAK_PORT", "").strip():
+        return None  # Decides alone; no file is read.
+    override = _paths._config_override()
+    names = (_paths.CONFIG_CANONICAL, *_paths.CONFIG_COMPAT)
+    files = [override] if override else [b / n for b in _paths.read_candidates() for n in names]
+    safe = not any(_is_special(path) for path in files)
+    texts = []
+    for path in files:
+        if path.is_file():
+            with suppress(OSError, ValueError):  # The lookup handles the same error.
+                texts.append(config_loader._decoded(config_loader._content(path)))
+    if safe:
+        try:
+            for text in texts:
+                _parse_mapping(text)
+            return None
+        except _YamlLimit:
+            pass
+    ports = [port for text in texts for port in _written_ports(text)]
+    return list(dict.fromkeys([*ports, DEFAULT_PORT]))
+
+
+def _proxy_reason(*, wait: bool) -> Optional[str]:
+    """Why the proxy is in use, or ``None``."""
+    from tokenpak.cli.commands import update_apply
+    from tokenpak.licensing.daemon_probe import sock_info_path
+
+    if _is_special(sock_info_path()):
+        raise OSError(errno.EINVAL, "is a FIFO, socket or device", str(sock_info_path()))
+    ports = _ports_to_ask()
+    if ports is None:
+        return update_apply.idle_gate()[0] if wait else update_apply.busy_reason()
+
+    def observe() -> dict[str, Any]:
+        first, *others = [update_apply.sample(port) for port in ports]
+        return {**first, "also": others}
+
+    if wait:
+        return update_apply.idle_gate(observe=observe)[0]
+    return update_apply._sample_busy(observe())
+
+
 def busy_reasons(
     legacy: Path, canonical: Path, *, wait: bool = True, read_only: bool = False
 ) -> list[str]:
@@ -1434,12 +1620,10 @@ def busy_reasons(
     With ``read_only``, database locks are read without opening a SQLite
     connection (:func:`_check_no_writer`), so the check changes no file.
     """
-    from tokenpak.cli.commands import update_apply
-
     reasons: list[str] = []
     errors: list[str] = []
     try:
-        reason = update_apply.idle_gate()[0] if wait else update_apply.busy_reason()
+        reason = _proxy_reason(wait=wait)
         if reason:
             reasons.append(f"the proxy is in use ({reason})")
     except OSError as error:
