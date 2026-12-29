@@ -73,14 +73,20 @@ class ClientReader(io.RawIOBase):
         self._connection = connection
         self._timeout = self._left = timeout
         self.stalled = False
+        #: A fixed end (``time.perf_counter``) for a route that does not wait for slow data.
+        self.deadline: Optional[float] = None
 
     def readable(self) -> bool:
         return True
 
     def readinto(self, buffer: bytearray) -> Optional[int]:  # type: ignore[override]
         before = self._connection.gettimeout()
-        limits = [seconds for seconds in (before, self._left) if seconds is not None]
         start = time.perf_counter()
+        fixed = None if self.deadline is None else self.deadline - start
+        if fixed is not None and fixed <= 0:
+            self.stalled = True
+            raise ClientStalled("The request did not arrive in time.")
+        limits = [seconds for seconds in (before, self._left, fixed) if seconds is not None]
         try:
             if limits and before != 0:  # A tunnel does not wait.
                 # Without time left, only what has arrived already counts.

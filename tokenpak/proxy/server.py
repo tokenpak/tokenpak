@@ -1920,7 +1920,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             if codings:
                 if lengths or codings != ["chunked"]:
                     raise ValueError("Send the body with Content-Length, or in chunks only.")
+                path = getattr(self, "path", "").split("?")[0]
+                timed = path == "/v1/messages/session-economics"
+                if timed:
+                    self._client.deadline = time.perf_counter() + self._economics_body_seconds
                 body = read_chunked(self.rfile, body_limit())
+                if timed:
+                    self._client.deadline = None
                 del headers["Transfer-Encoding"]
                 headers["Content-Length"] = str(len(body))
                 self.rfile.close()
@@ -1930,6 +1936,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     raise ValueError("Content-Length is not one number.")
                 if int(length) > MOST_DECLARED:
                     raise BodyTooLarge(MOST_DECLARED)
+        except _ClientStalled:
+            if self._client.deadline is None or time.perf_counter() < self._client.deadline:
+                raise  # The general limit for clients has its own answer.
+            self._send_policy_refusal(
+                408, "request_timeout", "The request body did not arrive in time."
+            )
+            return False
         except BodyTooLarge as exc:
             self._send_policy_refusal(413, "request_too_large", str(exc))
             return False

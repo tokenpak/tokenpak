@@ -145,6 +145,39 @@ def test_a_body_that_never_ends_is_refused(ask, slow, monkeypatch, sends):
     assert ask()[0] == 200
 
 
+@pytest.mark.parametrize("sends", ["nothing", "slowly", "steadily"])
+def test_a_chunked_body_has_the_same_total_time(ask, slow, monkeypatch, sends):
+    """The general limit grows with the data, so it does not end a steady sender."""
+    monkeypatch.setattr(server._ProxyHandler, "_economics_body_seconds", 0.5)
+    slow.release.set()
+    piece = {"nothing": b"", "slowly": b"1\r\n \r\n", "steadily": b"1f4\r\n" + b" " * 500 + b"\r\n"}
+    head = (
+        f"POST {PATH} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{{\r\n"
+    )
+    answer, start = b"", time.monotonic()
+    with socket.create_connection(("127.0.0.1", ask.port), timeout=0.02) as client:
+        client.sendall(head.encode())
+        while not answer and time.monotonic() - start < 4:
+            try:
+                client.sendall(piece[sends])
+                answer = client.recv(4096)
+            except TimeoutError:
+                pass
+    assert answer.split()[1:2] == [b"408"]
+    assert slow.most == 0  # The wait takes no place.
+    assert ask()[0] == 200
+
+
+def test_a_chunked_body_in_time_is_read(ask, slow):
+    slow.release.set()
+    parts = (b'{"session_id":', b'"one"}', b"")
+    body = b"".join(b"%x\r\n%b\r\n" % (len(part), part) for part in parts)
+    head = f"POST {PATH} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+    with socket.create_connection(("127.0.0.1", ask.port), timeout=5) as client:
+        client.sendall(head.encode() + body)
+        assert client.recv(4096).split()[1] == b"200"
+
+
 def test_a_body_in_pieces_is_read(ask, slow):
     slow.release.set()
     body = b'{"session_id":"one"}'
