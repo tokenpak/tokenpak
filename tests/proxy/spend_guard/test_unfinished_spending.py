@@ -17,8 +17,8 @@ from tokenpak.proxy.tokenpak_guard import _historical, reservation
 from tokenpak.proxy.tokenpak_guard.reservation import (
     Projection,
     ReservationStore,
-    ReservationStoreFull,
     ReservationUnavailable,
+    _ReservationStoreFull,
 )
 
 from .test_durable_reservations import _caps, _reserve
@@ -251,6 +251,14 @@ def test_another_process_can_change_the_store_after_the_look(store):
     assert left(store) == keys(*old)
 
 
+def test_a_wrong_setting_is_named_in_the_list(store, capsys, monkeypatch):
+    old = request(store, 31)
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ROLLING_WINDOW_SECONDS", "soon")
+    assert "TOKENPAK_SPEND_GUARD_ROLLING_WINDOW_SECONDS" in run(capsys)
+    assert "ROLLING_WINDOW" in run(capsys, 1, unfinished_spending=True, apply=True, yes=True)
+    assert left(store) == keys(old)
+
+
 def test_a_store_of_an_unknown_layout_stays(store, capsys):
     old = request(store, 31)
     sql(store, "CREATE TABLE other (id)")
@@ -360,7 +368,7 @@ def test_many_unfinished_records_do_not_stop_the_deletion_of_finished_ones(store
     coverage, reservations = left(store)
     assert keys(*open_ones)[0] < coverage and done not in coverage
     assert reservations == keys(*open_ones)[1]
-    with pytest.raises(ReservationStoreFull):
+    with pytest.raises(_ReservationStoreFull):
         store.begin_request("session-a", "instance-a")
 
 
@@ -374,9 +382,9 @@ def test_a_full_table_keeps_unfinished_records_of_any_age(store, table, days):
         sql(store, f"DELETE FROM {RESERVATIONS}")
     before = left(store)
     store.max_records = 2
-    with pytest.raises(ReservationStoreFull):
+    with pytest.raises(_ReservationStoreFull):
         store.begin_request("session-a", "instance-a", 3600)
     if table == RESERVATIONS:
-        with pytest.raises(ReservationStoreFull):
+        with pytest.raises(_ReservationStoreFull):
             _reserve(store, caps=_caps(window_seconds=3600))
     assert left(store) == before

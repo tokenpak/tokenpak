@@ -130,7 +130,10 @@ unfinished record has these effects while it stays:
 - With `accounting_basis: priced_usage` (the default), it does not count against a cap after
   it expires, and it does not stop later requests.
 - With token-only accounting (`accounting_basis: provider_tokens`), an expired unresolved reservation refuses each
-  new request until you remove it.
+  new request until you remove it. The refusal names the number and age of these records,
+  the cleanup command and, for records that are too young for it, the time when it can
+  remove them. To switch this accounting off, set `reservations_enabled: false` and
+  `accounting_basis: priced_usage` and restart the proxy.
 - The snapshot stays unavailable or ineligible, as described above.
 - Older held requests of the same session stay protected from `tokenpak cleanup --guard-record`.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import socket
@@ -313,6 +314,90 @@ def test_unavailable_native_usage_stays_unsettled(domain):
         assert conn.execute(
             "SELECT status, actual_cost_usd FROM budget_reservations"
         ).fetchone() == ("active", None)
+
+
+def _lose_the_result(domain, *days):
+    """Requests without usage, whose holds ended that many days ago."""
+    domain[6]["missing_usage"] = True
+    assert send(domain)[0] == 200
+    assert domain[0].monitor.flush(timeout=3)
+    del domain[6]["missing_usage"]
+    with contextlib.closing(sqlite3.connect(domain[0].monitor.db_path)) as conn, conn:
+        conn.execute("UPDATE requests SET timestamp='2000-01-01T00:00:00'")  # before the window
+    with contextlib.closing(sqlite3.connect(domain[1])) as conn, conn:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(budget_reservations)")]
+        row = dict(zip(columns, conn.execute("SELECT * FROM budget_reservations").fetchone()))
+        conn.execute("UPDATE budget_guard_coverage SET started_at=1, ended_at=1")
+        conn.execute("DELETE FROM budget_reservations")
+        for number, age in enumerate(days):
+            if number:
+                row["reservation_id"] = f"tpr_{number:032x}"
+            row["expires_at"] = time.time() - age * 86_400
+            marks = ",".join("?" * len(columns))
+            conn.execute(f"INSERT INTO budget_reservations VALUES ({marks})", list(row.values()))
+
+
+def _refusal(domain):
+    sent = len(domain[3])
+    status, raw = send(domain)
+    assert (status, len(domain[3])) == (402, sent)
+    error = json.loads(raw)["error"]
+    for text in ("unresolved expired reservation", "internal error"):
+        assert text not in raw.decode()
+    assert "reservations_enabled: false" in error["message"]
+    return error["message"], error["recovery_actions"]
+
+
+def _confirmed_cleanup(monkeypatch):
+    from tokenpak.cli.commands import cleanup
+
+    monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+    options = {"apply": True, "yes": True, "older_than": None, "output_json": False}
+    return cleanup.run_cleanup(**options, unfinished_spending=True)
+
+
+def test_an_old_open_record_refuses_with_the_way_out(domain, monkeypatch):
+    _lose_the_result(domain, 31)
+    message, actions = _refusal(domain)
+    assert "1 earlier request has no known token count" in message
+    assert "31 days ago" in message and "You can remove it now" in message
+    assert "`tokenpak cleanup --unfinished-spending --apply`" in message
+    assert any("remove the old records" in action for action in actions)
+    assert _confirmed_cleanup(monkeypatch) == 0
+    assert send(domain)[0] == 200
+
+
+def test_a_young_open_record_refuses_with_the_time_of_the_way_out(domain, monkeypatch):
+    _lose_the_result(domain, 1)
+    message, _ = _refusal(domain)
+    assert "24 hours ago" in message and "remove it now" not in message
+    end = time.strftime("%Y-%m-%d", time.localtime(time.time() + 29 * 86_400))
+    assert f"can remove it after 30 days, from {end}" in message
+    assert _confirmed_cleanup(monkeypatch) == 0
+    _refusal(domain)
+
+
+def test_old_and_young_open_records_are_told_apart(domain, monkeypatch):
+    _lose_the_result(domain, 40, 31, 2)
+    message, _ = _refusal(domain)
+    assert "3 earlier requests have no known token count" in message
+    assert "The oldest time limit ended 40 days ago" in message
+    assert "You can remove 2 of them now" in message and "can remove the last one after" in message
+    assert _confirmed_cleanup(monkeypatch) == 0
+    message, _ = _refusal(domain)
+    assert "1 earlier request has" in message and "2 days ago" in message
+
+
+def test_the_named_settings_switch_token_accounting_off(domain):
+    from tokenpak.proxy.tokenpak_guard.serving_basis import capture_serving_basis
+
+    _lose_the_result(domain, 1)
+    _refusal(domain)
+    config = json.loads(domain[2].read_text())
+    config["tip_spend_guard"] |= {"reservations_enabled": False, "accounting_basis": "priced_usage"}
+    domain[2].write_text(json.dumps(config))
+    domain[0]._guard_serving_basis = capture_serving_basis()  # as at the start of a proxy
+    assert send(domain)[0] == 200
 
 
 def test_conservative_context_reservation_blocks_concurrent_send(domain):

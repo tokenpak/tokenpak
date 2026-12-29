@@ -10,7 +10,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
-import math
 import os
 import re
 import signal
@@ -42,7 +41,6 @@ _GUARD_HISTORY = "guard_history"
 _GUARD_INELIGIBLE = "guard_history_ineligible"
 _GUARD_SCRUB = "guard_scrub"
 _UNFINISHED = "unfinished_spending"
-_UNFINISHED_DAYS = 30
 _TITLES = {
     _plan.FOLDER: "Launch folders",
     _HANDOFFS: "Handoffs",
@@ -158,7 +156,7 @@ def run_cleanup(
             return _refuse(refusal, output_json)
         proxy = _busy_proxy()
         targets = _look_at_guard_history(proxy, guard_store=guard_store)
-        targets += _offer_unfinished(proxy, guard_store=guard_store)
+        targets += _offer_unfinished(proxy, targets, guard_store=guard_store)
         _apply_guard_listing_hints(
             targets,
             guard_store=guard_store,
@@ -260,12 +258,9 @@ def _look(first_day: Optional[str]) -> list[Target]:
     folders = _plan.launch_folders()
     proxy = _busy_proxy()
     targets = (
-        folders
-        + _look_at_handoffs()
-        + _look_at_previews(proxy)
-        + _look_at_guard_history(proxy)
-        + _offer_unfinished(proxy)
+        folders + _look_at_handoffs() + _look_at_previews(proxy) + _look_at_guard_history(proxy)
     )
+    targets += _offer_unfinished(proxy, targets)
     ledger, ledger_problem = _plan._probe_ledger_file()
     seen_db_paths: set[Path] = set()
     if ledger and ledger_problem is not None:
@@ -652,6 +647,7 @@ def _look_at_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = No
     """The unfinished spending records that only a confirmed cleanup deletes."""
     from tokenpak.config.check import _guard_limits
     from tokenpak.proxy.tokenpak_guard import _historical
+    from tokenpak.proxy.tokenpak_guard.reservation import _cleanup_days
 
     targets: list[Target] = []
     days: Optional[int] = None
@@ -664,8 +660,7 @@ def _look_at_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = No
         try:
             if problem is None and days is None:
                 # What a rolling limit can still look back on stays, as with --older-than.
-                window = _guard_limits().rolling_caps_window_seconds
-                days = max(_UNFINISHED_DAYS, math.ceil(window / 86_400))
+                days = _cleanup_days(_guard_limits().rolling_caps_window_seconds)
                 before = time.time() - days * 86_400
         except (ValueError, OverflowError) as exc:
             problem = f"{exc}"
@@ -680,11 +675,20 @@ def _look_at_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = No
     return targets
 
 
-def _offer_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = None) -> list[Target]:
-    """The same records in the list of all targets, where they are never selected."""
-    offered = []
+def _offer_unfinished(
+    proxy: Optional[str], known: list[Target], *, guard_store: Optional[str] = None
+) -> list[Target]:
+    """The same records in the list of all targets, where they are never selected.
+
+    A store with a problem that the *known* targets already show gets no second line.
+    """
+    named = [t.path for t in known if t.kind == _GUARD_HISTORY and t.state == UNVERIFIABLE]
+    offered: list[Target] = []
     for item in _look_at_unfinished(proxy, guard_store=guard_store):
-        if isinstance(item, _Unfinished) and item.count:
+        if item.state == UNVERIFIABLE:
+            if not any(_same_path(item.path, path) for path in named):
+                offered.append(item)
+        elif isinstance(item, _Unfinished) and item.count:
             item.state = RETAINED
             item.reason = "select with --unfinished-spending"
             if guard_store is not None:

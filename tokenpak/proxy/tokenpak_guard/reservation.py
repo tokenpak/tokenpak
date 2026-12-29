@@ -53,24 +53,80 @@ class ReservationUnavailable(RuntimeError):
     """The native accounting state cannot support an admission decision."""
 
 
-class ReservationStoreFull(ReservationUnavailable):
+class _ExplainedRefusal(ReservationUnavailable):
+    """A refusal with a cause that the user can remove. It has the text for the answer."""
+
+    message: str
+    actions: tuple[str, ...]
+
+
+class _ReservationStoreFull(_ExplainedRefusal):
     """No finished record can go, and the store has its largest number of records."""
 
+    message = (
+        "TokenPakGuard blocked this request before it was sent, because its store of spending "
+        "records is full. No spend limit was exceeded. TokenPak never deletes unfinished "
+        "spending records by itself. To see those that are older than 30 days and to remove "
+        "them after a question, stop the proxy with `tokenpak stop` and run "
+        "`tokenpak cleanup --unfinished-spending --apply`. If the store is still full, set a "
+        "higher spend_guard.reservation_max_records."
+    )
+    actions = (
+        "stop the proxy: tokenpak stop",
+        "remove unfinished spending records: tokenpak cleanup --unfinished-spending --apply",
+        "or set a higher spend_guard.reservation_max_records",
+        "start the proxy again",
+    )
 
-_FULL_STORE_MESSAGE = (
-    "TokenPakGuard blocked this request before it was sent, because its store of spending "
-    "records is full. No spend limit was exceeded. TokenPak never deletes unfinished "
-    "spending records by itself. To see those that are older than 30 days and to remove "
-    "them after a question, stop the proxy with `tokenpak stop` and run "
-    "`tokenpak cleanup --unfinished-spending --apply`. If the store is still full, set a "
-    "higher spend_guard.reservation_max_records."
-)
-_FULL_STORE_ACTIONS = (
-    "stop the proxy: tokenpak stop",
-    "remove unfinished spending records: tokenpak cleanup --unfinished-spending --apply",
-    "or set a higher spend_guard.reservation_max_records",
-    "start the proxy again",
-)
+
+class _UnresolvedReservations(_ExplainedRefusal):
+    """Holds passed their time limit without a result, so the tokens they used are unknown."""
+
+    def __init__(self, ended: list[float], now: float, window_seconds: int):
+        super().__init__("unresolved expired reservation")
+        days = _cleanup_days(window_seconds)
+        old = sum(end < now - days * 86_400 for end in ended)
+        count = len(ended)
+        one = count == 1
+        age = max(0.0, now - min(ended))
+        since = f"{age / 86_400:,.0f} days" if age >= 2 * 86_400 else f"{age / 3600:,.0f} hours"
+        text = (
+            "TokenPakGuard blocked this request before it was sent, because "
+            f"{count:,} earlier request{' has' if one else 's have'} no known token count. "
+            f"The {'' if one else 'oldest '}time limit ended {since} ago. Token accounting "
+            "(accounting_basis: provider_tokens) sends nothing while such a record is open. "
+            "No spend limit was exceeded. A request that still runs can close its record itself."
+        )
+        command = "tokenpak cleanup --unfinished-spending --apply"
+        actions = []
+        if old:
+            which = "it" if one else "all of them" if old == count else f"{old:,} of them"
+            text += (
+                f" You can remove {which} now: stop the proxy with `tokenpak stop`, run "
+                f"`{command}` and start the proxy again."
+            )
+            actions = ["stop the proxy: tokenpak stop", f"remove the old records: {command}"]
+            actions.append("start the proxy again")
+        if old < count:
+            last = time.strftime("%Y-%m-%d %H:%M", time.localtime(max(ended) + days * 86_400))
+            which = "it" if one else "the last one"
+            text += f" `{command}` can remove {which} after {days} days, from {last} on."
+            actions.append(f"from {last} on, with the proxy stopped: {command}")
+        off = "reservations_enabled: false and accounting_basis: priced_usage"
+        text += (
+            f" To go on without this accounting, set {off} in the spend_guard settings and "
+            "restart the proxy."
+        )
+        actions.append(f"or switch this accounting off in the spend_guard settings: {off}")
+        self.message, self.actions = text, tuple(actions)
+
+
+def _cleanup_days(window_seconds: int) -> int:
+    """After how many days a confirmed cleanup can delete an unfinished record.
+
+    What a rolling limit can still look back on stays.
+    """
+    return max(30, math.ceil(window_seconds / 86_400))
 
 
 def _number(value: object, name: str, *, integer: bool = False) -> int | float:
@@ -365,7 +421,7 @@ def _maintain_history(
             if not full:
                 break
         else:
-            raise ReservationStoreFull("reservation metadata capacity exhausted")
+            raise _ReservationStoreFull("reservation metadata capacity exhausted")
 
 
 def _validate_recorded_rows(conn, cutoff):
@@ -565,16 +621,17 @@ class ReservationStore:
         committed: dict[str, tuple[str, str]] | None = None,
         *,
         admission: bool = False,
-        ended_before: float = -math.inf,
+        window_seconds: int = 0,
     ) -> dict[str, float]:
         """Sum the projections of the holds that have no committed usage yet.
 
         For an ``admission``, a hold ends at its time limit. Every other reader
         reports on the store, and an unresolved hold makes that report unknown.
-        An admission does not read the unfinished holds that ended before
-        ``ended_before``: they have no effect on it, and nothing limits their number
-        except the size of the store.
+        An admission does not read the unfinished holds that are older than the
+        history: they have no effect on it, and nothing limits their number except
+        the size of the store.
         """
+        oldest = now - max(self.history_seconds, window_seconds) if admission else -math.inf
         committed = committed or {}
         unscoped = conn.execute(
             "SELECT 1 FROM budget_reservations WHERE ledger_key='' "
@@ -591,8 +648,9 @@ class ReservationStore:
         rows = conn.execute(
             "SELECT * FROM budget_reservations WHERE ledger_key=? "
             "AND status IN ('active', 'expired') AND expires_at >= ?",
-            (self.ledger_key, ended_before if admission else -math.inf),
+            (self.ledger_key, oldest),
         )
+        unresolved = []
         for row in rows:
             if row["reservation_id"] in committed:
                 if committed[row["reservation_id"]] != (row["session_id"], row["agent_id"]):
@@ -600,9 +658,9 @@ class ReservationStore:
                 continue  # monitor commit is visible even if notification was lost
             expiry = _number(row["expires_at"], "expires_at")
             if expiry <= now or row["status"] == "expired":
-                if admission:
-                    continue
-                raise ReservationUnavailable("unresolved expired reservation")
+                if not admission:
+                    unresolved.append(expiry)
+                continue
             projection = Projection(
                 row["reserved_cost_usd"],
                 row["reserved_input_tokens"],
@@ -615,6 +673,8 @@ class ReservationStore:
                     usd = field == "cost_usd"
                     result[key] = _add_usd(result[key], add) if usd else result[key] + add
                     _number(result[key], key)
+        if unresolved:
+            raise _UnresolvedReservations(unresolved, now, window_seconds)
         return result
 
     def reserve(
@@ -689,7 +749,7 @@ class ReservationStore:
                         now,
                         committed,
                         admission=self.accounting_basis == "priced_usage",
-                        ended_before=now - max(self.history_seconds, caps.window_seconds),
+                        window_seconds=caps.window_seconds,
                     )
                     for key, field, add_field in _DIMENSIONS:
                         cap = getattr(caps, field)
