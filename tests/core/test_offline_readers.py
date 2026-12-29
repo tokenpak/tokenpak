@@ -14,7 +14,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -198,15 +198,39 @@ def test_the_notices_of_the_dashboard_keep_the_log(ledger, monkeypatch):
     with closing(writer(source)) as db:
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         add(db, "s")
+        add(db, "yesterday")
         db.execute("UPDATE requests SET status_code = 500, compilation_mode = 'miss'")
+        yesterday = (datetime.now() - timedelta(days=1)).isoformat()
+        change = "UPDATE requests SET timestamp = ?, estimated_cost = 0.001 WHERE session_id = ?"
+        db.execute(change, (yesterday, "yesterday"))
         for suffix in ("", "-wal"):
             shutil.copyfile(f"{source}{suffix}", f"{ledger}{suffix}")
     before = files(ledger)
     monkeypatch.setattr(dashboard, "_NOTIFICATIONS", type(dashboard._NOTIFICATIONS)())
-    assert dashboard._detect_cost_spike(str(ledger)) == []
+    assert len(dashboard._detect_cost_spike(str(ledger))) == 1
     assert len(dashboard._check_cache_miss_rate(str(ledger))) == 1
     assert len(dashboard._check_recent_errors(str(ledger))) == 1
     assert files(ledger) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows removes `..` before it follows a link")
+@pytest.mark.parametrize("relative", [False, True])
+def test_a_path_through_a_linked_folder(tmp_path, monkeypatch, relative):
+    """`link/..` is the folder above the target of the link, not the folder of the link."""
+    (tmp_path / "far" / "logs").mkdir(parents=True)
+    (tmp_path / "near").mkdir()
+    (tmp_path / "near" / "logs").symlink_to(tmp_path / "far" / "logs")
+    offline(tmp_path / "far" / "monitor.db")
+    with closing(writer(tmp_path / "near" / "monitor.db")) as db:
+        add(db, "wrong")
+    monkeypatch.chdir(tmp_path)
+    path = os.path.join("" if relative else str(tmp_path), "near", "logs", "..", "monitor.db")
+    assert rows(sqlite3.connect)(path) == 2
+    offline(tmp_path / "far" / "monitor.db")
+    before = files(tmp_path / "far" / "monitor.db")
+    assert rows(connect_readonly)(path) == 2
+    assert reroute.scan_recent_reroute_opportunities(path)["sessions_scanned"] == 2
+    assert files(tmp_path / "far" / "monitor.db") == before
 
 
 def test_a_checkpoint_during_a_read_loses_no_row(ledger):
