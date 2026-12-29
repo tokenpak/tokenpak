@@ -6,7 +6,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [1.39.1] — DATE
+## [1.39.1] — 2026-12-29
 
 This release repairs faults and adds no new feature. **If you use 1.39.0, you usually only upgrade and start the proxy again.** You do not need to change a setting or convert stored data. Read "Compatibility" below first if one of these is true:
 
@@ -58,7 +58,7 @@ If 1.39.0 could not remove the text of an old held request, run `tokenpak cleanu
 ### Changed
 
 - The API reference lists the public names of `tokenpak` and `tokenpak.sdk`, and its examples are tested. ([#970](https://github.com/tokenpak/tokenpak/pull/970))
-- The TypeScript SDK now requires axios 1.23.0 or newer. ([#DEPS](https://github.com/tokenpak/tokenpak/pull/DEPS))
+- The TypeScript SDK now requires axios 1.23.0 or newer. ([#971](https://github.com/tokenpak/tokenpak/pull/971))
 
 ### Compatibility
 
