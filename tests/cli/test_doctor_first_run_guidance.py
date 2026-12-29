@@ -302,6 +302,38 @@ def test_doctor_shows_the_token_limits_of_the_models_used_last(monkeypatch, tmp_
     assert "gpt-6.3-astra" in both and "hold at 829,800 input tokens (90% of the window)" in both
     assert "hold at 300,000 input + output tokens (your fixed limit)" in both
     assert "claude-sonnet-4-5" in window and "your fixed limit" not in window
+    assert all(c["detail"].endswith("source=configuration") for c in shown)
+
+
+@pytest.mark.parametrize("answer", ["limits", "old proxy", "unknown shape"])
+def test_doctor_shows_the_token_limits_that_the_running_proxy_uses(monkeypatch, tmp_path, answer):
+    """Its settings can be older than the file, or from another environment."""
+    limits = {"model": "gpt-x", "text": "hold at 7", "rules": ["window_percent"]}
+    limits["context_window"] = 7
+    summary = {
+        "limits": {"model_limits": [limits] * 7},
+        "old proxy": {"config": {}},
+        "unknown shape": {"model_limits": [{"model": "gpt-x"}]},
+    }[answer]
+    asked = []
+
+    def get(path, port=None, timeout=3):
+        asked.append(path)
+        return summary if path.startswith("/v1/guard/summary") else {}
+
+    _prepare_doctor(monkeypatch, tmp_path)
+    monkeypatch.setattr(doctor, "_proxy_get", get)
+    captured = StringIO()
+    with patch("sys.stdout", captured):
+        doctor.run_doctor(output_json=True)
+    text = captured.getvalue()
+    payload = json.loads(text[text.rfind("\n{") + 1 :])
+    shown = [c for c in payload["checks"] if c["check"] == "spend_guard_model_limits"]
+    assert "/v1/guard/summary?hours=168" in asked
+    assert len(shown) == (5 if answer == "limits" else 0)
+    for check in shown:
+        assert "gpt-x — hold at 7" in check["message"]
+        assert check["detail"] == "rules=window_percent window=7 source=running proxy"
 
 
 def test_doctor_hides_a_secret_in_the_name_of_a_model(monkeypatch, tmp_path):

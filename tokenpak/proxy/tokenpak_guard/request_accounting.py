@@ -56,6 +56,19 @@ def _request_config(intent=None):
     return config
 
 
+def _admission_config(intent=None):
+    """The settings that decide a request now, for a display of them.
+
+    With durable reservations, admission reads the file for each request. Without them
+    it uses the settings from the start. Raises when admission refuses each request
+    because the settings do not work.
+    """
+    from .policy import load_config
+
+    config = _request_config(intent)
+    return config if config.enabled and config.reservations_enabled else load_config()
+
+
 class RequestAccounting:
     _finished = False
 

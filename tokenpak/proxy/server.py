@@ -2389,13 +2389,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             from tokenpak.proxy.tokenpak_guard._limit_rules import recent_model_limits
             from tokenpak.proxy.tokenpak_guard.policy import load_config as _sg_load_cfg
+            from tokenpak.proxy.tokenpak_guard.request_accounting import _admission_config
 
             summary = self._dashboard_summary()
             hours_sg = cast("int | None", summary["window_hours"])
             model_limits: list[dict[str, Any]] = []
 
             try:
-                sg_cfg = _sg_load_cfg()
+                sg_cfg = _admission_config(getattr(ps, "_guard_serving_basis", None))
                 cfg_out: dict[str, Any] = {
                     "enabled": bool(getattr(sg_cfg, "enabled", True)),
                     "default_basis": str(
@@ -2417,7 +2418,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 model_limits = recent_model_limits(sg_cfg, _handler_monitor_db_path(self), hours_sg)
             except Exception:
                 cfg_out = {"enabled": True, "default_basis": "context_window_percent"}
-                audit_path = Path(_paths.write_home() / "spend_guard.db")
+                try:  # Admission refuses now. The events are still those from the start.
+                    audit_path = Path(os.path.expanduser(_sg_load_cfg().audit_db_path))
+                except Exception:
+                    audit_path = Path(_paths.write_home() / "spend_guard.db")
 
             # Read TokenPakGuard audit rows strictly read-only if DB exists.
             counts = {

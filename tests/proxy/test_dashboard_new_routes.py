@@ -360,6 +360,66 @@ class TestSpendGuardSummaryRoute:
         shown = _get(ps, "/v1/guard/summary?hours=24")["model_limits"]
         assert (secret in json.dumps(shown), shown[0]["context_window"]) == (False, 200_000)
 
+    @pytest.mark.parametrize("durable", [True, False])
+    def test_shows_the_settings_that_decide_a_request_now(self, tmp_path, monkeypatch, durable):
+        """With durable reservations, admission reads the file again. Else it does not."""
+        from tokenpak.core import config_loader
+        from tokenpak.proxy.tokenpak_guard.request_accounting import RequestAccounting
+
+        path = tmp_path / "config.yaml"
+        audit = json.dumps(str(tmp_path / "guard.db"))
+        always = f"reservations_enabled: {json.dumps(durable)}, audit_db_path: {audit}"
+        path.write_text(f"tokenpak_guard: {{{always}}}\n", encoding="utf-8")
+        monkeypatch.setenv("TOKENPAK_CONFIG", str(path))
+        for name in ("ENABLED", "RESERVATIONS_ENABLED"):
+            monkeypatch.delenv(f"TOKENPAK_GUARD_{name}", raising=False)
+            monkeypatch.delenv(f"TOKENPAK_SPEND_GUARD_{name}", raising=False)
+        monkeypatch.setattr(config_loader, "_config", None)
+        config_loader.load_config()  # The proxy reads the file at its start.
+        ps = _make_server(tmp_path)
+        _insert_request(ps.monitor.db_path, model="gpt-6.3-astra")
+        body = {"model": "gpt-6.3-astra", "input": [{"role": "user", "content": "x" * 1_240_000}]}
+        raw = json.dumps(body).encode()
+
+        def refused():
+            accounting = RequestAccounting(ps, {}, ledger_path=str(ps.monitor.db_path))
+            answer = accounting.preview_admit(raw, "gpt-6.3-astra", "request", {})
+            return answer is not None and answer.kind == "hard_block"
+
+        def shown():
+            body = _get(ps, "/v1/guard/summary?hours=24")
+            (limits,) = body["model_limits"]
+            return [entry["tokens"] for entry in limits["hard_stop"]], body["config"]
+
+        assert (refused(), shown()[0]) == (False, [922_000])
+        text = f"tokenpak_guard: {{{always}, block_tokens: 500000, hard_block_tokens: 300000}}\n"
+        path.write_text(text, encoding="utf-8")
+        limits, config = shown()
+        assert refused() is durable
+        assert limits == ([922_000, 300_000] if durable else [922_000])
+        assert config["soft_context_pct"] == 90
+        path.write_text(f"tokenpak_guard: {{{always}, default_context_window_percent: 50}}\n")
+        assert shown()[1]["soft_context_pct"] == (50 if durable else 90)
+
+    def test_shows_no_rule_but_the_events_when_the_settings_do_not_work(
+        self, tmp_path, monkeypatch
+    ):
+        from tokenpak.core import config_loader
+        from tokenpak.proxy.tokenpak_guard.audit import write_audit
+
+        path, audit = tmp_path / "config.yaml", str(tmp_path / "own.db")
+        section = f"reservations_enabled: true, audit_db_path: {json.dumps(audit)}"
+        path.write_text(f"tokenpak_guard: {{{section}}}\n", encoding="utf-8")
+        monkeypatch.setenv("TOKENPAK_CONFIG", str(path))
+        monkeypatch.setattr(config_loader, "_config", None)
+        config_loader.load_config()
+        ps = _make_server(tmp_path)
+        _insert_request(ps.monitor.db_path, model="gpt-6.3-astra")
+        write_audit(audit, event_type="block", session_id="s", decision_str="block")
+        path.write_text(f"tokenpak_guard: {{{section}, no_such_name: 1}}\n", encoding="utf-8")
+        body = _get(ps, "/v1/guard/summary?hours=24")
+        assert (body["model_limits"], body["counts"]["blocks"]) == ([], 1)
+
 
 def test_cache_audit_uses_provider_totals_with_missing_observations(tmp_path):
     ps = _make_server(tmp_path)

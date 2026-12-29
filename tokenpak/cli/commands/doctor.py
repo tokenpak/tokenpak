@@ -117,6 +117,19 @@ def _proxy_get(path: str, port: int | None = None, timeout: int = 3) -> dict[str
         return None
 
 
+def _model_limits_of_proxy(port: int) -> list[dict[str, Any]] | None:
+    """``model_limits`` of the running proxy, or None if it does not give them."""
+    limits = (_proxy_get(f"/v1/guard/summary?hours={7 * 24}", port=port) or {}).get("model_limits")
+    if not isinstance(limits, list):
+        return None
+    for used in limits:
+        if not isinstance(used, dict) or not isinstance(used.get("rules"), list):
+            return None
+        if not {"model", "text", "context_window"} <= used.keys():
+            return None
+    return limits
+
+
 def _proxy_problems(proxy_base: str) -> list[tuple[str, str]]:
     """Code and message of each problem in ``GET /ready``. Older proxies have none."""
     url = f"{proxy_base}/ready"
@@ -1987,9 +2000,9 @@ def run_doctor(
     # Spend Guard (TIP Spend Guard — proxy-side circuit breaker)
     # Ref: standards/29-spend-guard-agent-contract.md, docs/spend-guard.md
     try:
-        from tokenpak.proxy.spend_guard.policy import load_config as _load_sg_cfg
+        from tokenpak.proxy.tokenpak_guard.request_accounting import _admission_config
 
-        sg = _load_sg_cfg()
+        sg = _admission_config()
         if sg.enabled:
             sg_audit = Path(os.path.expanduser(sg.audit_db_path))
             audit_present = "audit-db present" if sg_audit.exists() else "audit-db not yet created"
@@ -2015,12 +2028,21 @@ def run_doctor(
             )
             from tokenpak.proxy.tokenpak_guard._limit_rules import recent_model_limits
 
-            for used in recent_model_limits(sg, db_path, 7 * 24, most=5):
+            # A running proxy can have other settings than the file and this environment.
+            shown = _model_limits_of_proxy(proxy_port) if health is not None else None
+            source = "configuration" if shown is None else "running proxy"
+            if shown is None:
+                shown = recent_model_limits(sg, db_path, 7 * 24, most=5)
+            for used in shown[:5]:
                 _record(
                     "spend_guard_model_limits",
                     "pass",
                     f"Guard limits        {used['model']} — {used['text']}",
-                    detail=f"rules={', '.join(used['rules'])} window={used['context_window']}",
+                    detail=(
+                        f"rules={', '.join(map(str, used['rules']))} "
+                        f"window={used['context_window']} "
+                        f"source={source}"
+                    ),
                 )
         else:
             _record(

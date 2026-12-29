@@ -127,7 +127,11 @@ limits do not apply, also when you set them.
 `tokenpak doctor`, the dashboard (TokenPakGuard tab) and `model_limits` in
 `GET /v1/guard/summary` show which rules apply to the models that you used last:
 `window_percent`, `user_fixed_limit` (yours) or `default_fixed_limit`. A secret in the name of a
-model is hidden.
+model is hidden. The dashboard and the summary use the settings that decide a request at that
+time: with `reservations_enabled`, the current config file, else the settings from the start of
+the proxy. `tokenpak doctor` asks the running proxy for the rules. If it gets no answer, it uses the config file
+and its own environment. If the settings do not work, the proxy refuses requests, and the
+summary shows no rules.
 
 The legacy `derive_block_threshold()` helper still exposes the 0.80 ratio
 through `DEFAULT_BLOCK_RATIO` for custom integrations. The proxy uses the
