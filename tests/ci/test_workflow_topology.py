@@ -1527,9 +1527,16 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
         },
         {
             "name": "Scan incoming commits for secrets",
-            "run": "gitleaks detect \\\n"
+            "run": 'range="${{ needs.changes.outputs.base }}..${{ needs.changes.outputs.head }}"\n'
+            'octopus="$(git rev-list --min-parents=3 --max-count=1 "$range")"\n'
+            'if [ -n "$octopus" ]; then\n'
+            '  echo "::error::Merge $octopus has more than two parents and cannot be scanned. '
+            'Merge the branches one at a time." >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            "gitleaks detect \\\n"
             "  --source . \\\n"
-            '  --log-opts="${{ needs.changes.outputs.base }}..${{ needs.changes.outputs.head }}" \\\n'
+            '  --log-opts="$range --remerge-diff" \\\n'
             "  --redact --no-banner --exit-code 1 \\\n"
             "  --report-format sarif --report-path gitleaks-report.sarif\n",
         },
