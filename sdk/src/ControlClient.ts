@@ -401,14 +401,6 @@ export function prependTipDirective(
   return text ? `${prefix} ${text}` : prefix;
 }
 
-function isSameOrigin(requestUrl: string, redirectUrl: string): boolean {
-  try {
-    return new URL(requestUrl).origin === new URL(redirectUrl).origin;
-  } catch {
-    return false;
-  }
-}
-
 export class TokenPakControlClient {
   private readonly http: AxiosInstance;
   private readonly timeoutMs: number;
@@ -431,31 +423,24 @@ export class TokenPakControlClient {
     };
 
     this.http = axios.create({
+      // Only the Node HTTP adapter obeys maxRedirects. A redirect is an error:
+      // another address must not get the credentials or the message.
       adapter: 'http',
+      maxRedirects: 0,
       baseURL: this.baseUrl,
       timeout: this.timeoutMs,
       headers,
-    });
-
-    // Strip Authorization header on cross-origin redirects.
-    this.http.interceptors.request.use((request) => {
-      const requestUrl = this.http.getUri(request);
-      request.beforeRedirect = (options) => {
-        if (!isSameOrigin(requestUrl, options.href)) {
-          for (const name of Object.keys(options.headers)) {
-            if (name.toLowerCase() === 'authorization') {
-              delete options.headers[name];
-            }
-          }
-        }
-      };
-      return request;
     });
   }
 
   private wrapError(err: unknown): TokenPakError {
     if (axios.isAxiosError(err)) {
       const axiosErr = err as AxiosError;
+      const status = axiosErr.response?.status ?? 0;
+      if (status >= 300 && status < 400) {
+        // Without the cause: it holds the target of the redirect.
+        return new TokenPakError(axiosErr.message, status);
+      }
       if (axiosErr.code === 'ECONNREFUSED' || axiosErr.code === 'ENOTFOUND') {
         return new TokenPakConnectionError(this.baseUrl, err);
       }

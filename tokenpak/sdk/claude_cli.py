@@ -66,6 +66,7 @@ class ClaudeCLIAdapter(TokenPakAdapter):
                 headers=headers,
                 data=json.dumps(prepared_request, ensure_ascii=False).encode("utf-8"),
                 timeout=self.timeout_s,
+                allow_redirects=False,  # Another address must not get the request.
             )
         except _requests.exceptions.Timeout as exc:
             raise TokenPakTimeoutError(
@@ -85,7 +86,7 @@ class ClaudeCLIAdapter(TokenPakAdapter):
                 status_code=resp.status_code,
             )
 
-        if not resp.ok:
+        if not resp.ok or resp.status_code >= 300:
             try:
                 err_body = resp.json()
             except Exception:

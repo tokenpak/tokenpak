@@ -709,6 +709,73 @@ def test_wrapping_again_replaces_the_first_wrapper(wrap, is_async, hooks):
     assert (len(first), len(second)) == (0, 1)
 
 
+def _client_with_headers(headers: dict[str, str], **http: Any) -> Any:
+    """Keeps default headers in both places of the official packages."""
+    return SimpleNamespace(
+        base_url="https://provider.invalid",
+        _custom_headers=dict(headers),
+        _client=httpx.Client(headers=headers, **http),
+    )
+
+
+def _sent_headers(client: Any) -> dict[str, str]:
+    """The own headers of a request, built as the official packages do it."""
+    request = client._client.build_request(
+        "POST", "http://proxy.invalid", headers=client._custom_headers
+    )
+    return {key: value for key, value in request.headers.items() if key.startswith("x-")}
+
+
+@pytest.mark.parametrize("copied", [False, True], ids=["same_client", "copy"])
+@pytest.mark.parametrize("wrap", [wrap_anthropic, wrap_openai])
+def test_wrapping_again_removes_the_headers_of_the_first_wrapper(wrap, copied):
+    client = _client_with_headers({"X-Trace": "mine", "X-TokenPak-Agent": "my-agent"})
+    wrap(
+        client,
+        base_url="http://first.invalid",
+        session_id="first",
+        agent_id="first-agent",
+        auth_token="first-token",
+    )
+    assert _sent_headers(client) == {
+        "x-trace": "mine",
+        "x-tokenpak-session": "first",
+        "x-tokenpak-agent": "first-agent",
+        "x-tokenpak-auth": "first-token",
+    }
+    if copied:  # with_options() of both packages: new headers, the same HTTP client.
+        client = SimpleNamespace(
+            base_url=client.base_url,
+            _custom_headers={**client._custom_headers},
+            _client=client._client,
+        )
+    wrap(client, base_url="http://second.invalid", session_id="second")
+    assert _sent_headers(client) == {
+        "x-trace": "mine",
+        "x-tokenpak-session": "second",
+        "x-tokenpak-agent": "my-agent",
+    }
+    wrap(client, base_url="http://third.invalid")
+    assert _sent_headers(client) == {"x-trace": "mine", "x-tokenpak-agent": "my-agent"}
+
+
+@pytest.mark.parametrize("wrap", [wrap_anthropic, wrap_openai])
+def test_wrapping_again_keeps_a_header_that_the_user_changed(wrap):
+    client = _client_with_headers({})
+    wrap(client, session_id="first", auth_token="first-token")
+    for store in (client._custom_headers, client._client.headers):
+        store["X-TokenPak-Session"] = "mine"
+    wrap(client)
+    assert _sent_headers(client) == {"x-tokenpak-session": "mine"}
+
+
+@pytest.mark.parametrize("follow", [False, True])
+@pytest.mark.parametrize("wrap", [wrap_anthropic, wrap_openai])
+def test_a_wrapped_client_keeps_its_redirect_setting(wrap, follow):
+    client = wrap(_client_with_headers({}, follow_redirects=follow))
+    assert client._client.follow_redirects is follow
+
+
 # ---------------------------------------------------------------------------
 # Adapter upgrades (AnthropicAdapter & OpenAIAdapter)
 # ---------------------------------------------------------------------------

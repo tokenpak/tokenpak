@@ -605,7 +605,7 @@ def _handle_http_response(resp: httpx.Response) -> dict[str, Any]:
     typed = parse_control_plane_error(resp.status_code, payload)
     if typed is not None:
         raise typed
-    if resp.status_code >= 300:  # A redirect is no answer either.
+    if resp.status_code >= 300:  # A redirect is no answer either. It is never followed.
         raise TokenPakAdapterError(
             f"TokenPak proxy returned HTTP {resp.status_code}.",
             status_code=resp.status_code,
@@ -662,10 +662,12 @@ class TokenPakClient:
             agent_id=self.agent_id,
         )
         try:
-            resp = self._client.get(self._prefix + path, params=params, headers=hdrs)
+            resp = self._client.get(
+                self._prefix + path, params=params, headers=hdrs, follow_redirects=False
+            )
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"GET {path} timed out after {self.timeout_s}s.") from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise TokenPakAdapterError(f"GET {path} failed: {exc}") from exc
         self.last_reroute = parse_reroute_headers(resp.headers)
         return _handle_http_response(resp)
@@ -684,10 +686,12 @@ class TokenPakClient:
             agent_id=self.agent_id,
         )
         try:
-            resp = self._client.post(self._prefix + path, json=dict(body), headers=hdrs)
+            resp = self._client.post(
+                self._prefix + path, json=dict(body), headers=hdrs, follow_redirects=False
+            )
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"POST {path} timed out after {self.timeout_s}s.") from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise TokenPakAdapterError(f"POST {path} failed: {exc}") from exc
         self.last_reroute = parse_reroute_headers(resp.headers)
         return _handle_http_response(resp)
@@ -854,10 +858,12 @@ class AsyncTokenPakClient:
             agent_id=self.agent_id,
         )
         try:
-            resp = await self._client.get(self._prefix + path, params=params, headers=hdrs)
+            resp = await self._client.get(
+                self._prefix + path, params=params, headers=hdrs, follow_redirects=False
+            )
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"GET {path} timed out after {self.timeout_s}s.") from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise TokenPakAdapterError(f"GET {path} failed: {exc}") from exc
         self.last_reroute = parse_reroute_headers(resp.headers)
         return _handle_http_response(resp)
@@ -876,10 +882,12 @@ class AsyncTokenPakClient:
             agent_id=self.agent_id,
         )
         try:
-            resp = await self._client.post(self._prefix + path, json=dict(body), headers=hdrs)
+            resp = await self._client.post(
+                self._prefix + path, json=dict(body), headers=hdrs, follow_redirects=False
+            )
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"POST {path} timed out after {self.timeout_s}s.") from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise TokenPakAdapterError(f"POST {path} failed: {exc}") from exc
         self.last_reroute = parse_reroute_headers(resp.headers)
         return _handle_http_response(resp)

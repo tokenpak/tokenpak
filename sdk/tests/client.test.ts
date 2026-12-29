@@ -1,85 +1,69 @@
-import axios, { InternalAxiosRequestConfig } from 'axios';
-import { TokenPakHttpClient } from '../src/client';
-import { TokenPakConfig } from '../src/types';
+import http from 'http';
+import { AddressInfo } from 'net';
+import { inspect } from 'util';
+import { TokenPakControlClient, TokenPakError, TokenPakHttpClient } from '../src';
 
-describe('SDK redirect credentials', () => {
-  const baseUrl = 'https://api.example.test';
-  const dummyKey = 'dummy';
-  const createAxios = axios.create;
+describe('a redirect is an error and is not followed', () => {
+  let status = 0;
+  let sent = 0;
+  let received = 0;
+  let baseUrl = '';
+  const servers: http.Server[] = [];
 
-  async function requestConfig(config: TokenPakConfig, path = '/health') {
-    const adapter = jest.fn(async (request: InternalAxiosRequestConfig) => ({
-      data: {},
-      status: 200,
-      statusText: 'OK',
-      headers: {},
-      config: request,
-    }));
-    const create = jest.spyOn(axios, 'create').mockImplementation((options) =>
-      createAxios({ ...options, adapter })
-    );
-
-    const client = new TokenPakHttpClient({ baseUrl, ...config });
-    await client.get(path);
-
-    expect(create).toHaveBeenCalledWith(expect.objectContaining({ adapter: 'http' }));
-    expect(adapter).toHaveBeenCalledTimes(1);
-    return adapter.mock.calls[0][0];
+  async function listen(handler: http.RequestListener): Promise<string> {
+    const server = http.createServer(handler);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   }
 
-  function applyRedirectPolicy(
-    request: InternalAxiosRequestConfig,
-    href: string,
-    headers: Record<string, string>
-  ) {
-    request.beforeRedirect!(
-      { href, headers },
-      { headers: {}, statusCode: 302 },
-      { headers: {}, url: baseUrl, method: 'GET' }
-    );
-  }
-
-  afterEach(() => jest.restoreAllMocks());
-
-  test('keeps the configured key on a same-origin redirect', async () => {
-    const request = await requestConfig({ apiKey: dummyKey });
-    expect(request.headers.get('X-API-Key')).toBe(dummyKey);
-
-    const headers = { 'X-API-Key': dummyKey };
-    applyRedirectPolicy(request, 'https://API.example.test:443/status', headers);
-    expect(headers).toEqual({ 'X-API-Key': dummyKey });
+  beforeAll(async () => {
+    const other = await listen((_req, res) => {
+      received += 1;
+      res.end('{}');
+    });
+    baseUrl = await listen((req, res) => {
+      req.resume();
+      sent += 1;
+      const target = `${other}/next?key=in-the-target`;
+      res.writeHead(status, { Location: target });
+      res.end(`Go to ${target}`);
+    });
   });
 
-  test.each([
-    'https://other.example.test/status',
-    'https://child.api.example.test/status',
-    'https://api.example.test:444/status',
-    'http://api.example.test/status',
-    'invalid URL',
-  ])('strips a caller-supplied API key for destination %s', async (destination) => {
-    const headers = { 'x-ApI-kEy': dummyKey, 'X-Trace': 'dummy-trace' };
-    const request = await requestConfig({ headers });
-    expect(request.headers.get('X-API-Key')).toBe(dummyKey);
-
-    const redirectedHeaders = { ...headers };
-    applyRedirectPolicy(request, destination, redirectedHeaders);
-    expect(redirectedHeaders).toEqual({ 'X-Trace': 'dummy-trace' });
-
-    applyRedirectPolicy(request, baseUrl + '/status', redirectedHeaders);
-    expect(redirectedHeaders).toEqual({ 'X-Trace': 'dummy-trace' });
+  beforeEach(() => {
+    sent = received = 0;
   });
 
-  test('uses the absolute request origin independently of an explicit Host header', async () => {
-    const request = await requestConfig(
-      { apiKey: dummyKey, headers: { Host: 'api.example.test' } },
-      'https://service.example.test/health'
-    );
-    const headers = { 'X-API-Key': dummyKey };
+  afterAll(() => servers.forEach((server) => server.close()));
 
-    applyRedirectPolicy(request, 'https://service.example.test/status', headers);
-    expect(headers).toEqual({ 'X-API-Key': dummyKey });
+  const messages = [{ role: 'user', content: 'private' }];
+  const config = { headers: { 'X-Own-Key': 'fixture' } };
+  const control = () => new TokenPakControlClient({ baseUrl, ...config });
+  const plain = () => new TokenPakHttpClient({ baseUrl, ...config });
+  const calls: Array<[string, () => Promise<unknown>]> = [
+    ['get', () => plain().get('/health')],
+    ['post', () => plain().post('/compress', { text: 'private' })],
+    ['health', () => control().health()],
+    ['status', () => control().status()],
+    ['stats', () => control().stats()],
+    ['savings', () => control().savings()],
+    ['forecast', () => control().forecast({ model: 'example', messages })],
+    ['reroute', () => control().reroute({ model: 'example', messages })],
+    ['sessionEconomics', () => control().sessionEconomics()],
+    ['countTokens', () => control().countTokens({ model: 'example', messages })],
+    ['cacheAudit', () => control().cacheAudit()],
+    ['handoffs', () => control().handoffs()],
+  ];
 
-    applyRedirectPolicy(request, baseUrl + '/status', headers);
-    expect(headers).toEqual({});
+  describe.each([301, 302, 303, 307, 308])('HTTP %d', (code) => {
+    test.each(calls)('%s', async (_name, call) => {
+      status = code;
+      const error = await call().catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(TokenPakError);
+      expect((error as TokenPakError).statusCode).toBe(code);
+      expect(inspect(error, { depth: 9 })).not.toContain('in-the-target');
+      expect([sent, received]).toEqual([1, 0]);
+    });
   });
 });

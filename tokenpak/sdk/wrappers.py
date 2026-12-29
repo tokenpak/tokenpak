@@ -47,28 +47,55 @@ def _extract_error_payload(exc: BaseException) -> tuple[Optional[int], Any]:
     return (int(status) if status is not None else None), body
 
 
-def _inject_default_headers(client: Any, headers: Mapping[str, str]) -> None:
-    """Attach TokenPak session/agent/auth headers to an Anthropic or OpenAI SDK client."""
-    if not headers:
-        return
-    # Official anthropic/openai SDK clients expose _custom_headers and _client.headers
-    custom = getattr(client, "_custom_headers", None)
-    if isinstance(custom, dict):
-        custom.update(headers)
-    http_client = getattr(client, "_client", None)
-    if http_client is not None and hasattr(http_client, "headers"):
-        try:
-            http_client.headers.update(headers)
-        except Exception:
-            pass
-    default_hdrs = getattr(client, "default_headers", None)
-    if isinstance(default_hdrs, dict):
-        default_hdrs.update(headers)
+class _TokenPakHeader(str):
+    """A default header that a wrapper set. A copy of the client keeps this mark."""
+
+    before: Optional[str] = None  # The value of the user that it replaced.
 
 
 def _own(function: Any, name: str, default: Any = None) -> Any:
     """What a wrapper noted on ``function``. A mock has every other attribute too."""
     return getattr(function, "__dict__", {}).get(name, default)
+
+
+def _set_default_headers(client: Any, headers: Mapping[str, str]) -> None:
+    """Give a client these TokenPak headers in place of those of an earlier wrapper.
+
+    What the user set stays, or comes back.
+    """
+    # Official anthropic/openai SDK clients expose _custom_headers and _client.headers
+    for name in ("_custom_headers", "default_headers"):
+        store = getattr(client, name, None)
+        if not isinstance(store, dict):
+            continue
+        for key, value in list(store.items()):
+            if isinstance(value, _TokenPakHeader):
+                if value.before is None:
+                    del store[key]
+                else:
+                    store[key] = value.before
+        for key, value in headers.items():
+            marked = _TokenPakHeader(value)
+            marked.before = store.get(key)
+            store[key] = marked
+
+    http_client = getattr(client, "_client", None)
+    if http_client is None or not hasattr(http_client, "headers"):
+        return
+    try:
+        # httpx keeps bytes, so the note is on its client, which copies share.
+        current = http_client.headers
+        for key, (value, before) in _own(http_client, "_tokenpak_headers", {}).items():
+            if current.get(key) == value:
+                if before is None:
+                    del current[key]
+                else:
+                    current[key] = before
+        note = {key: (value, current.get(key)) for key, value in headers.items()}
+        current.update(headers)
+        http_client._tokenpak_headers = note
+    except Exception:
+        pass
 
 
 def _attach_response_hook(
@@ -200,7 +227,7 @@ def _wrap_client_common(
         hdrs["X-TokenPak-Agent"] = agent_id
     if auth_token:
         hdrs["X-TokenPak-Auth"] = auth_token
-    _inject_default_headers(client, hdrs)
+    _set_default_headers(client, hdrs)
 
     client.tokenpak_last_reroute = None
     client.tokenpak = TokenPakClient(

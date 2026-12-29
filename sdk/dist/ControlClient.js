@@ -237,14 +237,6 @@ function prependTipDirective(text, options) {
     const prefix = tipDirective(options);
     return text ? `${prefix} ${text}` : prefix;
 }
-function isSameOrigin(requestUrl, redirectUrl) {
-    try {
-        return new URL(requestUrl).origin === new URL(redirectUrl).origin;
-    }
-    catch {
-        return false;
-    }
-}
 class TokenPakControlClient {
     constructor(config = {}) {
         this.baseUrl = (config.baseUrl ?? exports.DEFAULT_PROXY_URL).replace(/\/+$/, '');
@@ -259,29 +251,23 @@ class TokenPakControlClient {
             ...config.headers,
         };
         this.http = axios_1.default.create({
+            // Only the Node HTTP adapter obeys maxRedirects. A redirect is an error:
+            // another address must not get the credentials or the message.
             adapter: 'http',
+            maxRedirects: 0,
             baseURL: this.baseUrl,
             timeout: this.timeoutMs,
             headers,
-        });
-        // Strip Authorization header on cross-origin redirects.
-        this.http.interceptors.request.use((request) => {
-            const requestUrl = this.http.getUri(request);
-            request.beforeRedirect = (options) => {
-                if (!isSameOrigin(requestUrl, options.href)) {
-                    for (const name of Object.keys(options.headers)) {
-                        if (name.toLowerCase() === 'authorization') {
-                            delete options.headers[name];
-                        }
-                    }
-                }
-            };
-            return request;
         });
     }
     wrapError(err) {
         if (axios_1.default.isAxiosError(err)) {
             const axiosErr = err;
+            const status = axiosErr.response?.status ?? 0;
+            if (status >= 300 && status < 400) {
+                // Without the cause: it holds the target of the redirect.
+                return new types_1.TokenPakError(axiosErr.message, status);
+            }
             if (axiosErr.code === 'ECONNREFUSED' || axiosErr.code === 'ENOTFOUND') {
                 return new types_1.TokenPakConnectionError(this.baseUrl, err);
             }

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import math
 from typing import Any
 from unittest.mock import Mock
@@ -24,6 +25,9 @@ from tokenpak.sdk import (
     parse_reroute_headers,
     tip_directive,
 )
+from tokenpak.sdk.claude_cli import ClaudeCLIAdapter
+from tokenpak.sdk.generic import GenericAdapter
+from tokenpak.sdk.openclaw import OpenClawAdapter
 
 BOTH = pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 
@@ -138,15 +142,104 @@ def test_a_refusal_keeps_its_own_recommendation(is_async):
     assert isinstance(results[0][0], TokenPakAdapterError) and results[0][1].should_reroute
 
 
-@BOTH
-@pytest.mark.parametrize("status", [301, 302, 307, 308])
-def test_a_redirect_is_no_answer(status, is_async):
-    def respond(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(status, headers={"Location": "http://other.invalid/"})
+_TARGET = "http://other.invalid/next?key=in-the-target"
+_REDIRECTS = pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
 
-    _, results = _calls(is_async, respond, "health", base_url="http://proxy.invalid")
-    assert isinstance(results[0][0], TokenPakAdapterError)
-    assert results[0][0].status_code == status
+
+def _is_redirect_error(error: Any, status: int) -> bool:
+    text = f"{error} {error!r} {error.__cause__!r}"
+    return error.status_code == status and "other.invalid" not in text and "key=" not in text
+
+
+@BOTH
+@_REDIRECTS
+def test_a_redirect_is_no_answer_and_is_not_followed(status, is_async):
+    sent = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.host)
+        return httpx.Response(status, headers={"Location": _TARGET})
+
+    kind: Any = httpx.AsyncClient if is_async else httpx.Client
+    http = kind(
+        transport=httpx.MockTransport(respond),
+        headers={"X-Own-Key": "fixture"},
+        follow_redirects=True,
+    )
+    client: Any = (AsyncTokenPakClient if is_async else TokenPakClient)(
+        "http://proxy.invalid", http_client=http
+    )
+    message = [{"role": "user", "content": "private"}]
+    calls: list[tuple[str, tuple[Any, ...]]] = [
+        ("health", ()),
+        ("status", ()),
+        ("stats", ()),
+        ("savings", ()),
+        ("cache_audit", ()),
+        ("list_handoffs", ()),
+        ("session_economics", ()),
+        ("forecast", ("example", message)),
+        ("reroute", ("example", message)),
+    ]
+    if not is_async:
+        calls.append(("count_tokens", ("example", message)))
+    for name, args in calls:
+        with pytest.raises(TokenPakAdapterError) as caught:
+            pending = getattr(client, name)(*args)
+            if is_async:
+                asyncio.run(pending)
+        assert _is_redirect_error(caught.value, status), name
+    assert sent == ["proxy.invalid"] * len(calls)
+    assert http.follow_redirects is True  # The setting of the user stays.
+
+
+@BOTH
+def test_a_redirect_with_a_malformed_target_has_the_typed_error(is_async):
+    def respond(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(307, headers={"Location": "other:next?key=in-the-target"})
+
+    _, results = _calls(
+        is_async, respond, "health", "session_economics", base_url="http://p.invalid"
+    )
+    for error, _ in results:
+        assert isinstance(error, TokenPakAdapterError) and "key=" not in str(error)
+
+
+@_REDIRECTS
+@pytest.mark.parametrize(
+    ("adapter", "method"),
+    [
+        (AnthropicAdapter, "send"),
+        (OpenAIAdapter, "send"),
+        (OpenAIAdapter, "send_responses"),
+        (GenericAdapter, "send"),
+        (ClaudeCLIAdapter, "send"),
+        (OpenClawAdapter, "send"),
+    ],
+)
+def test_an_adapter_does_not_follow_a_redirect(adapter, method, status, monkeypatch):
+    sent = []
+
+    def respond(_self: Any, request: Any, **_: Any) -> requests.Response:
+        sent.append(request.url)
+        answer = requests.Response()
+        answer.status_code = status if len(sent) == 1 else 200
+        answer.headers["Location"] = _TARGET
+        answer.raw = io.BytesIO(b"{}")
+        answer.url, answer.request = request.url, request
+        return answer
+
+    def respond_httpx(_self: Any, request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        return httpx.Response(status, headers={"Location": _TARGET}, json={})
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", respond)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond_httpx)
+    client = adapter(base_url="http://proxy.invalid", api_key="fixture")
+    with pytest.raises(TokenPakAdapterError) as caught:
+        getattr(client, method)({"model": "example", "messages": []})
+    assert _is_redirect_error(caught.value, status)
+    assert len(sent) == 1 and sent[0].startswith("http://proxy.invalid/")
 
 
 @pytest.mark.parametrize("bad", ["nan", "inf", "-Infinity", "1e999", "much"])

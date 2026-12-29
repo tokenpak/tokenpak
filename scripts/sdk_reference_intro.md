@@ -156,6 +156,10 @@ recommendation, or when the request got no answer. Concurrent operations can upd
 it. For independent attribution use separate client instances. In contrast,
 `tokenpak_last_reroute` of a wrapped provider client keeps the last recommendation.
 
+The clients and adapters never follow a redirect, also when your HTTP client does. The
+answer is a `TokenPakAdapterError` with its `status_code`, so your message and
+credentials go to no other address.
+
 ## Handle a policy response
 
 The clients raise a typed error when TokenPak refuses a request (HTTP 402 or 503).
@@ -163,7 +167,7 @@ The clients raise a typed error when TokenPak refuses a request (HTTP 402 or 503
 packages, also for `parse`, `beta`, batches and streams. An error of the provider keeps
 its own type. Use `with_options()` or `copy()` before you wrap a client: these make a
 new client that is not wrapped. If you wrap a client again, the new settings replace
-the earlier ones. Use `parse_control_plane_error` directly when you already have a
+the earlier ones, also the token and the session. Headers that you set yourself stay. Use `parse_control_plane_error` directly when you already have a
 status and a JSON body.
 
 `SpendGuardBlockedError.retryable` says whether the same request can still pass. It is

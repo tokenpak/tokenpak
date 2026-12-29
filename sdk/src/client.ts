@@ -16,14 +16,6 @@ const DEFAULT_BASE_URL = 'http://localhost:8000';
 const DEFAULT_TIMEOUT_MS = 30_000;
 const API_KEY_HEADER = 'X-API-Key';
 
-function isSameOrigin(requestUrl: string, redirectUrl: string): boolean {
-  try {
-    return new URL(requestUrl).origin === new URL(redirectUrl).origin;
-  } catch {
-    return false;
-  }
-}
-
 export class TokenPakHttpClient {
   private readonly http: AxiosInstance;
   private readonly timeoutMs: number;
@@ -34,8 +26,10 @@ export class TokenPakHttpClient {
     this.timeoutMs = config.timeout ?? DEFAULT_TIMEOUT_MS;
 
     this.http = axios.create({
-      // Axios runs beforeRedirect on its Node HTTP adapter.
+      // Only the Node HTTP adapter obeys maxRedirects. A redirect is an error:
+      // another address must not get the credentials or the message.
       adapter: 'http',
+      maxRedirects: 0,
       baseURL: this.baseUrl,
       timeout: this.timeoutMs,
       headers: {
@@ -43,21 +37,6 @@ export class TokenPakHttpClient {
         ...(config.apiKey ? { [API_KEY_HEADER]: config.apiKey } : {}),
         ...config.headers,
       },
-    });
-
-    this.http.interceptors.request.use((request) => {
-      // Use the original request URL, independent of any Host header.
-      const requestUrl = this.http.getUri(request);
-      request.beforeRedirect = (options) => {
-        if (!isSameOrigin(requestUrl, options.href)) {
-          for (const name of Object.keys(options.headers)) {
-            if (name.toLowerCase() === API_KEY_HEADER.toLowerCase()) {
-              delete options.headers[name];
-            }
-          }
-        }
-      };
-      return request;
     });
   }
 
@@ -86,6 +65,11 @@ export class TokenPakHttpClient {
   private wrapError(err: unknown): TokenPakError {
     if (axios.isAxiosError(err)) {
       const axiosErr = err as AxiosError;
+      const status = axiosErr.response?.status ?? 0;
+      if (status >= 300 && status < 400) {
+        // Without the cause: it holds the target of the redirect.
+        return new TokenPakError(axiosErr.message, status);
+      }
       if (axiosErr.code === 'ECONNREFUSED' || axiosErr.code === 'ENOTFOUND') {
         return new TokenPakConnectionError(this.baseUrl, err);
       }
