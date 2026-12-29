@@ -115,6 +115,29 @@ GUARD_TABLE_SPECS: dict[str, _TableSpec] = {
     ),
 }
 
+_SESSION_GRANTS = frozenset(
+    {
+        "session_id",
+        "fleet_id",
+        "agent_id",
+        "granted_at",
+        "expires_at",
+        "granted_by_pending_id",
+        "grant_kind",
+        "max_cost_usd_remaining",
+    }
+)
+
+# Tables that only an earlier Guard wrote. No present code reads or writes them, so one
+# is accepted beside the tables above, but alone it does not identify a Guard database.
+RETIRED_GUARD_TABLE_SPECS: dict[str, _TableSpec] = {
+    "session_grants": _TableSpec(
+        required=_SESSION_GRANTS,
+        allowed=_SESSION_GRANTS | {"remaining_count"},
+        pk=("session_id", "fleet_id", "agent_id"),
+    ),
+}
+
 
 def verify_companion_guard_tables(connection: sqlite3.Connection) -> bool:
     """Return True iff every non-internal table in *connection* matches a known Guard schema."""
@@ -124,7 +147,8 @@ def verify_companion_guard_tables(connection: sqlite3.Connection) -> bool:
         if not str(row[0]).startswith("sqlite_")
     ]
     for raw_name in tables:
-        spec = GUARD_TABLE_SPECS.get(raw_name.lower())
+        name = raw_name.lower()
+        spec = GUARD_TABLE_SPECS.get(name) or RETIRED_GUARD_TABLE_SPECS.get(name)
         if spec is None:
             return False
         quoted = raw_name.replace('"', '""')
