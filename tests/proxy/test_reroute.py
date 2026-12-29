@@ -1689,3 +1689,19 @@ def test_a_warm_one_hour_session_continues(tmp_path: Path):
     decision = _decide({"model": OPUS}, db, horizon_turns_override=6)
     assert decision.action == "continue"
     assert decision.savings_usd < 0
+
+
+@pytest.mark.parametrize("name", ["config.json", "config.yaml"])
+@pytest.mark.parametrize(
+    "value, on",
+    [("0", False), ("1", True), ("false", False), ('"0"', False), ("true", True)]
+    + [(other, True) for other in ("null", "2", "-1", "0.5", '"unknown"', "[]", "{}")],
+)
+def test_zero_in_the_settings_turns_a_switch_off(tmp_path, monkeypatch, name, value, on):
+    for variable in ("ENABLED", "MODE", "WRITE_HANDOFF"):
+        monkeypatch.delenv(f"TOKENPAK_REROUTE_{variable}", raising=False)
+    path = tmp_path / name
+    path.write_text('{"reroute": {"write_handoff_pak": %s}}' % value, encoding="utf-8")
+    assert load_reroute_config(path).write_handoff_pak is on
+    path.write_text('{"reroute": {"enabled": %s}}' % value, encoding="utf-8")
+    assert (load_reroute_config(path).mode != "off") is on

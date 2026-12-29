@@ -253,6 +253,8 @@ class RerouteConfig:
 def _parse_bool(val: Any, default: bool) -> bool:
     if isinstance(val, bool):
         return val
+    if type(val) is int and val in (0, 1):
+        return val == 1  # a settings file can have 0 or 1 without quotes
     if isinstance(val, str):
         low = val.strip().lower()
         if low in ("1", "true", "yes", "on"):
