@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
@@ -409,3 +410,24 @@ def test_the_names_of_the_open_files_are_read_only_without_a_count(
     monkeypatch.setattr(readiness, "os", system)
     monkeypatch.setitem(sys.modules, "resource", limits)
     assert readiness._open_files() == share
+
+
+@pytest.mark.parametrize(
+    "error, answer",
+    [
+        (errno.EMFILE, (503, ["too_many_open_files"], "degraded")),
+        (errno.ENFILE, (503, ["too_many_open_files"], "degraded")),
+        (errno.EACCES, (200, [], "ok")),
+        (errno.ENOENT, (200, [], "ok")),
+    ],
+)
+def test_a_proxy_without_a_free_file_is_not_ready(proxy, monkeypatch, error, answer):
+    # Linux before 6.2 has no count, and the names cannot be read without a free file.
+    def listdir(_path):
+        raise OSError(error, "test")
+
+    system = SimpleNamespace(stat=lambda _path: SimpleNamespace(st_size=0), listdir=listdir)
+    limits = SimpleNamespace(RLIMIT_NOFILE=7, getrlimit=lambda _name: (100, 100))
+    monkeypatch.setattr(readiness, "os", system)
+    monkeypatch.setitem(sys.modules, "resource", limits)
+    assert proxy.state() == answer
