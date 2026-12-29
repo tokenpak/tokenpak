@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -1786,7 +1787,7 @@ def test_archive_leaf_directory_preserves_existing_archive_and_both_homes(
     _filesystem_failure_receipt(capsys, "backup destination must be a regular file", leaf)
 
 
-def test_working_archive_file_link_receives_backup(homes, tmp_path, monkeypatch):
+def test_archive_file_link_keeps_its_target(homes, tmp_path, monkeypatch):
     legacy, canonical = homes
     canonical.mkdir()
     fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
@@ -1801,8 +1802,136 @@ def test_working_archive_file_link_receives_backup(homes, tmp_path, monkeypatch)
     _make_symlink(leaf, target)
     assert run(apply=True) == 0
     assert Path(_readlink(leaf)) == target
-    assert target.read_bytes() == b'{"id":"new"}\n'
+    assert target.read_bytes() == b'{"id":"earlier"}\n'
+    [saved] = set(canonical.glob(f"backups/home-migrate-*/{active.name}")) - {leaf}
+    assert saved.read_bytes() == b'{"id":"new"}\n'
     assert active.read_bytes() == b'{"id":"new"}\n{"id":"old"}\n'
+
+
+@pytest.mark.parametrize("kind", ["jsonl", "sqlite", "side"])
+def test_applies_in_one_second_keep_every_archive(homes, monkeypatch, capsys, kind):
+    legacy, canonical = homes
+    canonical.mkdir()
+    fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
+    monkeypatch.setattr(home_migrate.time, "gmtime", lambda *_: fixed)
+    insert = "INSERT INTO example VALUES (?)"
+    if kind == "sqlite":
+        rel, ddl = "telemetry.db", "CREATE TABLE example (id INTEGER PRIMARY KEY)"
+        make_db(legacy / rel, ddl, [(insert, (1,))])
+        make_db(canonical / rel, ddl, [(insert, (2,))])
+    elif kind == "side":
+        rel = "fleet.yaml.legacy"
+        (legacy / "fleet.yaml").write_text("mine: first\n")
+        (canonical / "fleet.yaml").write_text("mine: canonical\n")
+        (canonical / rel).write_text("mine: earlier side copy\n")
+    else:
+        rel = "requests.jsonl"
+        (legacy / rel).write_text('{"id":1}\n')
+        (canonical / rel).write_text('{"id":2}\n')
+    code = EXIT_FAILURE if kind == "side" else 0
+    assert run(apply=True) == code
+    [first] = canonical.glob(f"backups/home-migrate-*/{rel}")
+    saved = first.read_bytes()
+    if kind == "sqlite":
+        with contextlib.closing(sqlite3.connect(legacy / rel)) as conn, conn:
+            conn.execute(insert, (3,))
+    elif kind == "side":
+        (legacy / "fleet.yaml").write_text("mine: second\n")
+    else:
+        (legacy / rel).write_text('{"id":3}\n')
+    before = (
+        count(canonical / rel, "example") if kind == "sqlite" else (canonical / rel).read_bytes()
+    )
+    capsys.readouterr()
+    assert run(apply=True) == code
+    assert first.read_bytes() == saved
+    [second] = set(canonical.glob(f"backups/home-migrate-*/{rel}")) - {first}
+    assert (count(second, "example") if kind == "sqlite" else second.read_bytes()) == before
+    assert f"Backups of every changed target: {second.parent}\n" in capsys.readouterr().out
+
+
+def test_one_run_reports_all_its_archives(homes, monkeypatch, capsys):
+    """The first target finds its place free, the second one does not."""
+    legacy, canonical = homes
+    canonical.mkdir()
+    fixed = time.strptime("20260102T030405Z", "%Y%m%dT%H%M%SZ")
+    monkeypatch.setattr(home_migrate.time, "gmtime", lambda *_: fixed)
+    for name in ("history.jsonl", "requests.jsonl"):
+        (legacy / name).write_text('{"id":1}\n')
+        (canonical / name).write_text('{"id":2}\n')
+    earlier = canonical / "backups" / "home-migrate-20260102T030405Z" / "requests.jsonl"
+    earlier.parent.mkdir(parents=True)
+    earlier.write_text("earlier")
+    assert run(apply=True) == 0
+    assert earlier.read_text() == "earlier"
+    assert len(list(canonical.glob("backups/*/*.jsonl"))) == 3
+    assert f"Backups of every changed target: {canonical / 'backups'}\n" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires FIFOs")
+@pytest.mark.parametrize("linked", [False, True], ids=["fifo", "link"])
+@pytest.mark.parametrize("apply", [False, True], ids=["plan", "apply"])
+@pytest.mark.parametrize(
+    ("home", "rel"),
+    [
+        (".tpk", "requests.jsonl"),
+        (".tpk", "license.json"),
+        (".tpk", "config.yaml"),
+        (".tpk", "telemetry.db"),
+        (".tpk", "companion/z.txt"),
+        (".tpk", "fleet.yaml.legacy"),
+        (".tpk", "config.yaml.legacy"),
+        (".tpk", "recall.db.legacy"),
+        (".tokenpak", "requests.jsonl"),
+        (".tokenpak", "telemetry.db"),
+    ],
+)
+def test_special_file_is_reported_and_never_opened(homes, tmp_path, home, rel, apply, linked):
+    legacy, canonical = homes
+    canonical.mkdir()
+    name = rel.removesuffix(".legacy")
+    if name == "recall.db":
+        rel, name = f"companion/{rel}", f"companion/{name}"
+        _fts_db(legacy / name, ["legacy"])
+        _fts_db(canonical / name, ["canonical"])
+    for root in (legacy, canonical):
+        (root / rel).parent.mkdir(exist_ok=True)
+    (legacy / "alert_state.json").write_text("{}")
+    if name != rel and "recall" not in name:
+        (legacy / name).write_bytes(b"mine: legacy\nextra: true\n")
+        (canonical / name).write_bytes(b"mine: canonical\n")
+    elif home == ".tpk" and name == rel:
+        if name.endswith(".db"):
+            make_db(legacy / name, "CREATE TABLE sample (body TEXT)")
+        else:
+            (legacy / name).write_bytes(b"legacy\n")
+    elif home == ".tokenpak":
+        (canonical / name).write_bytes(b"canonical\n")
+    special = tmp_path / "fifo" if linked else tmp_path / home / rel
+    os.mkfifo(special)
+    if linked:
+        if home == ".tokenpak":
+            pytest.skip("a link in the legacy home is recreated and not followed")
+        (tmp_path / home / rel).symlink_to(special)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}
+    code = (
+        "import argparse, sys; from tokenpak.cli.commands import home_migrate as m; "
+        "m.busy_reasons = lambda *a, **k: []; "
+        f"sys.exit(m.run(argparse.Namespace(apply={apply}, as_json=True)))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**env, "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == (EXIT_FAILURE if apply else 0), proc.stderr
+    report = json.loads(proc.stdout)
+    [conflict] = report["unresolved"]
+    assert conflict["path"] == name and "is a FIFO, socket or device" in conflict["detail"]
+    assert stat.S_ISFIFO((tmp_path / home / rel).stat().st_mode)
+    assert (canonical / "alert_state.json").exists() == apply  # The rest still moves.
 
 
 @pytest.mark.parametrize("obstacle", ["side", "backup", "source-directory"])
@@ -3864,3 +3993,50 @@ def test_doctor_reads_every_proxy_port_setting(
         assert "TOKENPAK_PORT=" not in env_text
     else:
         assert f"TOKENPAK_PORT={shown} is not a port" in env_text
+
+
+@pytest.mark.parametrize("apply", [False, True], ids=["plan", "apply"])
+@pytest.mark.parametrize(
+    "rel",
+    [
+        ".tpk/requests.jsonl",
+        ".tpk/fleet.yaml.legacy",
+        ".tpk/config.yaml.legacy",
+        ".tpk/recall.db.legacy",
+        ".tokenpak/requests.jsonl",
+    ],
+)
+def test_special_file_is_reported_on_every_platform(homes, monkeypatch, capsys, rel, apply):
+    """As above, with a file that only claims to be a FIFO, so nothing can block."""
+    legacy, canonical = homes
+    special = legacy.parent / rel
+    name = special.name.removesuffix(".legacy")
+    if name.endswith(".db"):
+        name = f"companion/{name}"
+        special = canonical / f"{name}.legacy"
+        _fts_db(legacy / name, ["legacy"])
+        _fts_db(canonical / name, ["canonical"])
+    else:
+        canonical.mkdir()
+        (legacy / name).write_bytes(b"mine: legacy\nextra: true\n")
+        (canonical / name).write_bytes(b"mine: canonical\n")
+    if not special.exists():
+        special.write_bytes(b"special")
+    before = tree_hash(legacy), tree_hash(canonical)
+    real = Path.stat
+
+    def fifo(path, *args, **kwargs):
+        result = real(path, *args, **kwargs)
+        if path != special:
+            return result
+        return os.stat_result((stat.S_IFIFO | 0o600, *result[1:]))
+
+    monkeypatch.setattr(Path, "stat", fifo)
+    assert run(apply=apply, as_json=True) == (EXIT_FAILURE if apply else 0)
+    [conflict] = json.loads(capsys.readouterr().out)["unresolved"]
+    assert conflict["path"] == name and "is a FIFO, socket or device" in conflict["detail"]
+    monkeypatch.undo()
+    (canonical / "home-migrated.json").unlink(missing_ok=True)
+    # A database is backed up before the merge is tried.
+    shutil.rmtree(canonical / "backups", ignore_errors=True)
+    assert (tree_hash(legacy), tree_hash(canonical)) == before

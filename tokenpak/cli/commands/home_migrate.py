@@ -23,7 +23,8 @@ Rules, in one place:
   stores are never mixed. A store that continues the other one is kept or taken as a
   whole. Two stores with different histories are a conflict.
 * Every target file is backed up under ``<canonical>/backups/home-migrate-<utc>/``
-  immediately before it is first modified.
+  immediately before it is first modified. A backup never replaces an earlier one:
+  when the place is taken, the run goes on in a new ``home-migrate-<utc>-<random>/``.
 * The default is a dry run. ``--apply`` writes, and only while TokenPak is idle and
   no other ``--apply`` runs (:func:`_apply_lock`).
 * Only a clean apply is a finished migration. Any conflict (or a merge that kept
@@ -264,10 +265,14 @@ class _Ctx:
     stamp: str
     items: list[Item] = field(default_factory=list)
     backed_up: set[Path] = field(default_factory=set)
+    #: Archives this run wrote to. The last one takes the next backup.
+    archives: list[Path] = field(default_factory=list)
     counter: int = 0
 
     @property
     def backup_root(self) -> Path:
+        if self.archives:
+            return self.archives[-1]
         return self.canonical / "backups" / f"home-migrate-{self.stamp}"
 
     def tmp(self, suffix: str = "") -> Path:
@@ -296,6 +301,15 @@ def _write_stat(path: Path) -> Optional[os.stat_result]:
         if os.path.lexists(path):
             raise FileNotFoundError(errno.ENOENT, f"destination is a dangling link: {path}")
         return None
+
+
+def _is_special(path: Path) -> bool:
+    """A FIFO, socket or device, also behind a link. Opening one can block for good."""
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        return False  # The caller meets the same error and reports it.
+    return not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))
 
 
 def _mkdirs(path: Path) -> None:
@@ -362,11 +376,17 @@ def _backup(dest: Path, ctx: _Ctx) -> None:
     if not ctx.apply or dest in ctx.backed_up or _write_stat(dest) is None:
         return
     rel = dest.relative_to(ctx.canonical)
-    target = ctx.backup_root / rel
+    root = ctx.backup_root
+    target = root / rel
     _mkdirs(target.parent)
     existing = _write_stat(target)
-    if existing is not None and not stat.S_ISREG(existing.st_mode):
-        raise OSError(errno.EINVAL, "backup destination must be a regular file", str(target))
+    if existing is not None:
+        if not stat.S_ISREG(existing.st_mode):
+            raise OSError(errno.EINVAL, "backup destination must be a regular file", str(target))
+        # A run in the same second, or a link, put a file here. Keep it.
+        root = Path(tempfile.mkdtemp(prefix=f"{root.name}-", dir=root.parent))
+        target = root / rel
+        _mkdirs(target.parent)
     if _is_sqlite(dest):
         src = sqlite3.connect(str(dest), timeout=1.0)
         try:
@@ -381,6 +401,8 @@ def _backup(dest: Path, ctx: _Ctx) -> None:
         shutil.copy2(dest, target)
     os.chmod(target, _private_mode(dest) or 0o600)
     ctx.backed_up.add(dest)
+    if root not in ctx.archives:
+        ctx.archives.append(root)
 
 
 # --------------------------------------------------------------------------
@@ -649,6 +671,8 @@ def _database_beside(snap: Path, dest: Path, rel: str, ctx: _Ctx, reason: str) -
     For a database that is not merged row by row, as for any other file that differs.
     """
     side = dest.with_name(dest.name + _LEGACY_SUFFIX)
+    if _is_special(side):
+        return Item(rel, CONFLICT, f"{reason}; canonical kept, {side.name} {_SPECIAL}")
     detail = f"{reason}; canonical kept, legacy copy beside it as {side.name}"
     if side.exists() and _is_sqlite_content(side) and _digest_path(side) == _digest_path(snap):
         return Item(rel, CONFLICT, detail, side=side.name)
@@ -919,6 +943,7 @@ def _copy_file(src: Path, dest: Path, ctx: _Ctx, *, force_private: bool = False)
     os.replace(tmp, dest)
 
 
+_SPECIAL = "is a FIFO, socket or device; nothing copied"
 _BROKEN_LINK = "canonical entry is a broken symbolic link"
 _DANGLING_ENTRY = "canonical entry is a dangling junction or link; nothing copied"
 
@@ -941,6 +966,9 @@ def _process_file(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Item:
     name = src.name
     if name.endswith(".log"):
         return Item(rel, SKIP_LOG, "logs are not carried over")
+    for path, which in ((src, "legacy"), (dest, "canonical")):
+        if _is_special(path):
+            return Item(rel, CONFLICT, f"{which} entry {_SPECIAL}")
     if _is_dangling(src):
         return Item(rel, CONFLICT, "legacy entry is a dangling junction or link")
     if _is_dangling(dest):
@@ -980,6 +1008,8 @@ def _keep_beside(
     The item stays unresolved: the user decides what, if anything, to carry over.
     """
     side = dest.with_name(dest.name + _LEGACY_SUFFIX)
+    if _is_special(side):
+        return Item(rel, CONFLICT, f"{kept}; {side.name} {_SPECIAL}")
     detail = f"{kept}; legacy copy beside it as {side.name}"
     if side.exists() and filecmp.cmp(src, side, shallow=False):
         return Item(rel, CONFLICT, detail, side=side.name)
@@ -1269,6 +1299,9 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
         return _keep_beside(
             src, dest, rel, ctx, kept=f"{count} not added: canonical is a link, kept as it is"
         )
+    side = dest.with_name(dest.name + _LEGACY_SUFFIX)
+    if differ and _is_special(side):
+        return _keep_beside(src, dest, rel, ctx)
     merged, rewrite = _merged_text(text, new, old, missing)
     if merged is None:
         return _keep_beside(
@@ -1286,7 +1319,6 @@ def _merge_config(src: Path, dest: Path, rel: str, ctx: _Ctx) -> Optional[Item]:
         detail += " (file rewritten as plain YAML; comments are not kept)"
     side_name = ""
     if differ:
-        side = dest.with_name(dest.name + _LEGACY_SUFFIX)
         side_name = side.name
         detail += f"; canonical kept for {_preview(differ)}, legacy copy beside it as {side.name}"
         if ctx.apply and not (side.exists() and filecmp.cmp(src, side, shallow=False)):
@@ -1517,7 +1549,9 @@ def _build(legacy: Path, canonical: Path, *, apply: bool) -> tuple[list[Item], O
                 continue
             else:
                 ctx.items.append(Item(entry.name, KEEP_LEGACY, "not TokenPak state; left in place"))
-        built = ctx.backup_root if ctx.backed_up else None
+        built = ctx.backup_root if ctx.archives else None
+        if len(ctx.archives) > 1:
+            built = canonical / "backups"
         return ctx.items, built
 
 
