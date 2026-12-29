@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from tokenpak.sdk.integrations.claude_code.mcp_server import (
     HANDLERS,
@@ -126,6 +132,62 @@ class TestSharedIndexLock:
         """Should not raise even if dir doesn't exist."""
         with _shared_index_lock("/nonexistent/path/abc"):
             pass  # must not raise
+
+    def test_yields_once_without_fcntl(self, monkeypatch, tmp_path):
+        """Windows has no fcntl. The reader goes on without a lock and makes no lock file."""
+        monkeypatch.setitem(sys.modules, "fcntl", None)
+        with _shared_index_lock(str(tmp_path)):
+            pass
+        assert not (tmp_path / ".index.lock").exists()
+        with pytest.raises(OSError, match="reader failed"):
+            with _shared_index_lock(str(tmp_path)):
+                raise OSError("reader failed")
+
+
+def test_stdio_server_searches_the_vault(tmp_path):
+    """A real server process, on every system: it starts, lists, searches and ends."""
+    vault = tmp_path / "vault"
+    blocks = vault / ".tokenpak" / "blocks"
+    blocks.mkdir(parents=True)
+    texts = {"one": "Gateway status is green", "two": "Billing ledger", "three": "Sprint plan"}
+    for name, text in texts.items():
+        (blocks / f"{name}.txt").write_text(text, encoding="utf-8")
+    manifest = {name: {"block_id": name, "source_path": f"{name}.md"} for name in texts}
+    (vault / ".tokenpak" / "index.json").write_text(
+        json.dumps({"blocks": manifest}), encoding="utf-8"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("TOKENPAK_", "CLAUDE_"))}
+    env.update(
+        PYTHONPATH=str(Path(__file__).resolve().parents[2]),
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+        TOKENPAK_HOME=str(tmp_path / "home"),
+        TOKENPAK_COMPANION_JOURNAL_DIR=str(tmp_path / "journal"),
+        TOKENPAK_VAULT_ROOT=str(vault),
+    )
+    call = {"name": "search_corpus", "arguments": {"query": "gateway status green"}}
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": call},
+    ]
+    done = subprocess.run(
+        [sys.executable, "-m", "tokenpak.sdk.integrations.claude_code.mcp_server"],
+        input="".join(json.dumps(request) + "\n" for request in requests),
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    started, listed, found = map(json.loads, done.stdout.splitlines())
+    assert started["result"]["serverInfo"]["name"] == "tokenpak-claude-code"
+    assert len(listed["result"]["tools"]) == 5
+    assert "error" not in found, found
+    result = json.loads(found["result"]["content"][0]["text"])
+    assert result["status"] == "ok"
+    assert result["results"][0]["source_path"] == "one.md"
 
 
 # ---------------------------------------------------------------------------

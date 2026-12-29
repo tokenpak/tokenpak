@@ -108,7 +108,12 @@ def _shared_index_lock(tokenpak_dir: str) -> Generator[None, None, None]:
     sentinel = os.path.join(tokenpak_dir, ".index.lock")
     try:
         import fcntl as _fcntl
-
+    except ImportError:
+        # Windows. Its msvcrt locks are exclusive only, so they would make readers
+        # wait for each other. Every index file is published with an atomic replace.
+        yield
+        return
+    try:
         fd = open(sentinel, "a+")  # noqa: WPS515 — create if absent, never truncate
         try:
             _fcntl.flock(fd, _fcntl.LOCK_SH)
@@ -637,7 +642,10 @@ def _dispatch(request: Dict[str, Any]) -> str:
         if handler is None:
             return _jsonrpc_err(req_id, -32601, f"Unknown tool: {tool_name}")
         try:
-            result = handler(tool_input)
+            # The index loader prints its progress. Standard output carries only replies,
+            # and on Windows it cannot always hold the symbols in that text.
+            with contextlib.redirect_stdout(sys.stderr):
+                result = handler(tool_input)
             # MCP wraps tool results in content array
             return _jsonrpc_ok(
                 req_id,
