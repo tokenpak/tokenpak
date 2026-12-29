@@ -1,18 +1,18 @@
 "use strict";
 /**
- * TokenPak TIP Control-Plane TypeScript Client.
+ * TokenPak TPK Control-Plane TypeScript Client.
  *
  * Targets the live local TokenPak proxy (default: http://127.0.0.1:8766):
  *   - POST /v1/messages/forecast           (calibrated spend & latency bands)
- *   - POST /v1/messages/reroute            (continue-vs-cold-start + TIP Handoff Pak)
+ *   - POST /v1/messages/reroute            (continue-vs-cold-start + Handoff Pak)
  *   - POST /v1/messages/session-economics  (deterministic session runway)
  *   - POST /v1/messages/count_tokens       (local token count)
  *   - GET  /v1/cache-audit                 (prompt-cache hit rate & invalidation forensics)
- *   - GET  /v1/paks/handoffs               (saved TIP-1.x Handoff Paks)
+ *   - GET  /v1/paks/handoffs               (saved Handoff Paks)
  *   - GET  /health, /status, /stats, /savings
  *
  * Also exports typed HTTP 402 control-plane errors (SpendGuardBlockedError,
- * SessionRerouteError), X-TokenPak-Reroute* header parsing, and [TIP: ...]
+ * SessionRerouteError), X-TokenPak-Reroute* header parsing, and inline
  * directive formatting helpers.
  */
 var __importDefault = (this && this.__importDefault) || function (mod) {
@@ -125,7 +125,7 @@ function parseControlPlaneError(statusCode, body) {
             reasons,
             handoffPakPath: typeof err.handoff_pak_path === 'string' ? err.handoff_pak_path : null,
             seedPrompt: typeof err.seed_prompt === 'string' ? err.seed_prompt : null,
-            bypassDirective: String(err.bypass_directive ?? '[TIP: reroute=skip]'),
+            bypassDirective: String(err.bypass_directive ?? '[TPK: reroute=skip]'),
             raw: body,
         });
         return Object.assign(found, { statusCode });
@@ -190,7 +190,10 @@ function parseRerouteHeaders(headers) {
     };
 }
 /**
- * Format a canonical ``[TIP: ...]`` inline directive prefix.
+ * Format an inline directive prefix.
+ *
+ * It writes the earlier form ``[TIP: ...]``. Each proxy version reads it, but one
+ * before 1.38 would send ``[TPK: ...]`` to the model and apply none of its limits.
  */
 function tipDirective(options) {
     const parts = [];
@@ -231,7 +234,7 @@ function tipDirective(options) {
     return `[TIP: ${parts.join(' ')}]`;
 }
 /**
- * Prepend a canonical ``[TIP: ...]`` directive to a user prompt string.
+ * Prepend a directive of {@link tipDirective} to a user prompt string.
  */
 function prependTipDirective(text, options) {
     const prefix = tipDirective(options);

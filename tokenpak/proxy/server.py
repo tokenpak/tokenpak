@@ -4135,7 +4135,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _retry_policy.approved_once = True
                         if _rr_has_skip(_rr_payload):
                             # TokenPakGuard was disabled or did not strip the leading
-                            # [TIP: reroute=skip] directive; strip it before upstream send.
+                            # [TPK: reroute=skip] directive; strip it before upstream send.
                             try:
                                 from tokenpak.proxy.tokenpak_guard.tip_header import (
                                     parse_and_strip_tip_header as _rr_strip_tip,

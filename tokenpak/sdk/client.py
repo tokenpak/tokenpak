@@ -14,7 +14,7 @@ Also provides:
   - Typed HTTP 402 control-plane exceptions (``SpendGuardBlockedError``,
     ``SessionRerouteError``) subclassing ``TokenPakAdapterError``.
   - ``tip_directive(...)`` & ``prepend_tip_directive(...)`` helpers for
-    canonical ``[TIP: ...]`` inline directives.
+    inline directives.
   - ``parse_reroute_headers(...)`` to read ``X-TokenPak-Reroute*`` headers.
 """
 
@@ -99,7 +99,7 @@ class SpendGuardBlockedError(TokenPakAdapterError):
 
 
 class SessionRerouteError(TokenPakAdapterError):
-    """Raised when TIP Session Reroute (``enforce`` mode) recommends cold-starting (HTTP 402)."""
+    """Raised when Session Reroute (``enforce`` mode) recommends cold-starting (HTTP 402)."""
 
     def __init__(
         self,
@@ -117,7 +117,7 @@ class SessionRerouteError(TokenPakAdapterError):
         reasons: Sequence[str] = (),
         handoff_pak_path: Optional[str] = None,
         seed_prompt: Optional[str] = None,
-        bypass_directive: str = "[TIP: reroute=skip]",
+        bypass_directive: str = "[TPK: reroute=skip]",
         raw: Any = None,
     ) -> None:
         super().__init__(message, status_code=402, raw=raw)
@@ -356,7 +356,7 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
             reasons=reasons,
             handoff_pak_path=_safe_optional_text(err.get("handoff_pak_path")),
             seed_prompt=_safe_optional_text(err.get("seed_prompt")),
-            bypass_directive=_safe_text(err.get("bypass_directive"), default="[TIP: reroute=skip]"),
+            bypass_directive=_safe_text(err.get("bypass_directive"), default="[TPK: reroute=skip]"),
             raw=body,
         )
         result.status_code = status_code
@@ -396,7 +396,7 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
 
 
 # ---------------------------------------------------------------------------
-# Response Header Parsing & Inline [TIP: ...] Directive Builder
+# Response Header Parsing & Inline Directive Builder
 # ---------------------------------------------------------------------------
 
 
@@ -485,7 +485,10 @@ def tip_directive(
     cancel: bool = False,
     reason: Optional[str] = None,
 ) -> str:
-    """Build a canonical ``[TIP: ...]`` leading directive prefix.
+    """Build a leading directive prefix.
+
+    It writes the earlier form ``[TIP: ...]``. Each proxy version reads it, but one
+    before 1.38 would send ``[TPK: ...]`` to the model and apply none of its limits.
 
     Example:
         >>> tip_directive(allow="once", max_cost=5.0, reroute="skip")
@@ -617,7 +620,7 @@ def _handle_http_response(resp: httpx.Response) -> dict[str, Any]:
 
 
 class TokenPakClient:
-    """Synchronous client for TokenPak's local TIP control plane (``127.0.0.1:8766``)."""
+    """Synchronous client for TokenPak's local TPK control plane (``127.0.0.1:8766``)."""
 
     def __init__(
         self,
@@ -813,7 +816,7 @@ class TokenPakClient:
 
 
 class AsyncTokenPakClient:
-    """Asynchronous client for TokenPak's local TIP control plane (``127.0.0.1:8766``)."""
+    """Asynchronous client for TokenPak's local TPK control plane (``127.0.0.1:8766``)."""
 
     def __init__(
         self,

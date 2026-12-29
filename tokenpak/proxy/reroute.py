@@ -22,7 +22,7 @@ Modes (mirrors TokenPakGuard):
   - ``enforce``: pauses before upstream send with HTTP 402
     (``error.type = "tokenpak_reroute_recommended"``) carrying the exact cost
     comparison, break-even turns, and ready-to-paste TIP Handoff Pak; callers
-    can continue anyway with ``[TIP: reroute=skip]`` or ``[TIP: allow=once]``.
+    can continue anyway with ``[TPK: reroute=skip]`` or ``[TPK: allow=once]``.
 """
 
 from __future__ import annotations
@@ -1513,7 +1513,7 @@ def checked_decision(
 def build_reroute_block_response(decision: RerouteDecision) -> bytes:
     """Build structured HTTP 402 JSON response for ``reroute.mode == 'enforce'``."""
     if decision.seed_prompt:
-        fresh = "a fresh session with the generated TIP Handoff Pak"
+        fresh = "a fresh session with the generated Handoff Pak"
         start = "Start a new session with the seed_prompt below"
     else:
         fresh = "a fresh session"
@@ -1522,13 +1522,13 @@ def build_reroute_block_response(decision: RerouteDecision) -> bytes:
         "error": {
             "type": ERR_REROUTE_RECOMMENDED,
             "message": (
-                f"TIP Session Reroute paused this request before provider send: "
+                f"Session Reroute paused this request before provider send: "
                 f"starting {fresh} saves "
                 f"~${decision.savings_usd:.4f} ({decision.savings_pct:.1f}%) over the next "
                 f"{decision.horizon_turns} turns (break-even: turn {decision.break_even_turns}, "
                 f"cache={decision.cache_state}, drift={decision.topic_drift.label}). "
                 f"{start}, or prepend "
-                f"'[TIP: reroute=skip]' / '[TIP: allow=once]' to continue this session anyway."
+                f"'[TPK: reroute=skip]' / '[TPK: allow=once]' to continue this session anyway."
             ),
             "action": decision.action,
             "cache_state": decision.cache_state,
@@ -1543,7 +1543,7 @@ def build_reroute_block_response(decision: RerouteDecision) -> bytes:
             "handoff_pak_path": decision.handoff_pak_path,
             "seed_prompt": decision.seed_prompt,
             "retryable": True,
-            "bypass_directive": "[TIP: reroute=skip]",
+            "bypass_directive": "[TPK: reroute=skip]",
         }
     }
     return _json_output.dumps(payload).encode()

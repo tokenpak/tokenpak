@@ -963,7 +963,7 @@ def _print_tip_cache_attribution(
     compact: bool = False,
 ) -> None:
     """Render the four-lane TIP cache attribution panel."""
-    title = "TIP cache attribution" if compact else "TIP cache / savings attribution"
+    title = "TPK cache attribution" if compact else "TPK cache / savings attribution"
     if compact:
         print(f"\n  TOKENPAK {_get_version()}  |  {title}")
         print(SEP)
@@ -1146,7 +1146,7 @@ def run(
       --full         Expanded default view with all sections
       --by-source    Breakdown by request source (Claude Code, Codex, API, etc.)
       --by-provider  Breakdown by provider (Anthropic, OpenAI, etc.)
-      --tip-cache    Compact TIP cache attribution surface
+      --tip-cache    Compact TPK cache attribution surface
       --minimal      One-line summary
       --json         Machine-readable JSON dump
       --days N       Filter to last N days
@@ -1987,7 +1987,7 @@ if HAS_CLICK:
     @click.option("--full", is_flag=True, help="Show full technical output (legacy format)")
     @click.option("--raw", is_flag=True, help="Dump raw JSON (with --full)")
     @click.option("--minimal", is_flag=True, help="One-line savings summary")
-    @click.option("--tip-cache", is_flag=True, help="Show compact TIP cache attribution only")
+    @click.option("--tip-cache", is_flag=True, help="Show compact TPK cache attribution only")
     @click.option("--json", "as_json", is_flag=True, help="Full JSON data dump")
     @click.option("--no-meme", is_flag=True, help="Suppress tagline")
     @click.option("--db", "db_path", default=None, help="Monitor DB path override")
@@ -2035,7 +2035,7 @@ if HAS_CLICK:
           tokenpak status --days 1 --hours 6  # last 30 hours
           tokenpak status --full              # legacy technical output
           tokenpak status --minimal           # one-liner for scripts
-          tokenpak status --tip-cache         # compact TIP attribution
+          tokenpak status --tip-cache         # compact TPK attribution
           tokenpak status --json              # machine-readable
           tokenpak status --fleet             # fleet rollup (last 7d)
           tokenpak status --fleet --since 7d  # fleet rollup (last 7d)

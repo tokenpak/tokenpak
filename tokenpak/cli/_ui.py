@@ -201,7 +201,7 @@ def render_watch_frame(
     session_id: str = "",
     use_color: bool | None = None,
 ) -> str:
-    """Build one compact TIP Control-Plane HUD frame for ``tokenpak status --watch``."""
+    """Build one compact TPK Control-Plane HUD frame for ``tokenpak status --watch``."""
     base = proxy_url.rstrip("/")
     health = _fetch_json(f"{base}/health")
     col = color_enabled() if use_color is None else use_color
@@ -210,7 +210,7 @@ def render_watch_frame(
 
     if health is None:
         lines = [
-            f"{style('TokenPak TIP HUD', 'bold', use_color=col)}  {badge('OFFLINE', 'danger', use_color=col)}  {style(ts, 'dim', use_color=col)}",
+            f"{style('TokenPak TPK HUD', 'bold', use_color=col)}  {badge('OFFLINE', 'danger', use_color=col)}  {style(ts, 'dim', use_color=col)}",
             style(rule_ch * 60, "dim", use_color=col),
             f"  Proxy unreachable at {base}",
             f"  Start it with: {style('tokenpak start', 'accent', use_color=col)}",
@@ -282,7 +282,7 @@ def render_watch_frame(
     )
 
     lines = [
-        f"{style('TokenPak TIP HUD', 'bold', use_color=col)}  {badge(status_label, status_role, use_color=col)}  "
+        f"{style('TokenPak TPK HUD', 'bold', use_color=col)}  {badge(status_label, status_role, use_color=col)}  "
         f"{style(f'{base} · {ts}', 'dim', use_color=col)}",
         style(rule_ch * 64, "dim", use_color=col),
         f"  Spend Guard    {badge(guard_state, guard_role, use_color=col)}  "
@@ -307,7 +307,7 @@ def run_status_watch(
     interval: float = 2.0,
     once: bool = False,
 ) -> None:
-    """Continuously refresh the compact TIP Control-Plane HUD until Ctrl-C."""
+    """Continuously refresh the compact TPK Control-Plane HUD until Ctrl-C."""
     is_tty = color_enabled()
     step = max(0.5, float(interval))
     try:

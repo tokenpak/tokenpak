@@ -81,7 +81,7 @@ def test_a_blocked_subagent_is_not_held(ask):
     assert (outcome.kind, outcome.http_status, outcome.pending_id) == ("block", 402, None)
     assert not any(error[name] for name in ("requires_approval", "approval_prompt", "retryable"))
     assert error["recovery_status"] == "operator_action_required"
-    assert "subagent" in error["message"] and "[TIP: allow=15m]" in error["message"]
+    assert "subagent" in error["message"] and "[TPK: allow=15m]" in error["message"]
     assert "'yes'" not in error["message"]
     assert ask(LARGE, ANSWER, "yes", subagent=True).kind == "block"
     ask(LARGE, session="other")
@@ -138,13 +138,13 @@ def test_the_text_offers_a_directive_only_when_it_helps(ask, percent, session):
     if session:
         ask.config.block_cost_usd = 0.01
     outcome = ask(LARGE, subagent=True, session=session)
-    assert (outcome.kind, "TIP:" in text(outcome)) == ("block", False)
+    assert (outcome.kind, "TPK:" in text(outcome)) == ("block", False)
     assert "Raise the limit" in text(outcome)
 
 
 def test_a_warning_about_the_cost_does_not_change_the_advice(ask):
     ask.config.warn_cost_usd = 0.01
-    assert "[TIP: allow=15m]" in text(ask(LARGE, subagent=True))
+    assert "[TPK: allow=15m]" in text(ask(LARGE, subagent=True))
     assert ask("[TIP: allow=15m] try again").kind == "forward_modified"
     assert ask(LARGE, subagent=True).kind == "forward"
 
@@ -156,10 +156,13 @@ def test_the_text_names_the_files_of_unknown_size(ask):
     assert "allowance" not in text(ask(LARGE, subagent=True))
 
 
-def test_the_text_for_a_limit_in_the_prompt_of_the_subagent(ask):
-    message = text(ask("[TIP: max=1k_tokens] " + "x" * 8_000, subagent=True))
+@pytest.mark.parametrize("name", ["TIP", "TPK"])
+def test_the_text_for_a_limit_in_the_prompt_of_the_subagent(ask, name):
+    message = text(ask(f"[{name}: max=1k_tokens] " + "x" * 8_000, subagent=True))
     assert "'max' limit" in message and "settings" not in message
+    # The prompt can have either form, so the text names neither.
+    assert "[TIP:" not in message and "[TPK:" not in message
     ask.config.accounting_basis = "provider_tokens"
-    message = text(ask("[TIP: max=$5] question", subagent=True))
+    message = text(ask(f"[{name}: max=$5] question", subagent=True))
     assert "max=Nk_tokens." in message and "settings" not in message
     assert "'yes'" not in message

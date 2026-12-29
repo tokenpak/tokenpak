@@ -1,6 +1,6 @@
 "use strict";
 /**
- * TokenPak — TypeScript SDK for the local TokenPak TIP Control Plane (`http://127.0.0.1:8766`)
+ * TokenPak — TypeScript SDK for the local TokenPak TPK Control Plane (`http://127.0.0.1:8766`)
  * plus legacy HTTP compression/cache/block/telemetry service clients.
  *
  * @packageDocumentation
