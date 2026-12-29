@@ -109,7 +109,7 @@ Other binary files get an allowance of one token per byte.
 
 An allowance stands for input whose size the guard cannot see. It is never
 larger than the model's context window, or 1,000,000 tokens when the window is
-unknown. The session cap and rolling caps count it. A request that reaches the
+unknown and for the GPT-6 and GPT-5.6 models with a window. The session cap and rolling caps count it. A request that reaches the
 context hard stop, the token hard stop or `hard_block_cost_usd` only with its
 allowance is held for approval instead of refused. `yes` and `[TPK: allow=once]`
 release it; a persistent grant does not lift a dollar limit. A client that sends

@@ -68,6 +68,16 @@ def keeps_fixed_limits(model_id: str | None) -> bool:
     return get_model_max_context(model_id) is not None and _has_exact_window(model_id or "")
 
 
+def _reservation_window(model_id: str | None) -> int | None:
+    """The window that can make a reservation smaller, or None for no such window.
+
+    The number of GPT-5 and later models is the largest input alone. Their output comes
+    on top of it, so it says nothing about the output that is left. Without this number,
+    a reservation of theirs has the size that it had before 1.40.0.
+    """
+    return None if keeps_fixed_limits(model_id) else get_model_max_context(model_id)
+
+
 def known_models() -> list[str]:
     """Return the context-window table's model-id keys (sorted). For
     diagnostics."""

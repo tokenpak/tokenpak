@@ -407,10 +407,10 @@ def _priced(
             without_encrypted, projection.input_tokens - projection.encrypted_tokens
         )
     if unreadable:
-        from ._context_window import get_model_max_context
+        from ._context_window import _reservation_window
 
         # The provider refuses input beyond the window, so it cannot cost more.
-        unreadable = min(unreadable, get_model_max_context(model) or _LARGEST_WINDOW)
+        unreadable = min(unreadable, _reservation_window(model) or _LARGEST_WINDOW)
     projected_input = max(readable + unreadable, fallback_session_tokens)
     encrypted = projected_input - max(without_encrypted + unreadable, fallback_session_tokens)
     cached = min(most_cached, projected_input)

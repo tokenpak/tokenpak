@@ -160,7 +160,7 @@ class RequestAccounting:
             or _resolve_agent_id(headers) != self.agent_id
         ):
             raise ValueError("forward attribution changed during preflight")
-        from ._context_window import get_model_max_context
+        from ._context_window import _reservation_window, get_model_max_context
         from ._gemini import guard_view
         from .block_response import hard_block
         from .estimator import answer_count, estimate
@@ -192,11 +192,10 @@ class RequestAccounting:
                 # Preserve the estimator's explicit passthrough exception. The
                 # send is still persisted as unmeasurable coverage, never zero.
                 return None
-        context = get_model_max_context(model)
         if precomputed_decision is not None:
             decision = precomputed_decision
         else:
-            decision = decide(est, config, model_max_context_tokens=context)
+            decision = decide(est, config, model_max_context_tokens=get_model_max_context(model))
         if decision.decision == "hard_block":
             return GuardOutcome(
                 kind="hard_block",
@@ -217,6 +216,7 @@ class RequestAccounting:
             or len(set(declared)) > 1
         ):
             raise ValueError("ambiguous or invalid output-token limit")
+        context = _reservation_window(model)
         output = pessimistic_output_reservation(
             declared[0] if declared else None, context, est.projected_input_tokens
         ) * answer_count(payload)
