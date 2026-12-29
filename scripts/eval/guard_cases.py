@@ -27,6 +27,9 @@ class Route:
     provider: str
     model: str
     field: str
+    # Measure the fixed limits of a model without a window. The cases of these
+    # routes were built when the catalog had no window for their models.
+    fixed_limits: bool = False
 
     @property
     def window(self):
@@ -38,7 +41,7 @@ class Route:
             raise ValueError("Unsupported fixture window")
         if _context_window.get_model_max_context(self.model) != declared:
             raise ValueError("Registry and fixture catalog disagree")
-        return declared
+        return None if self.fixed_limits else declared
 
     @property
     def spec(self) -> shadow_projection.ShadowRouteSpec:
@@ -92,8 +95,8 @@ class Route:
 MESSAGES = Route("anthropic_messages", "anthropic", "claude-3-5-sonnet-20241022", "messages")
 CHAT = Route("openai_chat", "openai", "gpt-4o-mini", "messages")
 GENERATE = Route("google_generate", "google", "gemini-2.0-flash", "contents")
-CODEX = Route("codex_responses", "openai-codex", "gpt-5.3-codex", "input")
-RESPONSES = Route("astra_responses", "openai", "gpt-6.3-astra", "input")
+CODEX = Route("codex_responses", "openai-codex", "gpt-5.3-codex", "input", fixed_limits=True)
+RESPONSES = Route("astra_responses", "openai", "gpt-6.3-astra", "input", fixed_limits=True)
 DOCUMENTS = Route("sonnet_documents", "anthropic", "claude-sonnet-4-5", "messages")
 ROUTES = (MESSAGES, CHAT, GENERATE, CODEX, RESPONSES, DOCUMENTS)
 

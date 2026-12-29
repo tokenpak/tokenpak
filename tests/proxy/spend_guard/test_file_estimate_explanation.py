@@ -278,7 +278,7 @@ def test_known_text_reaches_the_hard_ceiling_without_the_allowance(cfg):
         ),
         (
             "gpt-5.3-codex",
-            1_000_000,
+            272_000,
             {
                 "model": "gpt-5.3-codex",
                 "input": [
