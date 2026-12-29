@@ -10469,18 +10469,22 @@ def cmd_recipe_list(args: CommandArgs) -> None:
 
 def cmd_recipe_create(args: CommandArgs) -> None:
     """Scaffold a new custom recipe file."""
-    from tokenpak.compression.recipe_sdk import RecipeSDK
+    from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError
 
     sdk = RecipeSDK()
-    out = sdk.create(
-        args.name,
-        output_dir=args.output_dir,
-        category=args.category or "general",
-        description=args.description or "",
-        match_mode=args.match_mode or "extension",
-        ext=args.ext or "txt",
-        domain_example=args.domain_example,
-    )
+    try:
+        out = sdk.create(
+            args.name,
+            output_dir=args.output_dir,
+            category=args.category or "general",
+            description=args.description or "",
+            match_mode=args.match_mode or "extension",
+            ext=args.ext or "txt",
+            domain_example=args.domain_example,
+        )
+    except RecipeValidationError as exc:
+        print(f"❌ Recipe not created: {exc}")
+        raise SystemExit(1)
     print(f"✅ Recipe scaffolded: {out}")
     print(f"   Next: tokenpak recipe validate {out}")
     print(f"         tokenpak recipe test {out}")
@@ -10553,14 +10557,19 @@ def cmd_recipe_benchmark(args: CommandArgs) -> None:
     if args.samples_file:
         import json as _json
 
-        raw = open(args.samples_file).read()
+        try:
+            raw = Path(args.samples_file).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError as exc:
+            print(f"❌ Cannot read samples file: {exc}")
+            raise SystemExit(1)
         try:
             loaded = _json.loads(raw)
-            if isinstance(loaded, list):
-                samples = [str(s) for s in loaded]
-            else:
-                samples = [raw]
-        except Exception:
+            # The SDK refuses an empty list and entries that are not strings.
+            samples = loaded if isinstance(loaded, list) else [raw]
+        except (ValueError, RecursionError) as exc:
+            if args.samples_file.lower().endswith(".json"):
+                print(f"❌ Invalid JSON in samples file: {exc}")
+                raise SystemExit(1)
             samples = [raw]
 
     try:

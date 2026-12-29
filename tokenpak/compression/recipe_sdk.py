@@ -22,8 +22,10 @@ Programmatic usage::
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -96,14 +98,11 @@ _SCAFFOLD_TEMPLATE = """\
 
 name: {name}
 category: {category}   # e.g. python, markdown, legal, medical, general
-description: "{description}"
+description: {description}
 
 pattern:
   match: {match_mode}   # any | extension | filename | content | path_pattern
-  # For match: extension
-  extensions:
-    - .{ext}
-  # For match: content
+{matcher}  # For match: content
   # keywords:
   #   - "def "
   #   - "class "
@@ -192,6 +191,102 @@ class RecipeValidationError(ValueError):
     """Raised when a recipe file fails schema validation."""
 
 
+_REGEX_FLAG_NAMES = ("IGNORECASE", "MULTILINE", "DOTALL", "ASCII", "UNICODE", "VERBOSE")
+
+
+def _read_recipe(path: Path) -> object:
+    """Parse *path*, reporting an unreadable file as a validation error."""
+    if not path.exists():
+        raise RecipeValidationError(f"File not found: {path}")
+    try:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RecipeValidationError(f"Cannot read {path}: {exc}") from exc
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
+        raise RecipeValidationError(f"Invalid YAML in {path}: {exc}") from exc
+
+
+def _create_new_file(out: Path, content: str) -> None:
+    """Write *out* in one step; raise FileExistsError if the name is taken.
+
+    A link at *out* counts as taken, so its target is never written.
+    """
+    tmp = out.with_name(f".{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("x", encoding="utf-8") as stream:
+            stream.write(content)
+        if os.name == "nt":
+            os.rename(tmp, out)  # never replaces an existing name on Windows
+            return
+        try:
+            os.link(tmp, out)
+        except FileExistsError:
+            raise
+        except OSError:
+            # No hard links on this filesystem: claim the name, then fill it.
+            os.close(os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
+            os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _check_matchers(key: str, value: Any) -> tuple[list[str], list[str]]:
+    """Return (errors, warnings): errors break matching, warnings match oddly."""
+    field = f"pattern.{key}"
+    errors: list[str] = []
+    warnings: list[str] = []
+    try:
+        entries = list(value)
+    except TypeError:
+        return [f"{field} must be a list of strings."], []
+    if not isinstance(value, list):
+        warnings.append(f"{field} is not a list, so it does not match as written. Use a list.")
+    if not entries:
+        warnings.append(f"{field} is empty, so this recipe matches nothing.")
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, str):
+            if key == "filenames":
+                warnings.append(f"{field}[{i}] is not a string, so it matches no file.")
+            else:
+                errors.append(f"{field}[{i}] must be a string.")
+        elif key == "path_patterns":
+            try:
+                re.compile(entry)
+            except (re.error, OverflowError, RecursionError) as exc:
+                errors.append(f"{field}[{i}] is not a valid regular expression: {exc}")
+        if entry == "" and key != "filenames":
+            warnings.append(f"{field}[{i}] is empty, so it matches everything.")
+    return errors, warnings
+
+
+def _regex_flag_names(op: dict[str, Any]) -> Any:
+    """Return the flag names of *op*; one full name may be given as text."""
+    flags = op.get("flags", [])
+    return [flags] if flags in _REGEX_FLAG_NAMES else flags
+
+
+def _check_operation(op: dict[str, Any]) -> list[str]:
+    """Return warnings for a built-in operation; raise if it cannot run."""
+    op_type = op["type"]
+    try:
+        _, applied = _apply_operations("\n", [op])
+    except (TypeError, ValueError, LookupError, OverflowError, RecursionError) as exc:
+        raise RecipeValidationError(f"'{op_type}' cannot run with these settings: {exc}") from exc
+    if not applied and op_type == "regex_replace":
+        return ["the pattern or replacement is not a valid regular expression; it is skipped."]
+    if not applied and op_type == "keyword_filter":
+        return ["keep_keywords is empty, so this operation does nothing."]
+    if op_type == "regex_replace":
+        if all(getattr(re, name, 0) for name in _regex_flag_names(op)):
+            return []
+        return [f"flags {op['flags']!r}: unknown flags have no effect. Use {_REGEX_FLAG_NAMES}."]
+    if op_type == "truncate_lines" and int(op.get("max_length", 120)) < 1:
+        return ["max_length is below 1."]
+    if op_type == "remove_empty_lines" and int(op.get("max_consecutive", 1)) < 0:
+        return ["max_consecutive is below 0."]
+    return []
+
+
 class RecipeSDK:
     """Tooling for developing, testing, and benchmarking custom recipes."""
 
@@ -211,7 +306,7 @@ class RecipeSDK:
         """Scaffold a new recipe YAML file.
 
         Args:
-            name: Recipe name (used as filename if no output_dir conflict).
+            name: Recipe name, also used as the filename.
             output_dir: Directory to write the file into.
             category: Recipe category hint.
             description: Short description for the recipe.
@@ -221,15 +316,31 @@ class RecipeSDK:
 
         Returns:
             Path to the created file.
+
+        Raises:
+            RecipeValidationError: On unusable options, or when the file
+                already exists. An existing file is never changed.
         """
         # Sanitise name: lowercase, hyphens
         safe_name = re.sub(r"[^a-z0-9-]", "-", name.lower()).strip("-")
+        if not safe_name:
+            raise RecipeValidationError("Recipe name must contain a letter a-z or a digit.")
+        valid_modes = RECIPE_SCHEMA["pattern_keys"]["match_modes"]
+        if match_mode not in valid_modes:
+            raise RecipeValidationError(f"Match mode '{match_mode}' invalid. Valid: {valid_modes}")
+        if domain_example and domain_example not in DOMAIN_EXAMPLE_RECIPES:
+            raise RecipeValidationError(
+                f"Domain example '{domain_example}' invalid. Valid: {list(DOMAIN_EXAMPLE_RECIPES)}"
+            )
+        ext = ext.strip().lstrip(".")
+        if not ext and match_mode not in ("any", "content"):
+            raise RecipeValidationError("File extension must not be empty.")
         filename = f"{safe_name}.yaml"
         out = Path(output_dir) / filename
 
-        if domain_example and domain_example in DOMAIN_EXAMPLE_RECIPES:
+        if domain_example:
             content = yaml.dump(
-                DOMAIN_EXAMPLE_RECIPES[domain_example],
+                {**DOMAIN_EXAMPLE_RECIPES[domain_example], "name": safe_name},
                 default_flow_style=False,
                 sort_keys=False,
                 allow_unicode=True,
@@ -241,17 +352,38 @@ class RecipeSDK:
             )
             content = header + content
         else:
+
+            def quoted(value: str) -> str:
+                text = yaml.safe_dump(
+                    value, default_style='"', allow_unicode=True, width=float("inf")
+                )
+                return str(text).strip()
+
+            key, entry = {
+                "extension": ("extensions", f".{ext}"),
+                "filename": ("filenames", f"example.{ext}"),
+                "content": ("keywords", "replace-me"),
+                "path_pattern": ("path_patterns", rf"{re.escape('.' + ext)}$"),
+            }.get(match_mode, ("", ""))
             content = _SCAFFOLD_TEMPLATE.format(
-                name=safe_name,
+                name=quoted(safe_name),
                 filename=filename,
-                category=category,
-                description=description or f"Custom recipe for {safe_name}",
+                category=quoted(category),
+                description=quoted(description or f"Custom recipe for {safe_name}"),
                 match_mode=match_mode,
-                ext=ext,
+                matcher=f"  {key}:\n    - {quoted(entry)}\n" if key else "",
             )
 
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(content, encoding="utf-8")
+        try:
+            content.encode("utf-8")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            _create_new_file(out, content)
+        except FileExistsError as exc:
+            raise RecipeValidationError(
+                f"{out} already exists and was not changed. Choose another name or directory."
+            ) from exc
+        except (OSError, UnicodeEncodeError) as exc:
+            raise RecipeValidationError(f"Cannot create {out}: {exc}") from exc
         return out
 
     # ── Validate ──────────────────────────────────────────────────────────────
@@ -265,11 +397,12 @@ class RecipeSDK:
         Raises:
             RecipeValidationError: On hard schema violations.
         """
-        path = Path(recipe_file)
-        if not path.exists():
-            raise RecipeValidationError(f"File not found: {path}")
+        return self._load(recipe_file)[1]
 
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    @staticmethod
+    def _load(recipe_file: str | Path) -> tuple[dict[str, Any], list[str]]:
+        """Return the parsed recipe and its warnings, or raise on hard violations."""
+        raw = _read_recipe(Path(recipe_file))
         if not isinstance(raw, dict):
             raise RecipeValidationError("Recipe must be a YAML mapping at the top level.")
 
@@ -285,9 +418,9 @@ class RecipeSDK:
             raise RecipeValidationError("; ".join(errors))
 
         # name / category / description
-        if not str(raw.get("name", "")).strip():
+        if raw["name"] is None or not str(raw["name"]).strip():
             errors.append("Field 'name' must be a non-empty string.")
-        if not str(raw.get("category", "")).strip():
+        if raw["category"] is None or not str(raw["category"]).strip():
             errors.append("Field 'category' must be a non-empty string.")
         cat = str(raw.get("category", "")).strip()
         if cat and cat not in RECIPE_SCHEMA["known_categories"]:
@@ -295,7 +428,7 @@ class RecipeSDK:
                 f"Unknown category '{cat}'. Known: {', '.join(RECIPE_SCHEMA['known_categories'])}. "
                 "This is allowed but may reduce discoverability."
             )
-        if not str(raw.get("description", "")).strip():
+        if raw["description"] is None or not str(raw["description"]).strip():
             warnings.append(
                 "Field 'description' is empty — add a short description for discoverability."
             )
@@ -320,6 +453,10 @@ class RecipeSDK:
                             errors.append(
                                 f"pattern.match='{mode}' requires pattern.{required_key} list."
                             )
+                        else:
+                            found = _check_matchers(required_key, pattern[required_key])
+                            errors.extend(found[0])
+                            warnings.extend(found[1])
 
         # action
         action = raw.get("action", {})
@@ -347,21 +484,29 @@ class RecipeSDK:
                             f"action.operations[{i}].type '{op_type}' is not a built-in operation. "
                             "This is allowed for custom engines but verify spelling."
                         )
+                        continue
+                    try:
+                        warnings.extend(
+                            f"action.operations[{i}]: {warning}" for warning in _check_operation(op)
+                        )
+                    except RecipeValidationError as exc:
+                        errors.append(f"action.operations[{i}]: {exc}")
 
-            hint = action.get("compression_hint")
-            if hint is not None:
+            if "compression_hint" in action:
+                hint = action["compression_hint"]
                 lo, hi = RECIPE_SCHEMA["action_keys"]["compression_hint_range"]
                 try:
                     h = float(hint)
                     if not (lo <= h <= hi):
                         errors.append(f"action.compression_hint {h} out of range [{lo}, {hi}].")
-                except (TypeError, ValueError):
+                    action["compression_hint"] = h
+                except (TypeError, ValueError, OverflowError):
                     errors.append("action.compression_hint must be a float.")
 
         if errors:
             raise RecipeValidationError("; ".join(errors))
 
-        return warnings
+        return raw, warnings
 
     # ── Test ─────────────────────────────────────────────────────────────────
 
@@ -389,12 +534,14 @@ class RecipeSDK:
             input_size, output_size, compression_ratio, output_preview.
         """
         path = Path(recipe_file)
-        warnings = self.validate(path)
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw, warnings = self._load(path)
 
         # Resolve input
         if input_file is not None:
-            text = Path(input_file).read_text(encoding="utf-8", errors="replace")
+            try:
+                text = Path(input_file).read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                raise RecipeValidationError(f"Cannot read input file: {exc}") from exc
             if not filename_hint:
                 filename_hint = str(input_file)
         elif input_text is not None:
@@ -450,15 +597,21 @@ class RecipeSDK:
         Returns:
             Dict with aggregate stats: mean_compression, min_compression,
             max_compression, mean_ms, total_chars_processed.
+
+        Raises:
+            RecipeValidationError: On an invalid recipe, samples or run count.
         """
         path = Path(recipe_file)
-        self.validate(path)
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw, _ = self._load(path)
         operations = raw.get("action", {}).get("operations", [])
         category = raw.get("category", "general")
 
-        if not samples:
+        if runs < 1:
+            raise RecipeValidationError(f"runs must be 1 or more, not {runs}.")
+        if samples is None:
             samples = [_default_sample_for_category(category) for _ in range(3)]
+        elif not samples or not all(isinstance(sample, str) for sample in samples):
+            raise RecipeValidationError("samples must be a non-empty list of strings.")
 
         ratios: list[float] = []
         times_ms: list[float] = []
@@ -513,7 +666,7 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
         if op_type == "regex_replace":
             pattern = op.get("pattern", "")
             replacement = op.get("replacement", "")
-            flag_names = op.get("flags", [])
+            flag_names = _regex_flag_names(op)
             flags = 0
             for fn in flag_names:
                 flags |= getattr(re, fn, 0)
