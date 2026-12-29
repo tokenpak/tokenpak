@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1147,6 +1148,67 @@ def test_python_proxy_job_uses_current_partitions_not_legacy_trees() -> None:
         "tests/services/",
     ):
         assert path in commands
+
+
+def _assert_python_proxy_partitions(workflow: dict) -> None:
+    assert not {"env", "defaults"} & set(workflow)
+    job = workflow["jobs"]["python_proxy"]
+    assert set(job) == {"name", "needs", "if", "runs-on", "timeout-minutes", "steps"}
+    assert job["if"] == "${{ always() && needs.changes.outputs.run_python_proxy == 'true' }}"
+    assert len(job["steps"]) == 4
+    checkout, setup, install, run = job["steps"]
+    assert checkout["with"] == {"ref": "${{ needs.changes.outputs.head }}"}
+    assert setup["with"] == {"python-version": "3.11", "cache": "pip"}
+    assert install["run"] == 'python -m pip install -e ".[dev]"'
+    assert set(run) == {"name", "run"}
+    words = shlex.split(run["run"].replace("\\\n", " "), comments=True)
+    paths = [word for word in words if re.fullmatch(r"[\w/]+(/|\.py)", word)]
+    assert {
+        "tests/lint/",
+        "tokenpak/tests/test_model_registry.py",
+        "tokenpak/tests/test_pricing_catalog_integrity.py",
+        "tokenpak/tests/test_pricing_quote.py",
+        "tokenpak/tests/test_telemetry_settings.py",
+    } <= set(paths)
+    assert all((ROOT / path).exists() for path in paths)
+    # No other word: an added option or shell operator can deselect or mask tests.
+    assert words == [
+        *("python", "-m", "pytest", *paths, "-q", "--tb=short"),
+        "--continue-on-collection-errors",
+        *("-m", "not integration and not chaos and not slow and not needs_fast_host"),
+    ]
+
+
+def test_python_proxy_job_runs_the_lint_and_verified_legacy_tests() -> None:
+    _assert_python_proxy_partitions(_workflow())
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("            tests/lint/ \\\n", ""),
+        ("            tests/lint/ \\\n", "            --ignore=tests/lint/ \\\n"),
+        ("            tests/lint/ \\\n", "            tests/lint/ -k nothing \\\n"),
+        ("            tests/lint/ \\\n", "            # tests/lint/\n"),
+        ("            tokenpak/tests/test_pricing_quote.py \\\n", ""),
+        ("            tests/lint/ \\\n", "            tests/lint/ || true; pytest \\\n"),
+        (
+            "      - name: Run Python and proxy partitions\n",
+            "      - name: Run Python and proxy partitions\n        continue-on-error: true\n",
+        ),
+        (
+            "      - name: Run Python and proxy partitions\n",
+            "      - run: echo PYTEST_ADDOPTS=--co >> $GITHUB_ENV\n"
+            "      - name: Run Python and proxy partitions\n",
+        ),
+        ("jobs:\n", "env: {PYTEST_ADDOPTS: --co}\njobs:\n"),
+    ],
+)
+def test_python_proxy_contract_rejects_skipped_tests(old: str, new: str) -> None:
+    source = WORKFLOW.read_text(encoding="utf-8")
+    assert source.count(old) == 1
+    with pytest.raises(AssertionError):
+        _assert_python_proxy_partitions(yaml.load(source.replace(old, new), Loader=yaml.BaseLoader))
 
 
 def test_full_and_long_running_python_jobs_partition_all_applicable_tests() -> None:
