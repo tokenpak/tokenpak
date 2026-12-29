@@ -385,11 +385,31 @@ FROM spend_guard_audit
 WHERE event_type = 'block'
 GROUP BY session_id
 ORDER BY blocks DESC;
+
+-- Cause of each hold and of each request that met an open hold
+SELECT
+ datetime(ts, 'unixepoch', 'localtime') AS local_time,
+ session_id, event_type, pending_id,
+ COALESCE(json_extract(NULLIF(extra_json, ''), '$.cause'), 'unknown') AS cause
+FROM spend_guard_audit
+WHERE event_type IN ('block', 'anti_loop_hit', 'pending_waiting')
+ORDER BY id DESC LIMIT 50;
 ```
 
 Event types: `block`, `hard_block`, `warn`, `allow`, `tip_bypass`, `approve_yes`, `cancel_no`, `cancel`, `replay`, `reprompt`, `estimate`, `expire`, `anti_loop_hit`, `pending_waiting`, `replay_race`, `rolling_cap_block`, `limit_unmeasurable`, `reservation_block`.
 
 `tip_bypass` is a request that went on with a directive that approves (`allow=`, `bypass` or `max=`). A directive that approves nothing, because it is invalid or has only a `reason=`, gives `allow` instead. That does not count as an approval.
+
+The `cause` says what the held request was:
+
+- `question`: its newest item is a text of the user.
+- `tool_result`: its newest item is the result of a tool, so the agent went on with its task.
+- `retry`: it is the held request again, with no new item.
+- `unknown`: TokenPak cannot tell. Rows of earlier versions have no cause, and the query above shows `unknown` for them too.
+
+Repeats of a request with an open hold write an `anti_loop_hit` row in the first 30 seconds. After that they write at most one `pending_waiting` row for each hold and cause in 30 seconds.
+
+The row of an approval has the ID of the request that it released, as `request_id` in `extra_json`. This is the `replay` row, or the `tip_bypass` row for a directive in the request itself and for a late reply to an expired hold. With durable reservations, `budget_reservations` has the same `request_id`. A later request that a `15m` or `session` grant lets through has no such row.
 
 The audit writer is best-effort and non-blocking — guard decisions never wait on the audit row, and IO errors are swallowed at DEBUG level.
 

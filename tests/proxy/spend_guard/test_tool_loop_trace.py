@@ -27,7 +27,7 @@ from tests.proxy.test_upstream_attempt_records import (
     loopback_only,  # noqa: F401
     proxy,  # noqa: F401
 )
-from tokenpak.proxy import server
+from tokenpak.proxy import server, tokenpak_guard
 
 pytestmark = pytest.mark.needs_proxy
 
@@ -422,11 +422,13 @@ def test_an_approved_send_can_be_followed_from_its_reservation_to_its_result(
     ]
     assert client.sends == [client.posted[0]]
 
+    # Also when the client got no answer, the record of the approval names its send.
     ticket = _only(client, "guard.db", "budget_reservations")
     name = ticket["reservation_id"]
     attempt = _only(client, "guard.db", "budget_guard_coverage", f"reservation_id='{name}'")
     sent = _only(client, "home/execution_ledger.db", "execution_plans")
     assert sent["request_id"] == ticket["request_id"]
+    assert json.loads(client.audits[1]["extra_json"]) == {"request_id": ticket["request_id"]}
     if status is not None:
         assert answer.request_id == ticket["request_id"]
     assert (ticket["status"], attempt["attempts"]) == (reserved, 1)
@@ -445,31 +447,42 @@ def test_an_approved_send_can_be_followed_from_its_reservation_to_its_result(
     assert TASK not in stored and _CHUNK[:40] not in stored
 
 
-def test_no_record_names_the_request_that_an_approval_released(agent):
-    """The gap of SGR-03: only the answer to the client joins a hold and its reservation.
-
-    A client that left got no answer. Then the session and the time are all that is left.
-    """
+@pytest.mark.parametrize(
+    "approval,evaluate",
+    [
+        ("yes", "built-in"),
+        ("yes", "wrapped"),
+        ("[TPK: allow=once] continue", "built-in"),
+        ("[TPK: allow=once] continue", "wrapped"),
+        ("late yes", "built-in"),
+        ("late yes", "wrapped"),
+        # With a replaced ``evaluate`` a directive in a new request approves no spend.
+        ("direct", "built-in"),
+    ],
+)
+def test_the_record_of_an_approval_names_its_send(agent, monkeypatch, approval, evaluate):
+    if evaluate == "wrapped":
+        built_in = tokenpak_guard.evaluate
+        monkeypatch.setattr(tokenpak_guard, "evaluate", lambda *a, **k: built_in(*a, **k))
     client = agent()
-    client.say(TASK)
-    answer = client.say("yes")
+    if approval == "direct":  # The directive comes with the question, so there is no hold.
+        answer = client.say(f"[TPK: allow=once] {TASK}")
+    else:
+        client.say(TASK)
+        if approval == "late yes":
+            client.expire_hold()
+        answer = client.say(approval.removeprefix("late "))
+    assert answer.status == 200
     client.settle()
-    hold = _only(client, "guard.db", "pending_requests")
+    approved = client.audits[-1]
     ticket = _only(client, "guard.db", "budget_reservations")
-    attempt = _only(client, "guard.db", "budget_guard_coverage", "reservation_id != ''")
     sent = _only(client, "home/execution_ledger.db", "execution_plans")
-    assert ticket["request_id"] == answer.request_id
-    of_hold, of_send = repr([hold, client.audits]), repr([ticket, attempt, sent])
-    for name in (
-        ticket["request_id"],
-        ticket["reservation_id"],
-        attempt["coverage_id"],
-        sent["tip_plan_id"],
-        sent["request_hash"],
-    ):
-        assert name and name not in of_hold
-    assert hold["pending_id"] not in of_send and hold["request_hash"] not in of_send
-    assert hold["session_id"] == ticket["session_id"] == SESSION
+    assert json.loads(approved["extra_json"]) == {"request_id": ticket["request_id"]}
+    assert ticket["request_id"] == sent["request_id"] == answer.request_id
+    holds = client.rows("guard.db", "SELECT pending_id FROM pending_requests")
+    assert approved["pending_id"] == (holds[0]["pending_id"] if holds else "")
+    held = approval in ("yes", "[TPK: allow=once] continue")
+    assert approved["event_type"] == ("replay" if held else "tip_bypass")
 
 
 def test_an_approved_request_without_a_free_slot_records_no_send(agent, provider, monkeypatch):
@@ -509,53 +522,76 @@ def test_a_refused_connection_is_recorded_as_an_attempt_and_a_released_reservati
     assert client.rows("monitor.db", "SELECT * FROM requests") == []
 
 
-def test_a_tool_result_opens_a_new_hold_and_an_unchanged_retry_does_not(agent):
+def _causes(client: _Agent) -> list[tuple[str, str | None]]:
+    return [
+        (row["event_type"], json.loads(row["extra_json"] or "{}").get("cause"))
+        for row in client.audits
+    ]
+
+
+@pytest.mark.parametrize("calls", ["custom_tool_call", "function_call"])
+def test_the_record_of_each_hold_has_its_cause(agent, provider, calls):
+    provider.calls = calls
     client = agent()
     second = _to_tool_hold(client).error["pending_id"]
     retry = client.send()
     assert (retry.error["pending_id"], retry.error["reason"]) == (second, "anti_loop_cache")
-    assert client.trace[-1] == (402, 1, ["consumed", "pending"])
-    events = [(row["event_type"], row["pending_id"] == second) for row in client.audits]
-    assert events == [
-        ("block", False),
-        ("replay", False),
-        ("block", True),
-        ("anti_loop_hit", True),
-    ]
-    # A retry after 30 seconds has the same hold, but it leaves no record.
+    # After 30 seconds the hold answers a retry itself, and quick repeats share one record.
     client.make_holds_older(31)
-    late = client.send()
-    assert (late.status, late.error["pending_id"]) == (402, second)
+    for _ in range(3):
+        late = client.send()
+        assert (late.status, late.error["pending_id"]) == (402, second)
     assert client.trace[-1] == (402, 1, ["consumed", "pending"])
-    assert len(client.audits) == len(events)
-
-
-def test_the_record_of_a_hold_does_not_tell_a_tool_result_from_a_question(agent):
-    """The other gap of SGR-03: no field has the cause of a hold, also not "unknown"."""
-    client = agent()
-    _to_tool_hold(client)
     assert client.say("[TPK: allow=once] continue").status == 200
     # In place of the tool result there is a new question.
     client.history.pop()
-    assert client.say("Now audit the invoices.").error["type"] == SOFT
-    measured = {"id", "ts", "pending_id", "projected_tokens", "projected_cost_usd"}
-    blocks = [
-        {name: value for name, value in row.items() if name not in measured}
-        for row in client.audits
-        if row["event_type"] == "block"
+    third = client.say("Now audit the invoices.").error["pending_id"]
+    assert _causes(client) == [
+        ("block", "question"),
+        ("replay", None),
+        ("block", "tool_result"),
+        ("anti_loop_hit", "retry"),
+        ("pending_waiting", "retry"),
+        ("replay", None),
+        ("block", "question"),
     ]
-    assert len(blocks) == 3 and blocks[0] == blocks[1] == blocks[2]
-    assert (blocks[0]["reason"], blocks[0]["extra_json"]) == (
-        "projected_exceeds_context_window_percent",
-        "",
-    )
+    first = client.audits[0]["pending_id"]
+    assert [row["pending_id"] for row in client.audits] == [first] * 2 + [second] * 4 + [third]
+    stored = repr([(row["reason"], row["extra_json"]) for row in client.audits])
+    assert TASK not in stored and "invoices" not in stored and "call_" not in stored
 
 
-def test_a_tool_result_behind_an_unanswered_hold_leaves_no_record(agent, provider):
+def test_a_retry_behind_a_hold_gets_a_record_again_after_its_time(agent):
+    client = agent()
+    _to_tool_hold(client)
+    client.make_holds_older(31)
+    client.send()
+    with closing(sqlite3.connect(client.folder / "guard.db")) as conn, conn:
+        conn.execute("UPDATE spend_guard_audit SET ts=ts-31")
+    client.send()
+    assert _causes(client)[3:] == [("pending_waiting", "retry")] * 2
+
+
+def test_a_tool_result_behind_an_unanswered_hold_is_no_retry(agent, provider):
     client = agent()
     hold = client.say(TASK).error["pending_id"]
     client.history.append(provider.call())
     later = client.run_tool()
     assert (later.status, later.error["pending_id"]) == (402, hold)
     assert client.trace[-1] == (402, 0, ["pending"])
-    assert [row["event_type"] for row in client.audits] == ["block"]
+    assert _causes(client) == [("block", "question"), ("pending_waiting", "tool_result")]
+
+
+def test_a_request_of_an_expired_hold_that_comes_again_is_a_retry(agent):
+    client = agent()
+    _to_tool_hold(client)
+    client.expire_hold()
+    client.make_holds_older(31)
+    assert client.send().error["type"] == SOFT
+    assert _causes(client)[2:] == [("block", "tool_result"), ("block", "retry")]
+
+
+def test_a_request_with_an_unknown_newest_item_says_so(agent):
+    client = agent()
+    assert client.send().error["type"] == SOFT  # The history ends with an answer.
+    assert _causes(client) == [("block", "unknown")]

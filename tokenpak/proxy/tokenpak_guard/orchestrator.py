@@ -51,7 +51,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from tokenpak import _json_output
 from tokenpak.proxy.safe_log import log_safely
 
-from ._transition import Turn, limits_of, read_turn, strip_turn, with_limits
+from ._transition import Turn, limits_of, newest_item, read_turn, strip_turn, with_limits
 from .approvals import (
     THREAD_HEADER,
     ContextApprovals,
@@ -131,6 +131,7 @@ class _ReplacedRun:
     headers: dict[str, str]
     #: Asked with the context and the final body before anything is used up.
     before_admission: Optional[Callable[[InboundGuardContext, bytes], Optional[GuardOutcome]]]
+    request_id: str = ""
 
 
 _REPLACED: ContextVar[Optional[_ReplacedRun]] = ContextVar("tokenpak_guard_replaced", default=None)
@@ -150,6 +151,9 @@ def _log_failure(step: str, error: str) -> None:
 _EXPIRE_SWEEP_INTERVAL_SEC = 300.0
 _EXPIRE_SWEEP_LOCK = threading.Lock()
 _LAST_EXPIRE_SWEEP = 0.0
+
+# A client that repeats a request of an open hold gets one audit row in this time.
+_WAITING_ROW_SECONDS = 30.0
 
 
 def _estimate_anchored(body: bytes, model: str, projection: "Projection | None") -> RiskEstimate:
@@ -338,6 +342,19 @@ class InboundGuardContext:
     history: int = 0
     question_key: str = ""
     seen_at: float = 0.0
+    #: The request of an expired hold came again without a change.
+    retry: bool = False
+    #: Names the send in the audit row of its approval. See ``named``.
+    request_id: str = ""
+
+    def named(self, request_id: Optional[str]) -> InboundGuardContext:
+        """The context with the ID of its send, when that send can be an approved one.
+
+        A request without an approval gets no audit row, so it needs no copy.
+        """
+        if not request_id or not (self.scope_replay or self.late_pending or self.tip_directive):
+            return self
+        return replace(self, request_id=request_id)
 
 
 @dataclass(frozen=True)
@@ -725,6 +742,7 @@ class _EvaluatorBodies:
         headers: dict[str, str],
         *,
         before_admission: Any = None,
+        request_id: str = "",
         **kwargs: Any,
     ) -> Any:
         """Call ``evaluate`` and note what the built-in guard releases or admits in it.
@@ -732,7 +750,7 @@ class _EvaluatorBodies:
         The built-in one decides this request, whatever a wrapper passes to it.
         """
         token = _REPLACED.set(
-            _ReplacedRun(self, model, session_id, dict(headers), before_admission)
+            _ReplacedRun(self, model, session_id, dict(headers), before_admission, request_id)
         )
         try:
             return evaluate(body, model, session_id, headers, **kwargs)
@@ -1106,6 +1124,7 @@ def _resolve_inbound(
             pending_id=recent.pending_id,
             projected_tokens=recent.projected_tokens,
             tip=tip_directive,
+            extra={"cause": "retry"},
         )
         return InboundGuardResult(
             outcome=GuardOutcome(
@@ -1144,12 +1163,32 @@ def _resolve_inbound(
         return InboundGuardResult(context=context)
 
     # A hold is in scope: approve it, cancel it, ask again or go on without it.
-    waiting = InboundGuardResult(outcome=_held_response(hold))
+    def wait(same_question: bool = False) -> InboundGuardResult:
+        assert hold is not None
+        write = partial(
+            _audit,
+            cfg,
+            "pending_waiting",
+            session_id,
+            decision_str="block",
+            reason="pending_hold_open",
+            pending_id=hold.pending_id,
+            projected_tokens=hold.projected_tokens,
+            tip=tip_directive,
+            extra={"cause": _cause(body, hold, request_hash, same_question)},
+            once_in=_WAITING_ROW_SECONDS,
+        )
+        if later is None:
+            write()
+        else:
+            later.append(write)
+        return InboundGuardResult(outcome=_held_response(hold))
+
     expired = hold.expires_at <= time.time()
     if not reply.typed and not _tip_acts(tip_directive):
         if expired and _CREATES_BATCH.get():  # A new batch never has a typed text.
             return InboundGuardResult(context=replace(context, unanswered=hold))
-        return waiting
+        return wait(bool(reply.question_key) and hold.question == reply.question_key)
     approving = reply.approves and _approves(tip_directive, reply.intent)
     if not _tip_acts(tip_directive) and (
         reply.resent
@@ -1164,8 +1203,10 @@ def _resolve_inbound(
         # A transform can change the held text, so the question of the client
         # decides. Only a hold of an earlier version does not have that one.
         if not expired:
-            return waiting
+            return wait(same_question=True)
         approving = False
+        retry = _cause(body, hold, request_hash, same_question=True) == "retry"
+        context = replace(context, retry=retry)
     # A directive is used for the whole session, a bare answer only in its thread.
     words = approval_fingerprint(forward_body)
     reply_hash = directive_turn or _in_thread(hold.raw_request_headers, words)
@@ -1177,7 +1218,7 @@ def _resolve_inbound(
         or _answered_another(approvals, approval_key, hold, body, reply.reply_at)
     ):
         if not expired:
-            return waiting
+            return wait()
         # A used reply cannot authorize another send, but it must
         # not pin an expired hold forever either.
         approving = False
@@ -1437,6 +1478,7 @@ def _refuse_limit(
     est: RiskEstimate,
     tip: Optional[TIPDirective],
     *,
+    body: bytes,
     prior_count: int | None = None,
 ) -> GuardOutcome:
     """Audit and return the refusal of a hard stop or of a cap without approval."""
@@ -1451,6 +1493,7 @@ def _refuse_limit(
         projected_cost=est.projected_cost_usd,
         projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
         tip=tip,
+        extra=None if hard else {"cause": _cause(body)},
     )
     return GuardOutcome(
         kind=kind,
@@ -1592,7 +1635,9 @@ def mandatory_refusal(
         if decision.decision == "hard_block" or (
             decision.decision == "block" and not decision.requires_approval and not estimate_only
         ):
-            return _refuse_limit(cfg, ctx.session_id, decision, est, tip, prior_count=prior_count)
+            return _refuse_limit(
+                cfg, ctx.session_id, decision, est, tip, body=final_body, prior_count=prior_count
+            )
         if estimate_only:
             return None  # Admission answers with the estimate and sends nothing.
     refusal = accounting.preview_admit(
@@ -1609,9 +1654,10 @@ def mandatory_refusal(
     risk = est or (refusal.decision.risk if refusal.decision is not None else None)
     # Without reservations the accounting does not read the config.
     config = accounting.config if accounting.store is not None else load_config()
+    event = refusal.audit_event or refusal.kind
     write_audit(
         config.audit_db_path,
-        event_type=refusal.audit_event or refusal.kind,
+        event_type=event,
         session_id=accounting.session_id,
         decision_str=refusal.kind,
         reason=refusal.decision.reason if refusal.decision else "durable_cap_breach",
@@ -1620,6 +1666,7 @@ def mandatory_refusal(
             int(risk.projected_input_tokens) + int(risk.projected_output_tokens) if risk else None
         ),
         tip=ctx.tip_directive if ctx is not None else None,
+        extra={"cause": _cause(final_body)} if event == "block" else None,
     )
     return refusal
 
@@ -1763,6 +1810,7 @@ def _admit_final(
                 pending_id=recent.pending_id,
                 projected_tokens=recent.projected_tokens,
                 tip=tip_directive,
+                extra={"cause": "retry"},
             )
             return GuardOutcome(
                 kind="block",
@@ -2093,6 +2141,9 @@ def _admit_final(
                     turn,
                     session_scope_key=session_scope_key,
                 )
+            # As long as a reservation accepts, because a client can choose this ID.
+            named = 0 < len(ctx.request_id) <= 512
+            send = {"request_id": ctx.request_id} if named else None
             if scope_replay is not None:
                 _audit(
                     cfg,
@@ -2101,6 +2152,7 @@ def _admit_final(
                     decision_str="replay",
                     pending_id=scope_replay.pending_id,
                     tip=tip_directive,
+                    extra=send,
                 )
                 return GuardOutcome(
                     kind="replay",
@@ -2140,7 +2192,9 @@ def _admit_final(
                     projected_cost=est.projected_cost_usd,
                     projected_tokens=int(est.projected_input_tokens)
                     + int(est.projected_output_tokens),
+                    pending_id=late_pending.pending_id if late_pending is not None else "",
                     tip=tip_directive,
+                    extra=send,
                 )
             # A plain "yes" to an expired hold has no directive of its own to remove.
             plain = late_pending is not None and ctx.tip_directive is None
@@ -2160,14 +2214,14 @@ def _admit_final(
         if decision.decision == "hard_block":
             _cancel_admission()
             return _refuse_limit(
-                cfg, session_id, decision, est, tip_directive, prior_count=prior_count
+                cfg, session_id, decision, est, tip_directive, body=body, prior_count=prior_count
             )
 
         # ── Block → store pending atomically, return block JSON
         _cancel_admission()  # blocked requests never reach the provider
         if not decision.requires_approval:
             return _refuse_limit(
-                cfg, session_id, decision, est, tip_directive, prior_count=prior_count
+                cfg, session_id, decision, est, tip_directive, body=body, prior_count=prior_count
             )
         if scope_replay is not None:
             # An approval outside this band's scope leaves the original hold
@@ -2176,6 +2230,7 @@ def _admit_final(
         if ctx.unanswered is not None:
             # A late yes to the first question must not meet a hold that the user never saw.
             return _held_response(ctx.unanswered)
+        cause = {"cause": "retry" if ctx.retry else _cause(body)}
         # A hold that nobody can answer would only stop its session.
         if subagent or not session_id or thread_of(headers) is None:
             _audit(
@@ -2187,6 +2242,7 @@ def _admit_final(
                 projected_cost=est.projected_cost_usd,
                 projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
                 tip=tip_directive,
+                extra=cause,
             )
             return GuardOutcome(
                 kind="block",
@@ -2269,6 +2325,7 @@ def _admit_final(
                 projected_cost=est.projected_cost_usd,
                 projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
                 tip=tip_directive,
+                extra=cause,
             )
             return GuardOutcome(
                 kind="block",
@@ -2288,6 +2345,7 @@ def _admit_final(
             projected_cost=est.projected_cost_usd,
             projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
             tip=tip_directive,
+            extra=cause,
         )
         return GuardOutcome(
             kind="block",
@@ -2356,6 +2414,8 @@ def evaluate(
                 tip_turn="",
                 directive_turn="",
             )
+    if run is not None:
+        ctx = ctx.named(run.request_id)
     outcome = admit_final(ctx, final_body, model, target_url=target_url)
     if bodies is not None:
         if outcome.kind == "replay" and ctx.scope_replay is not None:
@@ -2363,6 +2423,33 @@ def evaluate(
         elif outcome.kind in ("forward", "forward_modified"):
             bodies.admitted.append(final_body)
     return outcome
+
+
+def _cause(
+    body: bytes,
+    hold: Optional[PendingRequest] = None,
+    request_hash: str = "",
+    same_question: bool = False,
+) -> str:
+    """Why this request was held, for the audit row only. It never raises.
+
+    A ``retry`` has the hash or the question of ``hold``, or the tool result that its body
+    ends with. The later results of a user turn have its question, but not that result.
+    """
+    try:
+        if hold is not None and hold.request_hash == request_hash:
+            return "retry"
+        kind, call = newest_item(body)
+        if hold is not None and same_question and kind == "question":
+            return "retry"
+        if hold is not None and kind == "tool_result":
+            if hold.raw_request_blob:
+                return "retry" if newest_item(hold.raw_request_blob) == (kind, call) else kind
+            if same_question:
+                return "unknown"  # The body is gone, so nothing tells which result it had.
+        return kind
+    except Exception:
+        return "unknown"
 
 
 def _held_turn(pending: PendingRequest) -> str:

@@ -147,6 +147,7 @@ def write_audit(
     tip: Any = None,  # TIPDirective | None
     extra: Optional[dict[str, Any]] = None,
     ts: Optional[float] = None,
+    once_in: float = 0.0,
 ) -> None:
     """Insert one audit row. Best-effort — never raises into caller.
 
@@ -154,6 +155,8 @@ def write_audit(
     Projected SQL values retain their existing conversions and insert refusal;
     a failed insert is logged and does not write a substitute accounting row.
     ``ts`` defaults to now; a queued row passes the time it was queued.
+    With ``once_in`` a row is left out when the session has had one with the same
+    event, hold and ``extra`` in that number of seconds.
     """
     try:
         path = _db_path(audit_db_path)
@@ -170,6 +173,16 @@ def write_audit(
                     extra_json = _json_output.dumps(extra, default=str)
                 except Exception:
                     extra_json = ""
+            now = time.time() if ts is None else ts
+            if (
+                once_in
+                and conn.execute(
+                    "SELECT 1 FROM spend_guard_audit WHERE session_id = ? AND ts > ? "
+                    "AND event_type = ? AND pending_id = ? AND extra_json = ? LIMIT 1",
+                    (session_id or "", now - once_in, event_type, pending_id or "", extra_json),
+                ).fetchone()
+            ):
+                return
             conn.execute(
                 """INSERT INTO spend_guard_audit
                        (ts, session_id, event_type, decision, reason,
@@ -177,7 +190,7 @@ def write_audit(
                         pending_id, request_hash, tip_directive_json, extra_json)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    time.time() if ts is None else ts,
+                    now,
                     session_id or "",
                     event_type,
                     decision_str or "",

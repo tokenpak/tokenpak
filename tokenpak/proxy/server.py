@@ -5235,6 +5235,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _sg_session,
                                 self._headers_for_hold(),
                                 before_admission=_sg_before_admission,
+                                request_id=self._tokenpak_request_id or "",
                                 **_sg_config,
                             )
                         else:
@@ -5259,7 +5260,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         elif not _sg_ctx.spent:
                             held_route._remember_skip(_sg_route, _sg_ctx.tip_directive)
                         _sg_outcome = _sg_admit_final(
-                            _sg_ctx,
+                            _sg_ctx.named(self._tokenpak_request_id),
                             body,
                             _sg_guard_model,
                             target_url=target_url,

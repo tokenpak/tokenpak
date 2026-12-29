@@ -159,6 +159,34 @@ def read_turn(body: bytes) -> Turn:
     return Turn(tuple(parts), tuple(keys), before.hexdigest(), newest, conversation)
 
 
+def newest_item(body: bytes) -> tuple[str, str]:
+    """What the newest item of a request is, and which tool call a result answers.
+
+    It is a ``question`` (a text of the user), a ``tool_result``, or ``unknown``. Files and
+    background information in a user message do not count. A result without the id of its
+    call has its position in the history instead.
+    """
+    history = _history(guard_view(shared_json.read(body, "replace")))
+    for index in range(len(history) - 1, -1, -1):
+        item = history[index]
+        if not isinstance(item, dict):
+            break
+        role = item.get("role")
+        if role in ("system", "developer"):
+            continue
+        if role in ("tool", "function") or not role and str(item.get("type")).endswith("_output"):
+            return "tool_result", str(item.get("call_id") or item.get("tool_call_id") or index)
+        if role != "user":
+            break
+        content = item.get("content")
+        for block in reversed(content if isinstance(content, list) else [content]):
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                return "tool_result", str(block.get("tool_use_id") or index)
+            if _typed(block):
+                return "question", ""
+    return "unknown", ""
+
+
 def published_turns(body: bytes, turn: Turn) -> list[str]:
     """``intent.approval_turn`` of the request up to each part of the turn.
 
