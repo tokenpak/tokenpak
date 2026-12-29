@@ -1,6 +1,6 @@
 # TokenPak v0.1 → v1.0 Migration Guide
 
-**TL;DR:** v1.0 is fully backward compatible. No code changes required. Optional: use the new clean public API.
+**TL;DR:** Use the top-level public API. Some module paths from v0.1 no longer exist, see [Import Changes](#import-changes).
 
 ---
 
@@ -41,9 +41,7 @@ from tokenpak import (
 
 ## Breaking Changes
 
-**None!** v1.0 is fully backward compatible with v0.1.
-
-All existing code will continue to work without modification.
+Code that imports `tokenpak.engines` or `tokenpak.registry` must change. See [Import Changes](#import-changes).
 
 ---
 
@@ -82,91 +80,53 @@ TokenPak Doctor
 
 ---
 
-## Import Changes (Optional)
+## Import Changes
 
-### v0.1 Style (Still Works)
+Import from the top-level package:
+
 ```python
-# Deep imports — still supported
-from tokenpak.telemetry.collector import TelemetryCollector
-from tokenpak.engines.heuristic import HeuristicEngine
-from tokenpak.registry import Block, BlockRegistry
+from tokenpak import Block, BlockRegistry, HeuristicEngine, TelemetryCollector
 ```
 
-### v1.0 Style (Recommended)
-```python
-# Clean top-level imports
-from tokenpak import TelemetryCollector, HeuristicEngine, Block, BlockRegistry
-```
-
-Both styles work in v1.0. The top-level imports are preferred for:
-- Cleaner code
-- Better IDE autocomplete
-- Forward compatibility
+The old module paths `tokenpak.engines` and `tokenpak.registry` do not exist in the current release. Change such imports to the line above. `tokenpak.telemetry.collector` still exists.
 
 ---
 
 ## Code Examples
 
-### Telemetry Collection
-
-**v0.1:**
-```python
-from tokenpak.telemetry.collector import TelemetryCollector
-
-tc = TelemetryCollector()
-tc.log_request(model="claude-3", tokens=1500, cost=0.05)
-```
-
-**v1.0 (same code works, or use new import):**
-```python
-from tokenpak import TelemetryCollector
-
-tc = TelemetryCollector()
-tc.log_request(model="claude-3", tokens=1500, cost=0.05)
-```
-
 ### Compression Engine
 
-**v0.1:**
 ```python
-from tokenpak.engines.heuristic import HeuristicEngine
+from tokenpak import get_engine
 
-engine = HeuristicEngine(mode="hybrid")
-result = engine.compress(text)
+engine = get_engine("heuristic")
+result = engine.compact("This is a test.  " * 100)
+print(len(result))
 ```
 
-**v1.0:**
-```python
-from tokenpak import HeuristicEngine, get_engine
-
-# Option 1: Direct instantiation
-engine = HeuristicEngine(mode="hybrid")
-
-# Option 2: Factory function (new)
-engine = get_engine("heuristic", mode="hybrid")
-
-result = engine.compress(text)
-```
+`HeuristicEngine` takes no `mode` argument, and its method is `compact`.
 
 ### Block Registry
 
-**v0.1:**
-```python
-from tokenpak.registry import Block, BlockRegistry
-
-registry = BlockRegistry(path="~/.tokenpak/blocks")
-block = Block(id="abc", content="...", hash="...")
-registry.add(block)
-```
-
-**v1.0 (identical):**
 ```python
 from tokenpak import Block, BlockRegistry
 
-registry = BlockRegistry(path="~/.tokenpak/blocks")
-block = Block(id="abc", content="...", hash="...")
-registry.add(block)
+with BlockRegistry("blocks.db") as registry:
+    registry.add_block(
+        Block(
+            path="notes/intro.md",
+            content_hash="abc",
+            version=1,
+            file_type="text",
+            raw_tokens=3,
+            compressed_tokens=3,
+            compressed_content="Store UTC timestamps.",
+        )
+    )
+    print(registry.get_block("notes/intro.md").compressed_content)
 ```
+
+`BlockRegistry` takes the path of a database file.
 
 ---
 
@@ -177,7 +137,6 @@ v1.0 adds several CLI tools:
 ```bash
 # View cost/usage reports
 tokenpak cost
-tokenpak cost --yesterday
 tokenpak cost --week --by-model
 
 # Set and monitor budgets
@@ -230,10 +189,10 @@ New options are optional — v0.1 configs work without modification.
 ## FAQ
 
 ### Q: Will my code break?
-**A:** No. v1.0 is 100% backward compatible with v0.1.
+**A:** Code with old module paths must change. See [Import Changes](#import-changes).
 
 ### Q: Do I need to change my imports?
-**A:** No, but you can. The new top-level imports are cleaner and recommended for new code.
+**A:** Yes, if you import `tokenpak.engines` or `tokenpak.registry`. Other code can use the top-level imports too.
 
 ### Q: What if I'm using internal APIs?
 **A:** Internal APIs (anything not in `__all__`) may change in future versions. Consider migrating to the public API.

@@ -105,7 +105,7 @@ Or run a quick test:
 ```bash
 python3 << 'EOF'
 from tokenpak import HeuristicEngine
-from tokenpak.engines.base import CompactionHints
+from tokenpak.compression.engines.base import CompactionHints
 
 engine = HeuristicEngine()
 text = "This is a test. " * 100
