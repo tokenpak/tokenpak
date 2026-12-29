@@ -124,7 +124,16 @@ def test_index_hydrates_only_while_there_is_room(monkeypatch):
 
 
 def _proxy(
-    monkeypatch, limit, glossary, index, *, skeleton=False, counter=len, body=None, adapter=None
+    monkeypatch,
+    limit,
+    glossary,
+    index,
+    *,
+    skeleton=False,
+    counter=len,
+    body=None,
+    adapter=None,
+    scorer=None,
 ):
     from tokenpak.proxy import bootstrap, vault_bridge
     from tokenpak.proxy.adapters.anthropic_adapter import AnthropicAdapter
@@ -149,7 +158,7 @@ def _proxy(
     monkeypatch.setattr(vault_bridge, "SKELETON_ENABLED", skeleton)
     monkeypatch.setattr(vault_bridge, "get_vault_index", lambda: index)
     monkeypatch.setattr(vault_bridge, "get_term_resolver", lambda: resolver)
-    monkeypatch.setattr(bootstrap, "SEMANTIC_SCORER", None, raising=False)
+    monkeypatch.setattr(bootstrap, "SEMANTIC_SCORER", scorer, raising=False)
     monkeypatch.setattr(bootstrap, "SESSION", {})
     return body, vault_bridge._retrieve_vault_context_with_text(
         body, adapter=adapter or AnthropicAdapter()
@@ -344,13 +353,28 @@ def _private(parent_index, how):
     return parent_index
 
 
+def _scorer(scores):
+    return SimpleNamespace(score=lambda query, block_ids: scores)
+
+
+@pytest.mark.parametrize("scorer", [None, _scorer({"a": 0.9})], ids=["plain", "scorer"])
 @pytest.mark.parametrize("how", ["subclass", "instance", "wrapper", "transparent"])
 @pytest.mark.parametrize("kind", BUILT_IN)
-def test_an_index_with_its_own_compiler_is_never_bypassed(monkeypatch, tmp_path, kind, how):
-    index = _private(_backends([row("a.md", "private words")], tmp_path)[kind], how)
-    _, (body, _, refs, text) = _proxy(monkeypatch, 400, "term", index)
+def test_an_index_with_its_own_compiler_is_never_bypassed(monkeypatch, tmp_path, kind, how, scorer):
+    rows = [row("a.md", "private words", block_id="a")]
+    index = _private(_backends(rows, tmp_path)[kind], how)
+    _, (body, _, refs, text) = _proxy(monkeypatch, 400, "term", index, scorer=scorer)
     assert text == "term\n\npublic part" and refs == ["a.md"]
     assert b"private words" not in body
+
+
+@pytest.mark.parametrize("kind", ["blocks", "sqlite", "base"])
+def test_a_scorer_still_ranks_a_built_in_index(monkeypatch, tmp_path, kind):
+    rows = [row(f"{key}.md", f"note {key}", block_id=key) for key in ("a", "b")]
+    index = _backends(rows, tmp_path)[kind]
+    for scores, order in (({"a": 1.0, "b": 0.0}, ["a.md", "b.md"]), ({"b": 1.0}, ["b.md", "a.md"])):
+        _, (_, _, refs, _) = _proxy(monkeypatch, 400, "term", index, scorer=_scorer(scores))
+        assert refs == order
 
 
 def test_a_compiler_that_is_replaced_on_the_class_is_used(monkeypatch, tmp_path):

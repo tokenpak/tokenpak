@@ -1628,9 +1628,12 @@ def _retrieve_vault_context_with_text(
     except Exception:
         pass
 
-    # Augment mode: if a semantic scorer is configured, fuse BM25 + semantic scores
+    # Augment mode: if a semantic scorer is configured, fuse BM25 + semantic scores.
+    # An index with its own compiler can filter the text there, so its raw search
+    # results are never rendered here. The scorer does not apply to it.
+    measured = _measured_compiler(vault_idx)
     rescored: list[tuple[dict[str, object], float]] | None = None
-    if room_for_retrieval and semantic_scorer is not None:
+    if room_for_retrieval and semantic_scorer is not None and measured is not None:
         try:
             bm25_results = vault_idx.search(
                 query, top_k=INJECT_TOP_K * 2, min_score=INJECT_MIN_SCORE
@@ -1667,7 +1670,6 @@ def _retrieve_vault_context_with_text(
             # Build injection from rescored results
             text, _, refs = _compile_from_results(rescored, INJECT_BUDGET, _combined_cost)
             return text, refs
-        measured = _measured_compiler(vault_idx)
         if measured is not None:
             text, _, refs = measured(
                 vault_idx, query, INJECT_BUDGET, INJECT_TOP_K, INJECT_MIN_SCORE, _combined_cost
