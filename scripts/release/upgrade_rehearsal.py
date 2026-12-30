@@ -155,7 +155,8 @@ class Rehearsal:
         homes = "HOME USERPROFILE APPDATA LOCALAPPDATA XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME"
         upstreams = "ANTHROPIC ANTHROPIC_MESSAGES GOOGLE GOOGLE_GENERATIVE_AI OPENAI OPENAI_CHAT"
         upstreams += " OPENAI_CODEX OPENAI_RESPONSES PASSTHROUGH"
-        # A new environment: nothing of the user, and no real client on PATH.
+        # A new environment: nothing of the user, and no real client on PATH. It does not
+        # name the port: each command has to find the one that setup saved.
         keep = ("SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG")
         self.env = {key: os.environ[key] for key in keep if key in os.environ}
         self.env |= dict.fromkeys(homes.split(), str(self.home))
@@ -163,8 +164,6 @@ class Rehearsal:
         self.env |= {
             "PATH": os.pathsep.join([str(self.bin), *system]),
             "PYTHONUTF8": "1",
-            "TOKENPAK_PORT": str(self.port),
-            "TOKENPAK_PROXY_URL": self.proxy,
             "TOKENPAK_NO_UPDATE_CHECK": "1",
         }
 
@@ -252,6 +251,12 @@ class Rehearsal:
         path = (self.state / "spend_guard.db").as_uri() + "?mode=ro"
         with closing(sqlite3.connect(path, uri=True)) as db:
             return dict(db.execute("SELECT session_id, status FROM pending_requests"))
+
+    def records(self) -> set[tuple]:
+        """The identity of each request in the usage."""
+        path = (self.state / "monitor.db").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(path, uri=True)) as db:
+            return set(db.execute("SELECT id, timestamp, model, session_id FROM requests"))
 
     def answers(self) -> bool:
         try:
@@ -364,9 +369,12 @@ class Hold:
 
 def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
     versions: dict[str, str] = {}
+    history: set[tuple] = set()  # Each record in the usage before a change of the package.
 
     def install(key: str, wheel: Path):
         def action():
+            if history:
+                history.update(r.records())
             versions[key] = r.install(wheel)
             return versions[key]
 
@@ -391,17 +399,17 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         r.home / "notes.txt": b"not of TokenPak\n",
     }
     routed: dict[Path, bytes] = {}
-    usage: list[int] = []
-
-    def requests_in_usage() -> int:
-        report = json.loads(r.run("tokenpak", "usage", "--days", "2", "--json"))
-        return report["request_count"]
 
     def set_up():
         for path, data in mine.items():
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(data)
-        r.run("tokenpak", "setup", "--profile", "balanced", "--port", str(r.port), "--yes")
+        # Not the default profile, and the only place that gets the port.
+        r.run("tokenpak", "setup", "--profile", "minimal", "--port", str(r.port), "--yes")
+        saved = (r.state / "config.yaml").read_text(encoding="utf-8")
+        assert re.search(r"(?m)^profile: minimal$", saved), "setup did not save the profile"
+        port = rf"(?m)^proxy:\n(?: .*\n)*?  port: {r.port}$"
+        assert re.search(port, saved), "setup did not save the port"
         r.run("tokenpak", "start")
         return r.started()
 
@@ -453,24 +461,32 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         return "repaired as tokenpak-repair says" if old else "nothing to repair"
 
     def normal_request():
-        status, answer, _ = r.request("rehearsal-normal", [{"role": "user", "content": "hi"}])
+        session = "rehearsal-normal"
+        assert not [row for row in r.records() if session in row[-1]]
+        status, answer, _ = r.request(session, [{"role": "user", "content": "hi"}])
         assert status == 200 and b"loopback answer" in answer, (status, answer[:300])
         r.delivered(1)
         limit = time.monotonic() + r.patience
-        while not (count := requests_in_usage()):
+        while not (own := [row for row in r.records() if session in row[-1]]):
             assert time.monotonic() < limit, "the request is not in the usage"
             time.sleep(0.5)
-        usage.append(count)
+        assert len(own) == 1, f"the request has {len(own)} records"
+        history.update(r.records())
+
+    def remembered():
+        """Before any new request: each earlier record is there, and the command counts them."""
+        assert history, "no earlier record is known"
+        lost = history - r.records()
+        assert not lost, f"{len(lost)} of {len(history)} earlier records are gone"
+        report = json.loads(r.run("tokenpak", "usage", "--days", "2", "--json"))
+        assert report["request_count"] >= len(history), report["request_count"]
+        return f"{len(history)} earlier records"
 
     def kept():
         claude_route()
         aider_route()
         changed = [str(p.relative_to(r.home)) for p in mine if p.read_bytes() != routed[p]]
         assert not changed, f"changed: {changed}"
-        count = requests_in_usage()
-        assert usage and count >= usage[-1], f"{count} requests in the usage, before {usage}"
-        usage.append(count)
-        return f"{count} requests in the usage"
 
     def killed():
         r.kill()
@@ -489,7 +505,7 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         assert not r.answers(), "the proxy still answers"
         r.ended(r.pid)
         as_before()
-        assert (r.state / "monitor.db").is_file(), "the usage is gone"
+        assert history and history <= r.records(), "earlier records are gone"
 
     def purge():
         own = r.state / "mine.txt"
@@ -513,10 +529,11 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         ("previous: open hold two", lambda: second.open(old=True)),
         ("upgrade: install the candidate", install("candidate", candidate)),
         ("upgrade: restart", restart),
+        ("upgrade: earlier usage records stay", remembered),
         ("upgrade: hold one is still open", first.waits),
         ("upgrade: yes sends hold two once, unchanged", second.approve),
         ("upgrade: a second yes does not send hold two again", second.once),
-        ("upgrade: usage and client settings stay", kept),
+        ("upgrade: client settings stay, requests arrive", kept),
         ("upgrade: older Aider settings can be repaired", aider_repair),
         ("restart with an open hold", restart),
         ("restart: hold one is still open", first.waits),
@@ -528,17 +545,19 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         ("candidate: open hold four", fourth.open),
         ("downgrade: install the previous release", install("downgrade", previous)),
         ("downgrade: restart", restart),
+        ("downgrade: earlier usage records stay", remembered),
         ("downgrade: hold three is still open", third.waits),
         ("downgrade: yes sends hold three once, unchanged", third.approve),
         ("downgrade: a second yes does not send hold three again", third.once),
         ("downgrade: a late yes does not send hold one again", first.once),
         ("downgrade: a late yes does not send hold two again", second.once),
-        ("downgrade: usage and client settings stay", kept),
+        ("downgrade: client settings stay, requests arrive", kept),
         ("second upgrade: install the candidate", install("second_upgrade", candidate)),
         ("second upgrade: restart", restart),
+        ("second upgrade: earlier usage records stay", remembered),
         ("second upgrade: a late yes does not send hold three again", third.once),
         ("second upgrade: yes sends hold four once, unchanged", fourth.approve),
-        ("second upgrade: usage and client settings stay", kept),
+        ("second upgrade: client settings stay, requests arrive", kept),
         ("soft uninstall: client settings are as before, data stays", uninstall),
         ("hard uninstall: only files of TokenPak are gone", purge),
     ]

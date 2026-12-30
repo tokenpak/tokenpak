@@ -107,13 +107,15 @@ class _World(script.Rehearsal):
         self.step, self.fault, self.current = step, fault, ""
         self.patience = 0.0
         self.site = work / "site"
-        self.live, self.next, self.requests = {}, 100, 0
+        self.live, self.next, self.requests = {}, 100, set()
         self.holds, self.saved = {}, {}
 
     def check(self, name, action):
         self.current = name
         if self.broken("lost"):
             self.holds.clear()
+        if self.broken("usage database erased"):
+            self.requests.clear()
         super().check(name, action)
 
     def broken(self, fault):
@@ -140,13 +142,20 @@ class _World(script.Rehearsal):
         elif command == ("tokenpak-repair",):
             return "run `tokenpak integrate aider --apply`" if self._new() else ""
         elif "usage" in text:
-            return json.dumps({"request_count": 0 if self.broken("no usage") else self.requests})
+            return json.dumps({"request_count": len(self.requests)})
         elif "uninstall" in text:
             self._uninstall("--hard" in text)
-        elif command[1] in ("start", "restart", "setup"):
+        elif command[1] == "setup":
+            assert "TOKENPAK_PORT" not in self.env and "TOKENPAK_PROXY_URL" not in self.env
+            profile = "balanced" if self.broken("other profile") else command[3]
+            port = 8766 if self.broken("other port") else command[5]
+            self.state.mkdir()
+            config = f"proxy:\n  port: {port}\n  host: localhost\nprofile: {profile}\n"
+            (self.state / "config.yaml").write_text(config)
+        elif command[1] in ("start", "restart"):
             if command[1] == "restart" and not self.broken("old process stays"):
                 self.live.clear()
-            if command[1] != "setup" and (not self.live or self.broken("old process stays")):
+            if not self.live or self.broken("old process stays"):
                 self._start()
         return ""
 
@@ -192,8 +201,6 @@ class _World(script.Rehearsal):
         self.live.clear()
         path = self.home / ".claude/settings.json"
         path.write_bytes(self.saved[path])
-        self.state.mkdir(exist_ok=True)
-        (self.state / "monitor.db").touch()
         if hard:
             (self.site / "tokenpak/__init__.py").unlink()
             (self.site / "tokenpak").rmdir()
@@ -218,9 +225,14 @@ class _World(script.Rehearsal):
     def rows(self):
         return {name: status for name, (status, _) in self.holds.items()}
 
-    def _deliver(self, body):
+    def records(self):
+        return set(self.requests)
+
+    def _deliver(self, body, session=""):
         script.Provider.bodies.append(body)
-        self.requests += 1
+        if not self.broken("not recorded"):
+            self.next += 1
+            self.requests.add((self.next, session))
 
     def send(self, url, content, session):
         body = json.dumps(content).encode()
@@ -229,7 +241,7 @@ class _World(script.Rehearsal):
         if self.broken("no delivery"):
             return 200, b"loopback answer", body
         if "one more word" not in str(content):
-            self._deliver(body)
+            self._deliver(body, session)
             return 200, b"loopback answer", body
         if len(content["messages"]) == 1:
             if self.broken("early delivery"):
@@ -288,14 +300,20 @@ FAULTS = [
             "second upgrade: install the candidate",
         ): ("no pip install",),
         ("the guard refuses other computers and port 8766",): ("open network",),
-        ("previous: setup and start",): ("no start", "other package"),
+        ("previous: setup and start",): (
+            "no setup",
+            "other profile",
+            "other port",
+            "no start",
+            "other package",
+        ),
         ("previous: connect Claude Code, a request arrives",): ("no integrate", "no delivery"),
         ("previous: connect Aider, requests arrive",): (
             "no integrate",
             "half a route",
             "no delivery",
         ),
-        ("previous: a normal request is sent and counted",): ("no delivery", "no usage"),
+        ("previous: a normal request is sent and counted",): ("no delivery", "not recorded"),
         ("previous: open hold one", "previous: open hold two"): ("early delivery", "not kept"),
         ("candidate: open hold three", "candidate: open hold four"): (
             "early delivery",
@@ -326,10 +344,15 @@ FAULTS = [
             "second upgrade: a late yes does not send hold three again",
         ): ("double delivery",),
         (
-            "upgrade: usage and client settings stay",
-            "downgrade: usage and client settings stay",
-            "second upgrade: usage and client settings stay",
-        ): ("no usage", "no delivery", "edited settings"),
+            "upgrade: earlier usage records stay",
+            "downgrade: earlier usage records stay",
+            "second upgrade: earlier usage records stay",
+        ): ("usage database erased", "no usage"),
+        (
+            "upgrade: client settings stay, requests arrive",
+            "downgrade: client settings stay, requests arrive",
+            "second upgrade: client settings stay, requests arrive",
+        ): ("no delivery", "edited settings"),
         ("upgrade: older Aider settings can be repaired",): (
             "no integrate",
             "no tokenpak-repair",
@@ -339,6 +362,7 @@ FAULTS = [
             "no uninstall",
             "no integrate",
             "too much",
+            "usage database erased",
         ),
         ("hard uninstall: only files of TokenPak are gone",): ("no uninstall", "too much"),
     }.items()

@@ -33,7 +33,7 @@ tokenpak home path
 ### Step 3: Move the old data
 
 Old releases kept their data in `~/.tokenpak`. New installations use `~/.tpk`. The first
-command shows the plan and changes nothing. The second one merges the old folder, with its
+command shows the plan and moves nothing. The second one merges the old folder, with its
 request history in `monitor.db`, into the new one:
 
 ```bash
@@ -43,8 +43,8 @@ tokenpak home migrate --apply
 
 `--apply` needs an idle TokenPak and does not change the old folder. If it names a conflict,
 keep the old folder until you have resolved it. If neither folder has a history, TokenPak
-reads `~/tokenpak/monitor.db`, but `home migrate` does not move that file. TokenPak does not
-look in other places.
+reads `~/tokenpak/monitor.db`, but `home migrate` does not move that file. It looks in another
+place only if you set `TOKENPAK_HOME`, `TOKENPAK_DB` or `TOKENPAK_MONITOR_DB`.
 
 ---
 
@@ -146,7 +146,7 @@ tokenpak replay run <id> --diff
 ## Configuration Changes
 
 Earlier versions of this page named the settings `vault_path`, `cache_control`,
-`tool_schema_freeze` and `canon_enabled`. No part of the current release uses them. Set
+`tool_schema_freeze` and `canon_enabled`. They have no effect in the current release. Set
 budgets with `tokenpak budget set`. The first command checks your configuration file. The second
 one shows four main settings with their sources: data folder, port, profile and vault index:
 

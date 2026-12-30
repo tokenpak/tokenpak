@@ -386,9 +386,11 @@ def _archives(wheel, sdist, revision, release, pyproject, requires_python):
 # What can stand before a command: a prompt, sudo, env and variables, also of PowerShell.
 _VALUE = r"""(?:"[^"\x60]*"|'[^'\x60]*'|[^\s;&|"'\x60]*)"""
 _LEAD = (
-    r"(?:\$\s+|sudo\s+|env\s+|ExecStart=(?=/)"
+    r"(?:\$\s+|sudo\s+|env\s+|uv\s+run\s+(?=tokenpak)|ExecStart=(?=/)"
     rf"|[A-Za-z_]\w*={_VALUE}\s+|\$env:\w+\s*=\s*{_VALUE}\s*;\s*)*"
 )
+# A list for Compose or Docker: ["CMD", "tokenpak", "status"].
+_LIST = re.compile(r'\[\s*(?:"CMD"\s*,\s*)?"tokenpak"\s*,[^\]]*\]?')
 _FOLDER = r"(?:[\w.~/-]*/)?"
 _PYTHON = (
     rf"(?:{_FOLDER}python(?:3(?:\.\d+)?)?|py)(?:\s+-(?!m\b)[\w.]+)*"
@@ -409,9 +411,10 @@ def _examples(path, text, adapters, unchecked=None):
     ``unchecked`` gets each line with something else that looks like a TokenPak command.
     """
     examples, errors = [], []
-    cleaned = removal = False
+    cleaned = removal = fenced = False
     pending = ""
-    for number, original in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    for number, original in enumerate(lines, 1):
         if not pending:
             location = f"{path}:{number}"
         line = pending + original.strip()
@@ -421,12 +424,24 @@ def _examples(path, text, adapters, unchecked=None):
             continue
         if line.startswith(("~~~", "\x60\x60\x60")):
             cleaned = False
+            fenced = not fenced
+        elif not fenced and line.count("\x60") % 2 and "".join(lines[number : number + 1]).strip():
+            pending = line + " "  # Inline code can go over the end of a line.
+            continue
         direct = re.sub("^" + _LEAD, "", line)
         if re.match(_COMMAND, direct):
             commands, rest = [direct], ""
         else:
             inline = rf"\x60{_LEAD}({_COMMAND}[^\x60]+)\x60"
             commands, rest = re.findall(inline, line), re.sub(inline, "", line)
+        for found in _LIST.findall(line):
+            try:
+                words = [word for word in json.loads(found) if word != "CMD"]
+                commands.append(shlex.join(words))
+            except (TypeError, ValueError):
+                rest += " tokenpak list"  # Report it.
+        # `uv run` with options: this check does not know where its command starts.
+        rest += "".join(c for c in commands if re.match(r"uv\s+run\s", c))
         if unchecked is not None and _LOOKS.search(rest):
             unchecked.append(f"{location} {line}")
         for command in commands:

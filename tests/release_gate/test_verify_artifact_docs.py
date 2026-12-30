@@ -440,6 +440,7 @@ def test_direct_examples_inline_examples_and_shell_syntax():
         ".venv/bin/python -m tokenpak",
         "/usr/local/bin/tokenpak",
         "NAME=value tokenpak",
+        "uv run tokenpak",
         "NAME='two words' OTHER= tokenpak",
         "sudo env NAME=value python -m tokenpak",
         "$ env NAME=value tokenpak",
@@ -455,6 +456,27 @@ def test_each_form_of_a_command_is_checked(lead, direct):
         [("guide:1", ["proxy", "--port", "1"])],
         [],
     )
+    assert unchecked == []
+
+
+def test_inline_code_over_two_lines_is_checked():
+    text = (
+        "Run \x60tokenpak\ncache clear\x60 now.\n\n"
+        "A lone \x60 here.\n\ntokenpak doctor\n"
+        "\x60\x60\x60bash\necho \x60\ntokenpak status\n\x60\x60\x60\n"
+    )
+    assert gate._examples("guide", text, []) == (
+        [("guide:1", ["cache", "clear"]), ("guide:6", ["doctor"]), ("guide:9", ["status"])],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    "line", ['test: ["CMD", "tokenpak", "proxy"]', 'CMD ["tokenpak", "proxy"]']
+)
+def test_a_list_for_a_container_is_checked(line):
+    unchecked = []
+    assert gate._examples("guide", line, [], unchecked) == ([("guide:1", ["proxy"])], [])
     assert unchecked == []
 
 
@@ -478,6 +500,9 @@ def test_a_service_file_a_heading_and_a_log_file_are_checked():
         "Run \x60tokenpak doctor\x60 or tokenpak proxy.",
         "Run \x60tokenpak",
         "docker run image tokenpak proxy",
+        "uv run --with other tokenpak proxy",
+        'test: ["CMD", "tokenpak", status]',
+        'test: ["CMD", "tokenpak",',
         "python -m tokenpak.proxy.server",
         '"command": "tokenpak proxy"',
     ],
