@@ -101,11 +101,6 @@ CASES = {
         "a\r\n\r\nb\n\nc\n",
         "a\n\nb\n",
     ),
-    "gen-long-url-shortening": (
-        f"[a](https://example.com/r?t={LONG}). |https://example.com/r#{LONG}|ok|\n",
-        "[a](https://example.com/r). |https://example.com/r|ok|\n",
-        f"https://example.com/r?t=1 https://example.com/{LONG} https://example.com/x?y={LONG},b\n",
-    ),
     "gen-whitespace-normalization": (
         "def f():  \r\n\t\treturn  1,\t\t2\n        x  =  1 \n   \n",
         "def f():\r\n\t\treturn 1,\t2\n        x = 1\n\n",
@@ -136,7 +131,6 @@ HOSTILE_CHANGES = {
     ],
     "cp-xml-attribute-pruning": [(' style="bold"', "")],
     "gen-excessive-newline-collapsing": [("\n\n\n\n", "\n\n")],
-    "gen-long-url-shortening": [(f"?b={LONG}", "")],
     "gen-whitespace-normalization": [("a  #", "a #"), ("A   B", "A B"), ("red   stop", "red stop")],
 }
 

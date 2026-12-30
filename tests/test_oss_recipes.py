@@ -62,11 +62,11 @@ def test_recipes_dir_is_the_directory_the_loader_reads():
 
 def test_shipped_yaml_file_count():
     files = list(RECIPES_DIR.glob("*.yaml")) + list(RECIPES_DIR.glob("*.yml"))
-    assert len(files) == 11, f"Expected 11 recipe files, found {len(files)}"
+    assert len(files) == 10, f"Expected 10 recipe files, found {len(files)}"
 
 
 def test_engine_loads_all_shipped_recipes(engine):
-    assert len(engine.list_recipes()) == 11
+    assert len(engine.list_recipes()) == 10
 
 
 def _recipe_bytes(root: Path) -> dict[str, bytes]:
@@ -115,7 +115,7 @@ def test_no_duplicate_names(engine):
 
 def test_summary_total(engine):
     s = engine.summary()
-    assert s["total"] == 11
+    assert s["total"] == 10
 
 
 def _write_user_recipe(path: Path, *, name: str, ext: str = ".user") -> None:
@@ -146,7 +146,7 @@ def test_default_engine_loads_tokenpak_home_recipes(tmp_path, monkeypatch):
     eng = CompressionRecipeEngine()
 
     assert "zz-user-local" in eng.list_recipes()
-    assert len(eng.list_recipes()) == 12
+    assert len(eng.list_recipes()) == 11
     assert "zz-user-local" in [r.name for r in eng.recipes_for_file("sample.zz")]
 
 
@@ -173,7 +173,7 @@ def test_user_recipes_shadow_packaged_names(tmp_path, monkeypatch):
 
 
 def test_category_general_count(engine):
-    assert len(engine.by_category("general")) == 3
+    assert len(engine.by_category("general")) == 2
 
 
 def test_category_python_count(engine):
@@ -254,6 +254,7 @@ def test_every_shipped_operation_is_carried_out(engine):
 def test_removed_recipes_are_not_shipped(engine):
     assert len(_REMOVED_RECIPES) == 36 and len(_REMOVED_UNSAFE_RECIPES) == 10
     assert not (_REMOVED_RECIPES | _REMOVED_UNSAFE_RECIPES) & set(engine.list_recipes())
+    assert "gen-long-url-shortening" not in engine.list_recipes()
 
 
 def test_demo_explains_a_removed_recipe(capsys, monkeypatch, tmp_path):
@@ -262,6 +263,7 @@ def test_demo_explains_a_removed_recipe(capsys, monkeypatch, tmp_path):
     for name, expected in (
         ("cp-git-diff-compression", "no longer included in TokenPak"),
         ("js-console-log-removal", "js-console-log-removal.yaml at the tag v1.39.1"),
+        ("gen-long-url-shortening", "it left most files unchanged. The old file is"),
         ("no-such-recipe", "Recipe 'no-such-recipe' not found."),
     ):
         args = _cli_core.build_parser().parse_args(["demo", "--recipe", name])

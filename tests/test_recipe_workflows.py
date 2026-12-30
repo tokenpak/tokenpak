@@ -267,7 +267,7 @@ def test_shipped_recipes_and_examples_stay_valid(sdk):
     root = Path(recipe_sdk.__file__).resolve().parents[1]
     files = sorted((root / "recipes_oss").glob("*.yaml"))
     files += sorted((root.parent / "recipes" / "custom-examples").glob("*.yaml"))
-    assert len(files) >= 11
+    assert len(files) >= 10
     for path in files:
         assert sdk.test(path, input_text="a  b\n")["valid"], path.name
 

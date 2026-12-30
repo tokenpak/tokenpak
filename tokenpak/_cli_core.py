@@ -10228,7 +10228,7 @@ def _build_demo_parser(sub: Subparsers) -> None:
     p_demo.add_argument(
         "--list",
         action="store_true",
-        help="List the 11 baked-in recipes, plus any custom recipes you have added",
+        help="List the 10 baked-in recipes, plus any custom recipes you have added",
     )
     p_demo.add_argument(
         "--category",

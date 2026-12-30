@@ -277,6 +277,8 @@ def _removed_recipe_message(name: str) -> str | None:
         reason = "it used operations that TokenPak does not support."
     elif name in _REMOVED_UNSAFE_RECIPES:
         reason = "its simple rules could damage the text."
+    elif name == "gen-long-url-shortening":
+        reason = "it left most files unchanged."
     else:
         return None
     return (

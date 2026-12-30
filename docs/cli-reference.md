@@ -55,7 +55,7 @@ See compression in action
 
 **Flags:**
 
-- `--list` — List the 11 baked-in recipes, plus any custom recipes you have added
+- `--list` — List the 10 baked-in recipes, plus any custom recipes you have added
 - `--category` — Filter by category (common_patterns, config, general, python)
 - `--recipe` — Show details for a specific recipe by name
 - `--file` — Show which recipes match a given file path

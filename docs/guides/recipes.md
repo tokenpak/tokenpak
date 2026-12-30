@@ -10,7 +10,7 @@ Recipes are declarative YAML files that tell TokenPak how to compress content. T
 
 The operations run only when you call `tokenpak recipe test`, `tokenpak recipe benchmark` or the SDK. TokenPak does not apply them to requests.
 
-TokenPak ships with 11 built-in recipes: for Python, TOML, lock files, HTML, XML, Jupyter notebooks, terminal output, long URLs and white space. `tokenpak recipe list` shows them. Custom recipes let you target your own conventions.
+TokenPak ships with 10 built-in recipes: for Python, TOML, lock files, HTML, XML, Jupyter notebooks, terminal output and white space. `tokenpak recipe list` shows them. Custom recipes let you target your own conventions.
 
 ---
 
@@ -297,6 +297,8 @@ TokenPak no longer ships these recipes, because their simple rules could damage 
 - `js-react-prop-types-compression`
 - `py-fstring-simplification`
 - `rs-comment-density-reduction`
+
+It also no longer ships `gen-long-url-shortening`, because that recipe left most files unchanged.
 
 The old files are in the TokenPak repository, in the folder
 [`tokenpak/recipes_oss/` at the tag v1.39.1](https://github.com/tokenpak/tokenpak/tree/v1.39.1/tokenpak/recipes_oss).
