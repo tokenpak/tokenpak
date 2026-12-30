@@ -515,6 +515,79 @@ def _call(entry, *argv):
     return output.getvalue().strip()
 
 
+def _supported_combinations():
+    """The clients of ``tokenpak integrate``, for each platform that the package supports.
+
+    No client has a platform limit of its own in the package. This is what the
+    package declares, not a test on each platform.
+    """
+    from tokenpak.cli.commands.integrate import INTEGRATIONS
+    from tokenpak.platform.process import _SUPPORTED_PLATFORMS
+
+    clients = [item.key for item in INTEGRATIONS]
+    return {name: clients for name in _SUPPORTED_PLATFORMS}
+
+
+def _setting_precedence(home):
+    """The order of the sources of a setting, highest first, as the installed proxy reads them.
+
+    Nothing here names an order. Each source gets its own value for one setting.
+    The source that wins is noted and removed, and the setting is read again.
+    """
+    from tokenpak.core import config_loader
+    from tokenpak.proxy import config
+
+    folder = home / "precedence"
+    folder.mkdir()
+    in_home, named = folder / "config.yaml", folder / "named.yaml"
+    in_home.write_text("mode: from-file\nprofile: transparent\n", encoding="utf-8")
+    named.write_text("mode: from-named-file\n", encoding="utf-8")
+    variables = {"TOKENPAK_MODE": "from-variable", "TOKENPAK_PROFILE": "aggressive"}
+
+    def without_setting():
+        in_home.write_text("profile: transparent\n", encoding="utf-8")
+
+    # The value of each source, its name, and how to remove it.
+    sources = {
+        "from-variable": ("variable of the setting", lambda: os.environ.pop("TOKENPAK_MODE")),
+        "aggressive": ("TOKENPAK_PROFILE", lambda: os.environ.pop("TOKENPAK_PROFILE")),
+        "from-file": ("configuration file", without_setting),
+        "transparent": ("profile in the configuration file", in_home.unlink),
+        "hybrid": ("built-in default", lambda: None),
+    }
+
+    def read():
+        config_loader._config = None
+        config.ACTIVE_PROFILE = config._select_profile()
+        return config._cfg("mode", "hybrid", "TOKENPAK_MODE", str)
+
+    changed = ("TOKENPAK_HOME", "TOKENPAK_CONFIG", *variables)
+    saved = {key: os.environ.pop(key, None) for key in changed}
+    try:
+        os.environ["TOKENPAK_HOME"] = str(folder)
+        os.environ["TOKENPAK_CONFIG"] = str(named)
+        _check(read() == "from-named-file", "TOKENPAK_CONFIG does not name the file")
+        del os.environ["TOKENPAK_CONFIG"]
+        os.environ.update(variables)
+        order = []
+        while sources:
+            value = read()
+            _check(value in sources, f"unexpected source of a setting: {value}")
+            name, remove = sources.pop(value)
+            remove()
+            order.append(name)
+    finally:
+        for key, value in saved.items():
+            os.environ.pop(key, None)
+            if value is not None:
+                os.environ[key] = value
+        read()
+    return {
+        "configuration_file": ["file in TOKENPAK_CONFIG", "config.yaml in the TokenPak home"],
+        "setting": order,
+    }
+
+
 def _smoke(entry, home):
     """Only fixed actions below can run, against in-memory examples or scratch files."""
     from tokenpak import _paths
@@ -626,6 +699,7 @@ def main():
         _smoke(scripts["tokenpak"], home)
     except (ValueError, OSError, KeyError) as exc:
         errors.append(f"synthetic checks failed: {exc}")
+    precedence = _setting_precedence(home)
     # Import tokenpak.cli.main last. Python binds the submodule to its parent.
     version_ok = True
     for name in ("tokenpak", "tokenpak-main"):
@@ -650,6 +724,8 @@ def main():
                 "python": platform.python_version(),
                 "system": platform.system(),
                 "guard_flat_low_to_high": GUARD_SECTIONS,
+                "setting_precedence": precedence,
+                "supported_combinations": _supported_combinations(),
                 "examples_checked": len(request["examples"]) + len(offline_examples),
                 "unsupported": failures,
                 "errors": errors,

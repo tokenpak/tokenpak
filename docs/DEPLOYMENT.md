@@ -586,7 +586,7 @@ request path and compare with the helper disabled there.
 ### Debug mode
 
 ```bash
-TOKENPAK_DEBUG=1 tokenpak serve 2>&1 | tee /tmp/tokenpak-debug.log
+TOKENPAK_DEBUG=1 tokenpak serve > /tmp/tokenpak-debug.log 2>&1
 ```
 
 Debug output shows request routing, observed token counts, provider response

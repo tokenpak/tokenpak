@@ -38,7 +38,7 @@ Developers running `claude` from a terminal prompt, shell scripts, or batch proc
 
 ```bash
 pip install tokenpak
-tokenpak serve --port 8766 &
+tokenpak start --port 8766
 
 # Add to ~/.bashrc or ~/.zshrc for persistence
 echo 'export ANTHROPIC_BASE_URL=http://localhost:8766' >> ~/.bashrc
@@ -76,7 +76,7 @@ The inline savings line appears in stderr and is captured in the proxy log. It d
 | Problem | Fix |
 |---------|-----|
 | `ANTHROPIC_BASE_URL` not picked up by new shells | Add export to `~/.bashrc` (not just `.bash_profile`) and `source` it |
-| `Connection refused :8766` | Run `tokenpak serve --port 8766` or install as a service: `tokenpak install --service` |
+| `Connection refused :8766` | Run `tokenpak start --port 8766` |
 | Vault blocks not appearing | The proxy adds vault content only with `TOKENPAK_VAULT_INJECTION=1`; see [Vault Injection](#vault-injection) |
 | Wrong profile detected | Override: `TOKENPAK_PROFILE=claude-code-cli claude "..."` |
 | Slow first request | First vault query builds the index; subsequent calls are fast |
@@ -95,7 +95,7 @@ Developers running `claude` in interactive (REPL/chat) mode for active coding se
 
 ```bash
 pip install tokenpak
-tokenpak serve --port 8766 &
+tokenpak start --port 8766
 export ANTHROPIC_BASE_URL=http://localhost:8766
 
 # Start an interactive session
@@ -146,7 +146,7 @@ Power users running two or more simultaneous Claude Code sessions in tmux panes 
 
 ```bash
 pip install tokenpak
-tokenpak serve --port 8766 &
+tokenpak start --port 8766
 export ANTHROPIC_BASE_URL=http://localhost:8766
 
 # Launch your tmux sessions normally — tokenpak detects multi-session automatically
@@ -230,7 +230,7 @@ agent = ClaudeAgent(
 Start the proxy first:
 
 ```bash
-tokenpak serve --port 8766 &
+tokenpak start --port 8766
 ```
 
 ### What you get
@@ -277,7 +277,7 @@ Set the proxy URL in your shell environment **before** launching the IDE:
 
 ```bash
 export ANTHROPIC_BASE_URL=http://localhost:8766
-tokenpak serve --port 8766 &
+tokenpak start --port 8766
 
 # Then launch your IDE from the same shell:
 code . # VSCode
@@ -341,9 +341,8 @@ Scheduled jobs, CI pipelines, and agent worker scripts that invoke `claude --pri
 ```bash
 pip install tokenpak
 
-# Start proxy as a persistent service
-tokenpak install --service
-# or manually: tokenpak serve --port 8766 &
+# Start the proxy in the background
+tokenpak start --port 8766
 
 export ANTHROPIC_BASE_URL=http://localhost:8766
 ```
@@ -360,7 +359,7 @@ steps:
  - name: Start TokenPak proxy
  run: |
  pip install tokenpak
- tokenpak serve --port 8766 &
+ tokenpak start --port 8766
  sleep 1
  - name: Run Claude review
  run: claude --print "review this PR diff" < diff.txt
@@ -390,7 +389,7 @@ $ ANTHROPIC_BASE_URL=http://localhost:8766 claude --print "daily standup summary
 | Profile shows as `claude-code-cli` in cron | Ensure `ANTHROPIC_CUSTOM_HEADERS='{"X-Claude-Code-NonInteractive": "1"}'` is set in the cron environment |
 | Budget limit hit mid-run | Increase `TOKENPAK_BUDGET_DAILY_LIMIT_USD` or check for runaway loops |
 | CI proxy not reachable | Add `sleep 1` after starting proxy; CI runners start services asynchronously |
-| `tokenpak install --service` not available | The installer is not yet released; use `tokenpak serve &` with a process manager instead |
+| The proxy must start with the computer | Run `tokenpak serve` with a process manager, see [Deployment](DEPLOYMENT.md) |
 
 ---
 

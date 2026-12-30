@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -110,6 +112,88 @@ def test_publish_still_excludes_prereleases():
         assert f"!contains(github.ref, '{marker}')" in cond, (
             f"publish job lost its pre-release exclusion for {marker!r}: {cond!r}"
         )
+
+
+def _check_release_files(source: str) -> None:
+    """The package files wait for nothing of the manifest, which gets no more rights."""
+    workflow = yaml.safe_load(source)
+    assert workflow["permissions"] == {"contents": "write"}
+    assert not {"env", "defaults"} & set(workflow)
+    names = ("docs-gate", "publish", "release", "release-manifest")
+    gate, publish, release, attach = (workflow["jobs"][name] for name in names)
+    assert gate["permissions"] == {"contents": "read"} and "continue-on-error" not in gate
+    check, upload = gate["steps"][-2:]
+    assert check == {
+        "name": "Check the archives against their guides and the last public wheel",
+        "run": "bash scripts/release/check_dist_docs.sh artifact-docs-manifest.json",
+    }
+    assert upload["with"] == {
+        "name": "artifact-docs-manifest",
+        "path": "artifact-docs-manifest.json",
+        "if-no-files-found": "ignore",
+    }
+    assert publish["needs"] == ["build", "docs-gate"] and publish.get("environment") == "pypi"
+    assert set(release) == {"name", "runs-on", "needs", "if", "steps"}
+    assert release["needs"] == ["build", "publish"] and "manifest" not in str(release)
+    assert release["steps"][-1]["with"]["files"].split() == [
+        "dist/*.whl",
+        "dist/*.tar.gz",
+        "SHA256SUMS",
+    ]
+    assert workflow["jobs"]["site-sync"]["needs"] == "release"
+    download = attach["steps"][0]
+    assert re.fullmatch(r"actions/download-artifact@[0-9a-f]{40}", download.pop("uses"))
+    assert attach == {
+        "name": "Attach documentation manifest",
+        "runs-on": "ubuntu-latest",
+        "needs": ["publish", "release"],
+        "permissions": {"contents": "write"},
+        "steps": [
+            {
+                "name": "Download documentation manifest",
+                "with": {"name": "artifact-docs-manifest", "path": "docs-manifest/"},
+            },
+            {
+                "name": "Attach it to the GitHub Release",
+                "env": {
+                    "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                    "GH_REPO": "${{ github.repository }}",
+                },
+                "run": 'gh release upload "$GITHUB_REF_NAME" '
+                "docs-manifest/artifact-docs-manifest.json --clobber",
+            },
+        ],
+    }
+
+
+def test_the_release_gets_the_documentation_manifest():
+    _check_release_files(_RELEASE_YML.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("manifest.json --clobber\n", "manifest.json --clobber || true\n"),
+        ("    needs: [publish, release]\n", "    needs: [release]\n"),
+        ("    needs: [publish, release]\n", "    needs: [publish, release]\n    if: always()\n"),
+        ("    needs: [build, publish]\n", "    needs: [build, publish, release-manifest]\n"),
+        ("    needs: [build, publish]\n", "    needs: [build]\n"),
+        ("    needs: release\n", "    needs: release-manifest\n"),
+        ("    needs: [build, docs-gate]\n", "    needs: [build]\n"),
+        ("    environment: pypi\n", ""),
+        ("docs.sh artifact-docs-manifest.json\n", "docs.sh artifact-docs-manifest.json || true\n"),
+        ("  contents: write  #", "  packages: write\n  contents: write  #"),
+        (
+            "    needs: [publish, release]\n",
+            "    needs: [publish, release]\n    continue-on-error: true\n",
+        ),
+    ],
+)
+def test_a_change_that_loses_the_manifest_or_a_guard_is_found(old, new):
+    source = _RELEASE_YML.read_text(encoding="utf-8")
+    assert source.count(old) == 1
+    with pytest.raises(AssertionError):
+        _check_release_files(source.replace(old, new))
 
 
 def test_branch_dispatch_comment_names_only_the_safe_preflight_jobs():

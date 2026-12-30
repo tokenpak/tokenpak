@@ -153,9 +153,8 @@ Cache data is corrupted and cannot be used.
 - File permissions issue
 
 **Fix:**
-1. Clear the cache: `tokenpak cache clear`
-2. Restart TokenPak
-3. If persists, check disk health
+1. Restart TokenPak
+2. If persists, check disk health
 
 ---
 

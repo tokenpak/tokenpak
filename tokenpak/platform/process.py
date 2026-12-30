@@ -45,6 +45,10 @@ _WINDOWS_WAIT_FOREVER = 0xFFFFFFFF
 _WINDOWS_EPOCH_S = 11_644_473_600  # From 1601-01-01 to 1970-01-01.
 
 
+#: The platforms that TokenPak supports, by the labels of ``current_platform``.
+_SUPPORTED_PLATFORMS = ("linux", "macos", "windows")
+
+
 def current_platform() -> str:
     """Return a normalized platform label: ``linux`` / ``macos`` / ``windows`` / ``other``.
 

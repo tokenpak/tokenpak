@@ -1,79 +1,71 @@
-# TokenPak v0.1 → v1.0 Migration Guide
+# Upgrade an old TokenPak
 
-This page is for an upgrade from TokenPak 0.1 to 1.0.
+This page is for an upgrade from TokenPak 0.x or an early 1.x release to the current release.
+The steps between current releases are in [How to Update TokenPak](updating.md).
 
-**TL;DR:** Use the top-level public API. Some module paths from v0.1 no longer exist, see [Import Changes](#import-changes).
-
----
-
-## What's New in v1.0
-
-### Public API Surface
-TokenPak now has a clean, documented public API. Import everything from the top-level package:
-
-```python
-from tokenpak import (
- TelemetryCollector,
- CompletionTracker,
- CacheManager,
- CompressionEngine,
- HeuristicEngine,
- Block,
- BlockRegistry,
- Budgeter,
- BudgetBlock,
- get_engine,
-)
-```
-
-### New Features
-- **Prompt caching** — Automatic Anthropic cache_control markers
-- **Tool schema freezing** — Keeps tool schemas stable between requests
-- **CANON deduplication** — Cross-turn content block deduplication
-- **Cost/budget CLI** — `tokenpak cost`, `tokenpak budget` commands
-- **Doctor command** — `tokenpak doctor` diagnoses issues
-- **Replay system** — `tokenpak replay` to diff past requests
-
----
-
-## Breaking Changes
-
-Code that imports `tokenpak.engines` or `tokenpak.registry` must change. See [Import Changes](#import-changes).
+**TL;DR:** Upgrade in place, then move the old data. Some module paths no longer exist, see [Import Changes](#import-changes).
 
 ---
 
 ## How to Upgrade
 
-### Step 1: Uninstall v0.1
+The current release needs Python 3.11 or later.
+
+### Step 1: Upgrade the package
+
+Do not remove the old package first. Your clients can have the address of the local
+proxy in their settings, and they stop working when the proxy is gone.
+
 ```bash
-pip uninstall tokenpak
+python -m pip install --upgrade tokenpak
 ```
 
-### Step 2: Install v1.0
-```bash
-pip install tokenpak==1.0.0
-```
+### Step 2: Check the installation
 
-Or from source:
 ```bash
-cd ~/Projects/tokenpak
-pip install -e .
-```
-
-### Step 3: Verify
-```bash
+tokenpak version
 tokenpak doctor
+tokenpak home path
 ```
 
-Expected output:
+`tokenpak home path` shows the data folder in use and says if an older `~/.tokenpak` exists.
+
+### Step 3: Move the old data
+
+Old releases kept their data in `~/.tokenpak`. New installations use `~/.tpk`. The first
+command shows the plan and moves nothing. The second one merges the old folder, with its
+request history in `monitor.db`, into the new one:
+
+```bash
+tokenpak home migrate
+tokenpak home migrate --apply
 ```
-TokenPak Doctor
-===============
-✅ Python version: 3.12.x
-✅ tokenpak version: 1.0.0
-✅ Required packages installed
-✅ Configuration valid
+
+`--apply` needs an idle TokenPak and does not change the old folder. If it names a conflict,
+keep the old folder until you have resolved it. If neither folder has a history, TokenPak
+reads `~/tokenpak/monitor.db`, but `home migrate` does not move that file. It looks in another
+place only if you set `TOKENPAK_HOME`, `TOKENPAK_DB` or `TOKENPAK_MONITOR_DB`.
+
+---
+
+## Remove TokenPak
+
+Undo the client settings before you remove the package. `tokenpak uninstall` does not undo the
+settings of Aider, Continue and Cursor. Run the `--revert` line of each one that you connected
+with `tokenpak integrate`:
+
+```bash
+tokenpak integrate aider --revert
+tokenpak integrate continue --revert
+tokenpak integrate cursor --revert
+tokenpak uninstall --soft --dry-run
+tokenpak uninstall --soft
+python -m pip uninstall tokenpak
 ```
+
+If a `--revert` line reports a problem, see [Offline repair](offline-repair.md) first.
+Releases before 1.9.0 do not have `tokenpak uninstall`. Upgrade first, then use these steps.
+For a system service, see [Uninstall](DEPLOYMENT.md#uninstall).
 
 ---
 
@@ -127,9 +119,7 @@ with BlockRegistry("blocks.db") as registry:
 
 ---
 
-## New CLI Commands
-
-v1.0 adds several CLI tools:
+## Commands
 
 ```bash
 # View cost/usage reports
@@ -155,70 +145,19 @@ tokenpak replay run <id> --diff
 
 ## Configuration Changes
 
-### v0.1 Config (Still Works)
-```json
-{
- "mode": "hybrid",
- "vault_path": "~/.tokenpak/blocks"
-}
+Earlier versions of this page named the settings `vault_path`, `cache_control`,
+`tool_schema_freeze` and `canon_enabled`. They have no effect in the current release. Set
+budgets with `tokenpak budget set`. The first command checks your configuration file. The second
+one shows four main settings with their sources: data folder, port, profile and vault index:
+
+```bash
+tokenpak home validate
+tokenpak home explain
 ```
-
-### v1.0 Config (New Options)
-```json
-{
- "mode": "hybrid",
- "vault_path": "~/.tokenpak/blocks",
- "cache_control": true,
- "tool_schema_freeze": true,
- "canon_enabled": true,
- "budget": {
- "daily_limit": 10.0,
- "monthly_limit": 200.0,
- "alert_threshold": 0.8
- }
-}
-```
-
-New options are optional — v0.1 configs work without modification.
-
----
-
-## FAQ
-
-### Q: Will my code break?
-**A:** Code with old module paths must change. See [Import Changes](#import-changes).
-
-### Q: Do I need to change my imports?
-**A:** Yes, if you import `tokenpak.engines` or `tokenpak.registry`. Other code can use the top-level imports too.
-
-### Q: What if I'm using internal APIs?
-**A:** Internal APIs (anything not in `__all__`) may change in future versions. Consider migrating to the public API.
-
-### Q: Where do I report issues?
-**A:** GitHub Issues: https://github.com/tokenpak/tokenpak/issues
-
-### Q: Where are the full docs?
-**A:** See `/docs/` in the repo or https://tokenpak.dev (coming soon)
-
----
-
-## Checklist
-
-Before deploying v1.0:
-
-- [ ] Uninstall v0.1: `pip uninstall tokenpak`
-- [ ] Install v1.0: `pip install tokenpak==1.0.0`
-- [ ] Run `tokenpak doctor` — all checks pass
-- [ ] Run your tests — everything passes
-- [ ] (Optional) Update imports to use top-level API
-- [ ] (Optional) Enable new features (cache_control, canon, budgets)
 
 ---
 
 ## Need Help?
 
-- **Docs:** `/docs/` directory
 - **Issues:** https://github.com/tokenpak/tokenpak/issues
-- **Changelog:** `/CHANGELOG.md`
-
-Welcome to TokenPak v1.0! 🎉
+- **Changelog:** [CHANGELOG.md](../CHANGELOG.md)

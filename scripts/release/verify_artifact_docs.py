@@ -39,6 +39,41 @@ GUIDES = (
     "docs/telemetry.md",
     "docs/guides/telemetry.md",
     "docs/teacher-pack-builder.md",
+    "docs/BETA_ONBOARDING.md",
+    "docs/EXAMPLES.md",
+    "docs/KNOWN_LIMITATIONS.md",
+    "docs/MIGRATION_GUIDE.md",
+    "docs/cache.md",
+    "docs/claude-code-integration.md",
+    "docs/companion-mcp.md",
+    "docs/compression.md",
+    "docs/configuration/memory-optimization.md",
+    "docs/configuration/proxy-auth.md",
+    "docs/errors.md",
+    "docs/first-receipt.md",
+    "docs/guides/dashboard-per-mode.md",
+    "docs/guides/dispatch.md",
+    "docs/guides/enterprise/deployment.md",
+    "docs/guides/enterprise/security-architecture.md",
+    "docs/guides/recipe-sdk.md",
+    "docs/guides/reconcile-costs.md",
+    "docs/guides/team-server.md",
+    "docs/guides/value-proof.md",
+    "docs/index.md",
+    "docs/install-guide.md",
+    "docs/integrations/anthropic.md",
+    "docs/integrations/google-gemini.md",
+    "docs/integrations/openai.md",
+    "docs/monitoring.md",
+    "docs/oauth-routing.md",
+    "docs/observability.md",
+    "docs/receipt-v1.md",
+    "docs/recipe-sdk.md",
+    "docs/sdk-request-fidelity.md",
+    "docs/tokenpak-guard.md",
+    "docs/troubleshooting.md",
+    "docs/updating.md",
+    "examples/cli_usage/README.md",
 )
 SCRIPTS = {"tokenpak": "tokenpak.cli:main", "tokenpak-main": "tokenpak.cli.main:main"}
 OFFLINE_SCRIPTS = {
@@ -348,12 +383,38 @@ def _archives(wheel, sdist, revision, release, pyproject, requires_python):
     return payload
 
 
-def _examples(path, text, adapters):
-    """Extract command lines and inline examples. Never evaluate Markdown."""
+# What can stand before a command: a prompt, sudo, env and variables, also of PowerShell.
+_VALUE = r"""(?:"[^"\x60]*"|'[^'\x60]*'|[^\s;&|"'\x60]*)"""
+_LEAD = (
+    r"(?:\$\s+|sudo\s+|env\s+|uv\s+run\s+(?=tokenpak)|ExecStart=(?=/)"
+    rf"|[A-Za-z_]\w*={_VALUE}\s+|\$env:\w+\s*=\s*{_VALUE}\s*;\s*)*"
+)
+# A list for Compose or Docker: ["CMD", "tokenpak", "status"].
+_LIST = re.compile(r'\[\s*(?:"CMD"\s*,\s*)?"tokenpak"\s*,[^\]]*\]?')
+_FOLDER = r"(?:[\w.~/-]*/)?"
+_PYTHON = (
+    rf"(?:{_FOLDER}python(?:3(?:\.\d+)?)?|py)(?:\s+-(?!m\b)[\w.]+)*"
+    r"\s+-m\s+(?=(?:pip|tokenpak)\s)"
+)
+_COMMAND = rf"(?:{_PYTHON})?{_FOLDER}(?:pip[3x]?|uv|npm|tokenpak(?:-main)?)\s+"
+# The command and a word after it, or a module of the package. Not an import, a folder
+# in the home, or the name of a service or container.
+_LOOKS = re.compile(
+    r"(?<![\w.@:=-])(?<!from )(?<!~/)(?<!-u )(?<!name )"
+    r"tokenpak(?:-main)?(?:\.exe)?[\"']?[ \t]+[a-z-]|-m\s+tokenpak\.\w"
+)
+
+
+def _examples(path, text, adapters, unchecked=None):
+    """Extract command lines and inline examples. Never evaluate Markdown.
+
+    ``unchecked`` gets each line with something else that looks like a TokenPak command.
+    """
     examples, errors = [], []
-    cleaned = removal = False
+    cleaned = removal = fenced = False
     pending = ""
-    for number, original in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    for number, original in enumerate(lines, 1):
         if not pending:
             location = f"{path}:{number}"
         line = pending + original.strip()
@@ -363,26 +424,38 @@ def _examples(path, text, adapters):
             continue
         if line.startswith(("~~~", "\x60\x60\x60")):
             cleaned = False
-        if line.startswith("#"):
+            fenced = not fenced
+        elif not fenced and line.count("\x60") % 2 and "".join(lines[number : number + 1]).strip():
+            pending = line + " "  # Inline code can go over the end of a line.
             continue
-        direct = re.sub(r"^(?:\$\s+)?(?:sudo\s+)?", "", line)
-        prefix = r"(?:python(?:3)? -m pip|pip[3x]?|uv|npm|tokenpak(?:-main)?)\s+"
-        if re.match(prefix, direct):
-            commands = [direct]
+        direct = re.sub("^" + _LEAD, "", line)
+        if re.match(_COMMAND, direct):
+            commands, rest = [direct], ""
         else:
-            commands = re.findall(r"\x60(" + prefix + r"[^\x60]+)\x60", line)
+            inline = rf"\x60{_LEAD}({_COMMAND}[^\x60]+)\x60"
+            commands, rest = re.findall(inline, line), re.sub(inline, "", line)
+        for found in _LIST.findall(line):
+            try:
+                words = [word for word in json.loads(found) if word != "CMD"]
+                commands.append(shlex.join(words))
+            except (TypeError, ValueError):
+                rest += " tokenpak list"  # Report it.
+        # `uv run` with options: this check does not know where its command starts.
+        rest += "".join(c for c in commands if re.match(r"uv\s+run\s", c))
+        if unchecked is not None and _LOOKS.search(rest):
+            unchecked.append(f"{location} {line}")
         for command in commands:
             try:
-                words = shlex.split(command, comments=True)
+                words = shlex.split(re.sub("^" + _PYTHON, "", command), comments=True)
             except ValueError:
                 errors.append(f"{location} malformed command")
                 continue
-            if words[:2] in (["python", "-m"], ["python3", "-m"]):
-                words = words[2:]
             if words[:2] == ["uv", "pip"]:
                 words = words[1:]
-            tool, *args = words
+            tool, args = words[0].rsplit("/", 1)[-1], words[1:]
             if tool in SCRIPTS and args:
+                if args[-1] == "2>&1":
+                    args = args[:-1]
                 if any(re.search(r"[;|&]", arg) for arg in args):
                     errors.append(f"{location} compound example needs review")
                     continue
@@ -411,6 +484,21 @@ def _examples(path, text, adapters):
     if not examples:
         errors.append(f"{path} no CLI examples checked")
     return examples, errors
+
+
+def _name_lists(value):
+    """Whether this is a filled object of filled lists of different names in plain text."""
+    return (
+        isinstance(value, dict)
+        and bool(value)
+        and all(
+            isinstance(names, list)
+            and bool(names)
+            and all(isinstance(name, str) and name.isascii() and name.strip() for name in names)
+            and len(set(names)) == len(names)
+            for names in value.values()
+        )
+    )
 
 
 def _probe(python, artifact, pin, version, requires_python, payload, examples, offline_examples=()):
@@ -453,6 +541,10 @@ def _probe(python, artifact, pin, version, requires_python, payload, examples, o
         )
     report = json.loads(raw)
     _require(isinstance(report, dict), "missing installed report")
+    _require(
+        _name_lists(report["setting_precedence"]) and _name_lists(report["supported_combinations"]),
+        "invalid installed probe response",
+    )
     prefix = Path(report.pop("prefix")).resolve()
     unsupported = report.pop("unsupported")
     count = report["examples_checked"]
@@ -556,9 +648,9 @@ def verify(args):
         errors.append(
             f"docs/roadmap.md expected latest published release v{published} per supplied public wheel"
         )
-    examples = []
+    examples, unchecked = [], []
     for path in GUIDES:
-        parsed, issues = _examples(path, read(path), UNPUBLISHED)
+        parsed, issues = _examples(path, read(path), UNPUBLISHED, unchecked)
         examples.extend(parsed)
         errors.extend(issues)
     offline_commands = []
@@ -618,6 +710,7 @@ def verify(args):
         "docs_revision": docs,
         "source_sha256": hashes,
         "examples_checked_per_install": len(all_examples),
+        "unchecked_examples": unchecked,
         "errors": errors,
     }
 
@@ -637,6 +730,8 @@ def main(argv=None):
         with args.output.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, sort_keys=True, indent=2)
             stream.write("\n")
+        for example in report["unchecked_examples"]:
+            print(f"looks like a command and is not checked: {example}", file=sys.stderr)
         print(*report["errors"], sep="\n", file=sys.stderr)
         return 1 if report["errors"] else 0
     except (

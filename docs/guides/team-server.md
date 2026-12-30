@@ -155,8 +155,8 @@ Each team member/agent points their LLM client at the team server:
 # Claude Code
 export ANTHROPIC_BASE_URL=http://team-server:8766
 
-# Register this agent (optional, enables per-agent tracking)
-tokenpak agent register "agent-alpha" --server http://team-server:8766
+# Register this agent in the local registry of this computer (optional)
+tokenpak agent register agent-alpha
 ```
 
 ---
