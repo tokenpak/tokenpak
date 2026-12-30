@@ -8,6 +8,7 @@ settings have ``anthropic-api-base``. They read the Anthropic address from
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from argparse import Namespace
@@ -176,6 +177,59 @@ def test_undo_gives_the_older_routes_back_beside_later_changes(conf, old, later)
     conf.write_bytes(conf.read_bytes() + later)
     assert undo() == 0
     assert conf.read_bytes() == old + later
+
+
+def guided(monkeypatch, answer, client="aider", url="http://localhost:9000"):
+    monkeypatch.setattr("sys.stdin", io.StringIO(answer))
+    integration = next(i for i in integrate.INTEGRATIONS if i.key == client)
+    return integrate._run_guided_form(integration, url)
+
+
+@pytest.mark.parametrize("answer", ["\n", "n\n", ""])
+def test_guided_form_shows_older_routes_and_keeps_them_by_default(
+    conf, monkeypatch, capsys, answer
+):
+    conf.write_bytes(PRIOR + OLD)
+    assert guided(monkeypatch, answer) == 0
+    out = capsys.readouterr().out
+    shown = "".join(f"    {line}\n" for line in OLD.decode().splitlines())
+    assert f"cannot prove that it wrote them:\n{shown}\n" in out and "[y/N]" in out
+    assert conf.read_bytes() == PRIOR + OLD and list(conf.parent.iterdir()) == [conf]
+
+
+def test_guided_form_replaces_older_routes_after_yes(conf, monkeypatch):
+    conf.write_bytes(PRIOR + OLD)
+    assert guided(monkeypatch, "y\n") == 0
+    check_new(conf, "http://localhost:9000")
+
+
+def test_guided_form_refuses_older_routes_that_appear_after_the_question(conf, monkeypatch):
+    def confirm(_):
+        conf.write_bytes(PRIOR + OLD)
+        return True
+
+    monkeypatch.setattr(integrate, "_tty_confirm", confirm)
+    assert guided(monkeypatch, "") == 1
+    assert conf.read_bytes() == PRIOR + OLD and list(conf.parent.iterdir()) == [conf]
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_guided_form_without_unproven_routes_stays_as_it_was(conf, monkeypatch, capsys, recorded):
+    if recorded:
+        old_install(conf)
+    assert guided(monkeypatch, "\n", url=URL) == 0
+    out = capsys.readouterr().out
+    assert "Apply configuration for Aider? [Y/n]" in out and "cannot prove" not in out
+    check_new(conf)
+
+
+def test_guided_form_never_replaces_continue_models_without_a_record(conf, monkeypatch):
+    config = conf.parent / ".continue" / "config.json"
+    config.parent.mkdir()
+    raw = routes.installed("continue", b"", URL, 1)
+    config.write_bytes(raw)
+    assert guided(monkeypatch, "y\n", "continue") == 1
+    assert config.read_bytes() == raw and list(config.parent.iterdir()) == [config]
 
 
 def test_undo_does_not_write_an_older_route_that_the_user_wrote_again(conf):

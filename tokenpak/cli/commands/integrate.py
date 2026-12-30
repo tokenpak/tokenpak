@@ -430,9 +430,11 @@ def _instr_codex(proxy_url: str) -> str:
         f"  - The line has no effect if your config selects another model_provider.\n"
         f"  - Tested with Codex CLI 0.180.0 and an API key. With a ChatGPT login, only the\n"
         f"    route was tested, with a made-up login and without OpenAI.\n\n"
-        f"Did you set OPENAI_BASE_URL for Codex, as this text said before? Codex ignores it:\n"
-        f"your requests went directly to the provider, without TokenPak and its limits. Use\n"
-        f"one of the two ways above, and remove the variable if no other program needs it.\n\n"
+        f"This text named OPENAI_BASE_URL before. Codex CLI 0.119.0 and later ignore this\n"
+        f"variable (https://github.com/openai/codex/pull/16720). If you set only\n"
+        f"OPENAI_BASE_URL and use such a version, your requests went directly to the\n"
+        f"provider, without TokenPak and its limits. Use one of the two ways above, and\n"
+        f"remove the variable if no other program needs it.\n\n"
         f"TokenPak does not edit your Codex config or print credentials for this target."
     )
 
@@ -2349,6 +2351,24 @@ def _tty_confirm(prompt: str, default: bool = True) -> bool:
     return line in ("y", "yes")
 
 
+def _older_routes(integration: Integration, proxy_url: str) -> list[str]:
+    """The lines without a record that this installation would replace.
+
+    Only Aider has such a replacement. For Continue, entries without a record are refused.
+    """
+    if integration.key != "aider":
+        return []
+    from tokenpak._offline_repair import plan_replacement
+
+    try:
+        plan = plan_replacement(proxy_url, lambda raw: _check_aider_gateway(raw, None, proxy_url))
+    except (OSError, ValueError):
+        return []  # The installation refuses too.
+    if plan is None or plan[1] is None:
+        return []
+    return [r.text for r in sorted(plan[1].routes, key=lambda r: r.place) if r.written]
+
+
 def _run_guided_form(integration: Integration, proxy_url: str) -> int:
     """Interactive guided integration form (TTY path, no --apply, no --no-tui)."""
     print()
@@ -2383,9 +2403,21 @@ def _run_guided_form(integration: Integration, proxy_url: str) -> int:
         for ln in integration.preview_fn(proxy_url).splitlines():
             print(ln)
 
-    if not _tty_confirm(f"Apply configuration for {integration.label}?"):
+    older = _older_routes(integration, proxy_url)
+    if older:
+        print()
+        print("  These lines would be replaced. TokenPak cannot prove that it wrote them:")
+        for ln in older:
+            print(f"    {ln}")
+        confirmed = _tty_confirm(f"Replace them for {integration.label}?", default=False)
+    else:
+        confirmed = _tty_confirm(f"Apply configuration for {integration.label}?")
+    if not confirmed:
         print("  Cancelled — no changes made.")
         return 0
+    if _older_routes(integration, proxy_url) != older:
+        print("  The settings changed after the question. Nothing was changed. Run this again.")
+        return 1
 
     # Apply
     try:

@@ -1118,7 +1118,8 @@ def _print_runtime_and_routing(
     if snap.routed:
         row("Client routed", "yes", f"base URL → http://127.0.0.1:{port}")
         if os.environ.get("OPENAI_BASE_URL"):
-            print("       Codex ignores OPENAI_BASE_URL. Start it with `tokenpak codex`.")
+            print("       Codex CLI 0.119.0 and later ignore OPENAI_BASE_URL.")
+            print("       Start Codex with `tokenpak codex`.")
     else:
         row("Client routed", "no", "nothing is sending traffic here")
         print("       Run `tokenpak integrate` for client-specific instructions.")
