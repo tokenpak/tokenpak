@@ -160,4 +160,4 @@ tokenpak home explain
 ## Need Help?
 
 - **Issues:** https://github.com/tokenpak/tokenpak/issues
-- **Changelog:** [CHANGELOG.md](../CHANGELOG.md)
+- **Changelog:** [CHANGELOG.md](https://github.com/tokenpak/tokenpak/blob/main/CHANGELOG.md)
