@@ -14,7 +14,6 @@ __all__: list[str] = []
 
 import difflib
 import importlib.util
-import math
 import os
 import re
 import sys
@@ -30,7 +29,7 @@ from typing import Any, NamedTuple
 from tokenpak.core._dlp_mode import _DLP_MODES
 from tokenpak.core._handoff_mode import HANDOFF_MODES, HANDOFF_VARIABLE, resolve_handoff_mode
 from tokenpak.core._reroute_mode import REROUTE_VARIABLE, resolve_reroute_mode
-from tokenpak.core.config_loader import GUARD_SECTIONS, _deep_get
+from tokenpak.core.config_loader import GUARD_SECTIONS, _deep_get, limit_number, plain_number
 
 #: Settings that a running proxy reads again for each use.
 LIVE_SWITCHES = (
@@ -417,11 +416,16 @@ def _wrong_numbers(environ: Mapping[str, str]) -> list[Problem]:
         value = environ.get(name)
         if value is None or (can_be_empty and not value.strip()):
             continue
+        kind = "a whole number" if type_ is int else "a number"
         try:
             type_(value)
         except ValueError:
-            kind = "a whole number" if type_ is int else "a number"
             problems.append(Problem(True, name, f"must be {kind}."))
+            continue
+        if name.startswith(("TOKENPAK_GUARD_", "TOKENPAK_SPEND_GUARD_")):
+            number = plain_number(value, type_)
+            if number is None or number < 0:
+                problems.append(Problem(True, name, f"must be {kind}, 0 or more."))
     return problems
 
 
@@ -548,15 +552,10 @@ def _wrong(name: str, value: object, default: object) -> str:
         return "" if simple and str(value).lower() in words else "must be true or false."
     if isinstance(default, (int, float)):
         kind = "a whole number" if isinstance(default, int) else "a number"
-        try:
-            number = float(value) if isinstance(value, (int, float, str)) else math.nan
-            if isinstance(value, bool) or not math.isfinite(number):
-                return f"must be {kind}."
-            if isinstance(default, int) and int(value) != number:  # type: ignore[call-overload]
-                return f"must be {kind}."
-        except (OverflowError, ValueError):
+        if plain_number(value, type(default)) is None:
             return f"must be {kind}."
-        return "must be 0 or more." if name.startswith(GUARD_SECTIONS) and number < 0 else ""
+        guard = name.startswith(GUARD_SECTIONS)
+        return "must be 0 or more." if guard and limit_number(name, value) is None else ""
     if isinstance(default, list):
         return "" if isinstance(value, list) else "must be a list."
     return "must be one value." if isinstance(value, (dict, list)) else ""

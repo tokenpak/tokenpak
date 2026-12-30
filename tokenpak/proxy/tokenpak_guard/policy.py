@@ -473,45 +473,6 @@ _log = logging.getLogger(__name__)
 _REPORTED_CAPS: set[tuple[str, str]] = set()
 
 
-def _number(value: Any, caster: Callable[[Any], Any]) -> Any:
-    """``value`` as a number. NaN is none: each comparison with it would switch a limit off."""
-    number = caster(value)
-    if number != number:
-        raise ValueError("NaN is not a number")
-    return number
-
-
-def _report_unreadable(name: str, value: object, effect: str) -> bool:
-    """Say once in the log that a limit is ignored. False for an empty value, which sets none."""
-    if value is None or not str(value).strip():
-        return False
-    shown = repr(value)[:40]
-    if (name, shown) not in _REPORTED_CAPS:
-        _REPORTED_CAPS.add((name, shown))
-        _log.warning("spend_guard: %s is not a number (%s) and is ignored. %s", name, shown, effect)
-    return True
-
-
-def _set_rolling_cap(
-    cfg: SpendGuardConfig, attr: str, value: object, caster: Callable[[Any], Any]
-) -> None:
-    """Apply a configured rolling cap and record a per-fleet one as set.
-
-    A value that is not a number keeps the built-in cap, which holds only the
-    requests that name an agent. The log says so once, because the operator
-    may expect a limit on all traffic. An empty value leaves the setting out.
-    """
-    try:
-        if value is True:
-            raise ValueError("true is not a number")
-        setattr(cfg, attr, caster(value))
-    except (TypeError, ValueError):
-        _report_unreadable(attr, value, "Requests without an agent header have no such cap.")
-        return
-    if attr.startswith("rolling_caps_per_fleet_"):
-        cfg.explicit_fleet_caps = tuple(sorted({*cfg.explicit_fleet_caps, attr}))
-
-
 _TRUE_BOOL_STRINGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_BOOL_STRINGS = frozenset({"0", "false", "no", "off"})
 
@@ -606,7 +567,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     """
     import os
 
-    from tokenpak.core.config_loader import FIXED_LIMITS
+    from tokenpak.core.config_loader import limit_number, report_ignored
 
     cfg = TokenPakGuardConfig()
 
@@ -647,14 +608,43 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     # emit a single DeprecationWarning aggregating them at the end.
     legacy_dollar_set_via: dict[str, str] = {}
     unreadable: set[str] = set()
+    given: set[str] = set()
 
-    def ignore(name: str, value: object) -> None:
-        if name in _FIXED_LIMITS:
-            effect = "Another value of this limit counts, or else the built-in token limits."
-            if _report_unreadable(name, value, effect):
+    def apply(name: str, value: Any, source: str, caster: Callable[[Any], Any]) -> None:
+        """Use a configured number, or say in the log that the one before it stays."""
+        number = limit_number(name, value)
+        if number is None:
+            if name not in given and name.startswith(("rolling_caps_", "reservation_")):
+                # With no valid number to keep, a negative or endless one stays, because the
+                # durable store refuses each request with it.
+                try:
+                    number = caster(value)
+                except (TypeError, ValueError):
+                    pass
+                if number is not None and 0 <= number < float("inf"):
+                    number = None
+            if name in _FIXED_LIMITS:
+                effect = "Another value of this limit counts, or else the built-in token limits."
+            elif name.startswith("rolling_caps_per_"):
+                # The built-in cap holds only the requests that name an agent.
+                effect = "Requests without an agent header have no such cap."
+            else:
+                effect = "Another value counts, or else the built-in one."
+            if number is not None:
+                effect = "With durable reservations, the guard refuses each request."
+            if report_ignored(name, value, effect, _REPORTED_CAPS) and name in _FIXED_LIMITS:
                 unreadable.add(name)
-        elif name in FIXED_LIMITS:
-            _report_unreadable(name, value, "Another value counts, or else the built-in one.")
+            if number is None:
+                return
+        else:
+            given.add(name)
+        setattr(cfg, name, number)
+        if name in _FIXED_LIMITS:
+            setattr(cfg, f"user_{name}", number)
+        if name in _LEGACY_DOLLAR_FIELDS:
+            legacy_dollar_set_via[name] = source
+        if name.startswith("rolling_caps_per_fleet_"):
+            cfg.explicit_fleet_caps = tuple(sorted({*cfg.explicit_fleet_caps, name}))
 
     if "enabled" in sg:
         cfg.enabled = _coerce_bool_strict(sg["enabled"], name="tokenpak_guard.enabled")
@@ -729,15 +719,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 # Set, even to a value that does not parse: an unparsable
                 # value keeps the fixed default, as before context scaling.
                 cfg.warn_tokens_explicit = True
-            if k.startswith("rolling_caps_per_"):
-                _set_rolling_cap(cfg, k, sg[k], int)
-                continue
-            try:
-                setattr(cfg, k, int(sg[k]))
-                if k in _FIXED_LIMITS:
-                    setattr(cfg, f"user_{k}", getattr(cfg, k))
-            except (OverflowError, TypeError, ValueError):
-                ignore(k, sg[k])
+            apply(k, sg[k], "config", int)
 
     # Rolling caps — bool + float fields
     if "rolling_caps_enabled" in sg:
@@ -747,12 +729,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     for k in (
         "rolling_caps_per_agent_max_cost_usd",
         "rolling_caps_per_fleet_max_cost_usd",
-    ):
-        if k in sg:
-            _set_rolling_cap(cfg, k, sg[k], float)
-
-    # Legacy dollar bands + warn-cost band
-    for k in (
+        # Legacy dollar bands + warn-cost band
         "warn_cost_usd",
         "block_cost_usd",
         "hard_block_cost_usd",
@@ -760,12 +737,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
         "audit_min_cost_usd",
     ):
         if k in sg:
-            try:
-                setattr(cfg, k, _number(sg[k], float))
-                if k in _LEGACY_DOLLAR_FIELDS:
-                    legacy_dollar_set_via[k] = "config"
-            except (TypeError, ValueError):
-                ignore(k, sg[k])
+            apply(k, sg[k], "config", float)
     if "audit_db_path" in sg and sg["audit_db_path"]:
         cfg.audit_db_path = str(sg["audit_db_path"])
 
@@ -937,19 +909,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
         if env_key in env:
             if attr == "warn_tokens":
                 cfg.warn_tokens_explicit = True  # see the config file case above
-            if attr.startswith("rolling_caps_per_"):
-                _set_rolling_cap(cfg, attr, env[env_key], env_caster)
-                continue
-            try:
-                setattr(cfg, attr, _number(env[env_key], env_caster))
-                if attr in _FIXED_LIMITS:
-                    setattr(cfg, f"user_{attr}", getattr(cfg, attr))
-                if attr in _LEGACY_DOLLAR_FIELDS:
-                    # Env override of a legacy dollar field also engages
-                    # the dollar plane and emits the deprecation warning.
-                    legacy_dollar_set_via[attr] = env_key
-            except (TypeError, ValueError):
-                ignore(attr, env[env_key])
+            # A legacy dollar field from the environment also engages the dollar plane.
+            apply(attr, env[env_key], env_key, env_caster)
 
     if "TOKENPAK_SPEND_GUARD_ACCOUNTING_BASIS" in env:
         cfg.accounting_basis = env["TOKENPAK_SPEND_GUARD_ACCOUNTING_BASIS"]
@@ -1002,15 +963,11 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
             stacklevel=2,
         )
 
-    # Sanity: hard_block_tokens must be ≥ block_tokens (token-band fallback).
-    # user_hard_block_tokens stays as written: a lower hard stop is stricter.
-    cfg.hard_block_tokens = max(cfg.hard_block_tokens, cfg.block_tokens)
-    # When BOTH dollar bands are explicitly engaged, hard_block_cost_usd
-    # must be ≥ block_cost_usd. If only one is engaged, the other stays
-    # at 0.0 (disabled) and the engaged one keeps its configured value —
-    # we don't auto-promote a soft block into a hard block.
-    if cfg.hard_block_cost_usd > 0 and cfg.block_cost_usd > 0:
-        cfg.hard_block_cost_usd = max(cfg.hard_block_cost_usd, cfg.block_cost_usd)
+    # A hold above the built-in hard stop raises it, and a hard stop of 0 becomes the hold.
+    # A hard stop that the user wrote is never raised, in tokens or dollars: the hold can
+    # come from another place than the user expects, and the stricter one counts.
+    if not cfg.user_hard_block_tokens:
+        cfg.hard_block_tokens = max(cfg.hard_block_tokens, cfg.block_tokens)
     validate_accounting_basis(cfg)
     return cfg
 

@@ -417,9 +417,7 @@ def test_the_built_in_hold_does_not_raise_a_lower_hard_stop_of_the_user():
     assert (result.reason, result.requires_approval) == (FIXED_HOLD, True)
     assert result.threshold_hit.startswith("hard_block_tokens>=300000")
     assert verdict(body(LARGE, 200_000, 600_000), config, request_soft_approved=True).approved
-    # Without a window, the built-in hold still raises it.
-    assert verdict(body(SMALL, 310_000), config).decision in SENT
-    assert verdict(body(SMALL, 510_000), config).reason == FIXED_STOP
+    assert verdict(body(SMALL, 310_000), config).reason == FIXED_STOP
 
 
 VALUES = (None, 0, 100_000, 300_000, 500_000, 700_000, 1_000_000, 1_200_000)
@@ -431,7 +429,7 @@ VALUES = (None, 0, 100_000, 300_000, 500_000, 700_000, 1_000_000, 1_200_000)
 def test_both_fixed_limits_in_each_order_and_from_each_source(
     monkeypatch, name, hold_from, stop_from
 ):
-    """For a model with a window, each number as written. For others, the hold raises the stop."""
+    """Each number as written. Without a window, a stop that is off or not set follows the hold."""
     section, prefix = {
         "new": ("tokenpak_guard", "TOKENPAK_GUARD_"),
         "old": ("spend_guard", "TOKENPAK_SPEND_GUARD_"),
@@ -452,7 +450,7 @@ def test_both_fixed_limits_in_each_order_and_from_each_source(
         case = (hold, stop)
         assert (config.user_block_tokens, config.user_hard_block_tokens) == case
         old_hold = 500_000 if hold is None else hold
-        old_stop = max(1_000_000 if stop is None else stop, old_hold)
+        old_stop = stop or max(1_000_000 if stop is None else 0, old_hold)
         assert (config.block_tokens, config.hard_block_tokens) == (old_hold, old_stop), case
         for tokens in (50_000, 200_000, 400_000, 600_000, 800_000):
             expected = {
@@ -574,13 +572,12 @@ def test_the_rules_of_a_model():
 
 
 def test_the_limit_list_names_the_hard_stop_that_the_user_wrote():
-    """Without a window, the hold raises a lower hard stop to its own value."""
-    config = load_config({"tokenpak_guard": {"hard_block_tokens": 300_000}})
+    """Without a window, a hard stop of 0 gets the value of the hold."""
+    config = load_config({"tokenpak_guard": {"hard_block_tokens": 0}})
     limits = model_limits(config, "gpt-5.5")
     assert [entry["tokens"] for entry in limits["hard_stop"]] == [500_000]
     assert limits["text"].endswith(
-        "hard stop at 500,000 input + output tokens "
-        "(your fixed limit of 300,000, raised to block_tokens)"
+        "hard stop at 500,000 input + output tokens (your fixed limit of 0, raised to block_tokens)"
     )
     assert "raised" not in model_limits(config, LARGE)["text"]
     config = load_config({"tokenpak_guard": {"hard_block_tokens": 600_000}})

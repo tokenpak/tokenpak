@@ -50,9 +50,9 @@ def _limits_from_start() -> Iterator[tuple[str, Any]]:
         if name == "audit_db_path":
             if isinstance(value, str) and value:
                 yield name, value
-        elif config_loader.is_number(name, value) and float(value) > 0:
+        elif (number := config_loader.limit_number(name, value)) is not None and number > 0:
             # A window that is shorter than the built-in one makes a limit weaker.
-            if name != "rolling_caps_window_seconds" or float(value) >= 3600:
+            if name != "rolling_caps_window_seconds" or number >= 3600:
                 yield name, value
 
 
@@ -70,12 +70,12 @@ def _raw_config() -> dict[str, Any]:
     start = {"spend_guard": dict(_limits_from_start())}
     current = config_loader.read_current()
     # A fixed limit that the file has now replaces the one from the start, but not when it
-    # is no number.
+    # is no valid number.
     now = config_loader.guard_settings(current)
     before = config_loader.guard_settings(config_loader.load_config())
     for name in config_loader.FIXED_LIMITS:
-        damaged = now.get(name) is not None and not config_loader.is_number(name, now[name])
-        if damaged and config_loader.is_number(name, before.get(name)):
+        damaged = now.get(name) is not None and config_loader.limit_number(name, now[name]) is None
+        if damaged and config_loader.limit_number(name, before.get(name)) is not None:
             start["spend_guard"][name] = before[name]
     return config_loader.with_guard_settings(current, start)
 

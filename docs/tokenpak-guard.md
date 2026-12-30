@@ -120,12 +120,15 @@ value counts as set also when it is equal to the default. A `hard_block_tokens`
 counts as you wrote it for these models, also below 500,000 or below your `block_tokens`; 0
 switches this hard stop off. It refuses a request only if the
 input without encrypted reasoning and the allowance, plus the output, reaches it; else the request is held.
-For a model without a window, `block_tokens` raises a lower `hard_block_tokens` to its own value.
+For a model without a window, a `hard_block_tokens` of 0 gets the value of `block_tokens`. Any other
+hard stop that you wrote, in tokens or in dollars, counts as written, also when it is below the hold.
 A `block_tokens` of 0 holds each request that it applies to.
 
-A limit that is not a number, such as `"600,000"`, never replaces one that is: a valid value in
-another section, in an older config file or, with durable reservations, from the start of the
-proxy stays in effect. If `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
+A limit is a number of 0 or more, and a whole number for tokens and seconds. Any other value, such as
+`"600,000"`, `false`, `0.5` tokens or `.inf`, never replaces a valid one: the value in
+another section, in the config file, in an older config file or, with durable reservations, from the
+start of the proxy stays in effect. A shorter window than the built-in one does not stay, because it
+makes its limit weaker. If `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
 built-in 500,000 and 1,000,000 also count for the GPT-6 and GPT-5.6 models, for each of the two
 that you did not set. A dollar limit without a valid value is off, as when it is not set. The log
 names a limit that is ignored, and `tokenpak config check` finds it.
@@ -419,7 +422,7 @@ Repeats of a request with an open hold write an `anti_loop_hit` row in the first
 
 The row of an approval has the ID of the request that it released, as `request_id` in `extra_json`. This is the `replay` row, or the `tip_bypass` row for a directive in the request itself and for a late reply to an expired hold. With durable reservations, `budget_reservations` has the same `request_id`. A later request that a `15m` or `session` grant lets through has no such row.
 
-The audit writer is best-effort and non-blocking — guard decisions never wait on the audit row, and IO errors are swallowed at DEBUG level.
+The audit writer is best-effort: an IO error is logged at DEBUG level and changes no decision. The rows of warnings and grants go to a background queue. The rows of a held, refused or approved request are written before its answer, which can wait up to 3 seconds when another process locks the database.
 
 ---
 
