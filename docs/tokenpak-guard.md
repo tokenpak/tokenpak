@@ -122,13 +122,16 @@ switches this hard stop off. It refuses a request only if the
 input without encrypted reasoning and the allowance, plus the output, reaches it; else the request is held.
 For a model without a window, a `hard_block_tokens` of 0 gets the value of `block_tokens`. Any other
 hard stop that you wrote, in tokens or in dollars, counts as written, also when it is below the hold.
+Requests between the two are then refused, not held. `tokenpak config check`, `tokenpak config set`
+and `tokenpak doctor` say so.
 A `block_tokens` of 0 holds each request that it applies to.
 
 A limit is a number of 0 or more, and a whole number for tokens and seconds. Any other value, such as
 `"600,000"`, `false`, `0.5` tokens or `.inf`, never replaces a valid one: the value in
 another section, in the config file, in an older config file or, with durable reservations, from the
-start of the proxy stays in effect. A shorter window than the built-in one does not stay, because it
-makes its limit weaker. If `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
+start of the proxy stays in effect. If a later value of `session_window_seconds` or
+`rolling_caps.window_seconds` is not valid, the longest of the earlier ones counts, but not less
+than the built-in 3,600 seconds: a longer window is stricter. If `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
 built-in 500,000 and 1,000,000 also count for the GPT-6 and GPT-5.6 models, for each of the two
 that you did not set. A dollar limit without a valid value is off, as when it is not set. The log
 names a limit that is ignored, and `tokenpak config check` finds it.

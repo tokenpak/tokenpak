@@ -2074,6 +2074,10 @@ def run_doctor(
                     "terminal. That counts after a restart from here.",
                 )
             from tokenpak.proxy._guard_limit_rules import recent_model_limits
+            from tokenpak.proxy.tokenpak_guard.policy import low_hard_stops
+
+            for name, text in low_hard_stops(sg) if sg.enabled else ():
+                _record("spend_guard_low_hard_stop", "warn", f"Guard hard stop     {name}: {text}")
 
             shown, source = served_limits, "running proxy"
             unknown = "the running proxy could not read its settings or its request ledger"

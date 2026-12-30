@@ -663,7 +663,9 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
                 section: {k: v for k, v in settings if _flat(f"{section}.{k}") not in wrong_names}
             }
         try:
-            policy.load_config(raw_config=guard)
+            for name, text in policy.low_hard_stops(policy.load_config(raw_config=guard)):
+                named = (section for section in GUARD_SECTIONS if name in (data.get(section) or {}))
+                add(False, f"{next(named, GUARD_SECTIONS[-1])}.{name}", text)
         except (OverflowError, TypeError, ValueError) as exc:
             add(True, "spend_guard", str(exc))
     problems = [*found.values(), *_not_used(without_effect, UNUSED)]
@@ -686,8 +688,9 @@ def check_file(path: Path) -> list[Problem]:
     if older.exists() and path != older.resolve() and path == config_read_path().resolve():
         # The guard uses the settings of both files.
         for problem in check_settings(with_guard_settings(data, _read(older))):
-            if problem.error and _flat(problem.name) not in {
-                _flat(old.name) for old in problems if old.error
+            low = "hard_block_" in problem.name and "counts as written" in problem.text
+            if (problem.error or low) and _flat(problem.name) not in {
+                _flat(old.name) for old in problems if old.error or low
             }:
                 problems.insert(0, problem._replace(text=f"{problem.text} See also {older}."))
     return problems

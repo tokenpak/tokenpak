@@ -159,6 +159,24 @@ def limit_number(name: str, value: object) -> int | float | None:
     return number if number is not None and number >= 0 else None
 
 
+#: The built-in window of the session and of the rolling limits.
+WINDOW_SECONDS = 3600
+
+
+def is_empty(value: object) -> bool:
+    """Whether a setting has no value, and so sets nothing."""
+    return value is None or not str(value).strip()
+
+
+def _refuses_all(name: str, value: object) -> bool:
+    """Whether the durable store refuses each request with this negative or endless value."""
+    try:
+        number = float(cast(Any, value))
+    except (OverflowError, TypeError, ValueError):
+        return False
+    return name.startswith("rolling_caps_") and not 0 <= number < math.inf
+
+
 REPORTED_LIMITS: set[tuple[str, str]] = set()
 
 
@@ -166,7 +184,7 @@ def report_ignored(
     name: str, value: object, effect: str, reported: set[tuple[str, str]] = REPORTED_LIMITS
 ) -> bool:
     """Say once in the log that a value is no limit. False for an empty value, which sets none."""
-    if value is None or not str(value).strip():
+    if is_empty(value):
         return False
     shown = repr(value)[:40]
     if (name, shown) not in reported:
@@ -214,20 +232,28 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
 
     Each setting has its flat name here, so one spelling cannot hide a limit in
     another one. In one configuration the nested names win, as for the guard.
-    What the guard ignores replaces nothing: a name without a value, and a
-    limit or a window that ``limit_number`` refuses.
+    Only a number that ``limit_number`` accepts replaces an earlier limit. A name without
+    a value replaces nothing. A damaged value stays only where no valid one is, so that
+    the guard can tell it from a limit that is not set.
     """
     merged: ConfigDict = {}
+    damaged: ConfigDict = {}
+    unused_windows: list[object] = []
 
     def add(name: str, value: object) -> None:
-        if name in merged and name.startswith(_LIMITS) and limit_number(name, value) is None:
-            if report_ignored(name, value, "An earlier value counts."):
-                earlier = limit_number(name, merged[name])
-                if name.endswith("window_seconds") and earlier is not None:
-                    # Not a window that is shorter than the built-in one: it is weaker.
-                    merged[name] = max(earlier, 3600)
-        elif name not in merged or value is not None:
+        if not name.startswith(_LIMITS):
+            if name not in merged or value is not None:
+                merged[name] = value
+        elif limit_number(name, value) is not None:
             merged[name] = value
+            damaged.pop(name, None)
+        elif is_empty(value):
+            merged.setdefault(name, value)
+        else:
+            damaged[name] = value
+            earlier = merged.get(name)
+            if limit_number(name, earlier) is None and not _refuses_all(name, earlier):
+                merged[name] = value
 
     for source in sources:
         all_sections = [
@@ -252,6 +278,20 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
                         # A wrong name stays, because the guard refuses it.
                         if block is last_block or name not in _SWITCH_AND_WINDOW:
                             add(name, value)
+                        elif name == "rolling_caps_window_seconds":
+                            unused_windows.append(value)
+                            if limit_number(name, value) is None and not is_empty(value):
+                                damaged[name] = value
+    for name, value in damaged.items():
+        if name.endswith("window_seconds"):
+            # The longest one that is valid, and not less than the built-in one: a longer
+            # window is the stricter one.
+            found = [merged.get(name), *(unused_windows if name.startswith("rolling") else ())]
+            windows = [n for n in (limit_number(name, one) for one in found) if n is not None]
+            if windows:
+                merged[name] = max(*windows, WINDOW_SECONDS)
+        if limit_number(name, merged.get(name)) is not None:
+            report_ignored(name, value, "Another value counts.")
     return merged
 
 

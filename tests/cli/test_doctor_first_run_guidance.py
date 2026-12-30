@@ -395,6 +395,14 @@ def test_doctor_shows_the_fixed_limits_of_the_running_proxy(monkeypatch, tmp_pat
     assert "block=$0/400K, hard=$7/1M" in guard["message"]
 
 
+def test_doctor_says_when_a_hard_stop_is_below_the_hold(monkeypatch, tmp_path):
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "10")
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_COST_USD", "5")
+    check = _find_check(_doctor_json(monkeypatch, tmp_path), "spend_guard_low_hard_stop")
+    assert check["status"] == "warn"
+    assert "requests between the two are refused, not held" in check["message"]
+
+
 def test_doctor_says_when_it_cannot_read_the_models_used_last(monkeypatch, tmp_path):
     path = tmp_path / "home" / ".tpk" / "monitor.db"
     path.parent.mkdir(parents=True)

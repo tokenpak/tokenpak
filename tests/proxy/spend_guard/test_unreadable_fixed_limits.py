@@ -236,8 +236,29 @@ WANTED = {
 }
 
 
-def test_no_other_request_that_was_held_or_refused_is_sent():
+#: Where a refusal of commit 588bfb8e is a hold now, which an approval can release.
+WANTED_HOLDS = {
+    "A hard stop of false, true, 0.5 or -1 tokens became as low as the hold. Now the built-in "
+    "one counts.": lambda name, kind, earlier: (
+        name == "hard_block_tokens" and kind in ("false", "true", "0.5", "-1") and not earlier
+    ),
+    "The guard could not load an endless whole number.": lambda name, kind, earlier: (
+        name in ("block_tokens", "hard_block_tokens", "session_window_seconds") and kind == "inf"
+    ),
+    "true was a hard stop of 1 dollar.": lambda name, kind, earlier: (
+        name == "hard_block_cost_usd" and kind == "true"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("before_was", "now_is", "wanted"),
+    [("12", "0", WANTED), ("2", "1", WANTED_HOLDS)],
+    ids=["sent now", "only held now"],
+)
+def test_no_other_request_is_treated_weaker(before_was, now_is, wanted):
     """Each limit, source and kind of value, compared with commit 588bfb8e."""
+    assert (limit_grid.SENT, limit_grid.HELD, limit_grid.REFUSED) == ("0", "1", "2")
     path = Path(__file__).parents[2] / "fixtures" / "guard_limits_588bfb8e.json"
     before = json.loads(path.read_text(encoding="utf-8"))
     now = limit_grid.grid()
@@ -248,11 +269,90 @@ def test_no_other_request_that_was_held_or_refused_is_sent():
         old, new = before["outcomes"][found[0]], now["outcomes"][found[1]]
         size = max(len(old), len(new))  # One digit: the same for each request.
         old, new = (text * size if len(text) == 1 else text for text in (old, new))
-        if any(a != limit_grid.SENT and b == limit_grid.SENT for a, b in zip(old, new)):
+        if any(a in before_was and b == now_is for a, b in zip(old, new)):
             name, kind, _, earlier, _ = case
-            reasons = [why for why, applies in WANTED.items() if applies(name, kind, earlier)]
+            reasons = [why for why, applies in wanted.items() if applies(name, kind, earlier)]
             used.update(reasons)
             if not reasons:
                 wrong.append(case)
     assert wrong == []
-    assert used == set(WANTED)
+    assert used == set(wanted)
+
+
+@pytest.mark.parametrize("empty", [None, ""])
+@pytest.mark.parametrize("name", VALID)
+def test_a_damaged_value_over_an_empty_one_is_not_a_missing_one(monkeypatch, tmp_path, name, empty):
+    """At the start the built-in token limits count, later the value from the start."""
+    raw = {"spend_guard": {name: empty}, "tokenpak_guard": {name: "$5"}}
+    assert config_loader.guard_settings(raw)[name] == "$5"
+    assert policy.load_config(raw).fixed_limit_unreadable == name.endswith("_tokens")
+    path = tmp_path / "config.yaml"
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(path))
+    monkeypatch.setattr(config_loader, "_config", None)
+    path.write_text(json.dumps({**raw, "tokenpak_guard": {name: VALID[name]}}), encoding="utf-8")
+    config_loader.load_config()
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert getattr(guard_snapshot_endpoint._effective_config(), name) == VALID[name]
+
+
+def _window(seconds, nested=True):
+    """A section with a rolling window; "none" is a block without one."""
+    if seconds == "none":
+        return {"rolling_caps": {"per_fleet": {"max_cost_usd": 5}}}
+    if nested:
+        return {"rolling_caps": {"window_seconds": seconds}}
+    return {"rolling_caps_window_seconds": seconds}
+
+
+@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize("bad", ["1d", False, 0.5, -1, math.nan])
+def test_a_damaged_rolling_window_keeps_the_longest_valid_one(monkeypatch, bad, nested):
+    def seconds(*sections, older=None):
+        data = dict(zip(config_loader.GUARD_SECTIONS, sections))
+        if older:
+            data = config_loader.with_guard_settings(data, {"spend_guard": older})
+        return policy.load_config(data).rolling_caps_window_seconds
+
+    day, wrong = _window(86_400), _window(bad, nested)
+    assert seconds(day, wrong) == seconds(day, {}, wrong) == seconds({}, day, wrong) == 86_400
+    assert seconds(_window(86_400, False), {}, wrong) == 86_400
+    assert seconds(day, _window(7_200), wrong) == seconds(_window(7_200), day, wrong) == 86_400
+    assert seconds(day, wrong, _window("none")) == 86_400
+    assert seconds(wrong, older=day) == 86_400
+    assert seconds(_window(60), {}, wrong) == 3_600
+    # Alone, a negative one stays: the durable store refuses each request with it.
+    alone = -1 if bad == -1 and not nested else 3_600
+    assert seconds(wrong, _window("none")) == alone
+    # Valid ones count as before: the last block alone.
+    assert seconds(day, _window(7_200)) == seconds(wrong, _window(7_200)) == 7_200
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_WINDOW_SECONDS", str(bad))
+    assert seconds(day) == 86_400
+    assert seconds(_window(60)) == 3_600
+
+
+def test_a_negative_cap_stays_when_no_value_is_valid(monkeypatch):
+    """The durable store refuses each request with it."""
+    name = "rolling_caps_per_fleet_max_cost_usd"
+    for pair in ((-1, "many"), ("many", -1)):
+        raw = {"spend_guard": {name: pair[0]}, "tokenpak_guard": {name: pair[1]}}
+        assert getattr(policy.load_config(raw), name) == -1
+    window = "rolling_caps_window_seconds"
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_WINDOW_SECONDS", "many")
+    assert getattr(policy.load_config({"spend_guard": {window: -1}}), window) == -1
+
+
+LOW = "counts as written: requests between the two are refused, not held."
+
+
+def test_the_check_says_when_a_hard_stop_is_below_the_hold(monkeypatch):
+    def low(guard):
+        return [(p.name, p.error) for p in check_settings(guard) if LOW in p.text]
+
+    dollars = {"block_cost_usd": 10, "hard_block_cost_usd": 5}
+    assert low({"spend_guard": dollars}) == [("spend_guard.hard_block_cost_usd", False)]
+    # The built-in hold is 500,000.
+    tokens = {"tokenpak_guard": {"hard_block_tokens": 300_000}}
+    assert low(tokens) == [("tokenpak_guard.hard_block_tokens", False)]
+    assert low({"tokenpak_guard": {"hard_block_tokens": 0, "block_cost_usd": 10}}) == []
+    assert low({"tokenpak_guard": {"block_tokens": 7, "hard_block_tokens": 7}}) == []
+    assert low({"tokenpak_guard": {"block_tokens": 2_000_000}}) == []
