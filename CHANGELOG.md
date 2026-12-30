@@ -6,6 +6,39 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.39.2] — 2026-12-29
+
+This release repairs `tokenpak update`, the prices of new models and the reading of databases. It adds no new feature. **Install it if you use Claude Opus 5.6 or Sonnet 5.6, or `tokenpak update`, above all with Python 3.10.** TokenPak 1.40 will need Python 3.11 or newer. When it is out, `tokenpak update` of 1.39.1 or earlier can say on Python 3.10 that it installed 1.40, although pip installed an older version or nothing. From 1.39.2 on, the command names the version that is really installed.
+
+You do not need to change a setting or convert stored data. If a script of yours runs `tokenpak update`, read "Compatibility" below first. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+
+### Fixed
+
+- **Update**
+  - `tokenpak update`, `--check`, `--dry-run` and the daily notice offer the newest release that your Python can install. If a newer release needs another Python, one line names it and the Python that it needs. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+  - After the installation, `tokenpak update` reads which version is installed. It reports a completed update, and names a version in the lock file, only for that version. Before, it reported a completed update also when pip, pipx or uv changed nothing. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+  - If no version changed, `tokenpak update` no longer restarts the proxy. With `--force` it still does. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+  - If PyPI has no release for your Python, `tokenpak update` says so and installs nothing. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+- **Prices**
+  - Claude Opus 5.6, Claude Sonnet 5.6 and GPT-5.6 Cyber have their own prices. Before, TokenPak used the prices of Claude Opus 5, Claude Sonnet 5 and GPT-5: too high for Opus 5.6 and for cache reads of Sonnet 5.6, too low for GPT-5.6 Cyber. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+- **Stored data**
+  - `tokenpak reroute`, `tokenpak reroute status`, `tokenpak reroute check --session` and the notices of the telemetry dashboard no longer move the write-ahead log into a database that no program has open. ([#974](https://github.com/tokenpak/tokenpak/pull/974))
+  - On Linux and macOS, commands that only read open the right database when its path has `..` after a linked folder. ([#974](https://github.com/tokenpak/tokenpak/pull/974))
+
+### Compatibility
+
+- `tokenpak update` ends with exit code 1 when a newer release fits your Python but the installed version did not change ("Not updated"), when it cannot read the installed version, and when PyPI has no release for your Python. Before, it could end with 0 in all of these cases. A script that relied on 0 must handle this. `--check` and `--dry-run` do not fail for these reasons. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+- `tokenpak update --force` without a new version still installs and restarts a running proxy, but it ends with "TokenPak X is still installed", not with "Update complete". ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+- If PyPI does not answer, and the package manager ends without an error but changes no version, `tokenpak update` ends with exit code 0 and "No change", and does not restart the proxy. With TokenPak Pro installed, it installs nothing in that case and ends with exit code 1, because it cannot check that Pro fits. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+- Dollar limits use the new prices at once. Costs that TokenPak already stored do not change. Savings, and the comparison with and without TokenPak, are calculated with the new prices, so for older requests of these models the figures can disagree. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+
+### Known issues
+
+- The known issues of 1.39.1 still apply, except the one about `tokenpak reroute` and the write-ahead log. The [release log](docs/release-log/v1.39.2.md#known-issues) has them.
+- With 1.39.1 or earlier, the update to this version still runs the old command, so its last messages can be wrong. Check the result with `tokenpak --version`. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+- If `tokenpak update` cannot read the installed version, or if PyPI offers a newer version but the package manager installs one that is older than before, it does not restart the proxy. Restart it yourself then. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+- Installations that share one TokenPak home also share the one daily request to PyPI. One with an older Python can then show no notice on that day. `tokenpak update --check` asks PyPI each time, unless an installed or prepared update still waits to be loaded. ([#975](https://github.com/tokenpak/tokenpak/pull/975))
+
 ## [1.39.1] — 2026-12-29
 
 This release repairs faults and adds no new feature. **If you use 1.39.0, you usually only upgrade and start the proxy again.** You do not need to change a setting or convert stored data. Read "Compatibility" below first if one of these is true:
