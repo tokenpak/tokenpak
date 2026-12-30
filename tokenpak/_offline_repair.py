@@ -688,6 +688,29 @@ def _revert_owned(client: str, target: Path | None = None) -> bool | None:
 
 _BROKEN = f"Aider does not start, because it has no setting with the name {_ANTHROPIC}"
 _NAMES = {"aider": "Aider", "continue": "Continue"}
+CONTINUE_IGNORED = (
+    "Continue reads ~/.continue/config.yaml and ignores the config.json beside it, so TokenPak "
+    "models in config.json have no effect"
+)
+
+
+def continue_ignores_json() -> bool:
+    """Whether Continue has a config.yaml, which it reads instead of config.json.
+
+    A link counts too. It is not followed, because it can lead to a network.
+    """
+    return os.path.lexists(Path.home() / ".continue" / "config.yaml")
+
+
+def ignored_models() -> str:
+    """The note for a report, if config.json has TokenPak models that Continue ignores."""
+    try:
+        target, _ = _paths("continue")
+        raw = _read(target)
+        found = has_managed_route("continue", raw) or bool(local_routes("continue", raw))
+        return CONTINUE_IGNORED if found and continue_ignores_json() else ""
+    except (OSError, ValueError, RecursionError):
+        return ""
 
 
 @dataclass
@@ -821,6 +844,8 @@ def _effect(found: Unproven, route: LocalRoute, *, uninstalling: bool) -> list[s
                     "`tokenpak integrate aider --apply`, which replaces this line."
                 )
             return [*yes, no]
+    elif continue_ignores_json():
+        return [f"{CONTINUE_IGNORED}.", "Your answer changes nothing for Continue now."]
     else:
         data = json.loads(found.raw)
         left = len(data["models"]) - 1
@@ -982,6 +1007,8 @@ def replace_older_aider(proxy_url: str, check: Callable[[bytes], None]) -> bool:
 
 def _report_unproven(client: str, report: dict, ask: bool) -> dict:
     report = _report_routes(client, report, ask)
+    if client == "continue" and (note := ignored_models()):
+        report["note"] = note
     try:
         target = _paths(client)[0]
         if client == "aider" and _plain(target) and _has_broken_line(_read(target)):

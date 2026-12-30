@@ -72,6 +72,29 @@ An `.aider.conf.yml` in a project replaces the settings of your home folder. If 
 
 ## Continue: config.yaml comes first
 
-TokenPak writes its models to `~/.continue/config.json`. Current Continue versions call this file deprecated, and read it only if `~/.continue/config.yaml` does not exist. If both files exist, the TokenPak models in `config.json` have no effect. Add them to `config.yaml` yourself; `tokenpak integrate continue` prints them.
+Continue calls `~/.continue/config.json` deprecated, and reads it only if `~/.continue/config.yaml` does not exist. This was read in the source of Continue 1.2.24 to 2.1.0 for VS Code.
+
+- Without a `config.yaml`, `tokenpak integrate continue --apply` writes its models to `config.json`. If `config.yaml` is created later, these models have no effect.
+- With a `config.yaml`, the command changes nothing and ends with exit status 1. It prints the text that you can add to `config.yaml`. TokenPak does not edit that file, because your comments could be lost.
+
+This is the text for the usual address. If the file already has a `models:` list, add only the entries. Each entry also needs your own provider key as `apiKey`:
+
+```yaml
+models:
+  - name: tokenpak-sonnet
+    provider: anthropic
+    model: claude-sonnet-4-6
+    apiBase: http://localhost:8766/v1
+  - name: tokenpak-opus
+    provider: anthropic
+    model: claude-opus-4-7
+    apiBase: http://localhost:8766/v1
+  - name: tokenpak-gpt4o
+    provider: openai
+    model: gpt-4o
+    apiBase: http://localhost:8766/v1
+```
+
+If older TokenPak models are still in `config.json` beside a `config.yaml`, `tokenpak-repair` and `tokenpak uninstall` say that they have no effect.
 
 The inventory reports counts for known locations. A skipped store is an unknown. Exit status 1 means a partial or unverified operation. A success for a selected client says nothing about other clients. Verify every dependent client and its settings independently before any decision to stop a proxy.

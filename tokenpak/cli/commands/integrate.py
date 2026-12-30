@@ -319,18 +319,58 @@ def _instr_cline(proxy_url: str) -> str:
 
 def _instr_continue(proxy_url: str) -> str:
     return (
-        f"Continue.dev config — edit ~/.continue/config.yaml or config.json:\n\n"
-        f"  models:\n"
-        f"    - name: tokenpak-claude\n"
-        f"      provider: anthropic\n"
-        f"      model: claude-sonnet-4-6\n"
-        f"      apiBase: {proxy_url}\n"
-        f"    - name: tokenpak-openai\n"
-        f"      provider: openai\n"
-        f"      model: gpt-4o\n"
-        f"      apiBase: {proxy_url}/v1\n\n"
-        f"Continue auto-reloads on save. Pick a tokenpak-* model from the picker."
+        f"Continue.dev config — edit ~/.continue/config.yaml:\n\n"
+        f"{_continue_yaml_models(proxy_url)}\n\n"
+        f"{_CONTINUE_YAML_HELP}\n\n"
+        f"Continue reads config.json, which it calls deprecated, only if config.yaml\n"
+        f"does not exist. In that case, `tokenpak integrate continue --apply` edits it."
     )
+
+
+_CONTINUE_YAML_HELP = (
+    "If the file already has a `models:` list, add only the three entries to it.\n"
+    "Each entry also needs your own provider key as `apiKey`. After you save the\n"
+    "file, pick a tokenpak-* model in Continue."
+)
+
+
+def _continue_yaml_models(proxy_url: str) -> str:
+    """The models as Continue's config.yaml names them.
+
+    Continue adds ``messages`` or ``chat/completions`` to ``apiBase``, so both
+    providers need the ``/v1`` (config-yaml 1.42.0, openai-adapters 1.37.0).
+    """
+    from tokenpak._repair_routes import _MODELS
+
+    lines = ["models:"]
+    for title, (provider, model) in _MODELS.items():
+        lines += [
+            f"  - name: {title}",
+            f"    provider: {provider}",
+            f"    model: {model}",
+            f"    apiBase: {proxy_url.rstrip('/')}/v1",
+        ]
+    return "\n".join(lines)
+
+
+def _continue_refusal(proxy_url: str) -> str:
+    """Why a route in config.json is of no use, and what to do. Empty if it is of use."""
+    from tokenpak._offline_repair import CONTINUE_IGNORED, continue_ignores_json
+
+    if not continue_ignores_json():
+        return ""
+    return (
+        f"{CONTINUE_IGNORED}. Nothing was changed.\n"
+        "TokenPak does not edit config.yaml, because your comments could be lost. "
+        "Add this to it yourself:\n\n"
+        f"{_continue_yaml_models(_url_or_placeholder(proxy_url))}\n\n{_CONTINUE_YAML_HELP}"
+    )
+
+
+_CONTINUE_DEPRECATED = (
+    "Continue calls config.json deprecated. If ~/.continue/config.yaml is created later, "
+    "Continue reads only that file, and these models have no effect."
+)
 
 
 def _instr_aider(proxy_url: str) -> str:
@@ -1140,23 +1180,16 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
 def _apply_continue(proxy_url: str) -> ApplyResult:
     """Add tokenpak-* model entries to ~/.continue/config.json.
 
-    Continue.dev reads its model list from ~/.continue/config.{json,yaml}.
-    We target config.json because it doesn't require a YAML parser in the
-    stdlib-only companion. If only config.yaml exists we fall back to
-    print-only with a helpful error rather than clobber the user's YAML.
+    Continue.dev reads config.json only if there is no config.yaml beside it.
+    If there is one, print what to add to it: a rewrite could lose the user's
+    comments and anchors.
     """
     continue_dir = Path.home() / ".continue"
     config_json = continue_dir / "config.json"
-    config_yaml = continue_dir / "config.yaml"
 
-    # If user only has YAML, don't clobber it — prompt to convert or edit manually.
-    if not config_json.exists() and config_yaml.exists():
-        return ApplyResult(
-            ok=False,
-            summary="Found config.yaml; tokenpak auto-apply only writes config.json.",
-            error="yaml_config_present",
-            rollback_cmd=f"edit {config_yaml} manually using the printed snippet",
-        )
+    refusal = _continue_refusal(proxy_url)
+    if refusal:
+        return ApplyResult(ok=False, summary=refusal)
 
     bak: Optional[Path] = None
     try:
@@ -1234,7 +1267,7 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
             existing_bak = _latest_file_backup(config_json)
             return ApplyResult(
                 ok=True,
-                summary="Continue.dev already configured — no changes.",
+                summary=f"Continue.dev already configured — no changes. {_CONTINUE_DEPRECATED}",
                 backup_path=str(existing_bak) if existing_bak else None,
             )
 
@@ -1246,7 +1279,10 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
         rollback = _rollback_hint("continue", proxy_url)
         return ApplyResult(
             ok=True,
-            summary=f"Updated {config_json} ({len(changes)} change{'s' if len(changes) != 1 else ''}).",
+            summary=(
+                f"Updated {config_json} ({len(changes)} change{'s' if len(changes) != 1 else ''}). "
+                + _CONTINUE_DEPRECATED
+            ),
             changes=changes,
             backup_path=str(bak) if bak else None,
             rollback_cmd=rollback,
@@ -1376,6 +1412,9 @@ def _preview_aider(proxy_url: str) -> str:
 
 def _preview_continue(proxy_url: str) -> str:
     config_json = Path.home() / ".continue" / "config.json"
+    refusal = _continue_refusal(proxy_url)
+    if refusal:
+        return "  Cannot apply — " + refusal.split("\n", 1)[0]
     try:
         from tokenpak._offline_repair import _route_input
 
@@ -1386,10 +1425,13 @@ def _preview_continue(proxy_url: str) -> str:
     except Exception:
         pass
     if not config_json.exists():
-        return f"  Will create {config_json} with tokenpak-* model entries"
+        return (
+            f"  Will create {config_json} with tokenpak-* model entries\n  {_CONTINUE_DEPRECATED}"
+        )
     return (
         f"  File:  {config_json}\n"
-        f"  Will add/update tokenpak-sonnet, tokenpak-opus, tokenpak-gpt4o entries"
+        f"  Will add/update tokenpak-sonnet, tokenpak-opus, tokenpak-gpt4o entries\n"
+        f"  {_CONTINUE_DEPRECATED}"
     )
 
 
@@ -1465,6 +1507,10 @@ def _verify_continue(proxy_url: str) -> tuple[bool, str]:
     if not config_json.exists():
         return (False, "Continue config.json not found after apply")
     try:
+        from tokenpak._offline_repair import CONTINUE_IGNORED, continue_ignores_json
+
+        if continue_ignores_json():
+            return (False, CONTINUE_IGNORED)
         import json as _json
 
         config = _json.loads(config_json.read_text(encoding="utf-8"))
@@ -3006,6 +3052,8 @@ def _run_default_mode(
                     if verify_ok:
                         actual_routing = "legacy_global"
                         legacy_leftovers.append(str(verify_msg))
+                    elif integration.key == "continue":
+                        warnings.append(f"The route is not active: {verify_msg}")
                 except Exception as exc:
                     warnings.append(f"Legacy route verification failed: {exc}")
             warnings.append(

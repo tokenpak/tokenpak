@@ -2858,8 +2858,12 @@ def _find_local_routes() -> "list[Any]":
 
 
 def _local_route_steps(found: "Sequence[Any]") -> list[str]:
+    from tokenpak import _offline_repair as repair
+
     steps: list[str] = []
     for item in found:
+        if item.client == "continue" and (note := repair.ignored_models()):
+            steps.append(f"{note}. Remove these anyway if you do not need them:")
         if item.recorded and item.routes:
             steps.append(
                 f"TokenPak has a record for {item.client}. While it is installed, undo the route "
