@@ -209,6 +209,21 @@ def test_no_limit_is_less_strict_than_for_the_user(ask, size, split):
     assert not rows(ask, "SELECT 1 FROM pending_requests WHERE session_id LIKE 'a%'")
 
 
+@pytest.mark.parametrize("split", [False, True], ids=["merged", "separate"])
+@pytest.mark.parametrize("place", [0, 1, 2], ids=["first", "middle", "last"])
+def test_an_estimate_counts_in_the_first_and_the_last_text(ask, place, split):
+    """A text between the two can be quoted, so its estimate counts for neither of them.
+
+    Of separate messages, only the newest one counts.
+    """
+    counts = place == 2 or (place == 0 and not split)
+    texts = ["Review this change.", "Here is the source code."]
+    texts.insert(place, "[TPK: estimate=on] Estimate the following.")
+    for name, subagent in (("u", False), ("a", True)):
+        kind = ask(*blocks(*texts, split=split), session=name, subagent=subagent).kind
+        assert (kind == "estimate") == counts, name
+
+
 @pytest.mark.parametrize(
     "words", ["yes", "[TPK: allow=once] go", "[TPK: bypass] go", "no", "[TPK: cancel]", HIGH]
 )

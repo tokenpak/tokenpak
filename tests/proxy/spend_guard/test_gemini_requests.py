@@ -168,10 +168,12 @@ def test_without_a_session_an_approval_is_for_its_own_request_only(proxy, ids, a
     for headers in ids:
         error = json.loads(proxy.send(user(LARGE), headers=headers)[1])["error"]
         assert error.get("pending_id") is None
+    assert proxy.sent == []
     # A yes has no hold that it can answer. A directive is for the request that has it.
     status = proxy.send(user(LARGE), model("ok"), user(answer), headers=first)[0]
     assert status == (402 if answer == "yes" else 200)
     before = len(proxy.sent)
+    assert before == (0 if answer == "yes" else 1)
     for headers in (second, first):
         assert proxy.send(user(LARGE, "Another question."), headers=headers)[0] == 402
     assert len(proxy.sent) == before
