@@ -162,7 +162,7 @@ Hooks run in the order in which you add them, after the deduplication, alias and
 ## Recipe Development
 
 A recipe is a YAML file that says which files it is for and which operations shorten them.
-Today, only `tokenpak recipe test` and `tokenpak recipe benchmark` apply the operations.
+Today, only `tokenpak recipe test RECIPE` and `tokenpak recipe benchmark RECIPE` apply the operations.
 They show what a recipe does to a sample; they do not change requests or files.
 
 Minimal recipe:

@@ -6,9 +6,9 @@ Build custom compression recipes to squeeze more savings from your specific doma
 
 ## What Are Recipes?
 
-Recipes are declarative YAML files that tell TokenPak how to compress content. They're matched by file type, extension, or content pattern, then apply a sequence of operations to reduce the token count. Most operations are simple text rules: they do not know where a string or a code block starts, so look at the result with `tokenpak recipe test` before you use it.
+Recipes are declarative YAML files that tell TokenPak how to compress content. They're matched by file type, extension, or content pattern, then apply a sequence of operations to reduce the token count. Most operations are simple text rules: they do not know where a string or a code block starts, so look at the result with `tokenpak recipe test RECIPE` before you use it.
 
-The operations run only when you call `tokenpak recipe test`, `tokenpak recipe benchmark` or the SDK. TokenPak does not apply them to requests.
+The operations run only when you call `tokenpak recipe test RECIPE`, `tokenpak recipe benchmark RECIPE` or the SDK. TokenPak does not apply them to requests.
 
 TokenPak ships with 10 built-in recipes: for Python, TOML, lock files, HTML, XML, Jupyter notebooks, terminal output and white space. `tokenpak recipe list` shows them. Custom recipes let you target your own conventions.
 
@@ -303,7 +303,7 @@ It also no longer ships `gen-long-url-shortening`, because that recipe left most
 The old files are in the TokenPak repository, in the folder
 [`tokenpak/recipes_oss/` at the tag v1.39.1](https://github.com/tokenpak/tokenpak/tree/v1.39.1/tokenpak/recipes_oss).
 To keep one, copy its file into your `recipes/` folder and look at the result with
-`tokenpak recipe test` before you use it. Your own recipe may have the same name.
+`tokenpak recipe test RECIPE` before you use it. Your own recipe may have the same name.
 
 ---
 
