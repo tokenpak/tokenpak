@@ -567,7 +567,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     """
     import os
 
-    from tokenpak.core.config_loader import limit_number, report_ignored
+    from tokenpak.core.config_loader import is_empty, limit_number, report_ignored, strictest
 
     cfg = TokenPakGuardConfig()
 
@@ -634,6 +634,9 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 effect = "With durable reservations, the guard refuses each request."
             if report_ignored(name, value, effect, _REPORTED_CAPS) and name in _FIXED_LIMITS:
                 unreadable.add(name)
+            if name in given and not is_empty(value):
+                # The one that counts without this variable, but no short window.
+                number = strictest(name, [getattr(cfg, name)])
             if number is None:
                 return
         else:
@@ -970,6 +973,22 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
         cfg.hard_block_tokens = max(cfg.hard_block_tokens, cfg.block_tokens)
     validate_accounting_basis(cfg)
     return cfg
+
+
+def low_hard_stops(cfg: SpendGuardConfig) -> list[tuple[str, str]]:
+    """The name of each hard stop that is below its hold, and what that does."""
+    return [
+        (
+            hard,
+            f"{getattr(cfg, hard):,} is below {hold} ({getattr(cfg, hold):,}) and counts as "
+            "written: requests between the two are refused, not held.",
+        )
+        for hard, hold in (
+            ("hard_block_tokens", "block_tokens"),
+            ("hard_block_cost_usd", "block_cost_usd"),
+        )
+        if 0 < getattr(cfg, hard) < getattr(cfg, hold)
+    ]
 
 
 def validate_accounting_basis(cfg: SpendGuardConfig) -> None:
