@@ -590,7 +590,7 @@ def test_block_response_contract():
     err = parsed["error"]
     assert err["type"] == ERR_REROUTE_RECOMMENDED
     assert err["retryable"] is True
-    assert err["bypass_directive"] == "[TIP: reroute=skip]"
+    assert err["bypass_directive"] == "[TPK: reroute=skip]"
     assert err["savings_usd"] > 0
     assert err["seed_prompt"]
 

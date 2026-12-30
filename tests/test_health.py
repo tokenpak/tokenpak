@@ -20,6 +20,7 @@ import pytest
 from tokenpak.proxy import circuit_breaker, degradation
 from tokenpak.proxy.circuit_breaker import CircuitBreakerConfig, CircuitBreakerRegistry
 from tokenpak.proxy.degradation import DegradationTracker
+from tokenpak.proxy.readiness import find_problems
 from tokenpak.proxy.server import ForwardProxyHandler
 
 # ---------------------------------------------------------------------------
@@ -175,7 +176,7 @@ class TestHealthStates:
     def test_ok_when_all_circuits_closed(self, proxy_server):
         status, data = _make_request("/health", _HEALTH_TEST_PORT)
         assert status == 200
-        assert data["status"] == "ok"
+        assert data["status"] == "ok", find_problems(proxy_server.proxy_server)
         assert data["is_degraded"] is False
 
     @pytest.mark.parametrize(
@@ -208,7 +209,7 @@ class TestHealthStates:
         circuit_registry.reset_all()
         status, recovered = _make_request("/health", _HEALTH_TEST_PORT)
         assert status == 200
-        assert recovered["status"] == "ok"
+        assert recovered["status"] == "ok", find_problems(proxy_server.proxy_server)
         assert recovered["circuit_breakers"]["any_open"] is False
         assert all(
             info["state"] == "closed"
@@ -233,7 +234,7 @@ class TestHealthStates:
         assert status == 200
         assert data["requests_total"] == 100
         assert data["requests_errors"] == errors
-        assert data["status"] == "ok"
+        assert data["status"] == "ok", find_problems(proxy_server.proxy_server)
         assert data["is_degraded"] is False
 
 

@@ -2,8 +2,9 @@
 
 > Custom recipe development tooling for building domain-specific compression recipes.
 
-Recipes are declarative YAML files that define how TokenPak compresses content
-before sending it to LLMs. The Recipe SDK provides a full development workflow:
+Recipes are declarative YAML files that define how to shorten text. They run in
+`recipe test`, `recipe benchmark` and the SDK, not on the requests that you send.
+The Recipe SDK provides a full development workflow:
 scaffold → validate → test → benchmark → ship.
 
 ---
@@ -65,7 +66,7 @@ action:
 | type | key params | description |
 |----------------------------|-----------------------------------------|------------------------------------------|
 | `regex_replace` | `pattern`, `replacement`, `flags` | Regex substitution (re.MULTILINE etc.) |
-| `strip_comments` | — | Remove `#` single-line comments |
+| `strip_comments` | `language`: python \| toml (optional) | Remove `#` comments |
 | `deduplicate_lines` | — | Remove duplicate lines (preserves order) |
 | `truncate_lines` | `max_length` (int, default 120) | Truncate long lines |
 | `remove_empty_lines` | `max_consecutive` (int, default 1) | Collapse excessive blank lines |
@@ -188,8 +189,8 @@ print(bench["compression"]["mean"]) # e.g. 0.33
 ## Tips
 
 - Start with `--domain-example` for legal/medical content — saves time.
-- Keep `compression_hint` honest: it's used by the intelligence server to
- estimate token savings when auto-selecting recipes.
+- Keep `compression_hint` honest: `demo --file` sorts by it and `recipe test` compares it
+ with the real result.
 - Use `content` match mode for domain recipes — file extensions are ambiguous
  for legal/medical text.
 - Run `benchmark` before shipping — a recipe that adds zero compression isn't worth the CPU.

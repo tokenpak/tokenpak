@@ -146,14 +146,13 @@ def test_dashboard_exports(nonfinite, monkeypatch, mounted, path, fastapi_test_c
 
     trace = {
         "trace_id": "trace-1",
-        "cost_usd": nonfinite,
-        "savings_pct": nonfinite,
+        "actual_cost": nonfinite,
+        "savings_total": nonfinite,
         "duration_ms": nonfinite,
-        "baseline_cost_usd": 1.25,
-        "output_tokens": 12,
+        "baseline_cost": 1.25,
+        "output_billed": 12,
     }
     storage = TelemetryDB(":memory:")
-    monkeypatch.setattr(storage, "get_trace", lambda trace_id: trace)
     monkeypatch.setattr(storage, "list_traces", lambda **kwargs: [trace])
     try:
         if mounted:

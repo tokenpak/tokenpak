@@ -2,7 +2,7 @@
 
 ## System Requirements
 
-- **Python version:** 3.10 or later
+- **Python version:** 3.11 or later
 - **OS:** Linux, macOS, or Windows
 - **pip:** Version 20.0 or later (usually included with Python)
 
@@ -218,9 +218,17 @@ pip install --user tokenpak # Install to user directory
 # OR use a venv (recommended)
 ```
 
-### Issue: Python version error (3.9 or earlier)
+### Issue: Python version error (3.10 or earlier)
 
-**Solution:** TokenPak requires Python 3.10+. Upgrade Python or use a package manager:
+TokenPak 1.39 is the last minor version for Python 3.10. On Python 3.10, `pip`
+reports no error:
+
+- A new installation with `python -m pip install tokenpak` gets the newest 1.39
+  release.
+- An existing installation keeps its version with that command. To get the newest
+  1.39 release, run `python -m pip install --upgrade tokenpak`.
+
+**Solution:** TokenPak requires Python 3.11+. Upgrade Python or use a package manager:
 ```bash
 # macOS (homebrew)
 brew install python@3.11

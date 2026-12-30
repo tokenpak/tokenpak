@@ -30,6 +30,10 @@ _GOOGLE_NAME_RE = re.compile(r"^(?:models|google)/(?=gemini)")
 # A savings quote can use either snapshot date format, with consistent separators.
 _SNAPSHOT_SUFFIX_RE = re.compile(r"-([0-9]{4})(-?)([0-9]{2})\2([0-9]{2})\Z")
 
+# GPT-5 and later. The name of a new model often starts with that of an older one
+# with another window, so a window of these counts for the listed name only.
+_EXACT_WINDOW_RE = re.compile(r"gpt-(?:[5-9]|[1-9][0-9])(?![0-9])")
+
 # Long-context tier marker, e.g. "claude-fable-5[1m]" — the provider's
 # 1M-input-token tier of the base model.
 _LONG_CONTEXT_SUFFIX = "[1m]"
@@ -79,6 +83,14 @@ def _is_catalog_rate(value: object) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
     return 0 <= value <= float_info.max
+
+
+def _has_exact_window(model: str) -> bool:
+    """Whether this is a GPT-5 or later model, with or without a provider prefix.
+
+    Its window is never that of a name it only starts with.
+    """
+    return _EXACT_WINDOW_RE.match(model.strip().lower().split("/", 1)[-1]) is not None
 
 
 def _utc_today() -> date:
@@ -452,6 +464,10 @@ class ModelRegistry:
                 return windows[suffix]
             model = suffix
 
+        # GPT-5 and later: besides the listed name, only its dated versions.
+        if _has_exact_window(model):
+            return windows.get(_snapshot_base(model))
+
         # 3. Strip trailing 8-digit date suffix and retry.
         stripped = _DATE_SUFFIX_RE.sub("", model)
         if stripped != model and stripped in windows:
@@ -483,7 +499,8 @@ class ModelRegistry:
         A trailing ``[1m]`` marker selects the provider's 1M-input-token
         long-context tier of the base model: the base model must still be
         known (unknown bases stay ``None``), and the result is floored at
-        1,000,000 tokens.
+        1,000,000 tokens. GPT-5 and later models have no such tier, so a
+        name of theirs with the marker is unknown.
         """
         self._ensure_loaded()
 
@@ -497,7 +514,7 @@ class ModelRegistry:
         long_context = m.endswith(_LONG_CONTEXT_SUFFIX)
         if long_context:
             m = m[: -len(_LONG_CONTEXT_SUFFIX)].strip()
-            if not m:
+            if not m or _has_exact_window(m):
                 return None
 
         with self._lock:

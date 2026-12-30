@@ -618,6 +618,39 @@ def test_loopback_transfer_closes_replay_preserves_spend_and_transfers_zero_appr
     assert dest_resp.status == 402
 
 
+def test_rolling_limit_keeps_counting_across_a_transfer(guarded_loopback_proxy, monkeypatch):
+    """The spend of the held session still counts in the fleet limit for the new session."""
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_CAPS_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_FLEET_COST_USD", "2.0")
+    proxy = guarded_loopback_proxy
+    small = {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+
+    held = proxy.send_messages(_large_request(), session_id="rolling-src")
+    assert held.status == 402
+    hold_id = json.loads(held.body)["error"]["pending_id"]
+    preview = preview_held_transfer(
+        hold_id, destination="rolling-dest", audit_db_path=str(proxy.audit_db)
+    )
+    result = confirm_held_transfer(
+        preview.binding, audit_db_path=str(proxy.audit_db), transfer_dir=proxy.transfer_dir
+    )
+    assert result.status == "transferred"
+
+    # Below the limit the new session can send: the refusal below is caused by the old spend.
+    assert proxy.send_messages(small, session_id="rolling-dest").status == 200
+    sent = len(proxy.received)
+
+    _seed_prior_spend(proxy.monitor_db, "rolling-src", 2.5)
+    refused = proxy.send_messages(small, session_id="rolling-dest")
+    assert refused.status == 402
+    assert "rolling_cap" in json.loads(refused.body)["error"]["type"]
+    assert len(proxy.received) == sent
+
+
 def test_loopback_decline_keeps_hold_replayable_while_cancel_ends_it(guarded_loopback_proxy):
     proxy = guarded_loopback_proxy
 

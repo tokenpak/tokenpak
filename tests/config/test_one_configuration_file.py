@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from tokenpak import _cli_core as cli
-from tokenpak.config.check import known_settings
+from tokenpak.config.check import check_file, known_settings
 from tokenpak.core import config as switches
 from tokenpak.core import config_loader as loader
 from tokenpak.core.config_loader import ConfigFileError
@@ -115,6 +115,7 @@ def test_comments_that_go_stay_in_a_copy(home, capsys):
     assert "config.yaml.bak" in capsys.readouterr().err
 
 
+@pytest.mark.timeout(120)  # Many real processes: more than 30 seconds on a busy computer.
 def test_each_setting_of_the_default_file_changes_without_a_loss(home):
     """Comments, order and the other values stay."""
     default = loader.generate_default_yaml()
@@ -245,10 +246,28 @@ def test_set_tells_when_another_value_is_in_effect(home, monkeypatch, capsys, va
 
 
 def test_set_tells_when_another_limit_changes_the_value(home, monkeypatch, capsys):
-    """The guard raises a hard limit to the limit for a question."""
-    _put(home / "config.yaml", "spend_guard: {block_cost_usd: 10}\n")
+    """A hard stop of 0 gets the value of the hold. Any other one counts as written."""
+    _put(home / "config.yaml", "spend_guard: {block_tokens: 600000, block_cost_usd: 10}\n")
+    assert _run(monkeypatch, "config", "set", "spend_guard.hard_block_tokens", "0") == 0
+    assert "In effect is spend_guard.hard_block_tokens = 600000" in capsys.readouterr().err
     assert _run(monkeypatch, "config", "set", "spend_guard.hard_block_cost_usd", "5") == 0
-    assert "In effect is spend_guard.hard_block_cost_usd = 10.0" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "In effect" not in error
+    assert "hard_block_cost_usd: 5.0 is below block_cost_usd (10.0)" in error
+    assert "requests between the two are refused, not held" in error
+    assert _run(monkeypatch, "config", "set", "spend_guard.block_cost_usd", "9") == 0
+    assert "hard_block_cost_usd: 5.0 is below" in capsys.readouterr().err
+    assert _run(monkeypatch, "config", "set", "spend_guard.warn_tokens", "9") == 0
+    assert "is below" not in capsys.readouterr().err
+    # The hold can be in the older file.
+    _put(home / "config.json", '{"spend_guard": {"block_cost_usd": 10}}')
+    _put(home / "config.yaml", "spend_guard: {hard_block_cost_usd: 5}\n")
+    found = [str(problem) for problem in check_file(home / "config.yaml")]
+    assert len([text for text in found if "counts as written" in text]) == 1
+    # Alone the hard stop is below the built-in hold, but not below the one of the older file.
+    _put(home / "config.json", '{"spend_guard": {"block_tokens": 200000}}')
+    _put(home / "config.yaml", "spend_guard: {hard_block_tokens: 300000}\n")
+    assert [str(problem) for problem in check_file(home / "config.yaml")] == []
 
 
 @pytest.mark.parametrize("command", [("debug", "on"), ("config", "init", "--force")])

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TokenPak — Local TIP Control Plane for Coding Agents.
+"""TokenPak — Local TPK Control Plane for Coding Agents.
 
 Public API surface for TokenPak.
 Formalizes importable classes for agent integrations, deployment, and testing.
@@ -22,10 +22,10 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-__version__ = "1.39.2"
+__version__ = "1.40.0"
 __author__ = "TokenPak Contributors"
 __license__ = "Apache-2.0"
-__description__ = "Local TIP control plane for coding agents: pre-send Spend Guard, automatic Session Reroute, prompt-cache forensics, calibrated forecasting, and portable Knowledge Paks."
+__description__ = "Local TPK control plane for coding agents: pre-send Spend Guard, automatic Session Reroute, prompt-cache forensics, calibrated forecasting, and portable Knowledge Paks."
 
 # ---------------------------------------------------------------------------
 # Lazy public API — imports deferred to avoid 2-4s startup cost when only

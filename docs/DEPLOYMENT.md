@@ -16,7 +16,7 @@ This guide covers production deployment of the TokenPak LLM proxy — from a sin
 | CPU | 1 core | 2+ cores |
 | RAM | 256 MB | 512 MB–1 GB |
 | Disk | 100 MB | 1 GB+ (telemetry DB + vault index) |
-| Python | 3.10+ | 3.11+ |
+| Python | 3.11+ | 3.11+ |
 | OS | Linux / macOS / Windows | Linux (Ubuntu 22.04 LTS+) |
 
 RAM is low because TokenPak is a lightweight async proxy. The main consumer is the optional vault index — budget ~100 MB per 10,000 indexed files.
@@ -293,6 +293,90 @@ sudo systemctl status tokenpak
 sudo journalctl -u tokenpak -f
 ```
 
+#### Find out why a stop hangs (optional)
+
+Use this only if the service sometimes does not stop. It changes nothing in TokenPak.
+After a stop signal, these limits apply:
+
+| Phase | Limit | What the journal shows without this setting |
+|---|---|---|
+| Wait for active requests | 30 seconds (`TOKENPAK_SHUTDOWN_TIMEOUT` or `--shutdown-timeout`) | `shutdown step 3/6` |
+| The other shutdown steps | Normally short. The waits with a limit add up to 35 seconds. A blocked lock or disk has no limit | The last `shutdown step`, but no reason |
+| Exit of Python | 10 seconds | `Timeout (0:00:10)!` and the stack of each thread, `status=1/FAILURE` |
+| Last steps of that exit | 15 seconds, from the same start | `status=14/ALRM`, no stack |
+| All together | `TimeoutStopSec` of systemd, often 90 seconds, on some systems less | `timed out. Killing.`, no stack |
+
+If systemd kills the service, the reason is lost. The file below makes systemd send `SIGABRT`
+first. Python then writes the stack of each thread to the journal and ends. A stack has file names,
+line numbers and function names, but no request content. It needs systemd 246 or later
+(`systemctl --version`).
+
+The commands use `tokenpak-proxy`, the name in TokenPak's own user service file. The
+system service in the example above is named `tokenpak`. If you made your own service, find its name:
+
+```bash
+systemctl --user list-unit-files '*tokenpak*'
+systemctl list-unit-files '*tokenpak*'
+```
+
+Use your name in each command and in the folder name. Clients get no answer while it is stopped.
+Stop it before you add the file, because a process that already runs does not have the new settings:
+
+```bash
+systemctl --user stop tokenpak-proxy
+mkdir -p ~/.config/systemd/user/tokenpak-proxy.service.d
+```
+
+Save this as `~/.config/systemd/user/tokenpak-proxy.service.d/stop-diagnosis.conf`:
+
+```ini
+[Service]
+# Python writes the stacks when it gets SIGABRT.
+Environment=PYTHONFAULTHANDLER=1
+# Longer than all limits of TokenPak together: the wait for active requests + 90 seconds.
+# Add the seconds by which you raised TOKENPAK_POOL_CLOSE_TIMEOUT_SECS (default 1).
+TimeoutStopSec=120
+# Then SIGABRT, and SIGKILL only if the process is still there 10 seconds later.
+TimeoutStopFailureMode=abort
+TimeoutAbortSec=10
+# No core dump: it would hold prompts and keys. Not 0, which Linux ignores
+# when a program such as systemd-coredump collects the dumps.
+LimitCORE=1
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start tokenpak-proxy
+systemctl --user show tokenpak-proxy -p TimeoutStopUSec -p TimeoutStopFailureMode -p LimitCORE
+```
+
+After a stop that hung, read the journal:
+
+```bash
+journalctl --user -u tokenpak-proxy --since "15 min ago" --no-pager
+```
+
+Look for the last `shutdown step`, then `timed out. Aborting.`, `Fatal Python error: Aborted` and the
+stacks. Python shows at most 100 threads, the newest first. The paths can contain your user name.
+A hang in the last steps of the exit still shows only `status=14/ALRM`, because Python has already
+turned the stack output off.
+
+If you raise `TOKENPAK_SHUTDOWN_TIMEOUT` (or `--shutdown-timeout`) or
+`TOKENPAK_POOL_CLOSE_TIMEOUT_SECS`, raise `TimeoutStopSec` by the same number of seconds.
+When the computer shuts down, the user manager has a limit of its own and can end the service earlier.
+
+To remove the setting:
+
+```bash
+systemctl --user stop tokenpak-proxy
+rm ~/.config/systemd/user/tokenpak-proxy.service.d/stop-diagnosis.conf
+systemctl --user daemon-reload
+systemctl --user start tokenpak-proxy
+```
+
+For the system service `tokenpak`, use `sudo systemctl` and `sudo journalctl` without `--user`, that
+name, and the folder `/etc/systemd/system/tokenpak.service.d` (`sudo` to write there).
+
 ### Docker Compose
 
 `docker-compose.yml`:
@@ -461,7 +545,7 @@ lsof -i :8766 # see what's using the port
 Common fixes:
 - **Port already in use:** `tokenpak serve --port 8767` or kill the conflicting process
 - **Permission denied on port <1024:** Use ports ≥1024 or set `CAP_NET_BIND_SERVICE`
-- **Python version too old:** `python --version` must be 3.10+
+- **Python version too old:** `python --version` must be 3.11+
 
 ### `TOKENPAK_COMPACT` does not change proxy request bodies
 
@@ -502,7 +586,7 @@ request path and compare with the helper disabled there.
 ### Debug mode
 
 ```bash
-TOKENPAK_DEBUG=1 tokenpak serve 2>&1 | tee /tmp/tokenpak-debug.log
+TOKENPAK_DEBUG=1 tokenpak serve > /tmp/tokenpak-debug.log 2>&1
 ```
 
 Debug output shows request routing, observed token counts, provider response

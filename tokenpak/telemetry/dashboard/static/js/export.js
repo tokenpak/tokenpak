@@ -14,7 +14,10 @@
 
     // Copy relevant filter params
     ['days', 'provider', 'model', 'agent', 'status'].forEach(key => {
-      if (params.has(key)) url.searchParams.set(key, params.get(key));
+      // With "_ref", the filter is a name that the server hides.
+      [key, key + '_ref'].forEach(name => {
+        if (params.has(name)) url.searchParams.set(name, params.get(name));
+      });
     });
 
     return url.toString();

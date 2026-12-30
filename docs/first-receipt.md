@@ -8,7 +8,7 @@ commands and no more than five minutes.
 
 Have these available:
 
-- Python 3.10 or newer.
+- Python 3.11 or newer.
 - A supported client that is already authenticated. The reference path uses
   Codex with its existing OAuth login.
 - A real project with enough context for a multi-turn request.

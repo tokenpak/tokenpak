@@ -8,12 +8,13 @@ import threading
 from argparse import Namespace
 from contextlib import contextmanager
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 
+from tests._loopback_server import LoopbackHTTPServer
 from tokenpak.cli.commands import install, integrate, setup
 from tokenpak.sdk.registry import setup_platform
 
@@ -60,7 +61,7 @@ def _local_endpoint():
         def log_message(self, *args):
             pass
 
-    with HTTPServer(("127.0.0.1", 0), Endpoint) as server:
+    with LoopbackHTTPServer(("127.0.0.1", 0), Endpoint) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         try:

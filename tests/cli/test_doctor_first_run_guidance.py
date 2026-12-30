@@ -5,11 +5,16 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+from collections import namedtuple
+from contextlib import suppress
 from io import StringIO
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
+from tokenpak.cli import cli_doctor
 from tokenpak.cli.commands import doctor
 
 
@@ -266,3 +271,189 @@ def test_doctor_names_a_port_that_is_not_the_saved_one(
     check = _find_check(_doctor_json(monkeypatch, tmp_path), "env_conflicts")
     assert check["status"] == ("warn" if issue else "pass")
     assert (check.get("detail") or None) == issue
+
+
+def test_doctor_shows_the_token_limits_of_the_models_used_last(monkeypatch, tmp_path):
+    from tokenpak.proxy.monitor import Monitor
+
+    _prepare_doctor(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_TOKENS", "300000")
+    home = tmp_path / "home" / ".tpk"
+    monitor = Monitor(db_path=str(home / "monitor.db"))
+    try:
+        for model in ("claude-sonnet-4-5", "gpt-6.3-astra"):
+            monitor.log(
+                model=model,
+                input_tokens=10,
+                output_tokens=1,
+                cost=0.01,
+                latency_ms=5,
+                status_code=200,
+                endpoint="local",
+            )
+        assert monitor.flush()
+    finally:
+        monitor.stop()
+    monkeypatch.setattr("tokenpak._paths.monitor_db", lambda *a, **k: home / "monitor.db")
+    payload = _doctor_json(monkeypatch, tmp_path)
+    shown = [c for c in payload["checks"] if c["check"] == "spend_guard_model_limits"]
+    assert [c["status"] for c in shown] == ["pass", "pass"]
+    both, window = (c["message"] for c in shown)
+    assert "gpt-6.3-astra" in both and "hold at 829,800 input tokens (90% of the window)" in both
+    assert "hold at 300,000 input + output tokens (your fixed limit)" in both
+    assert "claude-sonnet-4-5" in window and "your fixed limit" not in window
+    assert all(c["detail"].endswith("source=configuration") for c in shown)
+
+
+def _guard_checks(monkeypatch, tmp_path, summary):
+    """The checks of the guard while a proxy runs that gives this ``summary``."""
+    asked = []
+
+    def get(path, port=None, timeout=3):
+        asked.append(path)
+        return summary if path.startswith("/v1/guard/summary") else {}
+
+    _prepare_doctor(monkeypatch, tmp_path)
+    monkeypatch.setattr(doctor, "_proxy_get", get)
+    captured = StringIO()
+    with patch("sys.stdout", captured):
+        doctor.run_doctor(output_json=True)
+    assert "/v1/guard/summary?hours=168" in asked
+    text = captured.getvalue()
+    checks = json.loads(text[text.rfind("\n{") + 1 :])["checks"]
+    (guard,) = [c for c in checks if c["check"] == "spend_guard"]
+    return guard, [c for c in checks if c["check"] == "spend_guard_model_limits"]
+
+
+LIMITS = {"model": "gpt-x", "text": "hold at 7", "rules": ["window_percent"], "context_window": 7}
+
+
+@pytest.mark.parametrize("answer", ["limits", "old proxy", "unknown shape"])
+def test_doctor_shows_the_token_limits_that_the_running_proxy_uses(monkeypatch, tmp_path, answer):
+    """Its settings can be older than the file, or from another environment."""
+    summary = {
+        "limits": {"model_limits": [LIMITS] * 7},
+        "old proxy": {"config": {}},
+        "unknown shape": {"model_limits": [{"model": "gpt-x"}]},
+    }[answer]
+    guard, shown = _guard_checks(monkeypatch, tmp_path, summary)
+    assert guard["status"] == "pass"
+    assert len(shown) == (5 if answer == "limits" else 0)
+    for check in shown:
+        assert "gpt-x — hold at 7" in check["message"]
+        assert check["detail"] == "rules=window_percent window=7 source=running proxy"
+
+
+@pytest.mark.parametrize("here", ["1", "0", "no value"])
+def test_doctor_says_that_the_guard_of_the_running_proxy_is_off(monkeypatch, tmp_path, here):
+    """Also when the settings of this terminal do not work."""
+    monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", here)
+    summary = {"config": {"enabled": False}, "model_limits": [LIMITS]}
+    guard, shown = _guard_checks(monkeypatch, tmp_path, summary)
+    assert guard["status"] == "warn" and "disabled in the running proxy" in guard["message"]
+    assert shown == []
+
+
+@pytest.mark.parametrize("limits", ["served", "older proxy"])
+def test_doctor_says_that_the_guard_of_the_running_proxy_is_on(monkeypatch, tmp_path, limits):
+    monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", "0")
+    summary = {"config": {"enabled": True}}
+    if limits == "served":
+        summary["model_limits"] = [LIMITS]
+    guard, (shown,) = _guard_checks(monkeypatch, tmp_path, summary)
+    assert guard["status"] == "pass" and "enabled in the running proxy" in guard["message"]
+    assert "disabled in the configuration or the environment of this terminal" in guard["detail"]
+    if limits == "served":
+        assert shown["status"] == "pass" and "gpt-x — hold at 7" in shown["message"]
+    else:
+        assert shown["status"] == "warn" and "older version" in shown["detail"]
+
+
+@pytest.mark.parametrize("here", ["1", "0"])
+def test_doctor_shows_no_local_limits_when_the_proxy_cannot_read_its_own(
+    monkeypatch, tmp_path, here
+):
+    monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", here)
+    summary = {"config": {"enabled": True}, "model_limits": None}
+    _, (shown,) = _guard_checks(monkeypatch, tmp_path, summary)
+    assert shown["status"] == "warn" and "could not read the models" in shown["message"]
+    assert "the running proxy could not read" in shown["detail"]
+
+
+def test_doctor_prints_no_control_characters_of_the_proxy(monkeypatch, tmp_path):
+    used = {**LIMITS, "model": "gpt-x\x1b[2J", "text": "hold\r at 7", "rules": ["a\x07"]}
+    summary = {"config": {"enabled": True}, "model_limits": [used]}
+    _, (shown,) = _guard_checks(monkeypatch, tmp_path, summary)
+    assert "gpt-x?[2J — hold? at 7" in shown["message"] and "rules=a? " in shown["detail"]
+
+
+def test_doctor_shows_the_fixed_limits_of_the_running_proxy(monkeypatch, tmp_path):
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_TOKENS", "300000")
+    config = {"enabled": True, "block_tokens": 400_000, "hard_block_cost_usd": 7.0}
+    config["warn_tokens"] = "damaged"
+    guard, _ = _guard_checks(monkeypatch, tmp_path, {"config": config, "model_limits": []})
+    assert "block=$0/400K, hard=$7/1M" in guard["message"]
+
+
+def test_doctor_says_when_a_hard_stop_is_below_the_hold(monkeypatch, tmp_path):
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "10")
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_COST_USD", "5")
+    check = _find_check(_doctor_json(monkeypatch, tmp_path), "spend_guard_low_hard_stop")
+    assert check["status"] == "warn"
+    assert "requests between the two are refused, not held" in check["message"]
+
+
+def test_doctor_says_when_it_cannot_read_the_models_used_last(monkeypatch, tmp_path):
+    path = tmp_path / "home" / ".tpk" / "monitor.db"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"no database")
+    monkeypatch.setattr("tokenpak._paths.monitor_db", lambda *a, **k: path)
+    check = _find_check(_doctor_json(monkeypatch, tmp_path), "spend_guard_model_limits")
+    assert check["status"] == "warn" and "could not read the models" in check["message"]
+
+
+def test_doctor_hides_a_secret_in_the_name_of_a_model(monkeypatch, tmp_path):
+    from tokenpak.proxy.monitor import Monitor
+
+    secret = "AKIA" + "QZ7RTYLK3MNBV8WX"
+    _prepare_doctor(monkeypatch, tmp_path)
+    path = tmp_path / "home" / ".tpk" / "monitor.db"
+    monitor = Monitor(db_path=str(path))
+    try:
+        monitor.log(
+            model=f"claude-sonnet-4-5-{secret}",
+            input_tokens=10,
+            output_tokens=1,
+            cost=0.01,
+            latency_ms=5,
+            status_code=200,
+            endpoint="local",
+        )
+        assert monitor.flush()
+    finally:
+        monitor.stop()
+    monkeypatch.setattr("tokenpak._paths.monitor_db", lambda *a, **k: path)
+    payload = _doctor_json(monkeypatch, tmp_path)
+    (check,) = [c for c in payload["checks"] if c["check"] == "spend_guard_model_limits"]
+    assert (secret in json.dumps(check), "window=200000" in check["detail"]) == (False, True)
+
+
+@pytest.mark.parametrize("version,ok", [((3, 10, 14), False), ((3, 11, 0), True)])
+def test_doctor_requires_the_python_version_of_the_package(monkeypatch, tmp_path, version, ok):
+    class _Sys:
+        version_info = namedtuple("version_info", "major minor micro")(*version)
+
+        def __getattr__(self, name):
+            return getattr(sys, name)
+
+    monkeypatch.setattr(doctor, "sys", _Sys())
+    check = _find_check(_doctor_json(monkeypatch, tmp_path), "python_version")
+    assert check["status"] == ("pass" if ok else "fail")
+    assert ok or "requires ≥3.11" in json.dumps(check, ensure_ascii=False)
+
+    monkeypatch.setattr(cli_doctor, "sys", _Sys())
+    monkeypatch.setattr("urllib.request.urlopen", Mock(side_effect=OSError("no proxy")))
+    captured = StringIO()
+    with patch("sys.stdout", captured), suppress(SystemExit):
+        cli_doctor.cmd_doctor(SimpleNamespace(fix=False))
+    assert ("requires ≥3.11" in captured.getvalue()) is not ok

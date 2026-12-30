@@ -2,7 +2,7 @@
 
 The **TokenPakGuard** is TokenPak's proxy-side circuit breaker. It blocks risky requests *before* they reach the upstream LLM provider — preventing runaway tool loops, accidental large prompts, and the death-by-1000-cuts pattern that killed two real-world sessions in early May 2026 ($101 and $99 in 88 minutes each, on what looked like normal coding traffic).
 
-This is the canonical pre-send budget defense. Pair it with **[TIP Session Reroute](reroute.md)** (`tokenpak reroute`) to automatically detect when continuing a bloated or off-topic session costs more than cold-starting fresh with a compact TIP Handoff Pak.
+This is the canonical pre-send budget defense. Pair it with **[Session Reroute](reroute.md)** (`tokenpak reroute`) to automatically detect when continuing a bloated or off-topic session costs more than cold-starting fresh with a compact Handoff Pak.
 
 > **Status:** Available since TokenPak v1.5.1.
 
@@ -32,7 +32,7 @@ tokenpak_guard:  # legacy alias: spend_guard:
  hard_stop_context_window_percent: 100 # terminal block at or above this point
  warn_tokens: 100000 # advisory only — no UX surface yet
  warn_cost_usd: 2.0
- block_tokens: 500000 # hold when the context window is unavailable
+ block_tokens: 500000 # hold when the context window is unavailable (see "Fixed token limits")
  hard_block_tokens: 1000000 # hard stop when the context window is unavailable
  block_cost_usd: 0.0 # opt-in per-request hold
  hard_block_cost_usd: 0.0 # opt-in per-request hard stop
@@ -49,12 +49,38 @@ The per-request and session dollar limits shown above are disabled at `0.0`.
 Set a positive limit to opt in. Rolling caps are configured separately and
 continue to apply to approved requests.
 
+### Provider counts and estimates
+
+TokenPakGuard makes no request to a provider to count tokens. When Anthropic,
+OpenAI or Google itself gave an input count with a complete, successful answer,
+the guard uses that count again for later requests with the same session ID and
+model that continue the conversation, as long as it still holds the count and the
+request still names the stored content that the count includes (such as
+`cachedContent`). The counted part then has the provider's number, and only the
+new part is an estimate. If a request has another history, for example after a
+compaction or from a new subagent, the guard estimates all of it, and the earlier
+count can only raise that estimate. An OpenAI request with
+`previous_response_id` or `conversation` continues a history that OpenAI stores:
+the guard adds an estimate of the new input to the latest count that it holds for
+the session and model, also if that count came from another conversation.
+
+An answer through a gateway or a custom provider sets no count, but a count from
+an earlier direct answer in the same session still applies there. The guard only
+estimates when it has no count that applies: for example for the first request of
+a session or of a model in it, without a session ID, for each request of an
+Anthropic batch, and after a restart of the proxy. The text of a request never
+counts for less than the guard's own estimate. Tokens of a file or an image that
+the guard cannot work out from the request are a separate allowance until the
+provider has counted them.
+
+[Observed usage anchors](spend-guard-estimates.md#observed-usage-anchors) has the details.
+
 ### Context-window thresholds
 
 When the selected model has a known context window, TokenPakGuard compares the
 **projected input token count** with the configured percentages of that window,
 rounded down to whole tokens. At **90%** by default, the proxy holds the request
-for approval. At **100%**, the hard stop takes precedence and no reply or TIP
+for approval. At **100%**, the hard stop takes precedence and no reply or
 directive can release the request.
 
 | Model context window | Hold at 90% | Hard stop at 100% |
@@ -62,6 +88,7 @@ directive can release the request.
 | 128,000 | 115,200 | 128,000 |
 | 200,000 | 180,000 | 200,000 |
 | 500,000 | 450,000 | 500,000 |
+| 922,000 | 829,800 | 922,000 |
 | 1,000,000 | 900,000 | 1,000,000 |
 | 2,000,000 | 1,800,000 | 2,000,000 |
 
@@ -69,13 +96,97 @@ The audit field `threshold_hit` identifies the context check with
 `default_context_window_percent>=90` or `hard_stop_context_window_percent>=100`
 and includes the window size and projected input count.
 
-### Legacy token fallback
+Of the GPT-5 and later models, only the GPT-6 and GPT-5.6 models with a published maximum
+input of 922,000 tokens have a window in TokenPak. It counts for the exact name and its dated
+versions. A new name that only starts like a known one has none. All other GPT-5 models use the
+[fixed token limits](#fixed-token-limits):
+
+- `gpt-5.5`, `gpt-5.4` and others: their pages state only a total of input and output.
+- `gpt-5.6-cyber`, `gpt-5.4-mini`, `gpt-5.4-nano`, `gpt-5.3-codex`, `gpt-5.2-codex`, `gpt-5`,
+ `gpt-5-mini` and `gpt-5-nano`: their maximum input is 272,000 tokens, but encrypted reasoning is
+ counted too high. With this window, TokenPakGuard would hold long sessions too early.
+
+### Encrypted reasoning
+
+Codex sends the encrypted reasoning of earlier turns back to OpenAI. Its size in
+tokens is not visible, so TokenPakGuard takes one token for each 4 characters. That is
+most often too high. This part of the estimate can hold a request, and you can
+answer `yes`, but it never causes a hard stop by tokens, with a window or with fixed limits.
+Limits in dollars, rolling caps and the session cap count it.
+
+It is the `encrypted_content` of each item with `"type": "reasoning"` in the `input` list of a
+Responses request to an OpenAI model (a name that starts with `gpt-`, `chatgpt-`, `codex-`, or `o` and
+a number). Other encrypted items, such as `"type": "compaction"`, count as normal input, also for
+a hard stop. The rule is the same for older OpenAI models with a window, such as `o3` and `gpt-4o`:
+encrypted reasoning alone can hold a request at their window, but does not refuse it.
+
+The answer to a held request shows the number in
+`input_breakdown.encrypted_reasoning_tokens`. Its message says so when the request would stay
+below the limit that holds it without this part. A long session with much reasoning can be held before its real
+size needs it, and then for each request. For a model with a window, `[TPK: allow=session]` in front of
+a message approves the window hold for the session. The hard stop and all other limits still apply.
+
+### Fixed token limits
 
 When the model's context window is unavailable, the proxy uses the **sum of
 projected input and output tokens**. By default it holds at 500,000 tokens
 (`block_tokens_fallback>=500000`) and hard-stops at 1,000,000
-(`hard_block_tokens>=1000000`). The hard stop takes precedence. These fixed
-limits apply only to requests without a known context window.
+(`hard_block_tokens>=1000000`). The hard stop takes precedence.
+
+A model on fixed limits can have a smaller maximum input than these limits. For example,
+`gpt-5.3-codex` accepts 272,000 tokens. The provider can then refuse a request before the default
+limits hold it. Set a lower `block_tokens` if you want a hold before that point.
+
+For the GPT-6 and GPT-5.6 models **with** a window, a fixed limit that you set
+yourself, in the config file or the environment, applies in addition to the
+window. It can only make the limits stricter, because the window still counts.
+It counts input plus output. Each limit counts on its own: if you set only `block_tokens`, the built-in hard stop of 1,000,000 does
+not apply, and if you set only `hard_block_tokens`, the built-in hold does not. A
+value counts as set also when it is equal to the default. A `hard_block_tokens`
+counts as you wrote it for these models, also below 500,000 or below your `block_tokens`; 0
+switches this hard stop off. It refuses a request only if the
+input without encrypted reasoning and the allowance, plus the output, reaches it; else the request is held.
+For a model without a window, a `hard_block_tokens` of 0 gets the value of `block_tokens`. Any other
+hard stop that you wrote, in tokens or in dollars, counts as written, also when it is below the hold.
+Requests between the two are then refused, not held. `tokenpak config validate`, `tokenpak config set <name> <value>`
+and `tokenpak doctor` say so.
+A `block_tokens` of 0 holds each request that it applies to.
+
+A limit is a number of 0 or more, and a whole number for tokens and seconds. Any other value, such as
+`"600,000"`, `false`, `0.5` tokens or `.inf`, never replaces a valid one. Until you
+repair it, the strictest valid value counts from the earlier sections, the config file, an older
+config file and, with durable reservations, the start of the proxy: the lowest limit that is not
+off, or the longest window, but not less than the built-in 3,600 seconds. A `block_tokens` of 0
+counts as the lowest one. A `hard_block_tokens` of 0 never switches a damaged hard stop off: it
+counts as the built-in 1,000,000 there, also when the hold is higher.
+
+If a token or dollar limit of a request or a session, or `session_window_seconds`, has text that is
+no number, such as `"600,000"` or `"$5"`, and no other valid value, `tokenpak start` names the
+setting and does not start the proxy. A limit of `.inf` tokens stops the start too. In the earlier
+section `tip_spend_guard` such text does not stop the start: the built-in limit counts.
+
+An environment variable of such a setting stops the start when its value cannot be read as a number,
+for tokens and seconds as a whole number: `600,000`, `false`, `0.5` or `1e6` tokens. This is so also
+with a valid value in the file. A variable that can be read but is no limit, such as `-1`, leaves the
+value that counts without it, but a window of less than 3,600 seconds becomes 3,600.
+
+If the proxy runs and `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
+built-in 500,000 and 1,000,000 also count for the GPT-6 and GPT-5.6 models, for each of the two
+that you did not set. A dollar limit without a valid value is off, as when it is not set. The log
+names a limit that is ignored, and `tokenpak config validate` finds it.
+
+For all other models with a known window, such as Claude and Gemini, the fixed
+limits do not apply, also when you set them.
+
+`tokenpak doctor`, the dashboard (TokenPakGuard tab) and `model_limits` in
+`GET /v1/guard/summary` show which rules apply to the models that you used last:
+`window_percent`, `user_fixed_limit` (yours) or `default_fixed_limit`. A secret in the name of a
+model is hidden. The dashboard and the summary use the settings that decide a request at that
+time: with `reservations_enabled`, the current config file, else the settings from the start of
+the proxy. `tokenpak doctor` asks the running proxy for the rules. If it gets no answer, or
+if the proxy is an older version without `model_limits`, it uses the config file and its own environment.
+If the running proxy says that the guard is off, doctor says so and shows no rules. `model_limits` is
+`null` if the request ledger cannot be read, or if the settings do not work and the proxy refuses requests.
 
 The legacy `derive_block_threshold()` helper still exposes the 0.80 ratio
 through `DEFAULT_BLOCK_RATIO` for custom integrations. The proxy uses the
@@ -92,7 +203,7 @@ bands when the window is unavailable.
 {
  "error": {
  "type": "tokenpak_spend_guard_blocked",
- "message": "TokenPakGuard blocked this request before provider send. Reply 'yes' to proceed, 'no' to cancel, or prepend '[TIP: allow=once]' to bypass.",
+ "message": "TokenPakGuard blocked this request before provider send. Reply 'yes' to proceed, 'no' to cancel, or prepend '[TPK: allow=once]' to bypass.",
  "reason": "projected_exceeds_context_window_percent",
  "threshold_hit": "default_context_window_percent>=90 max_context=200000 projected_input=184000",
  "projected_input_tokens": 184000,
@@ -108,7 +219,7 @@ bands when the window is unavailable.
 }
 ```
 
-HTTP status: **402 Payment Required**. Your client must surface the prompt to the operator (or pre-declare via `[TPK: ...]` if running headless; the proxy accepts both `[TPK: ...]` and the legacy prefix shown in the live 402 message above) and **must not auto-retry** the same request body. The proxy enforces anti-loop dedup on the request hash for 30 seconds.
+HTTP status: **402 Payment Required**. Your client must surface the prompt to the operator (or pre-declare via `[TPK: ...]` if running headless; the proxy accepts both `[TPK: ...]` and the earlier prefix `TIP:`, which messages before 1.40 show) and **must not auto-retry** the same request body. The proxy enforces anti-loop dedup on the request hash for 30 seconds.
 
 ### Guard state unavailable (operator repair)
 
@@ -217,7 +328,9 @@ After receiving a block response, send a request whose last user-message content
 
 Match is **strict whole-string** (case-insensitive, trims trailing punctuation). `"I'll go ahead and write..."` is **AMBIGUOUS** — it will not auto-approve. Ambiguous replies trigger a re-prompt; the held request stays.
 
-Once the checks pass, the proxy replays the **original** held request body byte for byte.
+Once the checks pass, the proxy sends the **held** request, not your answer. The held request is your request as the
+proxy prepared it for the provider, with the same changes as each other request. For example, with an older
+configuration the proxy can sort the tools. After your approval, the proxy changes nothing more in it.
 
 ### Programmatic (`[TPK: ...]` directive)
 
@@ -240,7 +353,7 @@ Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the firs
 
 Mid-sentence `[TPK: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
 
-Unknown directives are gracefully ignored (warning row in the audit log) so future TIP revisions remain backwards-compatible.
+Unknown directives are gracefully ignored (warning row in the audit log) so future TokenPak Protocol revisions remain backwards-compatible.
 
 ### Examples
 
@@ -327,13 +440,33 @@ FROM spend_guard_audit
 WHERE event_type = 'block'
 GROUP BY session_id
 ORDER BY blocks DESC;
+
+-- Cause of each hold and of each request that met an open hold
+SELECT
+ datetime(ts, 'unixepoch', 'localtime') AS local_time,
+ session_id, event_type, pending_id,
+ COALESCE(json_extract(NULLIF(extra_json, ''), '$.cause'), 'unknown') AS cause
+FROM spend_guard_audit
+WHERE event_type IN ('block', 'anti_loop_hit', 'pending_waiting')
+ORDER BY id DESC LIMIT 50;
 ```
 
 Event types: `block`, `hard_block`, `warn`, `allow`, `tip_bypass`, `approve_yes`, `cancel_no`, `cancel`, `replay`, `reprompt`, `estimate`, `expire`, `anti_loop_hit`, `pending_waiting`, `replay_race`, `rolling_cap_block`, `limit_unmeasurable`, `reservation_block`.
 
 `tip_bypass` is a request that went on with a directive that approves (`allow=`, `bypass` or `max=`). A directive that approves nothing, because it is invalid or has only a `reason=`, gives `allow` instead. That does not count as an approval.
 
-The audit writer is best-effort and non-blocking — guard decisions never wait on the audit row, and IO errors are swallowed at DEBUG level.
+The `cause` says what the held request was:
+
+- `question`: its newest item is a text of the user.
+- `tool_result`: its newest item is the result of a tool, so the agent went on with its task.
+- `retry`: it is the held request again, with no new item.
+- `unknown`: TokenPak cannot tell. Rows of earlier versions have no cause, and the query above shows `unknown` for them too.
+
+Repeats of a request with an open hold write an `anti_loop_hit` row in the first 30 seconds. After that they write at most one `pending_waiting` row for each hold and cause in 30 seconds.
+
+The row of an approval has the ID of the request that it released, as `request_id` in `extra_json`. This is the `replay` row, or the `tip_bypass` row for a directive in the request itself and for a late reply to an expired hold. With durable reservations, `budget_reservations` has the same `request_id`. A later request that a `15m` or `session` grant lets through has no such row.
+
+The audit writer is best-effort: an IO error is logged at DEBUG level and changes no decision. The rows of warnings and grants go to a background queue. The rows of a held, refused or approved request are written before its answer, which can wait up to 3 seconds when another process locks the database.
 
 ---
 
@@ -354,7 +487,7 @@ To override locally without waiting for the next default-tuning rollout: set the
 **"My request was hard-blocked but I really need to send it."**
 Check `threshold_hit` to see which limit fired. For a context-window hard stop,
 reduce the input or select a model with a larger context window. For an
-unknown-window token stop or an opt-in dollar stop, check
+fixed token stop or an opt-in dollar stop, check
 `hard_block_tokens` or `hard_block_cost_usd` in your TokenPak config. A hard
 stop cannot be bypassed at request time.
 
@@ -379,13 +512,22 @@ The proxy resolves session via the `X-Claude-Code-Session-Id` header (Claude Cod
 **"Which agent of a session can answer a held request?"**
 Only the thread that caused the hold. A thread is the conversation of one agent in the session. The others go on, and each of their requests is checked on its own. Limits and the `15m` and `session` grants still count for the whole session, and a one-time directive that was used is used for the whole session.
 
-- **Codex:** `session-id` names the session and `thread-id` the thread. A sub-agent with its own `thread-id` has its own holds. A `yes`, `no` or `[TPK: cancel]` with no `thread-id`, or with a malformed one, gets HTTP 402 and changes nothing while a hold of a named thread is open. The same is true for `[TPK: allow=...]` and `[TPK: bypass]`, also in front of a new question. Only a directive that came before that hold still counts for its own tool calls. `[TPK: max=...]` without a `yes` is no answer to a hold: it approves only the request that it is in. First answer `yes` or `no` in the thread of the hold, and then send the message again. The same bare `yes` can answer one hold in each thread. A one-time directive with the same words cannot: change its words in the second thread. Known gap: a `yes` that a lead agent sends to its sub-agent counts as an answer in the thread of that sub-agent, so it can approve a hold there that the user did not see.
-- **Claude Code:** a request with `X-Claude-Code-Agent-Id` is from a sub-agent. It is never held for an answer and cannot answer the hold of the main agent.
+- **Codex:** `session-id` names the session and `thread-id` the thread. Each thread has its own holds. A `yes`, `no` or `[TPK: cancel]` with no `thread-id`, or with a malformed one, gets HTTP 402 and changes nothing while a hold of a named thread is open. The same is true for `[TPK: allow=...]` and `[TPK: bypass]`, also in front of a new question. Only a directive that came before that hold still counts for its own tool calls. `[TPK: max=...]` without a `yes` is no answer to a hold: it approves only the request that it is in. First answer `yes` or `no` in the thread of the hold, and then send the message again. The same bare `yes` can answer one hold in each thread. A one-time directive with the same words cannot: change its words in the second thread.
+  - **Sub-agents.** Nobody can type in a sub-agent of Codex or in `/review`, so their requests are never held. Codex marks them with `x-openai-subagent: collab_spawn` or `review`. A request that would need your approval gets HTTP 402 at once. The text says what you can do: give the sub-agent a smaller task, raise the limit, or, when it helps, write `[TPK: allow=15m]` in the main conversation. The lead agent sees this text. Codex repeats the request five times before the sub-agent ends. Nothing of this goes to the provider.
+  - Nothing in a sub-agent approves or cancels a hold, also not a `yes` that the lead agent sends to it. The limits (`max=`) in each text block of its message still count, and an `estimate=on` in the first or the last one.
+  - After an upgrade from an earlier version, a hold that is still open for a sub-agent gets no answer there. It expires, and it stops no other conversation.
+  - With another marker or none, the thread has its own holds, as described above.
+- **Claude Code:** a request with `X-Claude-Code-Agent-Id` is from a sub-agent. It is never held for an answer and cannot answer the hold of the main agent. The limits (`max=`) in each text block of its message count, and an `estimate=on` in the first or the last one, as in the main conversation. A `cancel` in its text stops only its own request.
+- **Grants and sub-agents:** a `15m` or `session` grant in the main conversation also covers the sub-agents of the same session on the same model, in Codex and in Claude Code. It releases the context limit only, not a limit in tokens or dollars and not the hard stop. A sub-agent above the `max` of a grant is refused and does not end the grant.
 - **Other clients:** without one of these headers, all requests with the same session ID are one thread. To separate two agents, give each its own `X-TokenPak-Session`. Their session limits are then separate too.
+- **Gemini:** the guard finds no conversation and no sub-agent in a Gemini request. Without an `X-TokenPak-Session` or another header that names a session, it holds nothing for an answer, and a directive approves only the request that it is in.
 
 Before you go back to version 1.38.0 or earlier, answer or cancel the open holds of all agents. Those versions do not know a thread, so a `yes` of one agent answers the newest hold of the session.
 
 The `conversation` field of a Responses request is a second, separate check. A reply in the right thread also gets HTTP 402 and changes nothing if it names another `conversation` than the held request.
+
+**"A backup put back my TokenPak folder. Are my held requests still right?"**
+Not always. If a backup or sync program puts back an older copy of the guard database (`spend_guard.db`), TokenPakGuard cannot know what happened after that copy. A request that was already sent or transferred can be open again until its 10 minutes end, and a newer hold can be gone. After such a restore, check the conversation and any handoff before you answer `yes`. Do not put the TokenPak folder (`.tpk` in your home folder, in older installations `.tokenpak`) into a sync folder.
 
 **"My request is blocked because of session-cumulative — but my session has been quiet."**
 The session window reads the proxy's wire-side cost log (every completed request). To find the monitor database it reads, use Python from the TokenPak installation with the same environment and working directory as the proxy:

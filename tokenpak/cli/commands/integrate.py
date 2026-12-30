@@ -319,18 +319,58 @@ def _instr_cline(proxy_url: str) -> str:
 
 def _instr_continue(proxy_url: str) -> str:
     return (
-        f"Continue.dev config — edit ~/.continue/config.yaml or config.json:\n\n"
-        f"  models:\n"
-        f"    - name: tokenpak-claude\n"
-        f"      provider: anthropic\n"
-        f"      model: claude-sonnet-4-6\n"
-        f"      apiBase: {proxy_url}\n"
-        f"    - name: tokenpak-openai\n"
-        f"      provider: openai\n"
-        f"      model: gpt-4o\n"
-        f"      apiBase: {proxy_url}/v1\n\n"
-        f"Continue auto-reloads on save. Pick a tokenpak-* model from the picker."
+        f"Continue.dev config — edit ~/.continue/config.yaml:\n\n"
+        f"{_continue_yaml_models(proxy_url)}\n\n"
+        f"{_CONTINUE_YAML_HELP}\n\n"
+        f"Continue reads config.json, which it calls deprecated, only if config.yaml\n"
+        f"does not exist. In that case, `tokenpak integrate continue --apply` edits it."
     )
+
+
+_CONTINUE_YAML_HELP = (
+    "If the file already has a `models:` list, add only the three entries to it.\n"
+    "Each entry also needs your own provider key as `apiKey`. After you save the\n"
+    "file, pick a tokenpak-* model in Continue."
+)
+
+
+def _continue_yaml_models(proxy_url: str) -> str:
+    """The models as Continue's config.yaml names them.
+
+    Continue adds ``messages`` or ``chat/completions`` to ``apiBase``, so both
+    providers need the ``/v1`` (config-yaml 1.42.0, openai-adapters 1.37.0).
+    """
+    from tokenpak._repair_routes import _MODELS
+
+    lines = ["models:"]
+    for title, (provider, model) in _MODELS.items():
+        lines += [
+            f"  - name: {title}",
+            f"    provider: {provider}",
+            f"    model: {model}",
+            f"    apiBase: {proxy_url.rstrip('/')}/v1",
+        ]
+    return "\n".join(lines)
+
+
+def _continue_refusal(proxy_url: str) -> str:
+    """Why a route in config.json is of no use, and what to do. Empty if it is of use."""
+    from tokenpak._offline_repair import CONTINUE_IGNORED, continue_ignores_json
+
+    if not continue_ignores_json():
+        return ""
+    return (
+        f"{CONTINUE_IGNORED}. Nothing was changed.\n"
+        "TokenPak does not edit config.yaml, because your comments could be lost. "
+        "Add this to it yourself:\n\n"
+        f"{_continue_yaml_models(_url_or_placeholder(proxy_url))}\n\n{_CONTINUE_YAML_HELP}"
+    )
+
+
+_CONTINUE_DEPRECATED = (
+    "Continue calls config.json deprecated. If ~/.continue/config.yaml is created later, "
+    "Continue reads only that file, and these models have no effect."
+)
 
 
 def _instr_aider(proxy_url: str) -> str:
@@ -379,10 +419,22 @@ def _instr_litellm(proxy_url: str) -> str:
 
 def _instr_codex(proxy_url: str) -> str:
     return (
-        f"Codex CLI reads OpenAI creds from ~/.codex/auth.json.\n"
-        f"Point it at tokenpak with:\n\n"
-        f"    {_env('OPENAI_BASE_URL', proxy_url + '/v1')}\n"
-        f'    codex exec "your prompt"\n\n'
+        f"Recommended: start Codex with the launcher. It sets up the connection for this\n"
+        f"start and says whether requests go through TokenPak:\n\n"
+        f"    tokenpak codex\n\n"
+        f"Manual way, for a plain `codex`: add this line to ~/.codex/config.toml (or to\n"
+        f"config.toml in CODEX_HOME), above the first line that starts with [ :\n\n"
+        f'    openai_base_url = "{proxy_url.rstrip("/")}/v1"\n\n'
+        f"  - The proxy must run (`tokenpak start`). Without it, Codex gets no answer.\n"
+        f"  - The first answer can take some seconds longer: Codex tries WebSocket first.\n"
+        f"  - The line has no effect if your config selects another model_provider.\n"
+        f"  - Tested with Codex CLI 0.180.0 and an API key. With a ChatGPT login, only the\n"
+        f"    route was tested, with a made-up login and without OpenAI.\n\n"
+        f"This text named OPENAI_BASE_URL before. Codex CLI 0.119.0 and later ignore this\n"
+        f"variable (https://github.com/openai/codex/pull/16720). If you set only\n"
+        f"OPENAI_BASE_URL and use such a version, your requests went directly to the\n"
+        f"provider, without TokenPak and its limits. Use one of the two ways above, and\n"
+        f"remove the variable if no other program needs it.\n\n"
         f"TokenPak does not edit your Codex config or print credentials for this target."
     )
 
@@ -888,7 +940,7 @@ def _check_aider_gateway(
 ) -> None:
     """Require a deliberate routing choice before replacing an Aider gateway."""
     from tokenpak._offline_repair import _prior_install
-    from tokenpak._repair_routes import _aider
+    from tokenpak._repair_routes import _aider, env_selects, installed
 
     _validate_client_proxy_url(proxy_url)
     _check_env_gateways(
@@ -899,6 +951,15 @@ def _check_aider_gateway(
     previous = _prior_install("aider", original, receipt)
     if previous is None and original:
         lines, keys = _aider(original)
+        for name in ("ANTHROPIC_API_BASE", "OPENAI_API_BASE"):
+            if env_selects(original, name):
+                raise ValueError(
+                    f"{name} in set-env of the Aider settings selects an existing gateway. "
+                    "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                    "To switch, first review the gateway and its credentials, then remove "
+                    "the existing address yourself and rerun this command."
+                )
+        installed("aider", original, proxy_url)  # Refuses a set-env that it cannot extend.
         for key in ("openai-api-base", "anthropic-api-base"):
             if key in keys:
                 val = lines[keys[key]].split(":", 1)[1].strip()
@@ -1058,79 +1119,81 @@ def _apply_cline(proxy_url: str) -> ApplyResult:
 
 
 def _apply_aider(proxy_url: str) -> ApplyResult:
-    """Write Aider config to ~/.aider.conf.yml (simple key:value YAML).
+    """Write the Aider routes to ~/.aider.conf.yml.
 
-    Aider accepts a yaml config with api-base entries per provider. We only
-    set the base URLs — the user keeps their own API keys in ~/.aider.conf.yml
-    or env vars.
+    ``openai-api-base`` is the setting for OpenAI models. Aider has none for
+    Anthropic, but it hands the variables in ``set-env`` to its provider
+    library, which reads ``ANTHROPIC_API_BASE``. We only set the addresses:
+    the user keeps their own API keys in the file or in the environment.
     """
     conf = Path.home() / ".aider.conf.yml"
-    openai_base = proxy_url.rstrip("/") + "/v1"
-
     bak: Optional[Path] = None
+    changes: list[str] = []
     try:
-        from tokenpak._offline_repair import _bounded, _rollback_hint, _route_input, _write_route
+        from tokenpak._offline_repair import (
+            _bounded,
+            _rollback_hint,
+            _route_input,
+            _write_route,
+            replace_older_aider,
+        )
+        from tokenpak._repair_routes import installed
 
-        original, receipt = _route_input("aider")
         try:
-            _check_aider_gateway(original, receipt, proxy_url)
+            older = replace_older_aider(
+                proxy_url, lambda raw: _check_aider_gateway(raw, None, proxy_url)
+            )
+            if older is not None:
+                changes.append("removed the older routes with anthropic-api-base (see the note)")
+            original, receipt = _route_input("aider")
+            if not older:
+                _check_aider_gateway(original, receipt, proxy_url)
+            elif original != older:
+                raise ValueError("The Aider settings changed. Run this command again.")
         except ValueError as exc:
-            return ApplyResult(ok=False, summary=str(exc))
-        existing = (original or b"").decode("utf-8")
+            return ApplyResult(ok=False, summary=str(exc), changes=changes)
 
-        newline = "\r\n" if "\r\n" in existing else "\n"
-        # Simple key-rewrite over the YAML text. Aider's config is flat, so we
-        # can safely do top-level line matching for the two keys we manage
-        # without needing a YAML parser. Any key we didn't write is preserved.
-        lines = existing.splitlines() if existing else []
-        managed_keys = {
-            "openai-api-base": openai_base,
-            "anthropic-api-base": proxy_url,
-        }
-        seen: dict[str, int] = {}
-        changes: list[str] = []
-        for i, line in enumerate(lines):
-            if line != line.lstrip():
-                continue
-            for key, val in managed_keys.items():
-                if line.startswith(f"{key}:"):
-                    desired = f"{key}: {val}"
-                    if line != desired:
-                        lines[i] = desired
-                        changes.append(f"set {key}: {_shown(val)}")
-                    seen[key] = i
-                    break
-
-        for key, val in managed_keys.items():
-            if key not in seen:
-                lines.append(f"{key}: {val}")
-                changes.append(f"added {key}: {_shown(val)}")
-
-        if not changes:
+        result = _bounded(installed("aider", original or b"", proxy_url))
+        if result == original:
             existing_bak = _latest_file_backup(conf)
             return ApplyResult(
                 ok=True,
                 summary="Aider already configured — no changes.",
                 backup_path=str(existing_bak) if existing_bak else None,
             )
-
-        result = _bounded((newline.join(lines) + newline).encode())
+        changes += [
+            f"set openai-api-base: {_shown(proxy_url.rstrip('/') + '/v1')}",
+            f"set ANTHROPIC_API_BASE={_shown(proxy_url)} in set-env",
+        ]
         bak = _create_timestamped_backup(conf)
         _write_route("aider", conf, bak, proxy_url, result, original, receipt)
 
-        rollback = _rollback_hint("aider", proxy_url)
         return ApplyResult(
             ok=True,
             summary=f"Updated {conf} ({len(changes)} change{'s' if len(changes) != 1 else ''}). "
-            f"Your API key must still be set (env var or --api-key).",
+            "Your API key must still be set (env var or --api-key). "
+            "An .aider.conf.yml of a project with its own set-env or openai-api-base "
+            "replaces these addresses there."
+            + (
+                " Note: Aider has no setting anthropic-api-base and did not start with it."
+                if older is not None
+                else ""
+            )
+            + (
+                f" The file with the older routes is in the backup {bak}. "
+                "Undo gives you these routes back."
+                if older
+                else ""
+            ),
             changes=changes,
             backup_path=str(bak) if bak else None,
-            rollback_cmd=rollback,
+            rollback_cmd=_rollback_hint("aider", proxy_url),
         )
     except Exception as exc:
         return ApplyResult(
             ok=False,
             summary="Aider apply failed.",
+            changes=changes,
             error=str(exc),
             backup_path=str(bak) if bak else None,
         )
@@ -1139,23 +1202,16 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
 def _apply_continue(proxy_url: str) -> ApplyResult:
     """Add tokenpak-* model entries to ~/.continue/config.json.
 
-    Continue.dev reads its model list from ~/.continue/config.{json,yaml}.
-    We target config.json because it doesn't require a YAML parser in the
-    stdlib-only companion. If only config.yaml exists we fall back to
-    print-only with a helpful error rather than clobber the user's YAML.
+    Continue.dev reads config.json only if there is no config.yaml beside it.
+    If there is one, print what to add to it: a rewrite could lose the user's
+    comments and anchors.
     """
     continue_dir = Path.home() / ".continue"
     config_json = continue_dir / "config.json"
-    config_yaml = continue_dir / "config.yaml"
 
-    # If user only has YAML, don't clobber it — prompt to convert or edit manually.
-    if not config_json.exists() and config_yaml.exists():
-        return ApplyResult(
-            ok=False,
-            summary="Found config.yaml; tokenpak auto-apply only writes config.json.",
-            error="yaml_config_present",
-            rollback_cmd=f"edit {config_yaml} manually using the printed snippet",
-        )
+    refusal = _continue_refusal(proxy_url)
+    if refusal:
+        return ApplyResult(ok=False, summary=refusal)
 
     bak: Optional[Path] = None
     try:
@@ -1189,25 +1245,26 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
                 error="models_not_list",
             )
 
-        openai_base = proxy_url.rstrip("/") + "/v1"
+        # Continue adds only ``messages`` or ``chat/completions`` to the address.
+        base = proxy_url.rstrip("/") + "/v1"
         tp_entries = [
             {
                 "title": "tokenpak-sonnet",
                 "provider": "anthropic",
                 "model": "claude-sonnet-4-6",
-                "apiBase": proxy_url,
+                "apiBase": base,
             },
             {
                 "title": "tokenpak-opus",
                 "provider": "anthropic",
                 "model": "claude-opus-4-7",
-                "apiBase": proxy_url,
+                "apiBase": base,
             },
             {
                 "title": "tokenpak-gpt4o",
                 "provider": "openai",
                 "model": "gpt-4o",
-                "apiBase": openai_base,
+                "apiBase": base,
             },
         ]
 
@@ -1233,7 +1290,7 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
             existing_bak = _latest_file_backup(config_json)
             return ApplyResult(
                 ok=True,
-                summary="Continue.dev already configured — no changes.",
+                summary=f"Continue.dev already configured — no changes. {_CONTINUE_DEPRECATED}",
                 backup_path=str(existing_bak) if existing_bak else None,
             )
 
@@ -1245,7 +1302,10 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
         rollback = _rollback_hint("continue", proxy_url)
         return ApplyResult(
             ok=True,
-            summary=f"Updated {config_json} ({len(changes)} change{'s' if len(changes) != 1 else ''}).",
+            summary=(
+                f"Updated {config_json} ({len(changes)} change{'s' if len(changes) != 1 else ''}). "
+                + _CONTINUE_DEPRECATED
+            ),
             changes=changes,
             backup_path=str(bak) if bak else None,
             rollback_cmd=rollback,
@@ -1351,29 +1411,35 @@ def _preview_cursor(proxy_url: str) -> str:
 
 def _preview_aider(proxy_url: str) -> str:
     conf = Path.home() / ".aider.conf.yml"
+    replaced = None
     try:
-        from tokenpak._offline_repair import _route_input
+        from tokenpak._offline_repair import _route_input, plan_replacement
 
-        original, receipt = _route_input("aider")
-        _check_aider_gateway(original, receipt, proxy_url)
+        replaced = plan_replacement(
+            proxy_url, lambda raw: _check_aider_gateway(raw, None, proxy_url)
+        )
+        if replaced is None:
+            original, receipt = _route_input("aider")
+            _check_aider_gateway(original, receipt, proxy_url)
     except ValueError as exc:
         return f"  Cannot apply — {exc}"
     except Exception:
-        return f"  Will update anthropic-api-base in {conf}"
-    if not conf.exists():
-        return f"  Will create {conf} with anthropic-api-base: {_shown(proxy_url)}"
-    try:
-        for line in conf.read_text(encoding="utf-8").splitlines():
-            if line.strip().startswith("anthropic-api-base:"):
-                current = line.split(":", 1)[1].strip()
-                return f"  File:  {conf}\n  anthropic-api-base: {_shown(current)!r} → {_shown(proxy_url)!r}"
-        return f"  File:  {conf}\n  Will add anthropic-api-base: {_shown(proxy_url)}"
-    except Exception:
-        return f"  Will update anthropic-api-base in {conf}"
+        pass
+    lines = [f"  File:  {conf}" if conf.exists() else f"  Will create {conf}"]
+    if replaced is not None:
+        lines.append("  Will remove the older routes. Aider does not start with anthropic-api-base")
+        if replaced[1] is not None:
+            lines.append("  A backup is made first. Undo gives you the older routes back")
+    lines.append(f"  Will set openai-api-base: {_shown(proxy_url.rstrip('/') + '/v1')}")
+    lines.append(f"  Will set ANTHROPIC_API_BASE={_shown(proxy_url)} in set-env")
+    return "\n".join(lines)
 
 
 def _preview_continue(proxy_url: str) -> str:
     config_json = Path.home() / ".continue" / "config.json"
+    refusal = _continue_refusal(proxy_url)
+    if refusal:
+        return "  Cannot apply — " + refusal.split("\n", 1)[0]
     try:
         from tokenpak._offline_repair import _route_input
 
@@ -1384,10 +1450,13 @@ def _preview_continue(proxy_url: str) -> str:
     except Exception:
         pass
     if not config_json.exists():
-        return f"  Will create {config_json} with tokenpak-* model entries"
+        return (
+            f"  Will create {config_json} with tokenpak-* model entries\n  {_CONTINUE_DEPRECATED}"
+        )
     return (
         f"  File:  {config_json}\n"
-        f"  Will add/update tokenpak-sonnet, tokenpak-opus, tokenpak-gpt4o entries"
+        f"  Will add/update tokenpak-sonnet, tokenpak-opus, tokenpak-gpt4o entries\n"
+        f"  {_CONTINUE_DEPRECATED}"
     )
 
 
@@ -1433,16 +1502,27 @@ def _verify_aider(proxy_url: str) -> tuple[bool, str]:
     if not conf.exists():
         return (False, ".aider.conf.yml not found after apply")
     try:
-        for line in conf.read_text(encoding="utf-8").splitlines():
-            if line.strip().startswith("anthropic-api-base:"):
-                got = line.split(":", 1)[1].strip()
-                if got == proxy_url:
-                    return (True, f"anthropic-api-base={_shown(got)} — proxy route active")
-                return (
-                    False,
-                    f"anthropic-api-base={_shown(got)!r} (expected {_shown(proxy_url)!r})",
-                )
-        return (False, "anthropic-api-base key not found in .aider.conf.yml")
+        import yaml
+
+        settings = yaml.safe_load(conf.read_bytes()) or {}
+        if "anthropic-api-base" in settings:
+            return (
+                False,
+                "Aider does not start with anthropic-api-base in .aider.conf.yml; "
+                "run `tokenpak integrate aider --apply`",
+            )
+        variables = settings.get("set-env") or []
+        found = dict(
+            item.split("=", 1) for item in variables if isinstance(item, str) and "=" in item
+        )
+        for name, got, expected in (
+            ("openai-api-base", settings.get("openai-api-base"), proxy_url.rstrip("/") + "/v1"),
+            ("ANTHROPIC_API_BASE in set-env", found.get("ANTHROPIC_API_BASE"), proxy_url),
+        ):
+            if got != expected:
+                shown = _shown(got) if isinstance(got, str) else "(unset)"
+                return (False, f"{name}={shown!r} (expected {_shown(expected)!r})")
+        return (True, f"OpenAI and Anthropic addresses={_shown(proxy_url)} — proxy route active")
     except Exception as exc:
         return (False, f"verify read failed: {exc}")
 
@@ -1452,6 +1532,10 @@ def _verify_continue(proxy_url: str) -> tuple[bool, str]:
     if not config_json.exists():
         return (False, "Continue config.json not found after apply")
     try:
+        from tokenpak._offline_repair import CONTINUE_IGNORED, continue_ignores_json
+
+        if continue_ignores_json():
+            return (False, CONTINUE_IGNORED)
         import json as _json
 
         config = _json.loads(config_json.read_text(encoding="utf-8"))
@@ -1460,6 +1544,16 @@ def _verify_continue(proxy_url: str) -> tuple[bool, str]:
             for m in config.get("models", [])
             if isinstance(m, dict) and str(m.get("title", "")).startswith("tokenpak-")
         ]
+        if any(
+            m.get("provider") == "anthropic"
+            and not str(m.get("apiBase")).rstrip("/").endswith("/v1")
+            for m in tp_models
+        ):
+            return (
+                False,
+                "The Anthropic tokenpak-* models in config.json do not work: their apiBase needs "
+                "/v1 at the end. Run `tokenpak integrate continue --apply`, or add it yourself",
+            )
         if tp_models:
             return (True, f"{len(tp_models)} tokenpak-* model entries present — proxy route active")
         return (False, "No tokenpak-* model entries found in config.json")
@@ -2257,6 +2351,24 @@ def _tty_confirm(prompt: str, default: bool = True) -> bool:
     return line in ("y", "yes")
 
 
+def _older_routes(integration: Integration, proxy_url: str) -> list[str]:
+    """The lines without a record that this installation would replace.
+
+    Only Aider has such a replacement. For Continue, entries without a record are refused.
+    """
+    if integration.key != "aider":
+        return []
+    from tokenpak._offline_repair import plan_replacement
+
+    try:
+        plan = plan_replacement(proxy_url, lambda raw: _check_aider_gateway(raw, None, proxy_url))
+    except (OSError, ValueError):
+        return []  # The installation refuses too.
+    if plan is None or plan[1] is None:
+        return []
+    return [r.text for r in sorted(plan[1].routes, key=lambda r: r.place) if r.written]
+
+
 def _run_guided_form(integration: Integration, proxy_url: str) -> int:
     """Interactive guided integration form (TTY path, no --apply, no --no-tui)."""
     print()
@@ -2291,9 +2403,21 @@ def _run_guided_form(integration: Integration, proxy_url: str) -> int:
         for ln in integration.preview_fn(proxy_url).splitlines():
             print(ln)
 
-    if not _tty_confirm(f"Apply configuration for {integration.label}?"):
+    older = _older_routes(integration, proxy_url)
+    if older:
+        print()
+        print("  These lines would be replaced. TokenPak cannot prove that it wrote them:")
+        for ln in older:
+            print(f"    {ln}")
+        confirmed = _tty_confirm(f"Replace them for {integration.label}?", default=False)
+    else:
+        confirmed = _tty_confirm(f"Apply configuration for {integration.label}?")
+    if not confirmed:
         print("  Cancelled — no changes made.")
         return 0
+    if _older_routes(integration, proxy_url) != older:
+        print("  The settings changed after the question. Nothing was changed. Run this again.")
+        return 1
 
     # Apply
     try:
@@ -2993,6 +3117,8 @@ def _run_default_mode(
                     if verify_ok:
                         actual_routing = "legacy_global"
                         legacy_leftovers.append(str(verify_msg))
+                    elif integration.key == "continue":
+                        warnings.append(f"The route is not active: {verify_msg}")
                 except Exception as exc:
                     warnings.append(f"Legacy route verification failed: {exc}")
             warnings.append(

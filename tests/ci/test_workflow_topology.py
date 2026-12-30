@@ -2521,6 +2521,7 @@ def test_trust_conformance_step_fails_the_job_on_enforcing_errors(
     assert '"mode": "enforcing"' in result.output
 
 
+@pytest.mark.timeout(270)  # Two runs of pytest, each with its own limit of 120 seconds.
 def test_repository_configuration_does_not_narrow_the_benchmark_runs(tmp_path: Path) -> None:
     # The probes above run one probe file under the repository's pytest
     # configuration. The real runs collect tests/benchmarks/ under it, so an

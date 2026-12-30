@@ -53,8 +53,8 @@ jobs:
   #     `try: ... except ImportError as exc: pytest.skip(..., allow_module_level=True)`.
   #     `importorskip` on the bare namespace returns truthy and won't help here.
   #
-  #   • Python-version-dependent stdlib modules (e.g. `tomllib` is stdlib only
-  #     on 3.11+; absent on 3.10) → same `pytest.importorskip("tomllib", ...)`
+  #   • Python-version-dependent stdlib modules (a module that the oldest
+  #     version of the matrix does not have) → same `pytest.importorskip`
   #     pattern. The test runs on the matrix versions where the stdlib module
   #     is available; coverage stays adequate via the supported-version matrix.
   #
@@ -72,7 +72,7 @@ jobs:
       fail-fast: false
       matrix:
         shape: [slim, dev, full]
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -608,6 +608,27 @@ jobs:
             SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # After the release, in its own job: a problem here holds back neither the
+  # package files nor the site, and a rerun of this job alone repairs it. For
+  # rc/alpha/beta tags `publish` is skipped, so this job is skipped too.
+  release-manifest:
+    name: Attach documentation manifest
+    runs-on: ubuntu-latest
+    needs: [publish, release]
+    permissions:
+      contents: write
+    steps:
+      - name: Download documentation manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: artifact-docs-manifest
+          path: docs-manifest/
+      - name: Attach it to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" docs-manifest/artifact-docs-manifest.json --clobber
 
   # Notify the public site only after the package and GitHub Release exist.
   # Manual and daily site-sync fallbacks remain available when no token is set.

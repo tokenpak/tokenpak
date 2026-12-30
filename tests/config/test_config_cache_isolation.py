@@ -64,6 +64,15 @@ def test_no_stale_error(config_loader):
     assert config_loader.config_load_error() is None
 
 
+def test_leave_variables(monkeypatch):
+    monkeypatch.delenv("TOKENPAK_PROFILE", raising=False)
+    os.environ["TOKENPAK_PROFILE"] = "aggressive"  # As `tokenpak serve --profile` does.
+
+
+def test_no_leaked_variables():
+    assert "TOKENPAK_PROFILE" not in os.environ
+
+
 @pytest.fixture(scope="class")
 def config_override(tmp_path_factory):
     path = tmp_path_factory.mktemp("override") / "config.yaml"
@@ -107,6 +116,8 @@ class TestSharedOverride:
             "test_config.py::test_load_second_config",
             "test_config.py::test_load_invalid_config",
             "test_config.py::test_no_stale_error",
+            "test_config.py::test_leave_variables",
+            "test_config.py::test_no_leaked_variables",
             "test_config.py::TestSharedOverride::test_can_change_override",
             "test_config.py::TestSharedOverride::test_override_restored",
         ],

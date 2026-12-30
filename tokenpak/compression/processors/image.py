@@ -1,8 +1,8 @@
 """Image processor for context-aware compression of documents, screenshots, and photos.
 
-This module requires the optional ``tokenpak[image]`` extras::
+This module requires Pillow, which TokenPak does not install::
 
-    pip install tokenpak[image]
+    pip install pillow
 
 If Pillow is not installed the module degrades gracefully: :class:`ImageProcessor`
 becomes a passthrough stub that logs a warning and returns the original bytes
@@ -22,7 +22,7 @@ import os
 import warnings
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Optional, overload
 
 logger = logging.getLogger(__name__)
 
@@ -73,13 +73,11 @@ def classify(image_path: str) -> ImageType:
     * PHOTO     — rich color palette (≥ 1 000 unique colors)
 
     Raises:
-        ImportError: if Pillow is not installed (use ``pip install tokenpak[image]``).
+        ImportError: if Pillow is not installed (use ``pip install pillow``).
         FileNotFoundError: if *image_path* does not exist.
     """
     if not _PILLOW_AVAILABLE:
-        raise ImportError(
-            "Pillow is required for image classification. Run: pip install tokenpak[image]"
-        )
+        raise ImportError("Pillow is required for image classification. Run: pip install pillow")
 
     with Image.open(image_path) as img:
         w, h = img.size
@@ -119,9 +117,7 @@ def compress(
         FileNotFoundError: if *image_path* does not exist.
     """
     if not _PILLOW_AVAILABLE:
-        raise ImportError(
-            "Pillow is required for image compression. Run: pip install tokenpak[image]"
-        )
+        raise ImportError("Pillow is required for image compression. Run: pip install pillow")
 
     original_size = os.path.getsize(image_path)
 
@@ -189,8 +185,16 @@ class ImageProcessor:
     :meth:`process` returns the raw file bytes unchanged and emits a warning.
     """
 
-    def process(self, content: bytes, path: str = "") -> bytes:
+    @overload
+    def process(self, content: bytes, path: str = "") -> bytes: ...
+
+    @overload
+    def process(self, content: str, path: str = "") -> str: ...
+
+    def process(self, content: bytes | str, path: str = "") -> bytes | str:
         """Compress *content* (raw image bytes) using context-aware strategies.
+
+        Text, such as the source of an SVG file, has no pixels and is returned unchanged.
 
         Args:
             content: Raw bytes of the source image.
@@ -199,10 +203,11 @@ class ImageProcessor:
         Returns:
             Compressed bytes, or the original *content* if Pillow is absent.
         """
+        if isinstance(content, str):
+            return content
         if not _PILLOW_AVAILABLE:
             warnings.warn(
-                "tokenpak[image] extras not installed — image compression skipped. "
-                "Run: pip install tokenpak[image]",
+                "Pillow is not installed — image compression skipped. Run: pip install pillow",
                 ImportWarning,
                 stacklevel=2,
             )

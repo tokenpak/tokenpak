@@ -26,7 +26,11 @@ __all__ = (
 
 
 import asyncio
+import hmac
+import json
 import logging
+import math
+import os
 import sqlite3
 import time
 import uuid
@@ -35,14 +39,22 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, TypedDict
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from tokenpak import _json_output
+from tokenpak.core._csv_cells import _csv_row
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core._local_http_guard import _file_name_part
-from tokenpak.security.retention_policy import _redact_export_row
+from tokenpak.security.retention_policy import (
+    _EXPORT_ID_FIELDS,
+    _redact_export_row,
+    _redact_export_text,
+    _redact_export_value,
+)
 from tokenpak.telemetry._sqlite_uri import connect_readonly
 from tokenpak.telemetry.rollups import RollupEngine
 from tokenpak.telemetry.storage import TelemetryDB
@@ -85,10 +97,10 @@ class ExportTokenCounts(TypedDict):
 
 
 class ExportCost(TypedDict):
-    baseline: float
-    actual: float
-    savings: float
-    savings_pct: float
+    baseline: Optional[float]
+    actual: Optional[float]
+    savings: Optional[float]
+    savings_pct: Optional[float]
 
 
 class ExportTrace(TypedDict):
@@ -119,6 +131,20 @@ try:
 except Exception:
     _GLOSSARY_DATA_GLOBAL = {}
 templates.env.globals["glossary_data"] = _GLOSSARY_DATA_GLOBAL
+
+
+class _HiddenName(str):
+    """What a page shows for a name with a secret. A filter with this text finds nothing."""
+
+
+templates.env.tests["redacted"] = lambda name: isinstance(name, _HiddenName)
+
+# In the address of a page, a filter with a secret is ``model_ref=<this>`` instead of
+# ``model=<name>``, so ``model`` always has the stored name itself. The key is new in each
+# process, so nobody can test a guess. After a restart, the filter finds nothing.
+_REF = "_ref"
+_STAND_IN = "tokenpak-hidden-name-"
+_STAND_IN_KEY = os.urandom(32)
 
 # --- Notification System ---
 _NOTIFICATIONS: deque[Notification] = deque(maxlen=100)
@@ -151,7 +177,8 @@ def _detect_cost_spike(storage: object) -> list[Notification]:
 
         # Get today's total cost
         cursor = conn.execute(
-            "SELECT SUM(estimated_cost) as total FROM requests WHERE date(timestamp) = ?", (today,)
+            f"SELECT {sum_sql('estimated_cost')} as total FROM requests WHERE date(timestamp) = ?",
+            (today,),
         )
         row = cursor.fetchone()
         today_cost = row["total"] if row else None
@@ -161,7 +188,7 @@ def _detect_cost_spike(storage: object) -> list[Notification]:
         # Get last week's avg (excluding today)
         cursor = conn.execute(
             "SELECT AVG(daily_cost) as avg_cost FROM "
-            "(SELECT date(timestamp) as day, SUM(estimated_cost) as daily_cost "
+            f"(SELECT date(timestamp) as day, {sum_sql('estimated_cost', 'NULL')} as daily_cost "
             "FROM requests WHERE date(timestamp) BETWEEN ? AND ? AND date(timestamp) != ? "
             "GROUP BY day)",
             (week_ago, today, today),
@@ -243,17 +270,98 @@ def _check_recent_errors(storage: object) -> list[Notification]:
         return []
 
 
+def _hide_name(name: str) -> str:
+    shown = _redact_export_text(name)
+    return name if shown == name else _HiddenName(shown)
+
+
+def _stand_in(name: str) -> str:
+    found = hmac.new(_STAND_IN_KEY, name.encode("utf-8", "surrogatepass"), "sha256")
+    return _STAND_IN + found.hexdigest()[:32]
+
+
+#: The filters of a page, with the column of those that select rows.
+_FILTERS = {
+    "provider": "provider",
+    "model": "model",
+    "agent": "agent_id",
+    "status": "",
+    "compression": "",
+}
+#: A filter with a stand-in that means no stored name.
+_UNKNOWN = _HiddenName("hidden name")
+
+
+def _stored_filters(storage: TelemetryDB, query: Mapping[str, str]) -> dict[str, str]:
+    """The stored name of each filter, "" for no filter. A name itself wins over a stand-in.
+
+    This reads all names for a stand-in, so ask only once for each request.
+    """
+    filters = {}
+    for key, column in _FILTERS.items():
+        filters[key] = query.get(key, "")
+        wanted = query.get(key + _REF, "")
+        if filters[key] or not wanted:
+            continue
+        filters[key] = _UNKNOWN
+        if column and wanted.startswith(_STAND_IN):
+            names = storage._conn.execute(f"SELECT DISTINCT {column} FROM tp_events").fetchall()
+            found = (str(name) for (name,) in names if name and _stand_in(str(name)) == wanted)
+            filters[key] = next(found, _UNKNOWN)
+    return filters
+
+
+def _clean_address(request: Request) -> Optional[RedirectResponse]:
+    """Send the browser to an address without a secret and with each parameter once.
+
+    The scripts of a page read, change and keep the address. They must see the value that
+    the server uses, which is the last one, and never a secret.
+    """
+    given = dict(request.query_params)
+    query = {}
+    for key, value in given.items():
+        clean = _redact_export_text(value)
+        if key.endswith(_REF):
+            if given.get(key[: -len(_REF)]):
+                continue  # The page now has a name itself for this filter.
+            value = clean
+        elif clean != value:
+            key, value = key + _REF, _stand_in(value)
+        query[_redact_export_text(key)] = value
+    if list(query.items()) == request.query_params.multi_items():
+        return None
+    return RedirectResponse(f"?{urlencode(query)}", status_code=303)
+
+
+def _find_traces(
+    storage: TelemetryDB, limit: int, query: Mapping[str, str], for_export: bool = False
+) -> tuple[list[dict[str, object]], dict[str, str]]:
+    """The traces for the filters of an address, and the stored names of these filters."""
+    filters = _stored_filters(storage, query)
+    names = [filters[key] for key in ("provider", "model", "agent")]
+    if any(name is _UNKNOWN for name in names):
+        return [], filters
+    return _safe_list_traces(storage, limit, *names, for_export), filters
+
+
 def _safe_list_traces(
     storage: TelemetryDB,
     limit: int,
     provider: Optional[str],
     model: Optional[str],
     agent: Optional[str],
+    for_export: bool = False,
 ) -> list[dict[str, object]]:
-    """List traces, returning empty list on error."""
+    """List traces, returning empty list on error. An empty filter is no filter."""
     try:
         return storage.list_traces(
-            limit=limit, offset=0, provider=provider, model=model, agent_id=agent, since_ts=None
+            limit=limit,
+            offset=0,
+            provider=provider or None,
+            model=model or None,
+            agent_id=agent or None,
+            since_ts=None,
+            **({"for_export": True} if for_export else {}),
         )
     except TypeError:
         # Older storage API without all params
@@ -264,6 +372,20 @@ def _safe_list_traces(
     except Exception as e:
         logger.warning(f"list_traces failed: {e}")
         return []
+
+
+def _redact_names(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """The rows for a page, without a secret in a name. Equal names stay separate rows.
+
+    ``hidden_names`` has the fields that were changed, for the scripts of the page.
+    """
+    shown = []
+    for row in rows:
+        clean = _redact_export_row(row)
+        hidden = [key for key, name in clean.items() if isinstance(name, str) and name != row[key]]
+        clean.update({key: _HiddenName(clean[key]) for key in hidden}, hidden_names=hidden)
+        shown.append(clean)
+    return shown
 
 
 def _utc_time(seconds: object) -> str:
@@ -407,34 +529,37 @@ def create_dashboard_router(
             cur.execute(
                 "SELECT DISTINCT provider FROM tp_events WHERE provider != '' ORDER BY provider"
             )
-            providers = [str(r[0]) for r in cur.fetchall()]
+            providers = [_hide_name(str(r[0])) for r in cur.fetchall()]
             cur.execute("SELECT DISTINCT model FROM tp_events WHERE model != '' ORDER BY model")
-            models = [str(r[0]) for r in cur.fetchall()]
+            models = [_hide_name(str(r[0])) for r in cur.fetchall()]
             cur.execute(
                 "SELECT DISTINCT agent_id FROM tp_events WHERE agent_id != '' ORDER BY agent_id"
             )
-            agents = [str(r[0]) for r in cur.fetchall()]
+            agents = [_hide_name(str(r[0])) for r in cur.fetchall()]
             return providers, models, agents
         except Exception:
             return [], [], []
 
     def _filter_ctx(
-        days: int,
-        provider: Optional[str],
-        model: Optional[str],
-        agent: Optional[str],
-        status: Optional[str],
-        compression: Optional[str],
+        days: int, query: Mapping[str, str], stored: Mapping[str, str]
     ) -> dict[str, object]:
         """Build shared filter context dict for all views."""
         providers, models, agents = _get_filter_options()
+        # As in the address, see _clean_address.
+        refs = {key: query[key + _REF] for key in _FILTERS if stored[key] and not query.get(key)}
+        filters = {key: query.get(key, "") for key in _FILTERS}
+        for key in ("status", "compression"):
+            filters[key] = filters[key] or "all"
+        names = {
+            key: _HiddenName(_redact_export_text(stored[key])) if key in refs else value
+            for key, value in filters.items()
+        }
         return {
             "days": days,
-            "filter_provider": provider or "",
-            "filter_model": model or "",
-            "filter_agent": agent or "",
-            "filter_status": status or "all",
-            "filter_compression": compression or "all",
+            **{f"filter_{key}": value for key, value in filters.items()},
+            "filter_names": names,
+            "filter_refs": refs,
+            "filter_state": {"filters": {"days": str(days), **filters}, "hidden": list(refs)},
             "providers": providers,
             "models": models,
             "agents": agents,
@@ -470,7 +595,11 @@ def create_dashboard_router(
         compression: Optional[str] = Query(None),
     ) -> Response:
         """FinOps dashboard — cost, savings, compression."""
+        if clean := _clean_address(request):
+            return clean
         loop = asyncio.get_event_loop()
+        query = request.query_params
+        stored = await loop.run_in_executor(_executor, _stored_filters, storage, query)
 
         summary = await loop.run_in_executor(_executor, rollups.get_summary, days)
         cost_ts = await loop.run_in_executor(
@@ -517,9 +646,9 @@ def create_dashboard_router(
             "view": "finops",
             "summary": totals,  # Alias for templates that expect summary.total_*
             "totals": totals,
-            "by_provider": summary.get("by_provider", []),
-            "by_model": summary.get("by_model", []),
-            "by_agent": summary.get("by_agent", []),
+            "by_provider": _redact_names(summary.get("by_provider", [])),
+            "by_model": _redact_names(summary.get("by_model", [])),
+            "by_agent": _redact_names(summary.get("by_agent", [])),
             "cost_timeseries": cost_ts,
             "requests_timeseries": req_ts,
             "savings_timeseries": savings_ts,
@@ -534,7 +663,7 @@ def create_dashboard_router(
                 {"id": m.id, "label": m.label, "milestone_type": m.milestone_type}
                 for m in pending_milestones
             ],
-            **_filter_ctx(days, provider, model, agent, status, compression),
+            **_filter_ctx(days, query, stored),
         }
 
         tmpl = "finops_partial.html" if partial else "finops.html"
@@ -556,6 +685,8 @@ def create_dashboard_router(
         compression: Optional[str] = Query(None),
     ) -> Response:
         """Engineering dashboard — tokens, requests, agents."""
+        if clean := _clean_address(request):
+            return clean
         loop = asyncio.get_event_loop()
 
         summary = await loop.run_in_executor(_executor, rollups.get_summary, days)
@@ -568,8 +699,9 @@ def create_dashboard_router(
 
         totals = summary.get("totals", {})
         # Top token offenders (largest requests) for engineering drilldown
-        top_traces_raw = await loop.run_in_executor(
-            _executor, _safe_list_traces, storage, 50, provider, model, agent
+        query = request.query_params
+        top_traces_raw, stored = await loop.run_in_executor(
+            _executor, _find_traces, storage, 50, query
         )
         top_traces = sorted(
             top_traces_raw,
@@ -582,16 +714,16 @@ def create_dashboard_router(
             "view": "engineering",
             "summary": totals,  # Alias for templates that expect summary.total_tokens
             "totals": totals,
-            "by_provider": summary.get("by_provider", []),
-            "by_model": summary.get("by_model", []),
-            "by_agent": summary.get("by_agent", []),
+            "by_provider": _redact_names(summary.get("by_provider", [])),
+            "by_model": _redact_names(summary.get("by_model", [])),
+            "by_agent": _redact_names(summary.get("by_agent", [])),
             "token_timeseries": token_ts,
             "request_timeseries": req_ts,
             "latency_timeseries": [],  # Placeholder - latency tracking not yet implemented
             "error_timeseries": [],  # Placeholder - error tracking not yet implemented
             "token_composition": [],  # Placeholder - composition breakdown not yet implemented
-            "top_traces": top_traces,
-            **_filter_ctx(days, provider, model, agent, status, compression),
+            "top_traces": _redact_names(top_traces),
+            **_filter_ctx(days, query, stored),
         }
 
         tmpl = "engineering_partial.html" if partial else "engineering.html"
@@ -622,6 +754,7 @@ def create_dashboard_router(
 
     @router.get("/export/csv")
     async def export_csv(
+        request: Request,
         days: int = Query(default=7, ge=1, le=365),
         provider: Optional[str] = Query(default=""),
         model: Optional[str] = Query(default=""),
@@ -636,21 +769,15 @@ def create_dashboard_router(
         from fastapi.responses import Response
 
         loop = asyncio.get_event_loop()
-        traces = await loop.run_in_executor(
-            _executor,
-            _safe_list_traces,
-            storage,
-            limit,
-            provider if provider else None,
-            model if model else None,
-            agent if agent else None,
+        traces, stored = await loop.run_in_executor(
+            _executor, _find_traces, storage, limit, request.query_params, True
         )
 
         filters = {
             "days": days,
-            "provider": provider,
-            "model": model,
-            "agent": agent,
+            "provider": stored["provider"],
+            "model": stored["model"],
+            "agent": stored["agent"],
             "status": status,
         }
         csv_content = _build_csv_export(traces, filters)
@@ -664,6 +791,7 @@ def create_dashboard_router(
 
     @router.get("/export/json")
     async def export_json(
+        request: Request,
         days: int = Query(default=7, ge=1, le=365),
         provider: Optional[str] = Query(default=""),
         model: Optional[str] = Query(default=""),
@@ -678,21 +806,15 @@ def create_dashboard_router(
         from fastapi.responses import Response
 
         loop = asyncio.get_event_loop()
-        traces = await loop.run_in_executor(
-            _executor,
-            _safe_list_traces,
-            storage,
-            limit,
-            provider if provider else None,
-            model if model else None,
-            agent if agent else None,
+        traces, stored = await loop.run_in_executor(
+            _executor, _find_traces, storage, limit, request.query_params, True
         )
 
         filters = {
             "days": days,
-            "provider": provider,
-            "model": model,
-            "agent": agent,
+            "provider": stored["provider"],
+            "model": stored["model"],
+            "agent": stored["agent"],
             "status": status,
         }
         json_content = _build_json_export(traces, filters)
@@ -712,16 +834,18 @@ def create_dashboard_router(
         from fastapi.responses import Response
 
         loop = asyncio.get_event_loop()
-        trace = await loop.run_in_executor(_executor, storage.get_trace, trace_id)
+        traces = await loop.run_in_executor(
+            _executor, lambda: storage.list_traces(limit=1, trace_id=trace_id, for_export=True)
+        )
 
-        if not trace:
+        if not traces:
             return Response(
                 content='{"error": "Trace not found"}',
                 status_code=404,
                 media_type="application/json",
             )
 
-        trace_data = _format_trace_for_export(trace)
+        trace_data = _format_trace_for_export(traces[0])
         json_content = _json_output.dumps(
             {
                 "export_metadata": _export_metadata({"trace_id": trace_id}, 1),
@@ -749,12 +873,13 @@ def create_dashboard_router(
         compression: Optional[str] = Query(None),
     ) -> Response:
         """Audit dashboard — trace timeline, filters, drilldown."""
+        if clean := _clean_address(request):
+            return clean
         loop = asyncio.get_event_loop()
 
         summary = await loop.run_in_executor(_executor, rollups.get_summary, days)
-        traces = await loop.run_in_executor(
-            _executor, _safe_list_traces, storage, 100, provider, model, agent
-        )
+        query = request.query_params
+        traces, stored = await loop.run_in_executor(_executor, _find_traces, storage, 100, query)
 
         # Pagination defaults (100 traces per page)
         page = 1
@@ -766,12 +891,12 @@ def create_dashboard_router(
             "request": request,
             "view": "audit",
             "totals": summary.get("totals", {}),
-            "traces": traces,
+            "traces": _redact_names(traces),
             "trace_count": total_traces,
             "page": page,
             "per_page": per_page,
             "total_pages": total_pages,
-            **_filter_ctx(days, provider, model, agent, status, compression),
+            **_filter_ctx(days, query, stored),
         }
 
         tmpl = "audit_partial.html" if partial else "audit.html"
@@ -790,7 +915,15 @@ def create_dashboard_router(
         """
         loop = asyncio.get_event_loop()
 
-        trace_data = await loop.run_in_executor(_executor, storage.get_trace, trace_id)
+        def load() -> dict[str, Any]:
+            def clean(record: Any) -> Any:
+                return _redact_export_value(record, keep=_EXPORT_ID_FIELDS)
+
+            stored = storage.get_trace(trace_id)
+            segments = [clean(segment) for segment in stored.pop("segments", None) or []]
+            return {**{key: clean(record) for key, record in stored.items()}, "segments": segments}
+
+        trace_data = await loop.run_in_executor(_executor, load)
         event = trace_data.get("event") or {}
         usage = trace_data.get("usage") or {}
         cost = trace_data.get("cost") or {}
@@ -1073,27 +1206,97 @@ def _as_float(value: object) -> float:
     return 0.0
 
 
-def _format_trace_for_export(event: Mapping[str, object]) -> ExportTrace:
-    """Convert a telemetry event to export-ready dict, without a secret in its names."""
-    event = _redact_export_row(event)
+def _number(value: object) -> Optional[float]:
+    """The stored number, or None when there is none."""
+    if isinstance(value, (str, bytes, int, float)) and not isinstance(value, bool):
+        try:
+            number = float(value)
+        except (ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) else None
+    return None
+
+
+#: What the clients call the two counts of a request.
+_SENT_INPUT = ("input_tokens", "prompt_tokens", "input")
+_SENT_OUTPUT = ("output_tokens", "completion_tokens", "output")
+
+
+def _sent_usage(row: Mapping[str, object]) -> Mapping[str, object]:
+    """What the client sent as the usage. A row has it only if one of its numbers is 0."""
+    raw = row.get("usage_raw")
+    try:
+        sent = json.loads(raw) if isinstance(raw, str) else None
+    except (ValueError, RecursionError):
+        sent = None
+    return sent if isinstance(sent, dict) else {}
+
+
+def _latency(row: Mapping[str, object]) -> object:
+    """The stored duration. A 0 counts only if the client sent it, else it is None."""
+    raw = row.get("sent_durations")
+    sent = json.loads(raw) if isinstance(raw, str) else []
+    return row.get("duration_ms") or (0.0 if any(_number(value) == 0 for value in sent) else None)
+
+
+def _token_counts(row: Mapping[str, object], sent: Mapping[str, object]) -> tuple[object, object]:
+    """Input and output. A stored 0 counts only if the client sent it, else it is None."""
+    counts = row.get("input_billed"), row.get("output_billed")
+    first, second = (
+        count or (0 if any(_number(sent.get(name)) == 0 for name in names) else None)
+        for count, names in zip(counts, (_SENT_INPUT, _SENT_OUTPUT))
+    )
+    return first, second
+
+
+def _format_trace_for_export(row: Mapping[str, object]) -> ExportTrace:
+    """Convert a row of ``list_traces(for_export=True)``, without a secret in its names.
+
+    The tables have a 0 for a number that nobody stored. The export has None for it.
+    """
+    row = _redact_export_row(row)
+
+    # The same numbers as "Raw Tok", "Out Tok", "Actual $" and "Savings $" on the audit page.
+    sent = _sent_usage(row)
+    raw_input, output = _token_counts(row, sent)
+    actual = _number(row.get("actual_cost"))
+    sent_cost = sent.get("cost")
+    if isinstance(sent_cost, dict):
+        sent_cost = sent_cost.get("total")
+    # A recalculation of the costs does not change the total that the page shows.
+    if (
+        not actual
+        and _number(sent_cost) != 0
+        and (row.get("cost_source") == "unknown" or _number(row.get("recalculated_cost")))
+    ):
+        actual = None
+    savings = _number(row.get("savings_total"))
+    baseline = _number(row.get("baseline_cost")) or None
+    if baseline is None and not savings:
+        savings = None  # Without a baseline, nobody calculated it.
+    percent = savings / baseline * 100 if savings is not None and baseline else None
+
+    def rounded(value: Optional[float], digits: int = 4) -> Optional[float]:
+        return None if value is None else round(value, digits)
+
     return {
-        "trace_id": event.get("trace_id", ""),
-        "timestamp": event.get("timestamp", ""),
-        "provider": event.get("provider", ""),
-        "model": event.get("model", ""),
+        "trace_id": row.get("trace_id", ""),
+        "timestamp": row.get("ts_iso") or "",
+        "provider": row.get("provider", ""),
+        "model": row.get("model", ""),
         "tokens": {
-            "raw_input": event.get("total_input_tokens", 0),
-            "compressed_input": event.get("compressed_tokens", 0),
-            "output": event.get("output_tokens", 0),
+            "raw_input": raw_input,
+            "compressed_input": row.get("actual_input_tokens") or None,
+            "output": output,
         },
         "cost": {
-            "baseline": round(_as_float(event.get("baseline_cost_usd", 0)), 4),
-            "actual": round(_as_float(event.get("cost_usd", 0)), 4),
-            "savings": round(_as_float(event.get("savings_usd", 0)), 4),
-            "savings_pct": round(_as_float(event.get("savings_pct", 0)), 1),
+            "baseline": rounded(baseline),
+            "actual": rounded(actual),
+            "savings": rounded(savings),
+            "savings_pct": rounded(percent, 1),
         },
-        "latency_ms": event.get("duration_ms", 0),
-        "status": event.get("status", "unknown"),
+        "latency_ms": _latency(row),
+        "status": row.get("status", "unknown"),
         "data_source": "estimated",
     }
 
@@ -1142,22 +1345,24 @@ def _build_csv_export(traces: Sequence[Mapping[str, object]], filters: Mapping[s
     for t in traces:
         ex = _format_trace_for_export(t)
         writer.writerow(
-            [
-                ex["trace_id"],
-                ex["timestamp"],
-                ex["provider"],
-                ex["model"],
-                ex["tokens"]["raw_input"],
-                ex["tokens"]["compressed_input"],
-                ex["tokens"]["output"],
-                ex["cost"]["baseline"],
-                ex["cost"]["actual"],
-                ex["cost"]["savings"],
-                ex["cost"]["savings_pct"],
-                ex["latency_ms"],
-                ex["status"],
-                ex["data_source"],
-            ]
+            _csv_row(
+                [
+                    ex["trace_id"],
+                    ex["timestamp"],
+                    ex["provider"],
+                    ex["model"],
+                    ex["tokens"]["raw_input"],
+                    ex["tokens"]["compressed_input"],
+                    ex["tokens"]["output"],
+                    ex["cost"]["baseline"],
+                    ex["cost"]["actual"],
+                    ex["cost"]["savings"],
+                    ex["cost"]["savings_pct"],
+                    ex["latency_ms"],
+                    ex["status"],
+                    ex["data_source"],
+                ]
+            )
         )
 
     return output.getvalue()

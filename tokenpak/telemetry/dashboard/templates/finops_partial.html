@@ -1,3 +1,4 @@
+{% include "_filter_state.html" %}
 
 {# Trust & Transparency bar #}
 <div id="trust-bar-finops" data-trust-bar style="margin-bottom:var(--space-lg)"></div>
@@ -230,7 +231,7 @@
         {% set savings_pct = (row_savings / baseline * 100) if baseline > 0 else 0 %}
         {% set raw_tokens = row.avg_raw_tokens or 0 %}
         {% set final_tokens = row.avg_final_tokens or 0 %}
-        <tr data-click="filter" data-key="provider" data-value="{{ row.provider or '' }}" style="cursor:pointer" title="Click to filter by this provider">
+        <tr{% if row.provider is not redacted %} data-click="filter" data-key="provider" data-value="{{ row.provider or '' }}" style="cursor:pointer" title="Click to filter by this provider"{% endif %}>
           <td class="col-str"><span class="dim-pill">{{ row.provider or 'unknown' }}</span></td>
           <td class="col-num" data-val="{{ row_requests }}">{{ "{:,}".format(row_requests|int) }}</td>
           <td class="col-num" data-val="{{ baseline }}">${{ "%.4f"|format(baseline) }}</td>
@@ -299,7 +300,7 @@
         {% set final_tokens = row.avg_final_tokens or 0 %}
         {% set compression_pct = ((raw_tokens - final_tokens) / raw_tokens * 100) if raw_tokens > 0 else 0 %}
         {% set pct_of_total = (row_cost / total_cost_sum * 100) if total_cost_sum > 0 else 0 %}
-        <tr data-click="filter" data-key="model" data-value="{{ row.model or '' }}" style="cursor:pointer" title="Click to filter by this model">
+        <tr{% if row.model is not redacted %} data-click="filter" data-key="model" data-value="{{ row.model or '' }}" style="cursor:pointer" title="Click to filter by this model"{% endif %}>
           <td class="col-str"><span class="dim-pill">{{ row.model or 'unknown' }}</span></td>
           <td class="col-str">{{ row.provider or '—' }}</td>
           <td class="col-num" data-val="{{ row_requests }}">{{ "{:,}".format(row_requests|int) }}</td>
@@ -372,7 +373,7 @@
         {% set avg_cost = (row_cost / row_requests) if row_requests > 0 else 0 %}
         {% set avg_req_size = final_tokens %}
         {% set compression_pct = ((raw_tokens - final_tokens) / raw_tokens * 100) if raw_tokens > 0 else 0 %}
-        <tr data-click="filter" data-key="agent" data-value="{{ row.agent_id or '' }}" style="cursor:pointer" title="Click to filter by this agent">
+        <tr{% if row.agent_id is not redacted %} data-click="filter" data-key="agent" data-value="{{ row.agent_id or '' }}" style="cursor:pointer" title="Click to filter by this agent"{% endif %}>
           <td class="col-str"><span class="dim-pill">{{ row.agent_id or 'unknown' }}</span></td>
           <td class="col-num" data-val="{{ row_requests }}">{{ "{:,}".format(row_requests|int) }}</td>
           <td class="col-num" data-val="{{ row_cost }}">${{ "%.4f"|format(row_cost) }}</td>
@@ -496,57 +497,6 @@
     const pane = document.getElementById('breakdown-' + tabId);
     if (pane) pane.style.display = 'block';
     if (btn) { btn.classList.add('active'); btn.setAttribute('aria-selected', 'true'); }
-  };
-
-  // Sortable tables
-  window.sortTable = function(tableId, colIdx) {
-    const tbl = document.getElementById(tableId);
-    if (!tbl) return;
-    const tbody = tbl.querySelector('tbody');
-    const rows = Array.from(tbody.querySelectorAll('tr'));
-    const th = tbl.querySelectorAll('thead th')[colIdx];
-    const isStr = th.classList.contains('col-str');
-    const curDir = tbl.dataset.sortDir === 'asc' && parseInt(tbl.dataset.sortCol) === colIdx ? 'desc' : 'asc';
-    tbl.dataset.sortDir = curDir; tbl.dataset.sortCol = colIdx;
-
-    // Update all sort icons
-    tbl.querySelectorAll('.sort-icon').forEach(s => { s.className = 'sort-icon'; s.textContent = ''; });
-    const icon = th.querySelector('.sort-icon');
-    if (icon) { icon.className = 'sort-icon ' + (curDir === 'asc' ? 'sort-asc' : 'sort-desc'); icon.textContent = curDir === 'asc' ? '▲' : '▼'; }
-    th.setAttribute('aria-sort', curDir === 'asc' ? 'ascending' : 'descending');
-
-    rows.sort((a, b) => {
-      const aCell = a.cells[colIdx]; const bCell = b.cells[colIdx];
-      if (!aCell || !bCell) return 0;
-      let aVal = aCell.dataset.val !== undefined ? parseFloat(aCell.dataset.val) : NaN;
-      let bVal = bCell.dataset.val !== undefined ? parseFloat(bCell.dataset.val) : NaN;
-      if (isStr || isNaN(aVal)) {
-        aVal = aCell.textContent.trim().toLowerCase();
-        bVal = bCell.textContent.trim().toLowerCase();
-        return curDir === 'asc' ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
-      }
-      return curDir === 'asc' ? aVal - bVal : bVal - aVal;
-    });
-    rows.forEach(r => tbody.appendChild(r));
-  };
-
-  // CSV export
-  window.exportTableCSV = function(tableId, filename) {
-    const tbl = document.getElementById(tableId);
-    if (!tbl) return;
-    const rows = [];
-    tbl.querySelectorAll('thead tr, tbody tr, tfoot tr').forEach(tr => {
-      const cells = Array.from(tr.querySelectorAll('th, td')).map(c => {
-        let v = c.textContent.trim().replace(/[▲▼]/g,'').trim();
-        if (v.includes(',') || v.includes('"')) v = '"' + v.replace(/"/g,'""') + '"';
-        return v;
-      });
-      rows.push(cells.join(','));
-    });
-    const blob = new Blob([rows.join('\n')], {type:'text/csv'});
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = filename; a.click();
-    URL.revokeObjectURL(a.href);
   };
 })();
 </script>

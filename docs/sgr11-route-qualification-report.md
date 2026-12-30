@@ -2,7 +2,7 @@
 title: SGR-11 route qualification report for TokenPakGuard token projections
 rung: 2
 audience: TokenPak engineering and QA reviewers
-updated: 2026-12-24
+updated: 2026-12-29
 status: current
 ---
 
@@ -21,6 +21,14 @@ prior provider count is present, without changing admission decisions or
 forwarded provider bytes. All six routes **retain the baseline estimator**
 until held-out completed provider usage pairs and context-rejection
 measurements are collected on live traffic.
+
+**Revision:** Sections 1 to 3.3 describe the estimator and the model catalog of
+24 December 2026 (before 1.40.0), when no GPT-5 or later model had a context
+window. TokenPak 1.40.0 has a window of 922,000 input tokens for the GPT-6 and
+GPT-5.6 models that OpenAI publishes with that maximum input. This includes
+`gpt-6.3-astra`, the model of `astra_responses`. `gpt-5.3-codex`, the model of
+`codex_responses`, still has no window. The script was run again on 29 December
+with the code of 1.40.0. Section 3.4 has the result and the rows that change.
 
 ---
 
@@ -71,7 +79,7 @@ between the observed projection and the prior completed request input:
    `233,041`, while `max()` selects `497,358`).
 
 In addition, the earlier shadow candidate unconditionally skipped routes with
-`window = None` (`codex_responses` and `astra_responses`).
+`window = None` (at that time `codex_responses` and `astra_responses`).
 
 ---
 
@@ -120,9 +128,12 @@ replayed offline by `scripts/eval/guard_projection.py`:
   unknown-size files, missing/partial/conflicting usage, malformed payloads
   (lone surrogates / deep nesting), and `unknown` prefix continuity always
   retain exact baseline.
-- **No guessed windows:** `codex_responses` and `astra_responses` keep
-  `window = None` and fallback `(500,000, 1,000,000)` `input + output`
-  thresholds.
+- **No guessed windows:** in this evaluation, `codex_responses` and
+  `astra_responses` keep `window = None` and fallback `(500,000, 1,000,000)`
+  `input + output` thresholds. Since 1.40.0 this is a fixed choice of the
+  script for `astra_responses` (`fixed_limits=True` in
+  `scripts/eval/guard_cases.py`), because its model now has a published window.
+  See section 3.4.
 
 ---
 
@@ -224,6 +235,40 @@ recorded as an anchor (no fabricated cache/output fields) produces a
 fixture-derived anchor projection of `233,041` (`233,006 + 35`), illustrating
 why baseline `max(497,358, 233,041)` still selects `497,358`.
 
+### 3.4 Run of 29 December 2026 with the code of 1.40.0
+
+The script gives the same result with 1.39.2 and with the code of 1.40.0: all 220
+cases, all counts of section 3 and all route decisions are equal. Only the
+checksum of the model catalog is different. The script measures `astra_responses`
+with the fixed limits, as before, and leaves out the 1.40.0 rule that encrypted
+reasoning causes no hard stop by tokens.
+
+A second run used the published window of `gpt-6.3-astra`. For this run only,
+`fixed_limits=True` was removed from the route in a copy of the script. The cases
+at a limit are built again around the new limits. These values of `astra_responses`
+change. All other routes stay the same, and so do all errors (MAE).
+
+| `astra_responses` | Fixed limits | Window of 1.40.0 |
+| --- | --- | --- |
+| Window | `None` | `922,000` |
+| Limits (hold, hard stop) | `500,000`, `1,000,000` input + output | `829,800`, `922,000` input |
+| New hard misses (eligible) | 0 / 8 | 0 / 8 |
+| Fixed baseline hard misses | 4 / 4 | 4 / 4 |
+| New false hard blocks (eligible) | 2 / 19 | 2 / 13 |
+| Baseline crossings, `mid_window_clear`, `tool_loop_clear` and `new_opaque_small_clear` | `clear->soft: 3` | `clear->clear: 3` |
+| Baseline crossings, `opaque_boundary` `dense` / `ultra_dense` | `clear->soft: 2, soft->soft: 4, soft->hard: 2, hard->hard: 4` | `clear->hard: 2, soft->hard: 6, hard->hard: 4` |
+| Candidate crossings, `opaque_boundary` `dense` / `ultra_dense` | `clear->soft: 2, soft->soft: 4, soft->hard: 2, hard->hard: 4` | no change |
+| Baseline crossings, two unpaired `sgr03_stub` cases | `clear->soft: 2` | `clear->clear: 2` |
+
+With this window, the total of the eligible cases for new false hard blocks in
+section 3 is 63, not 69. The counts of new misses (0), fixed misses (20) and new
+false hard blocks (10) do not change.
+
+The `hard` results of the baseline in the `opaque_boundary` row come from the script,
+which counts encrypted reasoning for the hard stop. The guard of 1.40.0 does not do
+that. These are synthetic cases. They are no measurement of a provider, and the
+recommendation for the route stays **retain baseline**.
+
 ---
 
 ## 4. TRU-06 unknown document size separation
@@ -293,9 +338,10 @@ with `socket.getaddrinfo` and `socket.socket.connect` blocked:
      continuations (`assistant + user`), non-compact client JSON, and
      Responses `input_text` blocks fall back to baseline until live traces
      qualify broader normalization.
-  5. Routes with `window = None` (`codex_responses`, `astra_responses`) remain
-     governed by `(500,000, 1,000,000)` `input + output` fallback thresholds
-     until verified provider context-window metadata is published.
+  5. Models without a window, such as `gpt-5.3-codex` (`codex_responses`), remain
+     governed by `(500,000, 1,000,000)` `input + output` fallback thresholds.
+     Since 1.40.0 the window of 922,000 tokens governs `gpt-6.3-astra`
+     (`astra_responses`). Fixed limits that a user sets also count for it.
   6. None of the six routes yet have held-out completed provider usage pairs or
      context-rejection counts on live sessions.
 
@@ -304,7 +350,7 @@ with `socket.getaddrinfo` and `socket.socket.connect` blocked:
 | Route | Model | Verified window | Labeled / total cases | New hard misses (eligible) | Fixed baseline hard misses | New false hard blocks (eligible) | Held-out completed provider pairs | Context rejections measured | SGR-11 recommendation | Promotion gate |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
 | `codex_responses` | `gpt-5.3-codex` | `None` (`500k`/`1M` fallback) | 40 / 64 | **0 / 10** | 4 / 4 | 2 / 21 (`hard_-1`) | 0 (6 count-only holds, `actual_held_input=unknown`) | No | **Retain baseline** (top priority for live shadow telemetry) | Collect completed Responses usage pairs + prefix-continuity trace + rejection counts; keep `window=None` unless provider publishes `max_input_tokens`. |
-| `astra_responses` | `gpt-6.3-astra` | `None` (`500k`/`1M` fallback) | 35 / 47 | **0 / 8** | 4 / 4 | 2 / 19 (`hard_-1`) | 0 | No | **Retain baseline** (priority shadow telemetry for opaque tool loops) | Collect completed Responses usage pairs + prefix-continuity trace + rejection counts. |
+| `astra_responses` | `gpt-6.3-astra` | `922,000` since 1.40.0 (the counts in this row are for the `500k`/`1M` fallback; see section 3.4) | 35 / 47 | **0 / 8** | 4 / 4 | 2 / 19 (`hard_-1`) | 0 | No | **Retain baseline** (priority shadow telemetry for opaque tool loops) | Collect completed Responses usage pairs + prefix-continuity trace + rejection counts. |
 | `anthropic_messages` | `claude-3-5-sonnet-20241022` | `200,000` | 33 / 43 | **0 / 8** | 4 / 4 | 2 / 11 (`hard_-1`) | 0 | No | **Retain baseline** (shadow-qualified for `redacted_thinking` once live pairs exist) | Collect held-out Anthropic usage pairs (with and without `redacted_thinking`) + rejection counts. |
 | `openai_chat` | `gpt-4o-mini` | `128,000` | 19 / 33 | **0 / 4** | 4 / 4 | 2 / 9 (`hard_-1`) | 0 | No | **Retain baseline** | Collect live pairs covering multi-turn continuations and mixed/CJK suffixes before promoting. |
 | `google_generate` | `gemini-2.0-flash` | `1,000,000` | 19 / 29 | **0 / 4** | 4 / 4 | 2 / 9 (`hard_-1`) | 0 | No | **Retain baseline** | Thought signatures are already modeled as allowances; collect live pairs and validate SentencePiece NFKC behavior before promoting. |

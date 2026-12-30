@@ -345,3 +345,23 @@ def test_history_disposal_accepts_a_transferred_hold(store):
     check_gone(store, entry.pending_id, old[0], "transferred")
     # The disposal writes the file again. The generation of the hold must survive that.
     assert MARKER in retrieve(store, entry).seed_prompt
+
+
+def test_known_limit_an_older_copy_of_the_database_opens_a_transferred_hold_again(store):
+    """The database cannot know what happened after the copy; the guide says so.
+
+    If this test fails because the hold stays closed, the guide and the card SGR-09 change too.
+    """
+    entry = hold(store)
+    older = store.path.with_name("older-copy.db")
+    with closing(sqlite3.connect(store.path)) as db, closing(sqlite3.connect(older)) as copy:
+        db.backup(copy)
+    transfer(store, entry)
+    assert store.latest_hold("s", model=MODEL, headers=HEADERS) is None
+
+    with closing(sqlite3.connect(older)) as copy, closing(sqlite3.connect(store.path)) as db:
+        copy.backup(db)
+
+    again = store.latest_hold("s", model=MODEL, headers=HEADERS)
+    assert again is not None and again.pending_id == entry.pending_id
+    assert again.expires_at == entry.expires_at

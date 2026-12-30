@@ -43,6 +43,7 @@ from tokenpak.core._ledger_rows import ANSWERED as _ANSWERED
 from tokenpak.core._usage_facts import removed_sql as _removed_sql
 from tokenpak.core.paths import get_db_path as _get_db_path
 from tokenpak.models import detect_provider as _detect_provider
+from tokenpak.security.retention_policy import _redact_export_text
 from tokenpak.telemetry._sqlite_uri import readonly_uri as _readonly_uri
 
 logger = logging.getLogger(__name__)
@@ -193,7 +194,8 @@ class ProxyMetricsCollector:
         result: Dict[tuple[str, str], Dict[str, Any]] = {}
         for index, (name, requests, saved, total_ms, timed, *counts) in enumerate(rows):
             provider = _detect_provider(str(name))
-            model = str(name)[:_MAX_NAME] if index < _MAX_MODELS else "other"
+            # Hidden before the cut: a part of a secret would not be found.
+            model = _redact_export_text(str(name))[:_MAX_NAME] if index < _MAX_MODELS else "other"
             latency = {
                 "count": timed,
                 "sum_ms": total_ms,

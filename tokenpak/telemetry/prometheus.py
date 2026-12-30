@@ -18,6 +18,9 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Optional
 
+from tokenpak.core._ledger_sum import sum_sql
+from tokenpak.security.retention_policy import _redact_export_row, _redact_export_text
+
 if TYPE_CHECKING:
     from .storage import TelemetryDB
 
@@ -76,6 +79,17 @@ def _format_value(v: float) -> str:
     return f"{v:.6g}"
 
 
+def _merge_hidden(rows: list[dict[str, Any]], *labels: str) -> list[dict[str, Any]]:
+    """The rows without a secret in a label. Rows with the same labels become one sum."""
+    merged: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for row in map(_redact_export_row, rows):
+        total = merged.setdefault(tuple(row[label] for label in labels), row)
+        if total is not row:
+            for key in row.keys() - set(labels):
+                total[key] += row[key]
+    return list(merged.values())
+
+
 class PrometheusMetricsCollector:
     """
     Collects and renders TokenPak metrics in Prometheus text exposition format.
@@ -106,7 +120,8 @@ class PrometheusMetricsCollector:
             per_provider = self._query_per_provider_stats()
             duration_data = self._query_duration_histograms()
             compression_data = self._query_compression_ratios()
-            circuit_data = self._get_circuit_states(per_provider)
+            circuit_data = self._get_circuit_states(per_provider)  # Asks by the stored names.
+            per_provider = _merge_hidden(per_provider, "provider", "status")
 
             self._emit_requests_total(lines, per_provider)
             self._emit_tokens_total(lines, per_provider)
@@ -142,11 +157,11 @@ class PrometheusMetricsCollector:
                 e.provider                        AS provider,
                 e.status                          AS status,
                 COUNT(*)                          AS requests,
-                COALESCE(SUM(u.input_billed), 0)  AS input_tokens,
-                COALESCE(SUM(u.output_billed), 0) AS output_tokens,
-                COALESCE(SUM({_REMOVED}), 0)      AS tokens_saved,
-                COALESCE(SUM(c.cost_total), 0)    AS cost_total,
-                COALESCE(SUM(c.savings_total), 0) AS savings_total
+                {sum_sql("u.input_billed")}  AS input_tokens,
+                {sum_sql("u.output_billed")} AS output_tokens,
+                {sum_sql(_REMOVED)}      AS tokens_saved,
+                {sum_sql("c.cost_total")}    AS cost_total,
+                {sum_sql("c.savings_total")} AS savings_total
             FROM ({_TRACES}) e
             LEFT JOIN tp_usage u ON e.trace_id = u.trace_id AND e.turn = 1
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id AND e.turn = 1
@@ -176,6 +191,7 @@ class PrometheusMetricsCollector:
 
         result: dict[str, dict[str, Any]] = {}
         for provider, duration_ms in rows:
+            provider = _redact_export_text(str(provider))
             dur_s = duration_ms / 1000.0
             if provider not in result:
                 result[provider] = {
@@ -212,8 +228,8 @@ class PrometheusMetricsCollector:
         sql = f"""
             SELECT
                 e.provider                                AS provider,
-                COALESCE(SUM({_REMOVED}), 0)              AS tokens_saved,
-                COALESCE(SUM({_BEFORE}), 0)               AS total_input
+                {sum_sql(_REMOVED)}              AS tokens_saved,
+                {sum_sql(_BEFORE)}               AS total_input
             FROM ({_TRACES}) e
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
             WHERE e.turn = 1 AND e.last >= ?
@@ -221,7 +237,7 @@ class PrometheusMetricsCollector:
         """
         cur.execute(sql, (since,))
         cols = [d[0] for d in cur.description]
-        rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+        rows = _merge_hidden([dict(zip(cols, row)) for row in cur.fetchall()], "provider")
 
         for row in rows:
             total = row["total_input"]
@@ -255,7 +271,12 @@ class PrometheusMetricsCollector:
             for provider in providers:
                 states[provider] = 0  # closed / unknown
 
-        return states
+        # Names that look the same when hidden share one state: open if one of them is.
+        hidden: dict[str, int] = {}
+        for provider, value in states.items():
+            name = _redact_export_text(str(provider))
+            hidden[name] = max(value, hidden.get(name, 0))
+        return hidden
 
     # ------------------------------------------------------------------
     # Metric emitters

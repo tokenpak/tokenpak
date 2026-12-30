@@ -26,7 +26,7 @@ REVISION = "1" * 40
 DOCS = "v1.18.5-docs@" + "2" * 40
 RELEASE = {"tokenpak_version": "1.37.1", "pinned_docs_revision": DOCS}
 BASE = "tokenpak-1.37.1"
-META = b"Name: tokenpak\nVersion: 1.37.1\nRequires-Python: >=3.10\n"
+META = b"Name: tokenpak\nVersion: 1.37.1\nRequires-Python: >=3.11\n"
 SCRIPTS = b"[console_scripts]\ntokenpak=tokenpak.cli:main\ntokenpak-main=tokenpak.cli.main:main\n"
 GUIDE = "tokenpak doctor\n"
 REMOVE = "tokenpak uninstall --soft\npython -m pip uninstall tokenpak\n"
@@ -42,7 +42,7 @@ ADAPTERS = "| Package | Framework | Status |\n|---|---|---|\n" + "".join(
 )
 
 PYPROJECT = (
-    b'[project]\nname = "tokenpak"\nrequires-python = ">=3.10"\n\n'
+    b'[project]\nname = "tokenpak"\nrequires-python = ">=3.11"\n\n'
     b'[tool.setuptools.packages.find]\nwhere = ["."]\ninclude = ["tokenpak*"]\n'
     b'exclude = ["tokenpak.tests*", "tokenpak.sdk.*.tests*", "*.tests*"]\n\n'
     b"[tool.setuptools.package-data]\n"
@@ -101,7 +101,7 @@ def _fixture(
         "docs/roadmap.md": "## Latest published release: v1.37.0\n",
         "pyproject.toml": pyproject_bytes.decode(),
         "version.json": json.dumps(RELEASE),
-        ".github/workflows/release.yml": ' shape: [slim, dev, full]\n python-version: ["3.10", "3.11", "3.12", "3.13"]',
+        ".github/workflows/release.yml": ' shape: [slim, dev, full]\n python-version: ["3.11", "3.12", "3.13"]',
         "packages/README.md": ADAPTERS,
         **{f"packages/{name}/README.md": "Not published.\n" for name in gate.UNPUBLISHED},
         "sdk/package.json": npm,
@@ -198,7 +198,7 @@ def test_failed_checks_do_not_write_a_valid_receipt(tmp_path, monkeypatch, optio
         {"sdist_delta": {"tokenpak/__init__.py": b"different code"}},
         {"sdist_delta": {"tokenpak/version.json": None}},
         {"sdist_delta": {"PKG-INFO": META.replace(b"1.37.1", b"1.37.0")}},
-        {"sdist_delta": {"PKG-INFO": META.replace(b">=3.10", b">=3.12")}},
+        {"sdist_delta": {"PKG-INFO": META.replace(b">=3.11", b">=3.12")}},
         {"sdist_delta": {"PKG-INFO": b"Name: tokenpak\nVersion: 1.37.1\n"}},
         {
             "wheel_delta": {"tokenpak/cli.py": None},
@@ -208,7 +208,7 @@ def test_failed_checks_do_not_write_a_valid_receipt(tmp_path, monkeypatch, optio
             "wheel_delta": {"tokenpak/models/data/seed_catalog.json": None},
             "sdist_delta": {"tokenpak/models/data/seed_catalog.json": None},
         },
-        {"pyproject_bytes": PYPROJECT.replace(b">=3.10", b">=3.12")},
+        {"pyproject_bytes": PYPROJECT.replace(b">=3.11", b">=3.12")},
         {"sdist_delta": {"setup.py": b"different build"}},
         {"sdist_delta": {"../bad": b""}},
     ],
@@ -216,6 +216,23 @@ def test_failed_checks_do_not_write_a_valid_receipt(tmp_path, monkeypatch, optio
 def test_same_name_or_new_pin_does_not_hide_an_archive_mismatch(tmp_path, monkeypatch, delta):
     argv, _, out = _fixture(tmp_path, monkeypatch, **delta)
     assert gate.main(argv) == 2
+    assert not out.exists()
+
+
+def test_python_support_that_ended_needs_a_review(tmp_path, monkeypatch, capsys):
+    argv, _, out = _fixture(
+        tmp_path, monkeypatch, pyproject_bytes=PYPROJECT.replace(b">=3.11", b">=3.10")
+    )
+    assert gate.main(argv) == 2
+    assert "review Python support" in "".join(capsys.readouterr())
+    assert not out.exists()
+
+    (tmp_path / "matrix").mkdir()
+    argv, files, out = _fixture(tmp_path / "matrix", monkeypatch)
+    workflow = ".github/workflows/release.yml"
+    files[workflow] = files[workflow].replace('["3.11"', '["3.10", "3.11"')
+    assert gate.main(argv) == 2
+    assert "review test matrix" in "".join(capsys.readouterr())
     assert not out.exists()
 
 
@@ -353,6 +370,48 @@ def test_gate_fails_on_deliberate_stale_cli_examples_against_real_parser(tmp_pat
             assert any(item.endswith(cmd) for item in found)
 
 
+@pytest.mark.parametrize("path", gate.GUIDES)
+def test_each_checked_guide_of_this_tree_fits_the_commands_of_this_tree(path):
+    """A stale guide fails its pull request, not first the release."""
+    from tokenpak import _cli_core
+
+    text = (Path(gate.__file__).parents[2] / path).read_text(encoding="utf-8")
+    examples, errors = gate._examples(path, text, gate.UNPUBLISHED)
+    parser = _cli_core.build_parser()
+    errors += [
+        f"{location} {' '.join(args)}"
+        for location, args in examples
+        if args[0] in _cli_core.PRO_COMMANDS
+        or not worker._accepts(parser, args, verified_top_flags=frozenset({"--version"}))
+    ]
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["docs/MIGRATION_GUIDE.md", "docs/KNOWN_LIMITATIONS.md", "docs/errors.md", "docs/updating.md"],
+)
+@pytest.mark.parametrize("stale", ["tokenpak cache clear", "pip uninstall tokenpak"])
+def test_a_stale_command_in_a_newly_checked_guide_fails_the_gate(
+    tmp_path, monkeypatch, path, stale
+):
+    from tokenpak import _cli_core
+
+    argv, files, _ = _fixture(tmp_path, monkeypatch)
+    parser = _cli_core.build_parser()
+
+    def probe(*args):
+        return {"errors": []}, [
+            i for i, (_, words) in enumerate(args[6]) if not worker._accepts(parser, words)
+        ]
+
+    monkeypatch.setattr(gate, "_probe", probe)
+    assert gate.main(argv) == 0
+    files[path] = GUIDE + stale + "\n"
+    argv[argv.index("--output") + 1] = str(tmp_path / "second.json")
+    assert gate.main(argv) == 1
+
+
 def test_direct_examples_inline_examples_and_shell_syntax():
     source = (
         "$ tokenpak serve \\\n --port 1234 # comment\n"
@@ -367,6 +426,107 @@ def test_direct_examples_inline_examples_and_shell_syntax():
         ("guide:4", ["doctor", "--json"]),
     ]
     assert errors == []
+
+
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "python -m tokenpak",
+        "python3 -m tokenpak",
+        "python3.12 -P -m tokenpak",
+        "py -m tokenpak",
+        "py -3.12 -m tokenpak",
+        ".venv/bin/python -m tokenpak",
+        "/usr/local/bin/tokenpak",
+        "NAME=value tokenpak",
+        "uv run tokenpak",
+        "NAME='two words' OTHER= tokenpak",
+        "sudo env NAME=value python -m tokenpak",
+        "$ env NAME=value tokenpak",
+        "$env:NAME='two words'; tokenpak",
+        '$env:NAME = "value"; py -m tokenpak',
+    ],
+)
+def test_each_form_of_a_command_is_checked(lead, direct):
+    command = f"{lead} proxy --port 1"
+    unchecked = []
+    text = command if direct else f"- Use \x60{command}\x60 now."
+    assert gate._examples("guide", text, [], unchecked) == (
+        [("guide:1", ["proxy", "--port", "1"])],
+        [],
+    )
+    assert unchecked == []
+
+
+def test_inline_code_over_two_lines_is_checked():
+    text = (
+        "Run \x60tokenpak\ncache clear\x60 now.\n\n"
+        "A lone \x60 here.\n\ntokenpak doctor\n"
+        "\x60\x60\x60bash\necho \x60\ntokenpak status\n\x60\x60\x60\n"
+    )
+    assert gate._examples("guide", text, []) == (
+        [("guide:1", ["cache", "clear"]), ("guide:6", ["doctor"]), ("guide:9", ["status"])],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    "line", ['test: ["CMD", "tokenpak", "proxy"]', 'CMD ["tokenpak", "proxy"]']
+)
+def test_a_list_for_a_container_is_checked(line):
+    unchecked = []
+    assert gate._examples("guide", line, [], unchecked) == ([("guide:1", ["proxy"])], [])
+    assert unchecked == []
+
+
+def test_a_service_file_a_heading_and_a_log_file_are_checked():
+    text = (
+        "ExecStart=/usr/local/bin/tokenpak serve\n"
+        "### \x60tokenpak recipe create <name>\x60\n"
+        "NAME=1 tokenpak serve > file.log 2>&1\n"
+    )
+    found, errors = gate._examples("guide", text, [])
+    assert [args for _, args in found] == [["serve"], ["recipe", "create", "<name>"], ["serve"]]
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "nohup tokenpak proxy",
+        "cd folder && tokenpak proxy",
+        "# tokenpak proxy",
+        "Run \x60tokenpak doctor\x60 or tokenpak proxy.",
+        "Run \x60tokenpak",
+        "docker run image tokenpak proxy",
+        "uv run --with other tokenpak proxy",
+        'test: ["CMD", "tokenpak", status]',
+        'test: ["CMD", "tokenpak",',
+        "python -m tokenpak.proxy.server",
+        '"command": "tokenpak proxy"',
+    ],
+)
+def test_a_command_that_is_not_checked_is_reported(tmp_path, monkeypatch, capsys, line):
+    line += " protocol" * line.endswith("tokenpak")
+    argv, files, _ = _fixture(tmp_path, monkeypatch)
+    files["docs/errors.md"] = GUIDE + line + "\n"
+    assert gate.main(argv) == 0
+    number = len(files["docs/errors.md"].splitlines())
+    expected = f"docs/errors.md:{number} {line}"
+    assert expected in capsys.readouterr().err
+    report = json.loads(Path(argv[argv.index("--output") + 1]).read_text(encoding="utf-8"))
+    assert report["unchecked_examples"] == [expected]
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["from tokenpak import Block", "journalctl -u tokenpak -f", "pip install tokenpak"],
+)
+def test_other_uses_of_the_name_are_not_reported(line):
+    unchecked = []
+    gate._examples("guide", line, [], unchecked)
+    assert unchecked == []
 
 
 @pytest.mark.parametrize(
@@ -836,6 +996,8 @@ def _probe(tmp_path, monkeypatch, changes):
                 "python": "3.12.11",
                 "system": "Windows",
                 "guard_flat_low_to_high": ["spend_guard", "tip_spend_guard"],
+                "setting_precedence": {"setting": ["variable", "file"]},
+                "supported_combinations": {"linux": ["codex"]},
                 "examples_checked": 1,
                 "unsupported": [],
                 "errors": [],
@@ -845,7 +1007,7 @@ def _probe(tmp_path, monkeypatch, changes):
 
     monkeypatch.setattr(subprocess, "check_output", child)
     return gate._probe(
-        python, archive, {"sha256": "1" * 64}, "1.37.1", ">=3.10", {}, [("guide:1", ["doctor"])]
+        python, archive, {"sha256": "1" * 64}, "1.37.1", ">=3.11", {}, [("guide:1", ["doctor"])]
     )
 
 
@@ -858,6 +1020,73 @@ def test_subprocess_has_nothing_from_operator_env(tmp_path, monkeypatch):
 def test_malformed_or_skipped_evidence(tmp_path, monkeypatch, bad, field):
     with pytest.raises(ValueError, match="installed probe"):
         _probe(tmp_path, monkeypatch, {field: bad})
+
+
+@pytest.mark.parametrize("field", ["setting_precedence", "supported_combinations"])
+@pytest.mark.parametrize(
+    "bad", [*BAD, *({"linux": names} for names in [*BAD, ["a", "a"], [1], ["\ud800"]])]
+)
+def test_the_manifest_needs_the_supported_combinations_and_the_precedence(
+    tmp_path, monkeypatch, field, bad
+):
+    assert _probe(tmp_path, monkeypatch, {})[0]["supported_combinations"] == {"linux": ["codex"]}
+    with pytest.raises(ValueError, match="installed probe"):
+        _probe(tmp_path, monkeypatch, {field: bad})
+
+
+def test_the_setting_precedence_is_the_one_of_the_proxy(tmp_path, monkeypatch):
+    from tokenpak.proxy import config
+
+    monkeypatch.setenv("TOKENPAK_MODE", "of-the-user")
+    monkeypatch.setattr(config, "ACTIVE_PROFILE", config.ACTIVE_PROFILE)
+    found = worker._setting_precedence(tmp_path)
+    assert found["setting"] == [
+        "variable of the setting",
+        "TOKENPAK_PROFILE",
+        "configuration file",
+        "profile in the configuration file",
+        "built-in default",
+    ]
+    assert os.environ["TOKENPAK_MODE"] == "of-the-user"
+
+
+def test_another_precedence_of_the_proxy_changes_the_manifest(tmp_path, monkeypatch):
+    from tokenpak.proxy import config
+
+    monkeypatch.setattr(config, "ACTIVE_PROFILE", config.ACTIVE_PROFILE)
+    monkeypatch.setattr(config, "_profile_goes_before_file", lambda name: False)
+    found = worker._setting_precedence(tmp_path)["setting"]
+    assert found.index("configuration file") < found.index("TOKENPAK_PROFILE")
+
+
+def test_the_supported_combinations_are_those_of_the_code_and_the_guides(monkeypatch):
+    from tokenpak.cli.commands.integrate import INTEGRATIONS
+    from tokenpak.platform import process
+
+    found = worker._supported_combinations()
+    assert {"claude-code", "codex", "cursor"} <= set(found["linux"])
+    assert all(names == [item.key for item in INTEGRATIONS] for names in found.values())
+    labels = []
+    for name in ("linux", "darwin", "win32"):
+        monkeypatch.setattr(process.sys, "platform", name)
+        labels.append(process.current_platform())
+    assert list(found) == labels
+    docs = Path(gate.__file__).parents[2] / "docs"
+    for guide, start in (("install-guide.md", "- **OS:**"), ("DEPLOYMENT.md", "| OS |")):
+        (line,) = [
+            line
+            for line in (docs / guide).read_text(encoding="utf-8").splitlines()
+            if line.startswith(start)
+        ]
+        assert set(re.findall(r"linux|macos|windows", line.lower())) == set(found), guide
+
+
+def test_the_probe_ran_on_a_supported_python(tmp_path, monkeypatch):
+    for python in ("3.11.0", "3.13.9"):
+        assert _probe(tmp_path, monkeypatch, {"python": python})[1] == []
+    for python in ("3.10.14", "3.14.0"):
+        with pytest.raises(ValueError, match="installed probe"):
+            _probe(tmp_path, monkeypatch, {"python": python})
 
 
 @pytest.mark.parametrize("bad", [[-1], [False], [1], [1.5], None, {}])
@@ -913,7 +1142,7 @@ def test_mismatched_install_is_rejected(tmp_path, monkeypatch, failure):
     if failure == "duplicate":
         entries.append(entries[0])
     meta = Message()
-    meta["Requires-Python"] = ">=3.12" if failure == "requires_python" else ">=3.10"
+    meta["Requires-Python"] = ">=3.12" if failure == "requires_python" else ">=3.11"
     dist = SimpleNamespace(
         version="1.37.0" if failure == "version" else "1.37.1",
         metadata=meta,
@@ -926,7 +1155,7 @@ def test_mismatched_install_is_rejected(tmp_path, monkeypatch, failure):
         worker._installed(
             {
                 "version": "1.37.1",
-                "requires_python": ">=3.10",
+                "requires_python": ">=3.11",
                 "artifact": str(archive),
                 "sha256": "1" * 64,
                 "payload": {"tokenpak/__init__.py": hashlib.sha256(b"").hexdigest()},

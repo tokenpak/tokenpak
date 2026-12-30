@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from tokenpak._paths import sqlite_uri
 from tokenpak.context.codec import HandoffCodecError
 from tokenpak.context.store import ChunkManifestEntry, ContextStore
 from tokenpak.core.atomic_config_io import SymlinkPolicy, atomic_write_text, locked
@@ -658,7 +659,7 @@ def _load_store_revoked_manifest_ids(db_path: Path) -> Optional[frozenset[str]]:
     if _is_link_or_junction(db_path):
         return None
     try:
-        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        uri = sqlite_uri(db_path.resolve(), "mode=ro")
         conn = sqlite3.connect(uri, uri=True, timeout=1.0)
         try:
             rows = conn.execute(

@@ -8,7 +8,7 @@ Get TokenPak running in under 5 minutes.
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11+
 - An existing authenticated LLM client (Codex, Claude Code, an SDK, etc.)
 
 Provider API keys and explicit model overrides are optional client-specific
@@ -148,6 +148,11 @@ You can also configure a client manually:
  When the local proxy is healthy, the TokenPak launcher supplies the base-URL
  override for this invocation. Codex retains ownership of its OAuth login and
  selected/default model.
+
+ Codex CLI 0.119.0 and later
+ [ignore `OPENAI_BASE_URL`](https://github.com/openai/codex/pull/16720). If you set
+ only this variable and use such a version, your requests do not go through
+ TokenPak. For a plain `codex`, see the manual way in `tokenpak integrate codex`.
 
 === "Any HTTP client"
  Replace your provider base URL with `http://localhost:8766`, keeping any path

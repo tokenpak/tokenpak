@@ -8,20 +8,24 @@ The handoff commands have their own markers in ``tests/proxy/test_handoff_check.
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import io
 import json
 import sqlite3
 from contextlib import closing
 from datetime import date
+from pathlib import Path
 
 import pytest
 
-from tokenpak import _cli_core
+from tokenpak import _cli_core, models
 from tokenpak.cli.commands import cost as cost_command
 from tokenpak.cli.commands.telemetry import _FIELDS, cmd_telemetry_export
 from tokenpak.proxy import _retention_policy
+from tokenpak.security import dlp as dlp_rules
 from tokenpak.security import retention_policy
+from tokenpak.security.dlp import DLPScanner
 from tokenpak.telemetry.models import Cost, TelemetryEvent, Usage
 from tokenpak.telemetry.storage import TelemetryDB
 
@@ -130,6 +134,194 @@ def test_each_high_confidence_severity_counts(rule):
         "ssn": "123-45-" + "6789",
     }[rule]
     assert f"[REDACTED:{rule}]" in retention_policy._redact_export_text(f"bot {text}")
+
+
+def fixed_starts():
+    """A made-up key for each start that a rule knows, and more of the same format."""
+    from tests.security.test_dlp import FORMATS
+
+    words = {
+        needle.decode(): rule.rule_id
+        for rule in dlp_rules._RULES
+        if rule.pattern.pattern.startswith(dlp_rules._START)
+        for needle in rule.needles
+    }
+    keys = [
+        (key, rule) for form, key, rule in FORMATS if form == "{}" and key.startswith(tuple(words))
+    ]
+    keys += [
+        (word + "0a1b2c3d" * 8, "service-token")
+        for word in words
+        if word in ("do" + "o_v1_", "do" + "r_v1_")
+    ]
+    begin = "-" * 5 + "BEGIN " + "PRIVATE KEY" + "-" * 5
+    block = begin + "\n" + "Ab1+" * 40 + "\n" + begin.replace("BEGIN", "END")
+    keys.append((base64.b64encode(block.encode()).decode(), "private-key-block"))
+    missing = [word for word in words if not any(key.startswith(word) for key, _ in keys)]
+    assert missing == []
+    return keys
+
+
+#: What people put between the parts of a name.
+SEPARATORS = ["_", "-", "/", ":", ".", "@", "__", "_-", " ", "|", "+", "#"]
+
+
+@pytest.mark.parametrize("separator", SEPARATORS)
+def test_a_key_in_a_name_is_hidden_after_and_before_each_separator(separator):
+    """A failure names the rule and never prints the key."""
+    wrong = []
+    for number, (key, rule) in enumerate(fixed_starts()):
+        for before, after in (("claude_4", ""), ("claude-4", "x"), ("", "prod")):
+            name = (before and before + separator) + key + (after and separator + after)
+            row = retention_policy._redact_export_row({"model": name})
+            value = retention_policy._redact_export_value({"note": [name], name: 1})
+            shown = [row["model"], value["note"][0], list(value)[1]]
+            # Of a key with an open end, the text after it can belong to it.
+            clean = all(
+                f"[REDACTED:{rule}]" in text
+                and text.startswith(before)
+                and not any(key[at : at + 12] in text for at in range(0, len(key) - 11, 4))
+                for text in shown
+            )
+            if not clean:
+                wrong.append((number, rule, before, after))
+    assert wrong == []
+
+
+def test_a_joined_key_with_an_escape_or_a_great_length_is_hidden():
+    from tests.security.test_dlp import _jwt
+
+    aws, github = AWS, GITHUB
+    escaped = "m_\\u0041" + aws[1:]
+    long = "m_sk-" + "proj-" + "aB3x" * 2000
+    token = _jwt()  # After a word with the same start, also a very long one.
+    for before in ("m_eyJx_", "eyJ_" * 1000):
+        text = retention_policy._redact_export_text(before + token)
+        hidden_token = token[-12:] not in text and "[REDACTED:jwt-token]" in text
+        assert hidden_token
+    texts = [escaped, f"{aws}_{github}_{aws}", long, f"x_{aws} y_{github}"]
+    shown = [retention_policy._redact_export_text(text) for text in texts]
+    hidden = "[REDACTED:aws-access-key]", "[REDACTED:github-token]"
+    right = [
+        shown[0] == hidden[0],
+        shown[1].startswith(f"{hidden[0]}_{hidden[1]}") and aws not in shown[1],
+        shown[2] == "m_[REDACTED:openai-api-key]",
+        shown[3] == f"x_{hidden[0]} y_{hidden[1]}",
+    ]
+    assert right == [True] * 4
+
+
+def test_a_key_in_a_name_in_lower_case_is_hidden():
+    """The ingest stores a provider so."""
+    wrong = []
+    starts = {word.lower() for word, _rule, _length in retention_policy._KEY_STARTS}
+    for number, (key, rule) in enumerate(fixed_starts()):
+        if rule == "private-key-block":
+            continue  # Nobody can read it from its Base64 text in lower case.
+        assert key.lower().startswith(tuple(starts))
+        for name in ("{}", "team_{}", "team/{}", "{}_prod", "a-{}-b"):
+            shown = retention_policy._redact_export_text(name.format(key).lower())
+            if f"[REDACTED:{rule}]" not in shown or key.lower()[4:16] in shown:
+                wrong.append((number, rule, name))
+    assert wrong == []
+
+
+def test_a_long_record_hides_a_key_in_lower_case_and_keeps_its_bytes():
+    low = AWS.lower()
+    message = 'say "hi"\\n\u00e9 ' * 80
+    record = {"z": 1.50, "a": [1e3, None, True], "text": message, "p": "openai", "n": 10**30}
+    ordinary = [
+        json.dumps(record),
+        json.dumps(record, indent=3, ensure_ascii=False),
+        json.dumps(record, separators=(",", ":")) + " \n",
+        '{"b":1.0,  "a" : 1E+2, "a":0.10, "asia": "asiapacificnortheast \\u00e9\\/", "t": "'
+        + "eyj sg. " * 90
+        + '"}',
+    ]
+    same = [retention_policy._redact_export_text(text) == text for text in ordinary]
+    assert same == [True] * 4
+    for text in ordinary:
+        for joined, shown in (
+            (f"team_{low}", "team_[REDACTED:aws-access-key]"),
+            (low, "[REDACTED:aws-access-key]"),
+        ):
+            for form in ('"q": "{}",', '"{}": 1,', '"q": ["{}"],'):
+                given, wanted = (
+                    text.replace("{", "{" + form.replace("{}", name), 1) for name in (joined, shown)
+                )
+                right = retention_policy._redact_export_text(given) == wanted
+                assert right
+    # Also after an escape. A text that is no record stays, and so does a long value.
+    escaped = retention_policy._redact_export_text(json.dumps({**record, "q": f"x\n{low}"}))
+    assert json.loads(escaped)["q"] == "x\n[REDACTED:aws-access-key]"
+    for text in ("w " * 300 + low, "{" + "w " * 300 + low, json.dumps(["w " * 300 + low])):
+        same = retention_policy._redact_export_text(text) == text
+        assert same
+
+
+def test_ordinary_names_stay():
+    catalogue = json.loads(
+        (Path(models.__file__).parent / "data" / "seed_catalog.json").read_text(encoding="utf-8")
+    )
+    found = set()
+    stack = [catalogue]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack += [*item, *item.values()]
+        elif isinstance(item, list):
+            stack += item
+        elif isinstance(item, str):
+            found.add(item)
+    assert len(found) > 100 and "claude-haiku-4-5" in found
+    joined = {
+        f"{a}{separator}{name}"
+        for name in found
+        for a in ("my", "team_1")
+        for separator in "_-/:.@"
+    }
+    under = {name.replace("-", "_") for name in found}
+    more = {
+        *(
+            "my_agent",
+            "task_runner_7",
+            "AKIA_team",
+            "xai-grok_4",
+            "model_xai-grok-4-fast",
+            "my_hf_model",
+        ),
+        *(
+            "npm_build_agent",
+            "agent_sk-learn",
+            "bot_ghp_reader",
+            "team_SG.east",
+            "gsk_llama-3_3-70b",
+        ),
+        *("hf_mirror_deepseek-r1-distill-llama-70b", "signed X-Amz-Credential=" + "ASIA" + AWS[4:]),
+    }
+    more |= {
+        "asia-northeast1",
+        "asiapacific",
+        "asia_pacific_southeast_1",
+        "asiapacificnortheast",
+        "sg.team.model",
+    }
+    more |= {name.lower() for name in found | joined | under | more if "Credential" not in name}
+    changed = [
+        name
+        for name in sorted(found | joined | under | more)
+        if retention_policy._redact_export_text(name) != name
+    ]
+    assert changed == []
+
+
+def test_the_scan_of_a_request_does_not_change():
+    """There, a long random text can have the start of a key after "_" by chance."""
+    for mode in ("block-keys", "redact"):
+        scanner = DLPScanner(mode=mode)
+        for name in (f"claude_{AWS}", f"claude_{GITHUB}", f"{AWS}_prod"):
+            untouched = scanner.scan(name) == [] and scanner.redact(name) == name
+            assert untouched
 
 
 def test_the_filter_in_the_telemetry_header_is_a_name_too(tmp_path, capsys):

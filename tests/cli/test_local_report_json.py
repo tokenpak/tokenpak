@@ -17,6 +17,9 @@ import pytest
 from tokenpak.cli.forecast import get_burn_rate
 from tokenpak.telemetry.budget import BudgetTracker
 
+#: Many real processes: more than 30 seconds on a busy computer.
+pytestmark = pytest.mark.timeout(120)
+
 
 def run_cli(home: Path, *args: str, code: int = 0, **extra: str) -> str:
     return run(home, *args, code=code, **extra).stdout

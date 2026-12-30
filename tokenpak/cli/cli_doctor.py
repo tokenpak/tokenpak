@@ -60,11 +60,11 @@ def cmd_doctor(args):
 
     # Check 1: Python version
     py_version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    if sys.version_info >= (3, 10):
+    if sys.version_info >= (3, 11):
         print(Colors.ok(f"Python version      {py_version} — OK"))
         results["pass"] += 1
     else:
-        print(Colors.fail(f"Python version      {py_version} — requires ≥3.10"))
+        print(Colors.fail(f"Python version      {py_version} — requires ≥3.11"))
         results["fail"] += 1
 
     # Check 2: Config file

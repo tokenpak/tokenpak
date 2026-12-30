@@ -41,8 +41,14 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
+from tokenpak.core._csv_cells import _csv_row
 from tokenpak.core._local_http_guard import _file_name_part, _LocalHttpGuard
-from tokenpak.security.retention_policy import _redact_export_row
+from tokenpak.security.retention_policy import (
+    _EXPORT_ID_FIELDS,
+    _redact_export_row,
+    _redact_export_value,
+)
+from tokenpak.telemetry._slash_redirect import _NoSecretInSlashRedirect
 from tokenpak.vault import _entries
 
 logger = logging.getLogger(__name__)
@@ -434,8 +440,12 @@ def query_entries(
     end_date: str = Query(..., description="End date YYYY-MM-DD"),
     limit: Optional[int] = Query(None, ge=1, le=10000, description="Max entries to return"),
 ) -> dict[str, Any]:
-    """Return all entries for a date range."""
-    entries = _store.read_entries(start_date, end_date, limit=limit)
+    """Return all entries for a date range, without a secret in their texts."""
+    ids = _EXPORT_ID_FIELDS | {"id"}
+    entries = [
+        _redact_export_value(entry, keep=ids)
+        for entry in _store.read_entries(start_date, end_date, limit=limit)
+    ]
     return {"status": "ok", "count": len(entries), "entries": entries}
 
 
@@ -470,7 +480,7 @@ def query_top_users(
     limit: int = Query(10, ge=1, le=100, description="Max users to return"),
 ) -> dict[str, Any]:
     """Return top agents by request count."""
-    users = _store.top_users(date, limit=limit)
+    users = [_redact_export_row(row) for row in _store.top_users(date, limit=limit)]
     return {"status": "ok", "date": date, "users": users}
 
 
@@ -489,7 +499,7 @@ def query_compression_ratio(
     date: str = Query(..., description="Date YYYY-MM-DD"),
 ) -> dict[str, Any]:
     """Return average compression ratio per agent."""
-    ratios = _store.compression_ratios(date)
+    ratios = [_redact_export_row(row) for row in _store.compression_ratios(date)]
     return {"status": "ok", "date": date, "compression": ratios}
 
 
@@ -513,7 +523,8 @@ def query_export(body: ExportRequest) -> StreamingResponse:
     writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     for entry in entries:
-        writer.writerow(_redact_export_row({k: entry.get(k, "") for k in fieldnames}))
+        row = _redact_export_row({k: entry.get(k, "") for k in fieldnames})
+        writer.writerow(dict(zip(row, _csv_row(row.values()))))
     output.seek(0)
     filename = _file_name_part(f"tokenpak-export-{body.start_date}-to-{body.end_date}") + ".csv"
     return StreamingResponse(
@@ -537,6 +548,8 @@ def create_query_app(prefix: str = "") -> Any:
         version="5.0.0",
         description="Phase 5B: Agent usage data query and analysis",
     )
+    # Behind the guard: the one that is added last is the first to see a request.
+    app.add_middleware(_NoSecretInSlashRedirect)
     app.add_middleware(_LocalHttpGuard)
     app.include_router(router, prefix=prefix)
 

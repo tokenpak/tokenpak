@@ -18,6 +18,9 @@ from tokenpak.cli.exit_codes import EXIT_FAILURE, EXIT_NO_DATA
 from tokenpak.proxy._monitor_usage import count, measurement, recorded_usage
 from tokenpak.proxy.cache_audit import run_cache_audit
 
+#: Many real processes: more than 30 seconds on a busy computer.
+pytestmark = pytest.mark.timeout(120)
+
 
 def _cli(home: Path, *args: str, encoding="utf-8", stdin=b"", env_changes=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENPAK_")}

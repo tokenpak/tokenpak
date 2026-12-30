@@ -1,7 +1,7 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-29T19:34:40Z",
-  "package_version": "1.39.2",
+  "generated_at": "2026-12-30T04:51:35Z",
+  "package_version": "1.40.0",
   "symbols": [
     {
       "module": "tokenpak",
@@ -774,6 +774,10 @@
     {
       "module": "tokenpak.cli.commands.budget",
       "name": "spend_view"
+    },
+    {
+      "module": "tokenpak.cli.commands.budget",
+      "name": "sqlite_uri"
     },
     {
       "module": "tokenpak.cli.commands.budget",
@@ -1782,6 +1786,10 @@
     {
       "module": "tokenpak.cli.commands.savings",
       "name": "run_savings_cmd"
+    },
+    {
+      "module": "tokenpak.cli.commands.savings",
+      "name": "sum_sql"
     },
     {
       "module": "tokenpak.cli.commands.serve",
@@ -9074,6 +9082,10 @@
     {
       "module": "tokenpak.orchestration.triggers.daemon",
       "name": "match_event"
+    },
+    {
+      "module": "tokenpak.orchestration.triggers.daemon",
+      "name": "total_sql"
     },
     {
       "module": "tokenpak.orchestration.triggers.matcher",
@@ -19092,6 +19104,10 @@
       "name": "get_cost_tracker"
     },
     {
+      "module": "tokenpak.telemetry.cost_tracker",
+      "name": "sum_sql"
+    },
+    {
       "module": "tokenpak.telemetry.costs",
       "name": "AlertLevel"
     },
@@ -19486,6 +19502,10 @@
     {
       "module": "tokenpak.telemetry.milestones",
       "name": "get_savings_summary"
+    },
+    {
+      "module": "tokenpak.telemetry.milestones",
+      "name": "sum_sql"
     },
     {
       "module": "tokenpak.telemetry.miss_detector",
@@ -20148,6 +20168,10 @@
       "name": "TYPE_CHECKING"
     },
     {
+      "module": "tokenpak.telemetry.prometheus",
+      "name": "sum_sql"
+    },
+    {
       "module": "tokenpak.telemetry.proxy_collector",
       "name": "RequestStats"
     },
@@ -20178,6 +20202,10 @@
     {
       "module": "tokenpak.telemetry.proxy_storage",
       "name": "get_telemetry_storage"
+    },
+    {
+      "module": "tokenpak.telemetry.proxy_storage",
+      "name": "sum_sql"
     },
     {
       "module": "tokenpak.telemetry.proxy_trace_integration",
@@ -20852,6 +20880,10 @@
       "name": "TelemetryDB"
     },
     {
+      "module": "tokenpak.telemetry.rollups",
+      "name": "sum_sql"
+    },
+    {
       "module": "tokenpak.telemetry.savings",
       "name": "SourceSummary"
     },
@@ -21132,6 +21164,10 @@
       "name": "Usage"
     },
     {
+      "module": "tokenpak.telemetry.storage",
+      "name": "sum_sql"
+    },
+    {
       "module": "tokenpak.telemetry.storage_base",
       "name": "TelemetryDBBase"
     },
@@ -21158,6 +21194,10 @@
     {
       "module": "tokenpak.telemetry.storage_rollups",
       "name": "RollupsMixin"
+    },
+    {
+      "module": "tokenpak.telemetry.storage_rollups",
+      "name": "sum_sql"
     },
     {
       "module": "tokenpak.telemetry.storage_segments",

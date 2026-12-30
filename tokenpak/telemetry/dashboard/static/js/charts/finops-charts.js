@@ -13,6 +13,9 @@
 
   const C = window.TokenPakCharts;
 
+  // The server hid a secret in this name of the row. A filter with the shown name finds nothing.
+  const isHidden = (row, key) => (row.hidden_names || []).includes(key);
+
   function applyFilter(key, value) {
     const url = new URL(window.location.href);
     url.searchParams.set(key, value);
@@ -182,8 +185,8 @@
       },
       onClick(evt, elements) {
         if (!elements.length) return;
-        const provider = labels[elements[0].index];
-        applyFilter('provider', provider);
+        const { index } = elements[0];
+        if (!isHidden(sorted[index], 'provider')) applyFilter('provider', labels[index]);
       }
     });
 
@@ -220,7 +223,9 @@
         <div class="tooltip-row"><span class="tooltip-label">Avg/req:</span><span class="tooltip-value">${C.formatCurrency(avgCost)}</span></div>
         <div class="tooltip-action" style="margin-top:8px;color:var(--color-primary);font-size:11px;cursor:pointer;">Filter to provider →</div>
       `;
-      el.querySelector('.tooltip-action').onclick = () => applyFilter('provider', row.provider || '');
+      const action = el.querySelector('.tooltip-action');
+      if (isHidden(row, 'provider')) action.remove();
+      else action.onclick = () => applyFilter('provider', row.provider || '');
       el.style.opacity = '1';
       el.style.pointerEvents = 'auto';
       el.style.left = (chart.canvas.offsetLeft + tooltip.caretX + 12) + 'px';
@@ -278,8 +283,9 @@
       },
       onClick(evt, elements) {
         if (!elements.length) return;
-        const model = sorted[elements[0].index]?.model;
-        if (model) applyFilter('model', model);
+        const row = sorted[elements[0].index];
+        const model = row?.model;
+        if (model && !isHidden(row, 'model')) applyFilter('model', model);
       }
     });
 
@@ -315,7 +321,9 @@
         ${compression > 0 ? `<div class="tooltip-row positive"><span class="tooltip-label">Compression:</span><span class="tooltip-value">${C.formatPercent(compression * 100)}</span></div>` : ''}
         <div class="tooltip-action" style="margin-top:8px;color:var(--color-primary);font-size:11px;cursor:pointer;">Filter to model →</div>
       `;
-      el.querySelector('.tooltip-action').onclick = () => applyFilter('model', row.model || '');
+      const action = el.querySelector('.tooltip-action');
+      if (isHidden(row, 'model')) action.remove();
+      else action.onclick = () => applyFilter('model', row.model || '');
       el.style.opacity = '1';
       el.style.pointerEvents = 'auto';
       el.style.left = (chart.canvas.offsetLeft + tooltip.caretX + 12) + 'px';
@@ -489,7 +497,7 @@
         onClick(event, elements) {
           if (elements.length) {
             const idx = elements[0].index;
-            applyFilter('model', sorted[idx].model || sorted[idx].name || '');
+            if (!isHidden(sorted[idx], 'model')) applyFilter('model', sorted[idx].model || sorted[idx].name || '');
           }
         },
       },

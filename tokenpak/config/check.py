@@ -14,7 +14,6 @@ __all__: list[str] = []
 
 import difflib
 import importlib.util
-import math
 import os
 import re
 import sys
@@ -30,7 +29,7 @@ from typing import Any, NamedTuple
 from tokenpak.core._dlp_mode import _DLP_MODES
 from tokenpak.core._handoff_mode import HANDOFF_MODES, HANDOFF_VARIABLE, resolve_handoff_mode
 from tokenpak.core._reroute_mode import REROUTE_VARIABLE, resolve_reroute_mode
-from tokenpak.core.config_loader import GUARD_SECTIONS, _deep_get
+from tokenpak.core.config_loader import GUARD_SECTIONS, _deep_get, limit_number, plain_number
 
 #: Settings that a running proxy reads again for each use.
 LIVE_SWITCHES = (
@@ -44,6 +43,7 @@ LIVE_SWITCHES = (
 _MORE: dict[str, object] = {
     "budget_total_tokens": 100_000,
     "capsule_builder.enabled": False,
+    "estimate_pairs.enabled": False,
     "failover.chain": [],
     "failover.enabled": False,
     "features.capsule_hot_window": 12,
@@ -417,11 +417,16 @@ def _wrong_numbers(environ: Mapping[str, str]) -> list[Problem]:
         value = environ.get(name)
         if value is None or (can_be_empty and not value.strip()):
             continue
+        kind = "a whole number" if type_ is int else "a number"
         try:
             type_(value)
         except ValueError:
-            kind = "a whole number" if type_ is int else "a number"
             problems.append(Problem(True, name, f"must be {kind}."))
+            continue
+        if name.startswith(("TOKENPAK_GUARD_", "TOKENPAK_SPEND_GUARD_")):
+            number = plain_number(value, type_)
+            if number is None or number < 0:
+                problems.append(Problem(True, name, f"must be {kind}, 0 or more."))
     return problems
 
 
@@ -548,15 +553,10 @@ def _wrong(name: str, value: object, default: object) -> str:
         return "" if simple and str(value).lower() in words else "must be true or false."
     if isinstance(default, (int, float)):
         kind = "a whole number" if isinstance(default, int) else "a number"
-        try:
-            number = float(value) if isinstance(value, (int, float, str)) else math.nan
-            if isinstance(value, bool) or not math.isfinite(number):
-                return f"must be {kind}."
-            if isinstance(default, int) and int(value) != number:  # type: ignore[call-overload]
-                return f"must be {kind}."
-        except (OverflowError, ValueError):
+        if plain_number(value, type(default)) is None:
             return f"must be {kind}."
-        return "must be 0 or more." if name.startswith(GUARD_SECTIONS) and number < 0 else ""
+        guard = name.startswith(GUARD_SECTIONS)
+        return "must be 0 or more." if guard and limit_number(name, value) is None else ""
     if isinstance(default, list):
         return "" if isinstance(value, list) else "must be a list."
     return "must be one value." if isinstance(value, (dict, list)) else ""
@@ -664,7 +664,9 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
                 section: {k: v for k, v in settings if _flat(f"{section}.{k}") not in wrong_names}
             }
         try:
-            policy.load_config(raw_config=guard)
+            for name, text in policy.low_hard_stops(policy.load_config(raw_config=guard)):
+                named = (section for section in GUARD_SECTIONS if name in (data.get(section) or {}))
+                add(False, f"{next(named, GUARD_SECTIONS[-1])}.{name}", text)
         except (OverflowError, TypeError, ValueError) as exc:
             add(True, "spend_guard", str(exc))
     problems = [*found.values(), *_not_used(without_effect, UNUSED)]
@@ -685,10 +687,12 @@ def check_file(path: Path) -> list[Problem]:
     older = _config_json_path()
     path = path.resolve()
     if older.exists() and path != older.resolve() and path == config_read_path().resolve():
-        # The guard uses the settings of both files.
+        # The guard uses the settings of both files. So a hard stop can be below a hold of
+        # the other file, or not be below the one that counts.
+        problems = [old for old in problems if "counts as written" not in old.text]
         for problem in check_settings(with_guard_settings(data, _read(older))):
-            if problem.error and _flat(problem.name) not in {
-                _flat(old.name) for old in problems if old.error
-            }:
+            if (problem.error or "counts as written" in problem.text) and _flat(
+                problem.name
+            ) not in {_flat(old.name) for old in problems if old.error}:
                 problems.insert(0, problem._replace(text=f"{problem.text} See also {older}."))
     return problems

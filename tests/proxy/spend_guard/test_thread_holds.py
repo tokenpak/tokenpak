@@ -24,6 +24,7 @@ from tests.proxy.spend_guard.test_reroute_limit_precedence import (
     _isolated,  # noqa: F401
     _Rig,
 )
+from tokenpak.proxy.tokenpak_guard import orchestrator
 
 pytestmark = pytest.mark.needs_proxy
 
@@ -131,6 +132,8 @@ def _error(response: httpx.Response) -> dict[str, Any]:
 def client(tmp_path, monkeypatch: pytest.MonkeyPatch, reservations: str):
     monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    # The guard marks overdue holds every five minutes, which can be during any test.
+    monkeypatch.setattr(orchestrator, "_LAST_EXPIRE_SWEEP", time.time())
     made: list[_Rig] = []
     clients: list[_Client] = []
 
@@ -188,6 +191,32 @@ def test_each_open_hold_gets_only_the_answer_of_its_own_thread(client, kind):
     assert c.answer(LEAD, "yes").status_code == 200
     assert ["Question of agent-b" in c.sent[0], "Question of lead" in c.sent[1]] == [True, True]
     assert len(c.sent) == 2
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
+@pytest.mark.parametrize("answer", ["yes", ALLOW, "no", "[TPK: cancel]"])
+def test_two_open_holds_of_claude_code(client, answer, late):
+    """Two conversations are two sessions. A sub-agent of one gets no hold and answers neither."""
+    c = client("claude")
+    sessions = {name: [("X-Claude-Code-Session-Id", name)] for name in (LEAD, "other")}
+    held = {
+        name: _error(c.post(c.body("Question.", large="same"), headers))["pending_id"]
+        for name, headers in sessions.items()
+    }
+    assert held[LEAD] != held["other"]
+    if late:
+        c.expire()
+    for name, headers in sessions.items():
+        agent = [*headers, ("X-Claude-Code-Agent-Id", A)]
+        assert _error(c.post(c.body("Question.", large="same"), agent))["pending_id"] is None
+        c.answer(LEAD, answer, large="same", headers=agent)
+    assert (c.status(), c.sent) == (dict.fromkeys(held.values(), "pending"), [])
+    approved = answer in ("yes", ALLOW)
+    for count, (name, other) in enumerate(((LEAD, "pending"), ("other", None)), 1):
+        assert c.post(c.body(answer), sessions[name]).status_code == 200
+        assert c.status()[held[name]] == ("consumed" if approved else "discarded")
+        assert other is None or c.status()[held["other"]] == other
+        assert len(c.sent) == (count if approved else 0)
 
 
 @pytest.mark.parametrize("kind", CLIENTS[:2])

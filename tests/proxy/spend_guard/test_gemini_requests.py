@@ -106,7 +106,7 @@ def proxy(tmp_path, monkeypatch):
         transport=httpx.MockTransport(provider)
     )
 
-    def send(*contents, url=PLAIN, **more):
+    def send(*contents, url=PLAIN, headers={"X-TokenPak-Session": "fixture"}, **more):
         raw = json.dumps({"contents": list(contents), **more}).encode()
         handler = object.__new__(server._ProxyHandler)
         handler.server = SimpleNamespace(proxy_server=running)
@@ -115,7 +115,7 @@ def proxy(tmp_path, monkeypatch):
             "Content-Type": "application/json",
             "Content-Length": str(len(raw)),
             "Authorization": "Bearer synthetic-only",
-            "X-TokenPak-Session": "fixture",
+            **headers,
         }.items():
             handler.headers[key] = value
         handler.path, handler.client_address = url, ("127.0.0.1", 12345)
@@ -129,7 +129,11 @@ def proxy(tmp_path, monkeypatch):
         return statuses[-1], handler.wfile.getvalue()
 
     yield SimpleNamespace(
-        send=send, sent=sent, counted=counted, ledger=str(tmp_path / "monitor.db")
+        send=send,
+        sent=sent,
+        counted=counted,
+        ledger=str(tmp_path / "monitor.db"),
+        guard=str(tmp_path / "guard.db"),
     )
     running.stop()
     assert monitor_module._stop_db_write_queue(timeout=3)
@@ -150,6 +154,45 @@ def test_a_large_request_waits_for_a_yes(proxy, url, merged):
     reply = [user(LARGE, "yes")] if merged else [user(LARGE), user("yes")]
     assert proxy.send(*reply, url=url)[0] == 200
     assert proxy.sent == [{"contents": [user(LARGE)]}]
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [({}, {}), ({"X-Goog-Api-Client": "a"}, {"X-Goog-Api-Client": "b"})],
+    ids=["none", "client_name"],
+)
+@pytest.mark.parametrize("answer", ["yes", "[TPK: allow=once] go", "[TPK: allow=15m] go"])
+def test_without_a_session_an_approval_is_for_its_own_request_only(proxy, ids, answer):
+    """The request of Gemini names no conversation and no sub-agent, and the guard guesses none."""
+    first, second = ids
+    for headers in ids:
+        error = json.loads(proxy.send(user(LARGE), headers=headers)[1])["error"]
+        assert error.get("pending_id") is None
+    assert proxy.sent == []
+    # A yes has no hold that it can answer. A directive is for the request that has it.
+    status = proxy.send(user(LARGE), model("ok"), user(answer), headers=first)[0]
+    assert status == (402 if answer == "yes" else 200)
+    before = len(proxy.sent)
+    assert before == (0 if answer == "yes" else 1)
+    for headers in (second, first):
+        assert proxy.send(user(LARGE, "Another question."), headers=headers)[0] == 402
+    assert len(proxy.sent) == before
+    with closing(sqlite3.connect(proxy.guard)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM pending_requests").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("answer", ["yes", "[TPK: allow=once] go", "[TPK: allow=15m] go"])
+def test_an_approval_stays_in_its_own_configured_session(proxy, answer):
+    """Two open holds, when the user gives each client its own ``X-TokenPak-Session``."""
+    first, second = ({"X-TokenPak-Session": name} for name in "ab")
+    for headers in (first, second):
+        assert proxy.send(user(LARGE), headers=headers)[0] == 402
+    assert proxy.send(user(LARGE), model("ok"), user(answer), headers=first)[0] == 200
+    with closing(sqlite3.connect(proxy.guard)) as conn:
+        rows = conn.execute("SELECT session_id, status FROM pending_requests ORDER BY 1")
+        assert rows.fetchall() == [("a", "consumed"), ("b", "pending")]
+    assert proxy.send(user(LARGE), headers=second)[0] == 402
+    assert len(proxy.sent) == 1
 
 
 @pytest.mark.parametrize("url", [PLAIN, EVENTS, LIST])

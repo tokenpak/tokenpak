@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -137,6 +138,34 @@ def test_unknown_model_fallback_uses_total_request_token_growth(
     assert economics.runway.status is RunwayStatus.AVAILABLE
     assert economics.runway.turns == 2
     assert economics.runway.binding_constraint is BindingConstraint.CONTEXT_SOFT
+
+
+@pytest.mark.parametrize(
+    ("model", "limits", "turns"),
+    [
+        ("gpt-6.3-astra", {"user_block_tokens": 350}, 2),
+        ("gpt-6.3-astra", {"user_hard_block_tokens": 350}, 2),
+        ("gpt-6.3-astra", {"block_tokens": 350}, 8_296),  # nobody set it: 829,800
+        ("claude-sonnet-4-5", {"user_block_tokens": 350}, 1_798),  # 180,000
+        # As the guard decides: a hold of 0 holds each request, a hard stop of 0 is off.
+        ("gpt-6.3-astra", {"user_block_tokens": 0}, 0),
+        ("gpt-5.5", {"block_tokens": 0}, 0),
+        ("gpt-6.3-astra", {"user_hard_block_tokens": 0}, 8_296),
+        ("claude-sonnet-4-5", {"user_block_tokens": 0}, 1_798),
+    ],
+)
+def test_a_fixed_limit_of_the_user_counts_beside_the_window(tmp_path, model, limits, turns):
+    db = _two_turn_ledger(tmp_path, first_input=100, second_input=200, output=0, second_output=0)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE requests SET model = ?", (model,))
+    economics = build_session_economics(
+        "session-golden",
+        monitor_db_path=str(db),
+        now=_NOW,
+        spend_guard_config=_config(**limits),
+        rate_provenance=_fresh_rates(),
+    )
+    assert economics.runway.turns == turns
 
 
 def test_context_hard_stop_has_absolute_precedence(tmp_path: Path, monkeypatch) -> None:

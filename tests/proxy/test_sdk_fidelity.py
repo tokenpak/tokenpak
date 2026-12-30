@@ -346,16 +346,58 @@ def test_existing_profile_preserves_legacy_executor_on_the_wire(recording_proxy,
 
     settings.parent.mkdir(exist_ok=True)
     settings.write_text("profile: balanced\n")
-    normalized, _ = ToolSchemaRegistry().normalize_request(ANTHROPIC_BODY)
+    # The registry leaves a body with a number that it cannot write back.
+    body = ANTHROPIC_BODY.replace(b"1.000000000000000000011", b"1.5").replace(b"1.00000", b"1.0")
+    normalized, _ = ToolSchemaRegistry().normalize_request(body)
+    assert normalized != body
     expected = apply_stable_cache_control(normalized)
     _proxy_roundtrip(
         recording_proxy,
         ANTHROPIC,
-        ANTHROPIC_BODY,
+        body,
         expected,
         (Transform.TOOL_SCHEMA_NORMALIZE, Transform.CACHE_MARKERS),
     )
     assert settings.read_text() == "profile: balanced\n"
+
+
+def _with_number(number: bytes) -> bytes:
+    return (
+        b'{"model":"claude-sonnet-4-5","max_tokens":10,"temperature":%s,'
+        b'"system":"stable context","messages":[{"role":"user","content":"hi"}]}' % number
+    )
+
+
+@pytest.mark.parametrize("profile", [None, "profile: balanced\n"])
+@pytest.mark.parametrize(
+    "number",
+    [b"1e400", b"0.12345678901234567890", b"9007199254740993.0", b"1e-400"]
+    + [b"1e5", b"1e0", b"0.70", b"1.0E-5", b"1e-7", b"-0", b"NaN"],
+)
+def test_a_number_that_would_change_stops_the_older_cache_markers(
+    recording_proxy, settings, number, profile
+):
+    if profile:
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text(profile)
+    body = _with_number(number)
+    _proxy_roundtrip(recording_proxy, ANTHROPIC, body, body, ())
+
+
+@pytest.mark.parametrize("number", [b"0", b"-1", b"1.0", b"0.7", b"-0.0", b"1e-07", b"9" * 30])
+def test_a_number_that_stays_the_same_keeps_the_older_cache_markers(
+    recording_proxy, settings, number
+):
+    mark = '"cache_control": {"type": "ephemeral"}'
+    expected = (
+        '{"model": "claude-sonnet-4-5", "max_tokens": 10, "temperature": %s, '
+        '"system": [{"type": "text", "text": "stable context", %s}], "messages": '
+        '[{"role": "user", "content": [{"type": "text", "text": "hi", %s}]}]}'
+        % (number.decode(), mark, mark)
+    ).encode()
+    _proxy_roundtrip(
+        recording_proxy, ANTHROPIC, _with_number(number), expected, (Transform.CACHE_MARKERS,)
+    )
 
 
 @pytest.mark.parametrize("enabled", [False, True])

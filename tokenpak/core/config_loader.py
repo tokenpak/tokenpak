@@ -21,13 +21,14 @@ __all__ = (
 
 import json as _json
 import locale
+import logging
 import math
 import os
 import re
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, TypeVar, cast, overload
@@ -133,13 +134,82 @@ _CANONICAL_GUARD_SECTIONS = ("tokenpak_guard",)
 GUARD_SECTIONS = (*_LEGACY_GUARD_SECTIONS, *_CANONICAL_GUARD_SECTIONS)
 
 
-def is_number(name: str, value: object) -> bool:
-    """Whether the guard can read *value* for this limit: dollars or a whole number."""
-    number = float if name.endswith("_usd") else int
+def plain_number(value: object, kind: type) -> int | float | None:
+    """*value*, or its text, as a finite number of this *kind*. ``None`` if it is none.
+
+    True and false are no numbers, and 0.5 is no whole number.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
     try:
-        return value is not True and math.isfinite(number(cast(Any, value)))
-    except (OverflowError, TypeError, ValueError):
+        number = int(value) if kind is int else float(value)
+        whole = isinstance(value, str) or number == value
+        return number if whole and math.isfinite(number) else None
+    except (OverflowError, ValueError):
+        return None
+
+
+def limit_number(name: str, value: object) -> int | float | None:
+    """*value* as the guard uses it for this limit. ``None`` if it cannot be one.
+
+    The check of the configuration, the merge of the sources and the guard all ask
+    this function. A value that it refuses replaces no other value.
+    """
+    number = plain_number(value, float if name.endswith("_usd") else int)
+    return number if number is not None and number >= 0 else None
+
+
+#: The built-in hard stop in tokens.
+HARD_BLOCK_TOKENS = 1_000_000
+#: The built-in window of the session and of the rolling limits.
+WINDOW_SECONDS = 3600
+
+
+def is_empty(value: object) -> bool:
+    """Whether a setting has no value, and so sets nothing."""
+    return value is None or not str(value).strip()
+
+
+def strictest(name: str, values: Iterable[object]) -> object:
+    """The one of the earlier *values* that counts instead of a damaged one, or ``None``.
+
+    The longest window, which is not less than the built-in one, or the lowest limit. A 0
+    switches a limit off, but a hold of 0 tokens holds each request, and a hard stop of 0
+    tokens counts as the built-in one here. Without a valid value, a rolling one with
+    which durable reservations refuse each request.
+    """
+    values = list(values)
+    usable = [number for one in values if (number := limit_number(name, one)) is not None]
+    if usable and name.endswith("window_seconds"):
+        return max(*usable, WINDOW_SECONDS)
+    if name == "hard_block_tokens":
+        usable = [number or HARD_BLOCK_TOKENS for number in usable]
+    if usable:
+        return min(usable if name == "block_tokens" else filter(None, usable), default=0)
+    kind: Callable[[Any], float] = float if name.endswith("_usd") else int
+    for value in values if name.startswith("rolling_caps_") else ():
+        with suppress(OverflowError, TypeError, ValueError):
+            if not 0 <= kind(value) < math.inf:
+                return value
+    return None
+
+
+REPORTED_LIMITS: set[tuple[str, str]] = set()
+
+
+def report_ignored(
+    name: str, value: object, effect: str, reported: set[tuple[str, str]] = REPORTED_LIMITS
+) -> bool:
+    """Say once in the log that a value is no limit. False for an empty value, which sets none."""
+    if is_empty(value):
         return False
+    shown = repr(value)[:40]
+    if (name, shown) not in reported:
+        reported.add((name, shown))
+        logging.getLogger(__name__).warning(
+            "spend_guard: %s is not a valid number (%s) and sets no limit. %s", name, shown, effect
+        )
+    return True
 
 
 def _rolling_caps(block: Mapping[str, object]) -> Iterator[tuple[str, object]]:
@@ -157,7 +227,21 @@ def _rolling_caps(block: Mapping[str, object]) -> Iterator[tuple[str, object]]:
 
 
 _SWITCH_AND_WINDOW = ("rolling_caps_enabled", "rolling_caps_window_seconds")
-_LIMITS = ("rolling_caps_per_agent_", "rolling_caps_per_fleet_", "rolling_caps_window_seconds")
+#: The token and dollar limits of a request or a session, and the window of the session.
+FIXED_LIMITS = (
+    "block_tokens",
+    "hard_block_tokens",
+    "block_cost_usd",
+    "hard_block_cost_usd",
+    "session_block_cost_usd",
+    "session_window_seconds",
+)
+_LIMITS = (
+    "rolling_caps_per_agent_",
+    "rolling_caps_per_fleet_",
+    "rolling_caps_window_seconds",
+    *FIXED_LIMITS,
+)
 
 
 def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
@@ -165,14 +249,27 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
 
     Each setting has its flat name here, so one spelling cannot hide a limit in
     another one. In one configuration the nested names win, as for the guard.
-    What the guard ignores replaces nothing: a name without a value, and a
-    limit or a window that is not a number.
+    A name without a value replaces nothing. Instead of a damaged limit the
+    ``strictest`` earlier one counts. Without one the damaged value stays, so that
+    the guard can tell it from a limit that is not set.
     """
+    return _merge(sources)[0]
+
+
+def damaged_limits(*sources: Mapping[str, object]) -> set[str]:
+    """The limits whose last value in these configurations is not valid."""
+    return _merge(sources)[1]
+
+
+def _merge(sources: Iterable[Mapping[str, object]]) -> tuple[ConfigDict, set[str]]:
     merged: ConfigDict = {}
+    limits: dict[str, list[object]] = {}
+    unused_windows: list[object] = []
 
     def add(name: str, value: object) -> None:
-        limit = name.startswith(_LIMITS)
-        if name not in merged or (value is not None and (not limit or is_number(name, value))):
+        if name.startswith(_LIMITS) and not is_empty(value):
+            limits.setdefault(name, []).append(value)
+        if name not in merged or value is not None:
             merged[name] = value
 
     for source in sources:
@@ -198,7 +295,20 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
                         # A wrong name stays, because the guard refuses it.
                         if block is last_block or name not in _SWITCH_AND_WINDOW:
                             add(name, value)
-    return merged
+                        elif name == "rolling_caps_window_seconds":
+                            unused_windows.append(value)
+    damaged = set()
+    for name, (*earlier, last) in limits.items():
+        merged[name] = last
+        if limit_number(name, last) is None:
+            damaged.add(name)
+            if name == "rolling_caps_window_seconds":
+                earlier += (one for one in unused_windows if limit_number(name, one) is not None)
+            found = strictest(name, earlier)
+            if found is not None:
+                merged[name] = found
+                report_ignored(name, last, "An earlier value counts.")
+    return merged, damaged
 
 
 def with_guard_settings(data: ConfigDict, *older: Mapping[str, object]) -> ConfigDict:
@@ -220,13 +330,18 @@ def read_current() -> ConfigDict:
     The limits of an older ``config.json`` stay in effect beside a
     ``config.yaml`` that does not set them.
     """
+    return with_guard_settings(*read_files())
+
+
+def read_files() -> tuple[ConfigDict, ConfigDict]:
+    """The settings of the selected file and of an older ``config.json``, read now."""
     from tokenpak.core.config import _config_json_path, _read
 
     try:
         data = read_file(config_read_path())
     except FileNotFoundError:
         data = {}
-    return with_guard_settings(data, _read(_config_json_path()))
+    return data, _read(_config_json_path())
 
 
 def config_read_path() -> Path:

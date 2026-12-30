@@ -120,6 +120,7 @@ def test_compat_shim_allowlist_exempts_only_own_rule(tmp_path: Path) -> None:
     assert counts2.get("pulse_guard") == {"tokenpak/proxy/spend_guard/policy.py": 1}
 
 
+@pytest.mark.timeout(120)  # Reads each file: more than 30 seconds on a busy computer.
 def test_tracked_repository_has_no_naming_regressions() -> None:
     res = subprocess.run(
         [sys.executable, str(SCRIPT)],

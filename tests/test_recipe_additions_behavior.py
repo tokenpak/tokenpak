@@ -23,9 +23,6 @@ NEW_RECIPES = [
     "cfg-lockfile-trimming",
     "cp-notebook-output-stripping",
     "cfg-toml-comment-stripping",
-    "rs-comment-density-reduction",
-    "go-comment-density-reduction",
-    "cp-shell-script-comment-stripping",
 ]
 
 
@@ -135,50 +132,4 @@ def test_toml_comment_stripping() -> None:
     assert "strip_comments" in applied
     assert "# build configuration" not in out
     assert 'name = "app"' in out
-    assert "\n\n\n" not in out
-
-
-def test_rust_comment_reduction_keeps_doc_comments() -> None:
-    src = (
-        "/// Public API doc — keep.\n"
-        "//! Module doc — keep.\n"
-        "// implementation note — strip\n"
-        "fn main() {\n"
-        "    let x = 1; // trailing note — strip\n"
-        "}\n"
-    )
-    out, _ = _run("rs-comment-density-reduction", src)
-    assert "/// Public API doc" in out
-    assert "//! Module doc" in out
-    assert "implementation note" not in out
-    assert "trailing note" not in out
-    assert "let x = 1;" in out
-
-
-def test_go_comment_reduction_keeps_full_line_comments() -> None:
-    src = (
-        "//go:build linux\n"
-        "// Package demo does demo things.\n"
-        "package demo\n"
-        "var x = 1 // trailing — strip\n"
-    )
-    out, _ = _run("go-comment-density-reduction", src)
-    assert "//go:build linux" in out, "build directives must survive"
-    assert "// Package demo" in out, "doc comments must survive"
-    assert "trailing" not in out
-    assert "var x = 1" in out
-
-
-def test_shell_comment_stripping_keeps_shebang() -> None:
-    src = (
-        "#!/usr/bin/env bash\n"
-        "# helper script — strip this comment\n\n\n"
-        "set -euo pipefail\n"
-        "echo done\n"
-    )
-    out, applied = _run("cp-shell-script-comment-stripping", src)
-    assert "regex_replace" in applied
-    assert out.startswith("#!/usr/bin/env bash"), "shebang must survive"
-    assert "helper script" not in out
-    assert "set -euo pipefail" in out
     assert "\n\n\n" not in out

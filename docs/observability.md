@@ -109,17 +109,7 @@ Each line is a valid JSON object:
 }
 ```
 
-### CLI Commands
-
-View error summary:
-```bash
-tokenpak logs error-report
-```
-
-List errors for a specific date:
-```bash
-tokenpak logs list --date 2026-03-23
-```
+There is no command for these files. Read them with a JSON tool. `tokenpak logs` shows the log of the proxy.
 
 ### Automatic Rotation
 

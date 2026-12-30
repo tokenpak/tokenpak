@@ -49,6 +49,7 @@ from tokenpak._update_cache import (
     _update_cache_lock,
     _update_nudge_opted_out,
 )
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core.contracts._plugin_protocol import (
     API_VERSION,
     PRO_COMMANDS,
@@ -311,14 +312,14 @@ def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
             # historical average-rate estimate, including stores without a model.
             cur = conn.cursor()
             cur.execute(
-                """SELECT
-                    COALESCE(SUM(estimated_cost), 0)      AS actual_cost,
-                    COALESCE(SUM(input_tokens), 0)         AS total_input,
-                    COALESCE(SUM(output_tokens), 0)        AS total_output,
-                    COALESCE(SUM(cache_read_tokens), 0)    AS cache_read,
+                f"""SELECT
+                    {sum_sql("estimated_cost")}      AS actual_cost,
+                    {sum_sql("input_tokens")}         AS total_input,
+                    {sum_sql("output_tokens")}        AS total_output,
+                    {sum_sql("cache_read_tokens")}    AS cache_read,
                     COALESCE(AVG(CASE WHEN typeof(cache_read_tokens) = 'integer'
                         AND cache_read_tokens >= 0 THEN cache_read_tokens > 0 END), 0) AS cache_hit_rate,
-                    COALESCE(SUM(compressed_tokens), 0)    AS compressed
+                    {sum_sql("compressed_tokens")}    AS compressed
                 FROM requests WHERE timestamp >= ? AND timestamp < ?
                 AND status_code BETWEEN 200 AND 299""",
                 window,
@@ -687,7 +688,7 @@ def _print_quick_help() -> None:
     print(
         "Usage: tokenpak <command> [options]\n"
         "\n"
-        "TokenPak — TIP Control Plane for Coding Agents\n"
+        "TokenPak — TPK Control Plane for Coding Agents\n"
         "  Spend Guard • Automatic Session Reroute • Prompt-Cache Forensics • Portable Paks\n"
         "\n"
         "Quick Start:\n"
@@ -743,7 +744,7 @@ def _print_full_help() -> None:
         print_full_help()
     except Exception:
         # Fallback to static help
-        print("TokenPak — TIP Control Plane for Coding Agents\n")
+        print("TokenPak — TPK Control Plane for Coding Agents\n")
         print("All Commands:\n")
         for group_name, commands in _COMMAND_GROUPS.items():
             print(f"  {group_name}:")
@@ -1185,13 +1186,13 @@ def cmd_setup(args: CommandArgs) -> int:
         return 2
 
     # Ask for profile
-    print("\nChoose a TIP Control-Plane profile:")
+    print("\nChoose a TPK Control-Plane profile:")
     # No savings percentages here. TokenPak cannot know what a given
     # workload will save before measuring it, and a number printed at the
     # moment of choice is read as a promise. Savings are reported only
     # after measurement, with the input and configuration identified.
     print("  [1] minimal    — passthrough proxy + Spend Guard + Session Reroute (advise)")
-    print("  [2] balanced   — TIP Control Plane + prompt-cache forensics + routing (recommended)")
+    print("  [2] balanced   — TPK Control Plane + prompt-cache forensics + routing (recommended)")
     print("  [3] aggressive — balanced + shorter long text outside conversation turns")
     print()
     print("  Savings depend on your traffic. Measure yours with `tokenpak savings`")
@@ -4441,7 +4442,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile",
         choices=["minimal", "balanced", "aggressive"],
         default=None,
-        help="TIP Control-Plane profile to use, instead of prompting",
+        help="TPK Control-Plane profile to use, instead of prompting",
     )
     p_setup.add_argument(
         "--port",
@@ -4454,7 +4455,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="reroute_mode",
         choices=["off", "advise", "enforce"],
         default=None,
-        help="TIP Session Reroute mode to write into config.yaml (off, advise, enforce)",
+        help="Session Reroute mode to write into config.yaml (off, advise, enforce)",
     )
     p_setup.add_argument(
         "--budget-daily",
@@ -4479,9 +4480,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_start = sub.add_parser(
         "start",
-        help="Start the local TIP proxy (localhost:8766)",
+        help="Start the local TPK proxy (localhost:8766)",
         description=(
-            "Start the TokenPak local TIP Control-Plane proxy on localhost:PORT.\n"
+            "Start the TokenPak local TPK Control-Plane proxy on localhost:PORT.\n"
             "Provides pre-send Spend Guard, automatic Session Reroute, prompt-cache\n"
             "forensics, calibrated forecasting, and optional context compaction.\n\n"
             "Example:\n"
@@ -4760,7 +4761,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--conformance",
         dest="conformance",
         action="store_true",
-        help="Run TIP self-conformance checks (alias for `tokenpak tip conformance`)",
+        help="Run TokenPak Protocol self-conformance checks (alias for `tokenpak protocol conformance`)",
     )
     p_doctor.add_argument(
         "--lifecycle",
@@ -5508,6 +5509,7 @@ def _print_savings_verification(verification: dict[str, object] | None) -> None:
 def cmd_savings(args: CommandArgs) -> None:
     """Show compression savings summary."""
     import sqlite3
+    from math import isfinite
 
     from ._json_output import dumps
 
@@ -5585,7 +5587,8 @@ def cmd_savings(args: CommandArgs) -> None:
             print(dumps(payload))
             return
 
-        unknown = actual is None  # no request had an estimated price
+        # No request had an estimated price, or their total cannot be counted.
+        unknown = estimated_without is None or not isfinite(estimated_without)
         if fmt.minimal:
             cells = ["n/a", "n/a"] if unknown else [f"{savings_pct:.1f}%", f"${savings_amount:.2f}"]
             print(fmt.minimal_line([*cells, f"{days}d"]))
@@ -5915,12 +5918,12 @@ def _build_status_parser(sub: Subparsers) -> None:
         "--tip-cache",
         dest="tip_cache",
         action="store_true",
-        help="Show compact TIP cache attribution only",
+        help="Show compact TPK cache attribution only",
     )
     p_status.add_argument(
         "--watch",
         action="store_true",
-        help="Live split-pane TIP Control-Plane HUD (refreshes every 2s)",
+        help="Live split-pane TPK Control-Plane HUD (refreshes every 2s)",
     )
     p_status.add_argument(
         "--interval",
@@ -7235,6 +7238,7 @@ def cmd_cleanup(args: CommandArgs) -> int:
         guard_store=getattr(args, "guard_store", None),
         scrub_guard=getattr(args, "scrub_guard", False),
         show_policy=getattr(args, "policy", False),
+        unfinished_spending=getattr(args, "unfinished_spending", False),
     )
 
 
@@ -7578,7 +7582,8 @@ def _build_uninstall_parser(sub: Subparsers) -> None:
     p.add_argument(
         "--yes",
         action="store_true",
-        help="Skip confirmation (required for --hard in non-interactive use)",
+        help="Skip confirmation (required for --hard in non-interactive use). "
+        "Never removes an Aider or Continue route without a record",
     )
     p.add_argument(
         "--keep-data",
@@ -7635,8 +7640,17 @@ def _build_cleanup_parser(sub: Subparsers) -> None:
         dest="guard_store",
         metavar="PATH",
         help=(
-            "Limit Guard inventory, --guard-record, or --scrub-guard to this specific "
-            "TokenPakGuard database path."
+            "Limit Guard inventory, --guard-record, --scrub-guard, or --unfinished-spending to "
+            "this specific TokenPakGuard database path."
+        ),
+    )
+    p.add_argument(
+        "--unfinished-spending",
+        dest="unfinished_spending",
+        action="store_true",
+        help=(
+            "Limit cleanup to the spending records of TokenPakGuard that never got a result and "
+            "are older than 30 days. TokenPak deletes them only here, with --apply and a yes"
         ),
     )
     p.add_argument(
@@ -10146,7 +10160,7 @@ def _build_demo_parser(sub: Subparsers) -> None:
     p_rlist.add_argument(
         "--category",
         default=None,
-        help="Filter by category (common_patterns, config, general, go, javascript, markdown, python, rust)",
+        help="Filter by category (common_patterns, config, general, python)",
     )
     p_rlist.set_defaults(func=cmd_recipe_list)
 
@@ -10229,12 +10243,12 @@ def _build_demo_parser(sub: Subparsers) -> None:
     p_demo.add_argument(
         "--list",
         action="store_true",
-        help="List the 57 baked-in recipes, plus any custom recipes you have added",
+        help="List the 10 baked-in recipes, plus any custom recipes you have added",
     )
     p_demo.add_argument(
         "--category",
         default=None,
-        help="Filter by category (common_patterns, config, general, go, javascript, markdown, python, rust)",
+        help="Filter by category (common_patterns, config, general, python)",
     )
     p_demo.add_argument("--recipe", default=None, help="Show details for a specific recipe by name")
     p_demo.add_argument("--file", default=None, help="Show which recipes match a given file path")
@@ -10481,7 +10495,7 @@ def _print_oss_recipe_catalog(
 
 def cmd_demo(args: CommandArgs) -> None:
     """Show OSS compression recipes and demonstrate recipe selection."""
-    from tokenpak.compression.recipes import get_oss_engine
+    from tokenpak.compression.recipes import _removed_recipe_message, get_oss_engine
 
     engine = get_oss_engine()
 
@@ -10534,7 +10548,7 @@ def cmd_demo(args: CommandArgs) -> None:
     if args.recipe:
         recipe = engine.get_recipe(args.recipe)
         if recipe is None:
-            print(f"Recipe '{args.recipe}' not found.")
+            print(_removed_recipe_message(args.recipe) or f"Recipe '{args.recipe}' not found.")
             print(f"Available: {', '.join(engine.list_recipes()[:5])} ...")
             return
         print(f"┌─ Recipe: {recipe.name}")
@@ -10588,7 +10602,7 @@ def cmd_recipe_create(args: CommandArgs) -> None:
             category=args.category or "general",
             description=args.description or "",
             match_mode=args.match_mode or "extension",
-            ext=args.ext or "txt",
+            ext="txt" if args.ext is None else args.ext,
             domain_example=args.domain_example,
         )
     except RecipeValidationError as exc:

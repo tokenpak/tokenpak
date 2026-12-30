@@ -310,6 +310,7 @@ def _full_pack() -> dict[str, Any]:
     return pack
 
 
+@pytest.mark.timeout(120)  # Thousands of checks: more than 30 seconds on a busy computer.
 @pytest.mark.skipif(
     find_spec("jsonschema") is None, reason="Independent Draft 7 check needs jsonschema"
 )

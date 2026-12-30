@@ -4,11 +4,11 @@ Runs the real `tokenpak` CLI as subprocesses against an isolated home, with outb
 
 ## Targets
 
-Qualify each Python version that the release workflow tests: CPython 3.10, 3.11, 3.12 and 3.13 on Linux x86-64. These are the versions in the `test` job of `.github/workflows/release.yml`, which runs on `ubuntu-latest`, and they match the package's `requires-python = ">=3.10"` and its version classifiers. Give each target its own `QUAL_WORK`, with a `venv-client` built from that target's Python, and keep each target's `evidence` directory.
+Qualify each Python version that the release workflow tests: CPython 3.11, 3.12 and 3.13 on Linux x86-64. These are the versions in the `test` job of `.github/workflows/release.yml`, which runs on `ubuntu-latest`, and they match the package's `requires-python = ">=3.11"` and its version classifiers. Give each target its own `QUAL_WORK`, with a `venv-client` built from that target's Python, and keep each target's `evidence` directory.
 
 Run the harness on Linux. The script needs bash, the GNU coreutils `timeout` and `sha256sum`, and a virtual environment with a `bin/` directory. Windows virtual environments use `Scripts\` instead, so the script does not run there as written.
 
-The client lock must give every target its full dependency closure. Python 3.10 also needs `tomli`, `exceptiongroup` and `async-timeout`, which apply only below Python 3.11.
+The client lock must give every target its full dependency closure. Its lines with the marker `python_version < "3.11"` apply to no target.
 
 ## Set up
 

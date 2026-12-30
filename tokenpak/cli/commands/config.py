@@ -193,6 +193,12 @@ def run_set(key: str, value: str) -> int:
         if used not in (None, parsed):
             print(f"⚠ In effect is {key} = {used}.", file=sys.stderr)
             print("  A variable of this shell or another limit changes it.", file=sys.stderr)
+        if key.startswith(GUARD_SECTIONS):
+            from tokenpak.proxy.tokenpak_guard.policy import load_config, low_hard_stops
+
+            for name, text in low_hard_stops(load_config()):
+                if key.rpartition(".")[2] in name:  # The hard stop or its hold.
+                    print(f"⚠ {name}: {text}", file=sys.stderr)
     if key == "metrics.enabled" and parsed:
         print("  Anonymous metrics: token counts, model, compression ratio, latency only.")
         print("  No prompt/response content is ever collected.")

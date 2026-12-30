@@ -1,6 +1,6 @@
 # TokenPak — TypeScript SDK (source only)
 
-> TypeScript client for the local **TokenPak TIP Control Plane** (`http://127.0.0.1:8766`) — pre-send spend forecasting, automatic Session Reroute, prompt-cache forensics, saved TIP Handoff Paks, typed HTTP 402 errors, and `[TIP: ...]` directive helpers — plus legacy standalone HTTP compression/cache/block clients. Not published to npm.
+> TypeScript client for the local **TokenPak TPK Control Plane** (`http://127.0.0.1:8766`) — pre-send spend forecasting, automatic Session Reroute, prompt-cache forensics, saved Handoff Paks, typed HTTP 402 errors, and inline directive helpers — plus legacy standalone HTTP compression/cache/block clients. Not published to npm.
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
@@ -27,7 +27,7 @@ npm test
 
 ---
 
-## Quick Start — TIP Control Plane (`http://127.0.0.1:8766`)
+## Quick Start — TPK Control Plane (`http://127.0.0.1:8766`)
 
 ```typescript
 import {
@@ -55,11 +55,11 @@ const decision = await tp.reroute({
   messages: [{ role: 'user', content: 'Switch to Kubernetes ingress rules' }],
 });
 
-// 3. Prompt-cache forensics & saved TIP-1.x Handoff Paks
+// 3. Prompt-cache forensics & saved Handoff Paks
 const audit = await tp.cacheAudit({ hours: 24 });
 const handoffs = await tp.handoffs({ limit: 10 });
 
-// 4. Canonical [TIP: ...] inline directives
+// 4. Inline directives
 const prompt = prependTipDirective('Continue anyway', {
   reroute: 'skip',
   maxCostUsd: 2.5,
@@ -113,11 +113,11 @@ for the others.
 | `stats()` | `GET /stats` | Current session token/request statistics |
 | `savings()` | `GET /savings` | Aggregated savings telemetry |
 | `forecast(req)` | `POST /v1/messages/forecast` | Calibrated cost & latency bands before send |
-| `reroute(req)` | `POST /v1/messages/reroute` | Continue-vs-cold-start math + TIP Handoff Pak |
+| `reroute(req)` | `POST /v1/messages/reroute` | Continue-vs-cold-start math + Handoff Pak |
 | `sessionEconomics(req?)` | `POST /v1/messages/session-economics` | Deterministic session runway & guard state |
 | `countTokens(req)` | `POST /v1/messages/count_tokens` | Local token count without upstream call |
 | `cacheAudit(opts?)` | `GET /v1/cache-audit` | Prompt-cache hit rate & invalidation causes |
-| `handoffs(opts?)` | `GET /v1/paks/handoffs` | Saved TIP-1.x reroute Handoff Paks |
+| `handoffs(opts?)` | `GET /v1/paks/handoffs` | Saved reroute Handoff Paks |
 
 ### Legacy Standalone Clients (`http://localhost:8000`)
 

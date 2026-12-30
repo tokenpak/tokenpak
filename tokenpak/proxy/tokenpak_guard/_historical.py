@@ -630,3 +630,224 @@ def scrub(path: Path, *, expected_identity: _Identity | None = None) -> ScrubRes
             return _scrub_after_commit(db)
     except (OSError, sqlite3.Error, UnicodeError) as exc:
         raise _store_error(exc) from None
+
+
+_DAY = 86_400
+
+
+@dataclass(frozen=True)
+class Unfinished:
+    """The unfinished spending records of a store that ended before a given time.
+
+    A reservation and the coverage of its request count as one record. ``amount_usd`` is
+    the sum of the reserved estimates. ``without_amount`` records have none. ``kept``
+    records are as old, but a limit can still need them.
+    """
+
+    count: int
+    amount_usd: float
+    without_amount: int
+    fingerprint: str
+    kept: int = 0
+
+
+@dataclass
+class _Selection:
+    """Exactly the rows that a deletion takes."""
+
+    found: Unfinished
+    reservations: list[str] = field(default_factory=list)
+    coverage: list[str] = field(default_factory=list)
+    ledger_keys: set[str] = field(default_factory=set)
+
+
+def _recorded_usage(since: float) -> tuple[set[str], dict[tuple[str, str], str]]:
+    """The keys of the request ledgers, and the times of usage for reservations.
+
+    Usage from before *since* can be missing: then it keeps no record.
+
+    A proxy that dies between the ledger and the settlement leaves an open reservation
+    with recorded usage. A limit counts that usage by its own time, and token accounting
+    also reads the reservation and its coverage.
+    """
+    first = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(since - 3 * _DAY))
+    keys: set[str] = set()
+    recorded: dict[tuple[str, str], str] = {}
+    for candidate in _paths._monitor_db_candidates():
+        try:
+            path = candidate.expanduser().resolve()
+            if not path.is_file():
+                continue
+            with _paths._open_monitor_readonly(path) as db:
+                columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
+                if (
+                    not {"guard_ledger_key", "guard_reservation_id"} <= columns
+                    or not db.execute("PRAGMA table_info(guard_accounting_domain)").fetchone()
+                ):
+                    continue  # No reservation was ever settled from it.
+                for (name,) in db.execute("SELECT ledger_id FROM guard_accounting_domain"):
+                    keys.add(hashlib.sha256(f"{path}:{name}".encode()).hexdigest())
+                for *key, used in db.execute(
+                    "SELECT guard_ledger_key, guard_reservation_id, MAX(timestamp) FROM requests "
+                    "WHERE timestamp >= ? AND guard_reservation_id != '' GROUP BY 1, 2",
+                    (first,),
+                ):
+                    name = (key[0], key[1])
+                    recorded[name] = max(used, recorded.get(name, used))
+        except (OSError, sqlite3.Error) as exc:
+            raise GuardStoreError(
+                f"the request ledger {candidate} cannot be read ({exc}), so it is unknown "
+                "which records a limit still needs"
+            ) from None
+    return keys, recorded
+
+
+def _select_unfinished(
+    db: sqlite3.Connection, identity: _Identity, before: float, window: float
+) -> _Selection:
+    """Old open reservations with the coverage of their requests, and old open requests.
+
+    The rest of what ``reservation._maintain_history`` keeps. The second part has only
+    requests without an end whose reservation is finished or missing. A time that is no
+    number is not old. The fingerprint has every row that goes.
+
+    ``reservation._removable_from`` has the rule for the time.
+    """
+    from tokenpak.core._guard_schema import verify_companion_guard_tables
+
+    from .reservation import _removable_from
+
+    if (
+        not verify_companion_guard_tables(db)
+        or db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger'").fetchone()
+    ):
+        raise GuardStoreError(_UNKNOWN_LAYOUT)
+    digest = hashlib.sha256(json.dumps(["guard-unfinished-v2", identity, before, window]).encode())
+    selection = _Selection(Unfinished(0, 0.0, 0, digest.hexdigest()))
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(budget_reservations)")}
+    if not columns:
+        return selection
+    if not {"ledger_key", "reserved_cost_usd"} <= columns:
+        raise GuardStoreError("its spending records are of a version that this one cannot read")
+    is_open = "COALESCE(r.status, '') NOT IN ('settled', 'released')"
+    old = "typeof({0}) IN ('integer', 'real') AND {0} < ?"
+    old_open = f"{is_open} AND {old.format('r.expires_at')}"
+    days = round(window / _DAY)
+    now = before + days * _DAY
+    usage: tuple[set[str], dict[tuple[str, str], str]] | None = None
+
+    def needed(row: sqlite3.Row, ended: float) -> bool:
+        nonlocal usage
+        if not row["reservation_id"]:
+            return False  # It was never sent with a reservation, so no usage names it.
+        usage = usage or _recorded_usage(before)
+        keys, recorded = usage
+        key = row["ledger_key"]
+        used = recorded.get((key, row["reservation_id"]))
+        # Records from before the ledger had a key belong to no ledger.
+        known = key == "" or key in keys
+        return _removable_from(ended, days, used=used, known_ledger=known) >= now
+
+    requests: list[sqlite3.Row] | sqlite3.Cursor = []
+    linked: dict[str, list[tuple[str, bytes]]] = {}
+    ends: dict[str, float] = {}
+    if db.execute("PRAGMA table_info(budget_guard_coverage)").fetchone():
+        for row in db.execute(
+            "SELECT c.* FROM budget_reservations r JOIN budget_guard_coverage c "  # nosec B608
+            "ON c.reservation_id=r.reservation_id AND c.ledger_key=r.ledger_key "
+            f"WHERE c.reservation_id != '' AND {old_open} ORDER BY c.coverage_id",
+            (before,),
+        ):
+            name, end = row["reservation_id"], row["ended_at"]
+            content = hashlib.sha256(repr(tuple(row)).encode()).digest()
+            linked.setdefault(name, []).append((row["coverage_id"], content))
+            if end is not None:
+                end = end if type(end) in (int, float) else math.inf
+                ends[name] = max(end, ends.get(name, end))
+        requests = db.execute(
+            "SELECT * FROM budget_guard_coverage c WHERE c.ended_at IS NULL "  # nosec B608
+            f"AND {old.format('c.started_at')} AND NOT EXISTS (SELECT 1 FROM "
+            "budget_reservations r WHERE r.reservation_id=c.reservation_id "
+            f"AND r.ledger_key=c.ledger_key AND {is_open}) ORDER BY c.coverage_id",
+            (before,),
+        )
+    without = kept = 0
+    amounts = []
+    for row in db.execute(
+        f"SELECT * FROM budget_reservations r WHERE {old_open} "  # nosec B608
+        "ORDER BY r.reservation_id",
+        (before,),
+    ):
+        name = row["reservation_id"]
+        if needed(row, max(row["expires_at"], ends.get(name, row["expires_at"]))):
+            kept += 1
+            continue
+        digest.update(repr(tuple(row)).encode())
+        for coverage_id, content in linked.get(name, ()):
+            digest.update(content)
+            selection.coverage.append(coverage_id)
+        selection.reservations.append(name)
+        selection.ledger_keys.add(row["ledger_key"])
+        cost = row["reserved_cost_usd"]
+        if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0:
+            amounts.append(cost)
+        else:
+            without += 1
+    for row in requests:
+        if needed(row, row["started_at"]):
+            kept += 1
+            continue
+        digest.update(repr(tuple(row)).encode())
+        selection.coverage.append(row["coverage_id"])
+        selection.ledger_keys.add(row["ledger_key"])
+        without += 1
+    selection.found = Unfinished(
+        len(amounts) + without, math.fsum(amounts), without, digest.hexdigest(), kept
+    )
+    return selection
+
+
+def find_unfinished(path: Path, before: float, window: float = 30 * _DAY) -> Unfinished:
+    """Count the unfinished spending records that ended before *before*. Read-only.
+
+    *window* is the longest time in seconds that a limit looks back.
+    """
+    with _store(path, write=False) as store:
+        if store is None:
+            return Unfinished(0, 0.0, 0, "")
+        return _select_unfinished(*store, before, window).found
+
+
+def delete_unfinished(
+    path: Path,
+    before: float,
+    fingerprint: str,
+    window: float = 30 * _DAY,
+    *,
+    confirmed: bool = False,
+) -> ScrubResult:
+    """Delete the confirmed records if they are still exactly those of the preview."""
+    if confirmed is not True or not _TOKEN.fullmatch(fingerprint):
+        raise ValueError("Preview the unfinished spending records and confirm their removal.")
+    scrub_out: list[ScrubResult] = []
+    with _store(path, write=True, scrub_out=scrub_out) as store:
+        if store is None:
+            raise FileNotFoundError
+        db, identity = store
+        selection = _select_unfinished(db, identity, before, window)
+        if selection.found.fingerprint != fingerprint:
+            raise SelectionChanged("the unfinished spending records are not as in the list")
+        for statement, values in (
+            # A reader that compares the generation must see that records are gone.
+            (
+                "UPDATE budget_reservation_generation SET generation=generation+1 "
+                "WHERE ledger_key=?",
+                sorted(selection.ledger_keys),
+            ),
+            ("DELETE FROM budget_guard_coverage WHERE coverage_id=?", selection.coverage),
+            ("DELETE FROM budget_reservations WHERE reservation_id=?", selection.reservations),
+        ):
+            table = statement.split()[1 if statement.startswith("UPDATE") else 2]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                db.executemany(statement, [(value,) for value in values])
+    return scrub_out[0] if scrub_out else ScrubResult(SCRUB_FAILED, "scrub did not run")

@@ -28,6 +28,10 @@ __all__ = ["RiskEstimate", "estimate"]
 # Whether the request creates an Anthropic batch. Its path says so, and not its body.
 _CREATES_BATCH: ContextVar[bool] = ContextVar("tokenpak_guard_creates_batch", default=False)
 
+# Raise this with each change of a number that :func:`measure`, :func:`estimate` or
+# ``usage_anchor.project`` gives, so that stored estimates of two rules are never mixed.
+ESTIMATOR_VERSION = 1
+
 # char-per-token heuristic. Anthropic tokens are ~3.6 chars on average
 # for English; using 4 keeps us conservative-on-the-low-side.
 _CHARS_PER_TOKEN = 4
@@ -50,13 +54,15 @@ class InputSize:
 
     ``files`` is the share of ``cached + fresh`` that stands for images, audio
     and documents. ``unreadable`` comes on top of both: an allowance for files
-    and images whose size the request does not show.
+    and images whose size the request does not show. ``encrypted`` is the share of
+    ``cached + fresh`` that stands for encrypted reasoning.
     """
 
     cached: int = 0
     fresh: int = 0
     files: int = 0
     unreadable: int = 0
+    encrypted: int = 0
 
 
 # Fields of a content block that are no text for the model. The signatures of Gemini
@@ -203,6 +209,26 @@ def _walk_messages_body(body_json: dict[str, Any], model: str, size: InputSize) 
     size.fresh += fresh
 
 
+def encrypted_reasoning(body_json: dict[str, Any], model: str) -> int:
+    """Estimated tokens of the encrypted reasoning in an OpenAI Responses request.
+
+    Only the reasoning items of the input itself count. The same shape inside the
+    result of a tool is text for the model.
+    """
+    from .media import is_openai_model
+
+    items = body_json.get("input")
+    if "messages" in body_json or not isinstance(items, list) or not is_openai_model(model):
+        return 0
+    return sum(
+        _count_text_tokens(item["encrypted_content"])
+        for item in items
+        if isinstance(item, dict)
+        and item.get("type") == "reasoning"
+        and isinstance(item.get("encrypted_content"), str)
+    )
+
+
 def measure(body_json: dict[str, Any], model: str) -> InputSize:
     """Estimate the input of a request, excluding transport and output controls."""
     from ._gemini import guard_view
@@ -219,6 +245,7 @@ def measure(body_json: dict[str, Any], model: str) -> InputSize:
         )
     field = "input" if "input" in body_json else "prompt"
     size.fresh = _content_tokens(body_json.get(field), model, size, anthropic=False)
+    size.encrypted = encrypted_reasoning(body_json, model)
     return size
 
 
@@ -295,14 +322,15 @@ def _batch(requests: list[Any], whole: RiskEstimate) -> RiskEstimate:
     No request counts on a cache hit: they run at the same time, and no answer will
     correct the estimate.
     """
-    from ._context_window import get_model_max_context
+    from ._context_window import get_model_max_context, keeps_fixed_limits
 
     total = replace(whole, current_context_tokens=0, request_tokens=0, projected_input_tokens=0)
     total.projected_output_tokens = total.unreadable_input_tokens = 0
+    total.encrypted_reasoning_tokens = 0
     total.cache_hit_ratio = 0.0
     allowance_cost = input_cost = output_cost = Decimal()
     windows: dict[str, int | None] = {}
-    largest: dict[tuple[str, bool], tuple[int, RiskEstimate]] = {}
+    largest: dict[tuple[str, bool, bool], tuple[int, RiskEstimate]] = {}
     for request in requests:
         params = request.get("params") if isinstance(request, dict) else None
         params = params if isinstance(params, dict) else {}
@@ -315,19 +343,27 @@ def _batch(requests: list[Any], whole: RiskEstimate) -> RiskEstimate:
         total.projected_input_tokens += one.projected_input_tokens
         total.projected_output_tokens += one.projected_output_tokens
         total.unreadable_input_tokens += one.unreadable_input_tokens
+        total.encrypted_reasoning_tokens += one.encrypted_reasoning_tokens
         allowance_cost += _cost((one.unreadable_input_tokens, one.rates["input"]))
         input_cost += _cost((one.projected_input_tokens, one.rates["input"]))
         output_cost += _cost((one.projected_output_tokens, one.rates["output"]))
         if model not in windows:
             windows[model] = get_model_max_context(model)
-        tokens = one.projected_input_tokens
-        if windows[model] is None:
-            tokens += one.projected_output_tokens
-        for readable in (False, True):
-            if readable:
-                tokens -= one.unreadable_input_tokens
-            if tokens > largest.get((model, readable), (-1, one))[0]:
-                largest[model, readable] = (tokens, one)
+        uncertain = one.unreadable_input_tokens + one.encrypted_reasoning_tokens
+        # A window limits the input. A fixed limit counts the output too.
+        fixed = (True,) if windows[model] is None else (False,)
+        if keeps_fixed_limits(model):
+            fixed = (False, True)
+        for with_output in fixed:
+            tokens = one.projected_input_tokens
+            if with_output:
+                tokens += one.projected_output_tokens
+            for readable in (False, True):
+                if readable:
+                    tokens -= uncertain
+                key = model, with_output, readable
+                if tokens > largest.get(key, (-1, one))[0]:
+                    largest[key] = (tokens, one)
     # The average rates, for each million tokens.
     if total.unreadable_input_tokens:
         input_rate = allowance_cost * 1_000_000 / total.unreadable_input_tokens
@@ -357,23 +393,30 @@ def _priced(
 ) -> RiskEstimate:
     """The estimate of one request with this input."""
     readable = size.cached + size.fresh
+    without_encrypted = readable - size.encrypted
     most_cached = size.cached
     unreadable = size.unreadable
     if projection is not None:
         unreadable = projection.unreadable_tokens
         if projection.new_file_tokens is not None:
             readable += projection.new_file_tokens - size.files
+            without_encrypted += projection.new_file_tokens - size.files
         if projection.counted_tokens is not None:
             # The rest is new to the provider, also when a file in front of it
             # has an estimate far above its count.
             most_cached = min(most_cached, projection.counted_tokens)
         readable = max(readable, projection.input_tokens)
+        # The provider's count of earlier input has its reasoning at the real size.
+        without_encrypted = max(
+            without_encrypted, projection.input_tokens - projection.encrypted_tokens
+        )
     if unreadable:
-        from ._context_window import get_model_max_context
+        from ._context_window import _reservation_window
 
         # The provider refuses input beyond the window, so it cannot cost more.
-        unreadable = min(unreadable, get_model_max_context(model) or _LARGEST_WINDOW)
+        unreadable = min(unreadable, _reservation_window(model) or _LARGEST_WINDOW)
     projected_input = max(readable + unreadable, fallback_session_tokens)
+    encrypted = projected_input - max(without_encrypted + unreadable, fallback_session_tokens)
     cached = min(most_cached, projected_input)
     fresh = projected_input - cached
     hit_ratio = cached / projected_input if projected_input else 0.0
@@ -419,4 +462,5 @@ def _priced(
         },
         unreadable_input_tokens=unreadable,
         _readable_cost_usd=_usd(_micros(cost - _cost((unreadable, in_per_mtok)))),
+        encrypted_reasoning_tokens=encrypted,
     )

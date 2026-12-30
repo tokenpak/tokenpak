@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import pytest
 
 from tests.proxy._proxy_subprocess import free_port
+from tokenpak.proxy.readiness import find_problems
 
 pytestmark = pytest.mark.needs_proxy
 
@@ -96,7 +97,7 @@ def test_async_health_fields(async_proxy):
 
 def test_async_health_status_ok(async_proxy):
     _, data = _get(async_proxy, "/health")
-    assert data["status"] == "ok"
+    assert data["status"] == "ok", find_problems(async_proxy)
 
 
 # ---------------------------------------------------------------------------

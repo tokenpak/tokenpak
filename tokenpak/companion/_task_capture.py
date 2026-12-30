@@ -16,6 +16,8 @@ from dataclasses import astuple, dataclass, replace
 from pathlib import Path
 from typing import TypeVar
 
+from tokenpak._paths import sqlite_uri
+
 from . import _sqlite
 from ._task_access import Actor, Task, _ids, _positive
 from ._task_events import TaskMailbox, _event_id, _limit, _transaction
@@ -154,7 +156,7 @@ def _active(row: sqlite3.Row | None, now: float) -> bool:
 def _truncate(path: Path) -> bool:
     """Whether the write-ahead log, which can hold removed bytes, is empty now."""
     try:
-        uri = f"{path.resolve(strict=True).as_uri()}?mode=rw"
+        uri = sqlite_uri(path.resolve(strict=True), "mode=rw")
         with closing(_sqlite.connect(uri, wait_ms=100, uri=True)) as db:
             return db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
     except (OSError, sqlite3.DatabaseError):  # The transaction before it is committed.

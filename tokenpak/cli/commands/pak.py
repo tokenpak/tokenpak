@@ -374,9 +374,8 @@ def _narrow(text: str) -> str:
 def _shown(text: str) -> str:
     """*text* of a Pak for the terminal: on one line and without a secret."""
     from tokenpak.cli._spend import display_field
-    from tokenpak.proxy._retention_policy import _high_confidence_scanner
+    from tokenpak.proxy._retention_policy import _redact_export_value as redact
 
-    redact = _high_confidence_scanner().redact
     return display_field(redact(redact(_narrow(redact(text))).replace("\0", "")))
 
 

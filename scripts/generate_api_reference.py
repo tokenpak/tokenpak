@@ -107,8 +107,7 @@ def _default(value: object) -> str:
     text = repr(value)
     if re.search(r" at 0x[0-9A-Fa-f]+>", text):
         raise ValueError("Unstable default. Give this parameter a portable representation.")
-    # The docs do not teach the earlier directive prefix, which one default still has.
-    return "..." if "[TIP:" in text else text
+    return text
 
 
 def signature(name: str, obj: Any, *, bound: bool = False) -> str:

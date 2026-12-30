@@ -48,6 +48,7 @@ from urllib.error import HTTPError
 
 from tokenpak import _json_output, _paths
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core._ledger_time import requests_since
 
 if TYPE_CHECKING:
@@ -787,10 +788,10 @@ def _query_rollup_daily_tip_attribution(
         where = f"WHERE {date_col} >= COALESCE(date('now', ?, 'localtime'), '')"
         params = [f"-{total_hours} hours"]
 
-    select_parts = ["COALESCE(SUM(requests), 0)" if "requests" in cols else "0"]
+    select_parts = [f"{sum_sql('requests')}" if "requests" in cols else "0"]
     for tokens_col, usd_col in lane_cols.values():
-        select_parts.append(f"COALESCE(SUM({tokens_col}), 0)" if tokens_col in cols else "0")
-        select_parts.append(f"COALESCE(SUM({usd_col}), 0.0)" if usd_col in cols else "0.0")
+        select_parts.append(sum_sql(tokens_col) if tokens_col in cols else "0")
+        select_parts.append(sum_sql(usd_col, "0.0") if usd_col in cols else "0.0")
 
     row = conn.execute(
         f"SELECT {', '.join(select_parts)} FROM rollup_daily {where}",
@@ -963,7 +964,7 @@ def _print_tip_cache_attribution(
     compact: bool = False,
 ) -> None:
     """Render the four-lane TIP cache attribution panel."""
-    title = "TIP cache attribution" if compact else "TIP cache / savings attribution"
+    title = "TPK cache attribution" if compact else "TPK cache / savings attribution"
     if compact:
         print(f"\n  TOKENPAK {_get_version()}  |  {title}")
         print(SEP)
@@ -1117,6 +1118,9 @@ def _print_runtime_and_routing(
     print("  🔀 Routing")
     if snap.routed:
         row("Client routed", "yes", f"base URL → http://127.0.0.1:{port}")
+        if os.environ.get("OPENAI_BASE_URL"):
+            print("       Codex CLI 0.119.0 and later ignore OPENAI_BASE_URL.")
+            print("       Start Codex with `tokenpak codex`.")
     else:
         row("Client routed", "no", "nothing is sending traffic here")
         print("       Run `tokenpak integrate` for client-specific instructions.")
@@ -1146,7 +1150,7 @@ def run(
       --full         Expanded default view with all sections
       --by-source    Breakdown by request source (Claude Code, Codex, API, etc.)
       --by-provider  Breakdown by provider (Anthropic, OpenAI, etc.)
-      --tip-cache    Compact TIP cache attribution surface
+      --tip-cache    Compact TPK cache attribution surface
       --minimal      One-line summary
       --json         Machine-readable JSON dump
       --days N       Filter to last N days
@@ -1987,7 +1991,7 @@ if HAS_CLICK:
     @click.option("--full", is_flag=True, help="Show full technical output (legacy format)")
     @click.option("--raw", is_flag=True, help="Dump raw JSON (with --full)")
     @click.option("--minimal", is_flag=True, help="One-line savings summary")
-    @click.option("--tip-cache", is_flag=True, help="Show compact TIP cache attribution only")
+    @click.option("--tip-cache", is_flag=True, help="Show compact TPK cache attribution only")
     @click.option("--json", "as_json", is_flag=True, help="Full JSON data dump")
     @click.option("--no-meme", is_flag=True, help="Suppress tagline")
     @click.option("--db", "db_path", default=None, help="Monitor DB path override")
@@ -2035,7 +2039,7 @@ if HAS_CLICK:
           tokenpak status --days 1 --hours 6  # last 30 hours
           tokenpak status --full              # legacy technical output
           tokenpak status --minimal           # one-liner for scripts
-          tokenpak status --tip-cache         # compact TIP attribution
+          tokenpak status --tip-cache         # compact TPK attribution
           tokenpak status --json              # machine-readable
           tokenpak status --fleet             # fleet rollup (last 7d)
           tokenpak status --fleet --since 7d  # fleet rollup (last 7d)

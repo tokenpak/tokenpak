@@ -1,6 +1,6 @@
-# TIP Session Reroute — Continue vs. Cold-Start Forecasting
+# Session Reroute — Continue vs. Cold-Start Forecasting
 
-**TIP Session Reroute** is TokenPak's automatic continue-vs-cold-start advisor and circuit breaker. On every coding-agent turn, it computes whether continuing your current session (with a warm, expired, or cold prompt cache) beats cold-starting a fresh session seeded with a compact **TIP Handoff Pak**.
+**Session Reroute** is TokenPak's automatic continue-vs-cold-start advisor and circuit breaker. On every coding-agent turn, it computes whether continuing your current session (with a warm, expired, or cold prompt cache) beats cold-starting a fresh session seeded with a compact **Handoff Pak**.
 
 ---
 
@@ -8,7 +8,7 @@
 
 Prompt caching reduces repeated prefix reads by up to 90%, so continuing a warm session often wins on short on-topic follow-ups. Continuing **loses** in three common real-world situations:
 
-1. **Expired cache TTL rewrite penalty:** Once a prompt cache expires, the next turn writes the entire accumulated history again, at more than the input price (see [Cache lifetimes](#cache-lifetimes)). Starting fresh with a compact TIP Handoff Pak wins on **Turn 1**.
+1. **Expired cache TTL rewrite penalty:** Once a prompt cache expires, the next turn writes the entire accumulated history again, at more than the input price (see [Cache lifetimes](#cache-lifetimes)). Starting fresh with a compact Handoff Pak wins on **Turn 1**.
 2. **Off-topic pivots on a warm session:** Even while your cache is warm, switching to an unrelated task or subsystem drags 50k–150k stale tokens into every single turn while diluting model attention. Shedding that history breaks even in 1–4 turns and improves response focus.
 3. **Uncached routes or deep context bloat:** Without active caching, or once accumulated history pushes past 70% of the context window, re-sending raw history compounds cost on every turn.
 
@@ -23,12 +23,16 @@ Prompt caching reduces repeated prefix reads by up to 90%, so continuing a warm 
 
 ---
 
-## Modes (mirrors TIP Spend Guard)
+## Modes (mirrors TokenPakGuard)
+
+> **GPT-6 and GPT-5.6:** TokenPak now knows the context window of these models. From 70% of it,
+> a cold start that meets your savings limits is a `reroute`. Before, without another reason, it was only a
+> `warn_reroute`. So `enforce` can now pause a request that it only warned about.
 
 | Mode | Behavior |
 |------|----------|
-| `advise` *(default)* | Evaluates every proxied request locally with zero upstream calls, emits `X-TokenPak-Reroute*` response headers, and writes a ready-to-paste TIP Handoff Pak when cold-starting wins. Never blocks traffic. |
-| `enforce` | A limit of TokenPakGuard that no approval can release (hard stop, rolling cap, session cap, reservation cap) answers first with its own refusal. Otherwise pauses before provider send with HTTP `402` (`error.type = "tokenpak_reroute_recommended"`) carrying exact continue-vs-cold-start costs, break-even turns, and the generated `seed_prompt`. Prepend `[TIP: reroute=skip]` or `[TIP: allow=once]` to continue the current session anyway. |
+| `advise` *(default)* | Evaluates every proxied request locally with zero upstream calls, emits `X-TokenPak-Reroute*` response headers, and writes a ready-to-paste Handoff Pak when cold-starting wins. Never blocks traffic. |
+| `enforce` | A limit of TokenPakGuard that no approval can release (hard stop, rolling cap, session cap, reservation cap) answers first with its own refusal. Otherwise pauses before provider send with HTTP `402` (`error.type = "tokenpak_reroute_recommended"`) carrying exact continue-vs-cold-start costs, break-even turns, and the generated `seed_prompt`. Prepend `[TPK: reroute=skip]` or `[TPK: allow=once]` to continue the current session anyway. |
 | `off` | Disabled (`TOKENPAK_REROUTE_ENABLED=0` or `reroute.mode: off`). |
 
 ---
@@ -48,7 +52,7 @@ reroute:
   min_savings_pct: 15.0        # minimum % savings over horizon
   drift_threshold: 0.72        # topic-pivot score threshold (0.0–1.0)
   cache_ttl_seconds: 300       # cache lifetime to assume when it is not known
-  write_handoff_pak: true      # save TIP-1.x Handoff Paks under <home>/paks/handoffs/checked/
+  write_handoff_pak: true      # save Handoff Paks under <home>/paks/handoffs/checked/
 ```
 
 Environment variable overrides:
@@ -85,13 +89,26 @@ A value that is not a short plain word is not shown. `off` can stand with or wit
 | `auto` | Not available in this version. It works as `confirm` and says so. |
 
 - `reroute.mode: off` wins over each value: the `402` then adds nothing. `tokenpak reroute transfer` still works when you type it.
-- Each command that makes the first configuration file writes `confirm`: `tokenpak setup`, `init`, `config init`, `home init`, `config set` and `doctor --fix`. An existing file does not get it, also when one of these commands replaces the file. `setup` and `init` then keep the value that it has.
+- Each command that makes the first configuration file writes `confirm`: `tokenpak setup`, `init`, `config init`, `home init`, `config set` and `doctor --fix`. An existing file does not get it, also when one of these commands replaces the file. `setup` and `init` then keep the value that it has. Without a configuration file the `402` offers nothing: run `tokenpak config set reroute.handoff_mode confirm` if you want the offer.
 - A value that is not known is an error in `tokenpak config validate`. The proxy then uses `advise`.
 - `tokenpak reroute status` shows which preference applies and why.
 - The `402` offers nothing for a request without a thread name while a request of a named agent thread of the same session is held. The guard refuses a reply to it until the named one is answered.
 - TokenPak starts no client and sends nothing by itself. The commands name the database and the handoff folder of the proxy, so they do not depend on the folder or the variables of your terminal. On Windows they are for PowerShell: Git Bash and `cmd` read some paths in another way. The one confirmation is the command that you run, see [Move a held request into a new session](#move-a-held-request-into-a-new-session).
 
-The `402` never repeats text of your request. For a held request above 2 MB it has only the preview command, because TokenPak then makes no forecast. The limit covers the forecast only: the hold and the preview still read the whole request. When `reroute.mode: enforce` pauses a request, the answer keeps its own two choices and offers no transfer. If the forecast fails, or if the credential check refuses the handoff, the answer stays as it is without a preference. If your request had `[TPK: reroute=skip]`, TokenPak does not recommend a new session for it.
+The `402` never repeats text of your request. For a held request above 2 MiB it has only the preview command, because TokenPak then makes no forecast. The limit covers the forecast only: the hold and the preview still read the whole request. The forecast and its handoff also have a time budget of 0.25 seconds. It is no guarantee: TokenPak looks at the time between the steps, and a step that has begun ends first. So the answer can come a little later than that. The credential check is the longest step. It starts only in the first half of the budget, so a recommendation can also be missing when less than 0.25 seconds have passed. When the budget is used up, the `402` has only the preview command and says `No recommendation: the forecast for this request takes too long`. The same goes for a request with more than 100,000 characters that you typed or pasted yourself. The hold, its price and each answer to it stay the same, and the preview command has no time limit. The first forecast of a process can also load the vocabulary of the token counter from the disk, outside the budget. TokenPak downloads none for it: without a copy on the disk it counts four characters as one token. When `reroute.mode: enforce` pauses a request, the answer keeps its own two choices and offers no transfer. If the forecast fails, or if the credential check refuses the handoff, the answer stays as it is without a preference. If your request had `[TPK: reroute=skip]`, TokenPak does not recommend a new session for it.
+
+Measured on Windows 11 with a 13th-generation Intel desktop processor, Python 3.12.11 and tiktoken 0.14.0, with 40 first holds of a Codex conversation for each size, while other programs ran:
+
+| Size of the request | Time to the `402` with `advise`, median (95%) | With `confirm`, median (95%) | With a recommendation |
+|---|---|---|---|
+| 100 KB | 38 ms (57 ms) | 58 ms (81 ms) | 40 of 40 |
+| 250 KB | 63 ms (82 ms) | 108 ms (125 ms) | 40 of 40 |
+| 500 KB | 103 ms (126 ms) | 201 ms (221 ms) | 40 of 40 |
+| 750 KB | 142 ms (165 ms) | 285 ms (308 ms) | 40 of 40 |
+| 1 MB | 201 ms (253 ms) | 379 ms (510 ms) | 36 of 40, in two other runs 11 and 8 of 30 |
+| 1.9 MB | 369 ms (438 ms) | 549 ms (642 ms) | none |
+
+The aim of at most 100 ms for the forecast is not met above about 500 KB. On a slower computer, only smaller requests get a recommendation.
 
 ---
 
@@ -119,10 +136,10 @@ tokenpak reroute status --hours 24
 tokenpak reroute simulate --history-tokens 80000 --cache expired
 tokenpak reroute simulate --history-tokens 95000 --cache warm --drift 0.85
 
-# Evaluate a live session or /v1/messages JSON payload and print a TIP Handoff Pak
+# Evaluate a live session or /v1/messages JSON payload and print a Handoff Pak
 tokenpak reroute check --request-json request.json --pack
 
-# Generate and save a validated TIP-1.x Handoff Pak (.pak.json)
+# Generate and save a validated Handoff Pak (.pak.json)
 tokenpak reroute pack --request-json request.json --out handoff.pak.json
 ```
 
@@ -229,7 +246,7 @@ TokenPak leaves those older files untouched. Because they can contain credential
 - `X-TokenPak-Reroute-Drift`: `on_topic` | `partial_shift` | `topic_pivot`
 - `X-TokenPak-Reroute-Savings-USD`: projected net USD savings over the horizon
 - `X-TokenPak-Reroute-Break-Even-Turns`: first turn where cold-starting beats continuing
-- `X-TokenPak-Reroute-Handoff-Path`: local path to the generated TIP Handoff Pak (when written)
+- `X-TokenPak-Reroute-Handoff-Path`: local path to the generated Handoff Pak (when written)
 
 ### Advisory headers on a replay
 
@@ -245,4 +262,6 @@ Reply `[TPK: allow=once reroute=skip] continue` to proceed once, or `no` to canc
 
 ### Inline Bypass in `enforce` Mode
 
-When `reroute.mode: enforce` pauses a request with HTTP `402`, either start a fresh session using the returned `seed_prompt`, or prepend `[TIP: reroute=skip]` (or `[TIP: allow=once]`) to the latest user message to continue the current session. This works the same for Messages, Chat Completions and Responses requests, including a Responses `input` string. TokenPak strips the `[TIP: ...]` prefix before forwarding upstream. Claude Code merges your next message into the one that was paused; the directive also works there, but the model then sees its text.
+When `reroute.mode: enforce` pauses a request with HTTP `402`, either start a fresh session using the returned `seed_prompt`, or prepend `[TPK: reroute=skip]` (or `[TPK: allow=once]`) to the latest user message to continue the current session. This works the same for Messages, Chat Completions and Responses requests, including a Responses `input` string. TokenPak strips the `[TPK: ...]` prefix before forwarding upstream. Claude Code merges your next message into the one that was paused; the directive also works there, but the model then sees its text.
+
+With `reroute.mode: enforce`, a sub-agent can be paused too, and nobody can answer there. Text of an agent can skip this pause. If you work with sub-agents, `advise` is the better choice for now. The limits of TokenPakGuard count in both modes.

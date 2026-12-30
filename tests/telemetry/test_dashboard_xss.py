@@ -9,13 +9,14 @@ escapes of an attribute before it runs the attribute as a script, so escaped tex
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import subprocess
 import time
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlsplit
 
 import pytest
 
@@ -146,6 +147,20 @@ def test_a_filter_stays_one_value(client):
         "days": ["7"],
         "partial": ["1"],
     }
+
+
+@pytest.mark.parametrize("page", ["audit", "engineering"])
+def test_an_empty_filter_is_no_filter(client, page):
+    """The Refresh button sends each filter, also those without a value."""
+
+    def traces(**filters):
+        found = Page(client.get(f"/dashboard/{page}", params={"partial": 1, **filters}).text)
+        return {attrs["data-trace-id"] for _tag, attrs in found.tags if "data-trace-id" in attrs}
+
+    first, second = ROWS
+    everything = {first["trace"], second["trace"]}
+    assert traces() == traces(provider="", model="", agent="") == everything
+    assert traces(provider="", model=first["model"], agent="") == {first["trace"]}
 
 
 def test_the_page_has_the_parts_of_the_trace_viewer(client):
@@ -349,6 +364,194 @@ def test_each_click_uses_the_exact_text(client):
                 *map(str, args),
             )
     assert seen >= {"filter", "audit", "trace", "copy", "clear-filter", *names} - {"sort"}
+
+
+def test_a_hidden_name_has_no_click(monkeypatch):
+    """A filter with the shown name finds nothing. A failure does not print a name."""
+    monkeypatch.setattr(logging.getLogger("httpx"), "disabled", True)  # It shows the address.
+    secret = "m AKIA" + "QZ7RTYLK3MNBV8WX"
+    literal = "about [REDACTED:"  # A name with this text, but without a secret.
+    storage = TelemetryDB(":memory:")
+    for key, name in (("t0", secret), ("t1", "clean"), ("t2", literal)):
+        event = TelemetryEvent(
+            trace_id=key, request_id=key, ts=time.time(), provider=name, model=name, agent_id=name
+        )
+        storage.insert_trace(event, Usage(trace_id=key), Cost(trace_id=key, cost_total=1.0), [])
+    days = [time.strftime("%Y-%m-%d", time.gmtime(time.time() + n * 86400)) for n in (-1, 1)]
+    with TestClient(create_app(storage=storage)) as test_client:
+        dates = {"from_date": days[0], "to_date": days[1]}
+        assert test_client.post("/v1/rollups/rebuild", params=dates).status_code == 200
+        pages = {
+            page: Page(test_client.get(f"/dashboard/{page}").text)
+            for page in ("finops", "engineering", "audit")
+        }
+        filtered = Page(test_client.get("/dashboard/audit", params={"model": secret}).text)
+    for page, found in pages.items():
+        only_clean = {row["data-value"] for row in found.rows("filter")} == {"clean", literal}
+        assert only_clean, page
+        options = [attrs for tag, attrs in found.tags if tag == "option"]
+        hidden = [attrs for attrs in options if "[REDACTED:aws" in attrs["value"]]
+        disabled = [attrs for attrs in options if "disabled" in attrs]
+        same = len(hidden) == 3 and disabled == hidden
+        assert same, page
+    rows = {row["data-trace-id"]: row for row in pages["engineering"].rows("audit")}
+    providers = [
+        rows[key].get("data-provider") == name for key, name in (("t0", None), ("t1", "clean"))
+    ]
+    assert providers == [True, True]
+    # The browser does not keep such a filter in its list of recent filters.
+    (kept,) = [a["data-filter-state"] for _tag, a in filtered.tags if "data-filter-state" in a]
+    assert json.loads(kept)["hidden"] == ["model"]
+    # The list has the filter as its value, so Refresh asks for the same rows.
+    options = [attrs for tag, attrs in filtered.tags if tag == "option" and "selected" in attrs]
+    refs = [attrs["data-ref"] for attrs in options if "data-ref" in attrs]
+    (reload,) = [
+        attrs["hx-get"] for _tag, attrs in filtered.tags if attrs.get("id") == "main-content"
+    ]
+    asked = parse_qs(urlsplit(reload).query)
+    assert len(refs) == 1 and asked["model_ref"] == refs and "model" not in asked
+    if NODE:
+        script = (DASHBOARD / "static/js/click-actions.js").read_text(encoding="utf-8")
+        ((_go, address),) = run_node(CLICKS, script, [{"click": "audit", "traceId": "t0"}])
+        assert parse_qs(urlsplit(address).query) == {"search": ["t0"]}
+
+
+FILTERS = r"""
+const [script, search, lists, pick] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const listen = {};
+const parts = {};
+for (const [key, options] of Object.entries(lists)) parts['filter-' + key] = {
+  options: options.map(([value, ref]) => ({ value, dataset: ref ? { ref } : {} })), selectedIndex: 0,
+  get selectedOptions() { return this.options.slice(this.selectedIndex, this.selectedIndex + 1); },
+  get value() { return this.options[this.selectedIndex]?.value ?? ''; },
+  addEventListener(_kind, found) { listen[key] = found; },
+};
+const asked = [];
+const main = { dataset: { basePath: '/dashboard/audit' }, setAttribute: (_name, value) => asked.push(value) };
+parts['main-content'] = main;
+parts['filter-clear-btn'] = { addEventListener(_kind, found) { listen.clear = found; } };
+global.window = { location: { pathname: '/dashboard/audit', search }, addEventListener() {} };
+global.history = { replaceState: (_state, _title, url) => asked.push(url) };
+global.htmx = { process() {}, trigger() {} };
+global.setTimeout = run => run();
+global.document = { readyState: 'complete', querySelectorAll: () => [], addEventListener() {},
+  getElementById: id => parts[id] ?? null };
+eval(script);
+const first = parts['filter-model'].selectedIndex;
+if (pick === 'clear') listen.clear();
+else {
+  if (pick !== null) parts['filter-model'].selectedIndex = pick;
+  listen.model();
+}
+console.log(JSON.stringify([first, ...asked]));
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node.js")
+def test_the_filter_lists_keep_a_hidden_name_apart_from_a_name():
+    script = (DASHBOARD / "static/js/filters.js").read_text(encoding="utf-8")
+    hidden = [["", None], ["S", "S"], ["S", None], ["clean", None]]
+    lists = {"provider": [["", None]], "model": hidden, "agent": [["", None]]}
+
+    def after(search, pick=None):
+        first, *asked = run_node(FILTERS, script, search, lists, pick)
+        address, reload = (dict(parse_qsl(urlsplit(url).query)) for url in asked)
+        assert {urlsplit(url).path for url in asked} == {"/dashboard/audit"}
+        names = {key: value for key, value in reload.items() if key.startswith("model") and value}
+        assert {key: value for key, value in address.items() if key.startswith("model")} == names
+        return first, names
+
+    assert after("?model_ref=S") == (1, {"model_ref": "S"})
+    assert after("?model=S") == (2, {"model": "S"})
+    assert after("?model=clean&model_ref=S") == (3, {"model": "clean"})
+    # A name that is picked takes the place of the hidden one, also with the same text.
+    assert after("?model_ref=S", 2) == (1, {"model": "S"})
+    # Without a filter, the address is the one of the page.
+    for search, pick in (("?model=clean", "clear"), ("?model_ref=S", "clear"), ("?model=clean", 0)):
+        _first, address, _reload = run_node(FILTERS, script, search, lists, pick)
+        assert address == "/dashboard/audit"
+
+
+SORT = r"""
+const [script, clicks] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const icon = {};
+const head = kind => ({ classList: { contains: name => name === kind }, querySelector: () => icon, setAttribute() {} });
+const row = (name, cost) => ({ cells: [{ dataset: {}, textContent: name }, { dataset: { val: cost }, textContent: '$' }] });
+let rows = [row('b', '10'), row('a', '9'), row('c', '100')];
+const heads = [head('col-str'), head('col-num')];
+const body = { querySelectorAll: () => rows, appendChild(r) { rows = [...rows.filter(x => x !== r), r]; } };
+const table = { dataset: {}, querySelector: () => body,
+  querySelectorAll: what => what === 'thead th' ? heads : [] };
+global.window = {};
+global.document = { addEventListener() {}, getElementById: id => id === 'tbl-eng-agent' ? table : null };
+(0, eval)(script);
+console.log(JSON.stringify(clicks.map(column => {
+  window.sortTable('tbl-eng-agent', column);
+  return rows.map(r => r.cells[0].textContent).join('') + icon.textContent;
+})));
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node.js")
+def test_a_click_on_a_head_sorts_the_table():
+    script = (DASHBOARD / "static/js/charts/chart-factory.js").read_text(encoding="utf-8")
+    assert run_node(SORT, script, [1, 1, 0]) == ["abc\u25b2", "cba\u25bc", "abc\u25b2"]
+
+
+RECENT = r"""
+const [script, kept, search, state] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+global.localStorage = { getItem: key => kept[key] ?? null, setItem(key, value) { kept[key] = value; },
+  removeItem(key) { delete kept[key]; } };
+global.window = {};
+global.location = { pathname: '/dashboard/audit', search };
+global.document = { readyState: 'complete', body: { addEventListener() {} },
+  getElementById: id => id === 'filter-state' && state
+    ? { dataset: { filterState: JSON.stringify(state) } } : null };
+eval(script);
+console.log(JSON.stringify([window.TPPrefs.getRecentFilters().map(entry => entry.filters),
+  JSON.parse(kept.tp_session ?? 'null')?.filters ?? null, JSON.stringify(kept).includes('private'),
+  'tp_prefs' in kept]));
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node.js")
+def test_the_browser_keeps_only_a_filter_that_the_server_confirms():
+    script = (DASHBOARD / "static/js/user-prefs.js").read_text(encoding="utf-8")
+
+    def kept(search, filters, hidden=(), before=None):
+        state = filters and {"filters": filters, "hidden": list(hidden)}
+        return run_node(RECENT, script, before or {}, search, state)
+
+    clean = {"days": "30", "model": "clean"}
+    assert kept("?days=30&model=clean", clean) == [[clean], clean, False, False]
+    # The page has another model than the address, or no answer of the server is there.
+    for state in ({"days": "30", "model": "other"}, None):
+        assert kept("?days=30&model=private", state) == [[], None, False, False]
+    private = {"days": "30", "model": "private"}
+    days = {"days": "30"}
+    assert kept("?days=30&model=private", private, ["model"]) == [[days], days, False, False]
+    # The last one of a repeated filter is the one that the server uses.
+    assert kept("?days=30&model=private&model=clean", clean)[:3] == [[clean], clean, False]
+    assert kept("?days=30&model=clean&model=private", clean)[:3] == [[], None, False]
+    # What an earlier version kept is thrown away, but not the settings of the user.
+    now = time.time() * 1000
+    before = {
+        "tp_recent_filters": json.dumps([{"filters": private, "ts": now}]),
+        "tp_session": json.dumps({"v": 1, "page": "audit", "filters": private, "ts": now}),
+        "tp_prefs": json.dumps({"v": 1}),
+    }
+    assert kept("", None, before=before) == [[], None, False, True]
+
+
+@pytest.mark.parametrize("name", ["exportTableCSV", "sortTable"])
+def test_each_page_with_a_table_loads_its_functions(client, name):
+    """The engineering page had the buttons, but only the FinOps page had the functions."""
+    for page in ("finops", "engineering"):
+        text = client.get(f"/dashboard/{page}").text
+        assert f'onclick="{name}(' in text
+        found = [attrs.get("src", "") for tag, attrs in Page(text).tags if tag == "script"]
+        sources = [client.get(src).text for src in found if src]
+        assert any(f"window.{name} = " in source for source in [text, *sources]), page
 
 
 EMBED = r"""

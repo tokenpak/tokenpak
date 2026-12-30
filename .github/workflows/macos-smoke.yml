@@ -6,6 +6,7 @@ on:
       - .github/workflows/macos-smoke.yml
       - pyproject.toml
       - MANIFEST.in
+      - scripts/release/upgrade_rehearsal.py
       - tokenpak/__init__.py
       - tokenpak/__main__.py
       - tokenpak/_cli_core.py
@@ -35,13 +36,15 @@ concurrency:
 
 jobs:
   macos-smoke:
-    name: Packaged command (macOS, Python ${{ matrix.python-version }})
-    runs-on: macos-latest
-    timeout-minutes: 15
+    name: Packaged command (${{ matrix.system || 'macOS' }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.runner || 'macos-latest' }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.13']
+        python-version: ['3.11', '3.13']
+        include:
+          - {python-version: '3.12', system: Linux, runner: ubuntu-latest}
     defaults:
       run:
         shell: bash
@@ -213,6 +216,17 @@ jobs:
             echo "::error::The proxy still answers after stop."
             exit 1
           fi
+      - name: Rehearse the upgrade and the downgrade
+        # Its own environment and guard: only the download of the wheels uses the network.
+        timeout-minutes: 12
+        run: python scripts/release/upgrade_rehearsal.py --candidate dist/*.whl --output upgrade-rehearsal.json
+      - name: Upload the result of the rehearsal
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: upgrade-rehearsal-${{ runner.os }}-py${{ matrix.python-version }}
+          path: upgrade-rehearsal.json
+          if-no-files-found: ignore
       - name: Run platform tests from the checkout
         if: ${{ !cancelled() && steps.guard.outcome == 'success' }}
         run: |
@@ -231,6 +245,15 @@ jobs:
             tests/companion/test_codex_state_lock.py
             tests/cli/test_maintenance_platform.py
             tests/cli/test_home_migrate.py
+            tests/cli/test_offline_repair.py
+            tests/cli/test_repair_inventory.py
+            tests/cli/test_repair_routes.py
+            tests/cli/test_uninstall_claude_settings.py
+            tests/cli/test_uninstall_mode_chooser.py
+            tests/cli/test_uninstall_sidecars.py
+            tests/cli/test_claude_gateway_choice.py
+            tests/cli/test_gateway_protection_all_clients.py
+            tests/test_cli_uninstall_localhost.py
             tests/proxy/test_locked_ledger.py
             tests/proxy/test_sqlite_connection_cleanup.py
             tests/proxy/spend_guard/test_durable_reservations.py

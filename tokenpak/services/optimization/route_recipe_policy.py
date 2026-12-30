@@ -185,11 +185,14 @@ _DOC_SPANS: Tuple[str, ...] = (
 )
 
 
+# TokenPak no longer ships this recipe. A user's own recipe with the name still applies.
+_OWN_FILLER_RECIPE = ("gen-filler-phrase-removal",)
+
 DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.GIT_DIFF_REVIEW: RoutePolicy(
         route_class=RouteClass.GIT_DIFF_REVIEW,
         fidelity=FidelityTier.LOSSLESS_REQUIRED,
-        recipe_names=("cp-git-diff-compression",),
+        recipe_names=(),
         protected_span_types=_DIFF_SPANS,
         lossless_required=True,
         max_lossless_hint=0.40,
@@ -198,10 +201,7 @@ DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.DEBUGGING: RoutePolicy(
         route_class=RouteClass.DEBUGGING,
         fidelity=FidelityTier.LOSSLESS_REQUIRED,
-        recipe_names=(
-            "cp-stack-trace-trimming",
-            "cp-log-output-compression",
-        ),
+        recipe_names=(),
         protected_span_types=_LOG_SPANS,
         lossless_required=True,
         max_lossless_hint=0.50,
@@ -210,10 +210,7 @@ DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.TEST_FAILURE: RoutePolicy(
         route_class=RouteClass.TEST_FAILURE,
         fidelity=FidelityTier.LOSSLESS_REQUIRED,
-        recipe_names=(
-            "cp-log-output-compression",
-            "cp-stack-trace-trimming",
-        ),
+        recipe_names=(),
         protected_span_types=_LOG_SPANS + (SpanType.COMMAND,),
         lossless_required=True,
         max_lossless_hint=0.50,
@@ -222,14 +219,14 @@ DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.LOG_ANALYSIS: RoutePolicy(
         route_class=RouteClass.LOG_ANALYSIS,
         fidelity=FidelityTier.SEMANTIC_SAFE,
-        recipe_names=("cp-log-output-compression",),
+        recipe_names=(),
         protected_span_types=_LOG_SPANS,
         notes="dedupe repeated log lines; preserve error/exit code/url",
     ),
     RouteClass.CODE_REVIEW: RoutePolicy(
         route_class=RouteClass.CODE_REVIEW,
         fidelity=FidelityTier.LOSSLESS_REQUIRED,
-        recipe_names=("cp-git-diff-compression",),
+        recipe_names=(),
         protected_span_types=_DIFF_SPANS + _CODE_SPANS,
         lossless_required=True,
         max_lossless_hint=0.40,
@@ -256,20 +253,14 @@ DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.DOCUMENTATION_GENERATION: RoutePolicy(
         route_class=RouteClass.DOCUMENTATION_GENERATION,
         fidelity=FidelityTier.SEMANTIC_SAFE,
-        recipe_names=(
-            "md-code-block-compression",
-            "md-table-compression",
-        ),
+        recipe_names=(),
         protected_span_types=_DOC_SPANS,
         notes="prose can be summarized; code blocks remain lossless",
     ),
     RouteClass.CONFIGURATION_INSPECTION: RoutePolicy(
         route_class=RouteClass.CONFIGURATION_INSPECTION,
         fidelity=FidelityTier.LOSSLESS_REQUIRED,
-        recipe_names=(
-            "cfg-cicd-compression",
-            "cfg-yaml-comment-stripping",
-        ),
+        recipe_names=(),
         protected_span_types=_CONFIG_SPANS,
         lossless_required=True,
         max_lossless_hint=0.20,
@@ -278,14 +269,14 @@ DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.STATUS_CHECK: RoutePolicy(
         route_class=RouteClass.STATUS_CHECK,
         fidelity=FidelityTier.SEMANTIC_SAFE,
-        recipe_names=("gen-filler-phrase-removal",),
+        recipe_names=_OWN_FILLER_RECIPE,
         protected_span_types=(),
         notes="lightweight summarization; response reuse is encouraged",
     ),
     RouteClass.SUMMARIZATION: RoutePolicy(
         route_class=RouteClass.SUMMARIZATION,
         fidelity=FidelityTier.SEMANTIC_SAFE,
-        recipe_names=("gen-filler-phrase-removal",),
+        recipe_names=_OWN_FILLER_RECIPE,
         protected_span_types=(SpanType.URL, SpanType.FILE_PATH),
         notes="prose-heavy; aggressive trimming OK as long as URLs/paths survive",
     ),
@@ -299,7 +290,7 @@ DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.RESEARCH: RoutePolicy(
         route_class=RouteClass.RESEARCH,
         fidelity=FidelityTier.SEMANTIC_SAFE,
-        recipe_names=("gen-filler-phrase-removal",),
+        recipe_names=_OWN_FILLER_RECIPE,
         protected_span_types=(SpanType.URL, SpanType.FILE_PATH),
     ),
     RouteClass.PLANNING: RoutePolicy(
@@ -311,7 +302,7 @@ DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.SHELL_COMMAND_ANALYSIS: RoutePolicy(
         route_class=RouteClass.SHELL_COMMAND_ANALYSIS,
         fidelity=FidelityTier.LOSSLESS_REQUIRED,
-        recipe_names=("cp-log-output-compression",),
+        recipe_names=(),
         protected_span_types=_LOG_SPANS + (SpanType.COMMAND,),
         lossless_required=True,
         max_lossless_hint=0.40,

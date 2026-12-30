@@ -1,86 +1,75 @@
-"""Integration tests that resolve route-class compression policies against the real
-``recipes/oss/`` registry. Skipped when the engine cannot load.
+"""Integration tests that resolve route-class compression policies against the
+recipes that TokenPak ships.
 """
 
 from __future__ import annotations
 
 import pytest
 
-try:
-    _ENGINE_AVAILABLE = True
-except Exception:  # pragma: no cover - the engine should always be available
-    _ENGINE_AVAILABLE = False
-
-
+from tokenpak.compression.recipes import _REMOVED_UNSAFE_RECIPES, CompressionRecipeEngine
 from tokenpak.services.optimization.route_recipe_policy import (
     DEFAULT_POLICIES,
     RouteClass,
+    apply_policy,
     select_recipes,
 )
 
-pytestmark = pytest.mark.skipif(
-    not _ENGINE_AVAILABLE,
-    reason="OSS recipe engine unavailable in this build",
+
+@pytest.fixture(autouse=True)
+def _no_user_recipes(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        RouteClass.GIT_DIFF_REVIEW,
+        RouteClass.CODE_REVIEW,
+        RouteClass.DEBUGGING,
+        RouteClass.TEST_FAILURE,
+        RouteClass.LOG_ANALYSIS,
+        RouteClass.SHELL_COMMAND_ANALYSIS,
+        RouteClass.CONFIGURATION_INSPECTION,
+        RouteClass.DOCUMENTATION_GENERATION,
+        RouteClass.STATUS_CHECK,
+        RouteClass.SUMMARIZATION,
+        RouteClass.RESEARCH,
+    ],
 )
+def test_routes_without_a_shipped_recipe_leave_the_text_unchanged(route):
+    """The recipes for these routes used operations that nothing carries out."""
+    text = "# Title  \n\n\n\n2024-01-01 INFO a\n2024-01-01 INFO a\n@@ -1 +1 @@\n+ x\n"
+    engine = CompressionRecipeEngine()
+    assert select_recipes(DEFAULT_POLICIES[route], content_sample=text, engine=engine) == []
+    assert apply_policy(text, route_class=route, engine=engine).text == text
 
 
-def test_git_diff_review_resolves_at_least_one_recipe():
-    policy = DEFAULT_POLICIES[RouteClass.GIT_DIFF_REVIEW]
-    recipes = select_recipes(policy, content_sample="@@ -1 +1 @@\n+ x\n")
-    assert recipes, (
-        "git_diff_review policy referenced no loadable recipes — "
-        "expected cp-git-diff-compression to be in recipes/oss/"
+@pytest.mark.parametrize(
+    "route", [RouteClass.STATUS_CHECK, RouteClass.SUMMARIZATION, RouteClass.RESEARCH]
+)
+def test_prose_routes_apply_an_own_recipe_with_the_removed_name(route, tmp_path):
+    (tmp_path / "recipes").mkdir()
+    (tmp_path / "recipes" / "own.yaml").write_text(
+        "name: gen-filler-phrase-removal\ncategory: general\ndescription: Own\n"
+        "pattern: {match: any}\naction: {operations: [{type: remove_filler_phrases}]}\n",
+        encoding="utf-8",
     )
-    names = [r.name for r in recipes]
-    assert "cp-git-diff-compression" in names
-
-
-def test_debugging_resolves_log_or_stack_recipe():
-    policy = DEFAULT_POLICIES[RouteClass.DEBUGGING]
-    recipes = select_recipes(
-        policy,
-        content_sample='ValueError: nope\n  File "x.py", line 1, in foo\n',
+    result = apply_policy(
+        "Please note that hello", route_class=route, engine=CompressionRecipeEngine()
     )
-    assert recipes
-    names = {r.name for r in recipes}
-    # At least one of the two referenced recipes is present.
-    assert names & {"cp-stack-trace-trimming", "cp-log-output-compression"}
+    assert result.text == "hello"
 
 
-def test_test_failure_resolves_log_or_stack_recipe():
-    policy = DEFAULT_POLICIES[RouteClass.TEST_FAILURE]
-    recipes = select_recipes(
-        policy,
-        content_sample="ERROR test_x failed\nAssertionError: 1 != 2\n",
-    )
-    assert recipes
-    names = {r.name for r in recipes}
-    assert names & {"cp-log-output-compression", "cp-stack-trace-trimming"}
-
-
-def test_configuration_inspection_resolves_yaml_recipe():
-    policy = DEFAULT_POLICIES[RouteClass.CONFIGURATION_INSPECTION]
-    recipes = select_recipes(
-        policy,
-        content_sample="name: tokenpak\n# comment\nversion: 1.0\n",
-    )
-    assert recipes
-    names = {r.name for r in recipes}
-    # cfg-yaml-comment-stripping ships in recipes/oss/.
-    assert "cfg-yaml-comment-stripping" in names
-
-
-def test_documentation_generation_recipes_resolve_or_skip_safely():
-    policy = DEFAULT_POLICIES[RouteClass.DOCUMENTATION_GENERATION]
-    # md-code-block-compression / md-table-compression may or may not
-    # ship today; either way select_recipes must not crash and must
-    # only return recipes that exist.
-    recipes = select_recipes(
-        policy,
-        content_sample="# Title\n\n```python\ndef foo():\n    pass\n```\n",
-    )
-    for r in recipes:
-        assert r.name in policy.recipe_names
+def test_every_default_policy_recipe_is_bundled_or_was_removed():
+    engine = CompressionRecipeEngine()
+    engine.load_from_dir()  # only the bundled recipes
+    bundled = set(engine.list_recipes()) | _REMOVED_UNSAFE_RECIPES
+    missing = {
+        route: sorted(set(policy.recipe_names) - bundled)
+        for route, policy in DEFAULT_POLICIES.items()
+        if set(policy.recipe_names) - bundled
+    }
+    assert not missing, f"policies name recipes that are not bundled: {missing}"
 
 
 def test_no_optimize_returns_empty_for_unknown_route():

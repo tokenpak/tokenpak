@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -60,7 +61,8 @@ def test_cli_scan_mode_clean_file(tmp_path):
     assert res.returncode == 0
 
 
-def test_tracked_files_carry_no_private_terms():
+@pytest.mark.timeout(120)  # Reads each file: more than 30 seconds on a busy computer.
+def test_tracked_files_carry_no_private_terms(monkeypatch):
     try:
         out = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "ls-files", "-z"],
@@ -69,6 +71,8 @@ def test_tracked_files_carry_no_private_terms():
         ).stdout.decode("utf-8", "replace")
     except (OSError, subprocess.CalledProcessError):
         pytest.skip("not a git checkout")
+    # Each word once: the same words come again and again.
+    monkeypatch.setattr(pt, "classify_term", lru_cache(maxsize=None)(pt.classify_term))
     hits = []
     for rel in filter(None, out.split("\0")):
         path = REPO_ROOT / rel

@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, TypedDict
 
+from tokenpak.core._ledger_sum import sum_sql
+
 # ---------------------------------------------------------------------------
 # Thresholds (configurable via subclass or constructor kwargs)
 # ---------------------------------------------------------------------------
@@ -191,12 +193,12 @@ class InsightEngine:
         start_date = (datetime.now(timezone.utc) - timedelta(days=offset_days + days)).date()
 
         row = conn.execute(
-            """
+            f"""
             SELECT
-                COALESCE(SUM(total_requests), 0)   AS total_requests,
-                COALESCE(SUM(total_tokens), 0)     AS total_tokens,
-                COALESCE(SUM(total_cost), 0)       AS total_cost,
-                COALESCE(SUM(total_savings), 0)    AS total_savings,
+                {sum_sql("total_requests")}   AS total_requests,
+                {sum_sql("total_tokens")}     AS total_tokens,
+                {sum_sql("total_cost")}       AS total_cost,
+                {sum_sql("total_savings")}    AS total_savings,
                 COALESCE(AVG(avg_raw_tokens), 0)   AS avg_raw_tokens,
                 COALESCE(AVG(avg_final_tokens), 0) AS avg_final_tokens
             FROM tp_rollup_daily_model
@@ -230,8 +232,8 @@ class InsightEngine:
         end_date = datetime.now(timezone.utc).date()
         start_date = (datetime.now(timezone.utc) - timedelta(days=days)).date()
         rows = conn.execute(
-            """
-            SELECT model, SUM(total_cost) AS cost, SUM(total_requests) AS requests
+            f"""
+            SELECT model, {sum_sql("total_cost", "NULL")} AS cost, SUM(total_requests) AS requests
             FROM tp_rollup_daily_model
             WHERE date > ? AND date <= ?
             GROUP BY model ORDER BY cost DESC
@@ -252,8 +254,8 @@ class InsightEngine:
         end_date = datetime.now(timezone.utc).date()
         start_date = (datetime.now(timezone.utc) - timedelta(days=days)).date()
         rows = conn.execute(
-            """
-            SELECT date, SUM(total_cost) AS daily_cost
+            f"""
+            SELECT date, {sum_sql("total_cost", "NULL")} AS daily_cost
             FROM tp_rollup_daily_model
             WHERE date > ? AND date <= ?
             GROUP BY date ORDER BY date

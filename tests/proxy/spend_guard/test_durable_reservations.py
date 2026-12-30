@@ -59,13 +59,18 @@ def _process_admit(audit, monitor, start, result):
     result.put(bool(ref) and breach is None)
 
 
+#: Seconds for the rows of a test on a slow disk. Less than the limit of a test, 30
+#: seconds, so that a writer that hangs still gives its own message.
+WRITER_WAIT = 20
+
+
 @pytest.fixture
 def domain(tmp_path):
-    assert monitor_module._stop_db_write_queue(timeout=3)
+    assert monitor_module._stop_db_write_queue(timeout=WRITER_WAIT)
     monitor = Monitor(tmp_path / "monitor.db")
     store = ReservationStore(tmp_path / "spend_guard.db", monitor.db_path)
     yield store, monitor
-    assert monitor.stop(timeout=3)
+    assert monitor.stop(timeout=WRITER_WAIT)
     with monitor_module._DB_LOCK:
         if monitor_module._DB_CONNECTION is not None:
             monitor_module._DB_CONNECTION.close()
@@ -73,7 +78,7 @@ def domain(tmp_path):
         monitor_module._DB_CONNECTION_PATH = None
 
 
-def _assert_monitor_flushed(monitor, timeout=3):
+def _assert_monitor_flushed(monitor, timeout=WRITER_WAIT):
     if monitor.flush(timeout=timeout):
         return
 
@@ -104,7 +109,7 @@ def _assert_monitor_flushed(monitor, timeout=3):
     pytest.fail("\n".join(diagnostics), pytrace=False)
 
 
-def _log(monitor, ref, cost=4.0, complete=True, flush_timeout=3):
+def _log(monitor, ref, cost=4.0, complete=True, flush_timeout=WRITER_WAIT):
     from .pricing_fixtures import synthetic_price
 
     monitor.log(
@@ -163,13 +168,13 @@ def test_flush_timeout_reports_live_writer(domain, monkeypatch):
 
 def test_flush_timeout_reports_absent_writer(domain, monkeypatch):
     _, monitor = domain
-    assert monitor.stop(timeout=3)
+    assert monitor.stop(timeout=WRITER_WAIT)
     monkeypatch.setattr(monitor, "flush", lambda timeout: False)
 
     with pytest.raises(pytest.fail.Exception) as failure:
         _assert_monitor_flushed(monitor)
     message = str(failure.value)
-    assert "Monitor.flush(timeout=3) returned False" in message
+    assert f"Monitor.flush(timeout={WRITER_WAIT}) returned False" in message
     assert "writer exists=False, alive=False" in message
     assert "queue unfinished_tasks=None, qsize()=None" in message
     assert f"dropped_row_count()={monitor.dropped_row_count()}" in message
@@ -309,7 +314,7 @@ def test_processes_enforce_joint_cap(domain):
     # Match the initialized request lifecycle used by the native send path.
     warmup = store.begin_request("setup-session", "instance-a")
     store.finish_request(warmup)
-    assert monitor.stop(timeout=3)
+    assert monitor.stop(timeout=WRITER_WAIT)
     context = multiprocessing.get_context("spawn")
     start, result = context.Event(), context.Queue()
     workers = [
@@ -337,7 +342,7 @@ def test_processes_enforce_joint_cap(domain):
 def test_actual_commit_settles_full_hold(domain, synchronous):
     store, monitor = domain
     if synchronous:
-        assert monitor.stop(timeout=3)
+        assert monitor.stop(timeout=WRITER_WAIT)
     ref, _ = _reserve(store)
     with pytest.raises(ReservationUnavailable, match="matching committed"):
         store.settle_after_commit(ref, Projection(1.0, 3, 2, 1))
@@ -490,7 +495,7 @@ def test_monitor_domains_are_separate(domain, tmp_path):
         assert _reserve(second, caps=_caps(per_fleet_max_cost_usd=4))[0]
         assert _reserve(store, caps=_caps(per_fleet_max_cost_usd=7))[1]
     finally:
-        assert second_monitor.stop(timeout=3)
+        assert second_monitor.stop(timeout=WRITER_WAIT)
 
 
 @pytest.mark.parametrize("value", [True, -1, float("nan"), float("inf"), "4", 10**400])
@@ -634,12 +639,12 @@ def test_history_prunes_only_old_completed_rows_during_writes(domain):
     assert [row["reservation_id"] for row in _rows(store)] == [unresolved.reservation_id]
 
 
-def test_an_unresolved_hold_is_kept_for_the_time_of_the_history(domain):
+def test_an_unresolved_hold_is_kept_after_the_time_of_the_history(domain):
     store, _ = domain
     store.history_seconds = 90_000
     _reserve(store)
     store.begin_request("session-a", "instance-a")  # and a request without an end
-    for age, kept in ((80_000, 1), (95_000, 0)):
+    for age in (80_000, 95_000, 95_000_000):
         old = (time.time() - age,)
         with sqlite3.connect(store.path) as conn:
             conn.execute("UPDATE budget_reservations SET created_at=0, expires_at=?", old)
@@ -654,7 +659,7 @@ def test_an_unresolved_hold_is_kept_for_the_time_of_the_history(domain):
                     + " = ?",
                     old,
                 ).fetchone()
-                assert left == kept, table
+                assert left == 1, table
             conn.execute("DELETE FROM budget_reservations WHERE expires_at != ?", old)
             conn.execute("DELETE FROM budget_guard_coverage WHERE started_at != ?", old)
 
@@ -766,7 +771,7 @@ def test_caps_that_are_off_only_record_the_hold(domain):
     assert store.read_active("agent-a")["fleet_cost_usd"] == 4
 
 
-@pytest.mark.parametrize("state", ["active", "settled"])
+@pytest.mark.parametrize("state", ["released", "settled"])
 def test_a_full_store_first_gives_up_what_no_cap_needs(domain, state):
     store, _ = domain
     store.max_records = 3
@@ -839,6 +844,10 @@ def test_capacity_refuses_without_discarding_unresolved_history(domain):
     store.max_records = 2
     _reserve(store)
     _reserve(store)
+    with pytest.raises(ReservationUnavailable, match="capacity"):
+        _reserve(store)
+    with sqlite3.connect(store.path) as conn:  # its age does not matter
+        conn.execute("UPDATE budget_reservations SET created_at=0, expires_at=0")
     with pytest.raises(ReservationUnavailable, match="capacity"):
         _reserve(store)
     assert len(_rows(store)) == 2

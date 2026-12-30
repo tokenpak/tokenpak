@@ -1,6 +1,6 @@
 name: cp-ansi-escape-stripping
 category: common_patterns
-description: Strip ANSI escape sequences (colors, cursor movement, OSC titles) from terminal and tool output.
+description: 'Remove ANSI escape sequences from terminal output; colors, cursor moves and window titles are lost.'
 pattern:
   match: content
   keywords:
@@ -18,6 +18,6 @@ action:
     pattern: '\x1b[@-_]'
     replacement: ''
   - type: regex_replace
-    pattern: '\r+(?=\n)'
+    pattern: '(?<!\r)\r+(?=\n)'
     replacement: ''
   compression_hint: 0.1

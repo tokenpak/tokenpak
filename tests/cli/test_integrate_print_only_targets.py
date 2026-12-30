@@ -150,14 +150,41 @@ def test_codex_print_only_instructions_are_public_safe(capsys):
 
     assert rc == 0
     out = capsys.readouterr().out
-    assert "OPENAI_BASE_URL" in out
-    assert "codex exec" in out
     assert "TokenPak does not edit your Codex config or print credentials" in out
     instructions = integ.instructions(PROXY)
     assert "project_" + "tokenpak" not in instructions
     assert "memory" not in instructions.lower()
     assert "vault" not in instructions.lower()
     assert "/home/" not in instructions
+
+
+def test_codex_instructions_name_a_setting_that_codex_reads():
+    """Codex CLI 0.119.0 and later ignore OPENAI_BASE_URL. 0.180.0 reads ``openai_base_url``."""
+    text = next(i for i in INTEGRATIONS if i.key == "codex").instructions(PROXY + "/")
+    line = f'openai_base_url = "{PROXY}/v1"'
+    assert line in [row.strip() for row in text.splitlines()]
+    assert text.index("tokenpak codex") < text.index(line)
+    assert "OPENAI_BASE_URL=" not in text
+    flat = " ".join(text.split())
+    assert "Codex CLI 0.119.0 and later ignore this variable" in flat
+    assert "If you set only OPENAI_BASE_URL and use such a version, your requests went" in flat
+    assert "0.180.0" in text and "ChatGPT login" in text
+
+
+@pytest.mark.parametrize("variable", ["OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"])
+def test_status_says_that_codex_ignores_the_variable(monkeypatch, capsys, variable):
+    from tokenpak.cli.commands import status
+    from tokenpak.core.runtime import lifecycle
+
+    for name in ("OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(variable, "http://localhost:9/v1")
+    snap = lifecycle.LifecycleSnapshot(port=9, routed=True)
+    monkeypatch.setattr(lifecycle, "snapshot", lambda port: snap)
+    status._print_runtime_and_routing("http://localhost:9", uptime_s=0, errors=0, requests=0)
+    out = capsys.readouterr().out
+    assert "Client routed" in out
+    assert ("0.119.0 and later ignore OPENAI_BASE_URL" in out) == (variable == "OPENAI_BASE_URL")
 
 
 def test_apply_on_sdk_target_graceful(capsys):

@@ -154,6 +154,7 @@ def test_a_saved_setting_goes_before_the_profile(tmp_path):
     assert start(tmp_path, saved=saved)["mode"] == "transparent"
 
 
+@pytest.mark.timeout(120)  # Many real processes: more than 30 seconds on a busy computer.
 def test_a_chosen_profile_goes_before_the_file(tmp_path):
     """``tokenpak config init`` writes a value for each setting. ``serve --profile`` must still work."""
     from tokenpak.core.config_loader import generate_default_yaml

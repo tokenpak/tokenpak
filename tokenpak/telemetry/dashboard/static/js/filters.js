@@ -25,6 +25,10 @@
     compression: 'all',
   };
 
+  // The filters that can have a hidden name. Then `model` is empty and `model_ref` has what
+  // stands for the name in the address, so it never looks like a name itself.
+  const NAMES = ['provider', 'model', 'agent'];
+
   // ── Debounce ───────────────────────────────────────────────────────────
   let _debounceTimer = null;
   function debounce(fn, ms) {
@@ -35,7 +39,12 @@
   // ── URL helpers ────────────────────────────────────────────────────────
   function getFilterState() {
     const params = new URLSearchParams(window.location.search);
+    const refs = {};
+    NAMES.forEach(key => {
+      if (!params.get(key) && params.get(key + '_ref')) refs[key + '_ref'] = params.get(key + '_ref');
+    });
     return {
+      ...refs,
       days:        params.get('days')        || DEFAULTS.days,
       provider:    params.get('provider')    || DEFAULTS.provider,
       model:       params.get('model')       || DEFAULTS.model,
@@ -53,8 +62,9 @@
     if (state.agent       && state.agent       !== DEFAULTS.agent)       p.set('agent',       state.agent);
     if (state.status      && state.status      !== DEFAULTS.status)      p.set('status',      state.status);
     if (state.compression && state.compression !== DEFAULTS.compression) p.set('compression', state.compression);
+    NAMES.forEach(key => { if (state[key + '_ref']) p.set(key + '_ref', state[key + '_ref']); });
     const qs = p.toString();
-    return qs ? '?' + qs : window.location.pathname;
+    return qs ? '?' + qs : '';
   }
 
   function pushUrl(state) {
@@ -64,11 +74,17 @@
 
   // ── Read current filter values from DOM ────────────────────────────────
   function readDomState() {
+    const names = {};
+    NAMES.forEach(key => {
+      const el = document.getElementById('filter-' + key);
+      const ref = el?.selectedOptions[0]?.dataset.ref;
+      if (ref) names[key + '_ref'] = ref;
+      else names[key] = el?.value || DEFAULTS[key];
+    });
     return {
+      ...DEFAULTS,
+      ...names,
       days:        document.getElementById('filter-range')?.value       || DEFAULTS.days,
-      provider:    document.getElementById('filter-provider')?.value    || DEFAULTS.provider,
-      model:       document.getElementById('filter-model')?.value       || DEFAULTS.model,
-      agent:       document.getElementById('filter-agent')?.value       || DEFAULTS.agent,
       status:      document.getElementById('filter-status-input')?.value      || DEFAULTS.status,
       compression: document.getElementById('filter-compression-input')?.value || DEFAULTS.compression,
     };
@@ -77,10 +93,15 @@
   // ── Apply state → DOM ─────────────────────────────────────────────────
   function applyStateToDom(state) {
     const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.value = val; };
+    NAMES.forEach(key => {
+      const el = document.getElementById('filter-' + key);
+      if (!el) return;
+      // An option with a hidden name can have the same value as a name itself.
+      const ref = state[key + '_ref'];
+      el.selectedIndex = [...el.options].findIndex(option =>
+        ref ? option.dataset.ref === ref : !option.dataset.ref && option.value === (state[key] || ''));
+    });
     setVal('filter-range',            state.days);
-    setVal('filter-provider',         state.provider);
-    setVal('filter-model',            state.model);
-    setVal('filter-agent',            state.agent);
     setVal('filter-status-input',     state.status);
     setVal('filter-compression-input',state.compression);
 
@@ -107,6 +128,7 @@
     base.set('agent',       state.agent);
     base.set('status',      state.status);
     base.set('compression', state.compression);
+    NAMES.forEach(key => { if (state[key + '_ref']) base.set(key + '_ref', state[key + '_ref']); });
     base.set('partial',     '1');
 
     // Trigger each registered HTMX section

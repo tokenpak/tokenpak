@@ -56,7 +56,7 @@ curl -fsS http://127.0.0.1:8766/health
 tokenpak serve
 
 # Or start via Python module
-python -m tokenpak proxy --port 8766
+python -m tokenpak serve --port 8766
 ```
 
 ### Cause B: Wrong port
@@ -593,7 +593,7 @@ docker run -d \
 
 ### Cause D: Python version mismatch in image
 
-TokenPak requires Python ≥ 3.10. The official Dockerfile uses 3.11.
+TokenPak requires Python ≥ 3.11. The official Dockerfile uses 3.11.
 
 **Fix:**
 ```bash
@@ -617,7 +617,7 @@ docker run --rm tokenpak:latest python -V
 ```bash
 # Check Python version
 python3 --version
-# Must be >= 3.10
+# Must be >= 3.11
 
 # Check pip version
 pip --version
@@ -628,14 +628,14 @@ pip install tokenpak -v 2>&1 | tail -30
 
 ### Cause A: Python version too old
 
-TokenPak requires Python ≥ 3.10.
+TokenPak requires Python ≥ 3.11.
 
 **Fix:**
 ```bash
 # Check version
 python3 --version
 
-# If < 3.10, install a newer Python
+# If < 3.11, install a newer Python
 # Ubuntu/Debian:
 sudo apt update && sudo apt install python3.11 python3.11-venv
 
@@ -675,8 +675,8 @@ sudo apt install python3-dev libjpeg-dev zlib1g-dev
 # macOS
 brew install libjpeg zlib
 
-# Then retry
-pip install tokenpak
+# Then install the optional package
+pip install pillow
 ```
 
 ---

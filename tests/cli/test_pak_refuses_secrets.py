@@ -102,6 +102,19 @@ def test_a_secret_in_a_file_name_is_not_shown(cli, source, tmp_path):
     refused(result, "[REDACTED:aws-access-key].txt: aws-access-key")
 
 
+@pytest.mark.parametrize("name", ["model_{}", "{}_prod", "a-{}_b"])
+def test_a_secret_that_is_joined_to_a_file_name_is_not_shown(cli, source, tmp_path, name):
+    (source / f"{name.format(AWS)}.txt").write_text(AWS)
+    result = cli("pak", "create", source, "-o", tmp_path / "x.json")
+    refused(result, f"{name.format('[REDACTED:aws-access-key]')}.txt: aws-access-key")
+
+
+def test_an_ordinary_file_name_is_shown_as_it_is(cli, source, tmp_path):
+    (source / "my_hf_model-sk-learn_v2.txt").write_text(AWS)
+    result = cli("pak", "create", source, "-o", tmp_path / "x.json")
+    refused(result, "my_hf_model-sk-learn_v2.txt: aws-access-key")
+
+
 def test_create_keeps_an_older_file(cli, source, tmp_path):
     out = tmp_path / "x.json"
     out.write_text("older")

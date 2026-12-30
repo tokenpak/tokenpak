@@ -74,8 +74,8 @@ def _setup_client(
 def _edit_one_route(client: str, target: Path) -> None:
     if client == "aider":
         edited = target.read_bytes().replace(
-            f"anthropic-api-base: {PROXY_1}".encode(),
-            b"anthropic-api-base: https://user-choice.invalid",
+            f"ANTHROPIC_API_BASE={PROXY_1}".encode(),
+            b"ANTHROPIC_API_BASE=https://user-choice.invalid",
         )
         target.write_bytes(edited)
     elif client == "continue":

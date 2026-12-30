@@ -30,14 +30,16 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from os import PathLike
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
+from tokenpak._paths import sqlite_uri
 from tokenpak.cli.cli_doctor import _vault_index_block_count
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core._usage_facts import removed_sql
 from tokenpak.core.runtime._proxy_port import SavedPortError, checked_port, saved_port
 
@@ -115,6 +117,40 @@ def _proxy_get(path: str, port: int | None = None, timeout: int = 3) -> dict[str
         return None
     except Exception:
         return None
+
+
+def _printable(text: str) -> str:
+    """``text`` of a ledger or another program, without characters that control a terminal."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def _guard_of_proxy(
+    port: int,
+) -> tuple[bool | None, dict[str, Any], list[dict[str, Any]] | None, bool]:
+    """What the running proxy says about its guard.
+
+    Whether it is on (None: not said), its fixed limits, ``model_limits``, and whether the
+    proxy says that it cannot read those. An older proxy does not have ``model_limits``,
+    which is no such answer.
+    """
+    summary = _proxy_get(f"/v1/guard/summary?hours={7 * 24}", port=port) or {}
+    config = summary.get("config")
+    config = config if isinstance(config, dict) else {}
+    enabled = config.get("enabled")
+    kinds = dict.fromkeys(("warn_tokens", "block_tokens", "hard_block_tokens"), (int,))
+    for name in ("warn", "block", "hard_block", "session_block"):
+        kinds[f"{name}_cost_usd"] = (int, float)
+    fixed = {name: config[name] for name in kinds if type(config.get(name)) in kinds[name]}
+    limits = summary.get("model_limits")
+    unreadable = "model_limits" in summary and limits is None
+    if not isinstance(limits, list) or not all(
+        isinstance(used, dict)
+        and isinstance(used.get("rules"), list)
+        and {"model", "text", "context_window"} <= used.keys()
+        for used in limits
+    ):
+        limits = None
+    return enabled if isinstance(enabled, bool) else None, fixed, limits, unreadable
 
 
 def _proxy_problems(proxy_base: str) -> list[tuple[str, str]]:
@@ -1278,7 +1314,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) FROM requests")
             row_count = cur.fetchone()[0]
@@ -1310,7 +1346,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"
@@ -1360,7 +1396,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='budget_alerts'"
@@ -1579,7 +1615,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT COUNT(*) FROM (  SELECT id FROM requests ORDER BY id DESC LIMIT 100)"
@@ -1644,16 +1680,16 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             columns = {str(r[1]).lower() for r in cur.execute("PRAGMA table_info(requests)")}
             cur.execute(
                 "SELECT "
                 "  COUNT(*) as total, "
-                "  SUM(input_tokens) as total_input, "
-                "  SUM(input_tokens - removed) as total_sent, "
-                "  SUM(removed) as tokens_saved, "
-                "  SUM(estimated_cost) as total_cost "
+                f"  {sum_sql('input_tokens', 'NULL')} as total_input, "
+                f"  {sum_sql('input_tokens - removed', 'NULL')} as total_sent, "
+                f"  {sum_sql('removed', 'NULL')} as tokens_saved, "
+                f"  {sum_sql('estimated_cost', 'NULL')} as total_cost "
                 "FROM ("
                 f"  SELECT input_tokens, {removed_sql(columns)} AS removed, estimated_cost "
                 "  FROM requests "
@@ -1666,6 +1702,8 @@ def run_doctor(
             conn.close()
             if row and row[0] and row[0] > 0:
                 total, total_input, total_sent, tokens_saved, total_cost = row
+                if math.inf in row:
+                    raise ValueError("a total is too large")
                 tokens_saved = tokens_saved or 0
                 total_input = total_input or 0
                 pct_saved = (tokens_saved / total_input * 100) if total_input > 0 else 0
@@ -1793,13 +1831,13 @@ def run_doctor(
     # Python version
     v = sys.version_info
     py_version = f"{v.major}.{v.minor}.{v.micro}"
-    if v >= (3, 10):
+    if v >= (3, 11):
         _record("python_version", "pass", f"Python version      {py_version} — OK")
     else:
         _record(
             "python_version",
             "fail",
-            f"Python version      {py_version} — requires ≥3.10",
+            f"Python version      {py_version} — requires ≥3.11",
         )
 
     # Config file — resolved through the shared resolver so this check agrees
@@ -1984,53 +2022,111 @@ def run_doctor(
     else:
         _record("failover_config", "pass", "Failover config     not configured (optional)")
 
-    # Spend Guard (TIP Spend Guard — proxy-side circuit breaker)
+    # TokenPakGuard (proxy-side circuit breaker)
     # Ref: standards/29-spend-guard-agent-contract.md, docs/spend-guard.md
+    # A running proxy can have other settings than the file and this environment. What it
+    # says goes first, because it is the one that checks the requests.
+    served, served_fixed, served_limits, limits_unreadable = (
+        _guard_of_proxy(proxy_port) if health is not None else (None, {}, None, False)
+    )
     try:
-        from tokenpak.proxy.spend_guard.policy import load_config as _load_sg_cfg
+        from tokenpak.proxy.tokenpak_guard.request_accounting import _admission_config
 
-        sg = _load_sg_cfg()
-        if sg.enabled:
-            sg_audit = Path(os.path.expanduser(sg.audit_db_path))
-            audit_present = "audit-db present" if sg_audit.exists() else "audit-db not yet created"
+        sg = None if served is False else _admission_config()
+        if sg is None:
             _record(
                 "spend_guard",
-                "pass",
-                (
-                    f"Spend Guard         enabled — block=${sg.block_cost_usd:g}/"
-                    f"{sg.block_tokens // 1000}K, hard=${sg.hard_block_cost_usd:g}/"
-                    f"{sg.hard_block_tokens // 1000_000}M, "
-                    f"session=${sg.session_block_cost_usd:g}/"
-                    f"{sg.session_window_seconds // 60}min ({audit_present})"
-                ),
-                detail=(
-                    f"warn={sg.warn_tokens}/${sg.warn_cost_usd}, "
-                    f"block={sg.block_tokens}/${sg.block_cost_usd}, "
-                    f"hard_block={sg.hard_block_tokens}/${sg.hard_block_cost_usd}, "
-                    f"session_block_cost_usd=${sg.session_block_cost_usd} "
-                    f"window={sg.session_window_seconds}s, "
-                    f"pending_ttl={sg.pending_ttl_seconds}s, "
-                    f"audit_db={sg.audit_db_path}"
-                ),
+                "warn",
+                "TokenPakGuard       disabled in the running proxy — "
+                "runaway requests will not be blocked pre-send",
+                detail="Enable it in the configuration and the environment of the proxy, "
+                "then run tokenpak restart",
             )
+        elif sg.enabled or served:
+            if sg.enabled:
+                here, sg = sg, replace(sg, **served_fixed)
+                sg_audit = Path(os.path.expanduser(sg.audit_db_path))
+                audit_present = (
+                    "audit-db present" if sg_audit.exists() else "audit-db not yet created"
+                )
+                _record(
+                    "spend_guard",
+                    "pass",
+                    (
+                        f"TokenPakGuard       enabled — block=${sg.block_cost_usd:g}/"
+                        f"{sg.block_tokens // 1000}K, hard=${sg.hard_block_cost_usd:g}/"
+                        f"{sg.hard_block_tokens // 1000_000}M, "
+                        f"session=${sg.session_block_cost_usd:g}/"
+                        f"{sg.session_window_seconds // 60}min ({audit_present})"
+                    ),
+                    detail=(
+                        f"warn={sg.warn_tokens}/${sg.warn_cost_usd}, "
+                        f"block={sg.block_tokens}/${sg.block_cost_usd}, "
+                        f"hard_block={sg.hard_block_tokens}/${sg.hard_block_cost_usd}, "
+                        f"session_block_cost_usd=${sg.session_block_cost_usd} "
+                        f"window={sg.session_window_seconds}s, "
+                        f"pending_ttl={sg.pending_ttl_seconds}s, "
+                        f"audit_db={sg.audit_db_path}"
+                    ),
+                )
+            else:
+                _record(
+                    "spend_guard",
+                    "pass",
+                    "TokenPakGuard       enabled in the running proxy",
+                    detail="It is disabled in the configuration or the environment of this "
+                    "terminal. That counts after a restart from here.",
+                )
+            from tokenpak.proxy._guard_limit_rules import recent_model_limits
+            from tokenpak.proxy.tokenpak_guard.policy import low_hard_stops
+
+            for name, text in low_hard_stops(sg) if sg.enabled else ():
+                _record("spend_guard_low_hard_stop", "warn", f"Guard hard stop     {name}: {text}")
+
+            shown, source = served_limits, "running proxy"
+            unknown = "the running proxy could not read its settings or its request ledger"
+            if shown is None and not limits_unreadable:
+                if sg.enabled:
+                    shown = recent_model_limits(here, db_path, 7 * 24, most=5)
+                    source, unknown = "configuration", f"could not read {db_path}"
+                else:
+                    unknown = "the running proxy is an older version that does not show them"
+            if shown is None:
+                _record(
+                    "spend_guard_model_limits",
+                    "warn",
+                    "Guard limits        unknown — could not read the models used last",
+                    detail=unknown,
+                )
+            for used in (shown or [])[:5]:
+                _record(
+                    "spend_guard_model_limits",
+                    "pass",
+                    _printable(f"Guard limits        {used['model']} — {used['text']}"),
+                    detail=_printable(
+                        f"rules={', '.join(map(str, used['rules']))} "
+                        f"window={used['context_window']} "
+                        f"source={source}"
+                    ),
+                )
         else:
             _record(
                 "spend_guard",
                 "warn",
-                "Spend Guard         disabled — runaway requests will not be blocked pre-send",
+                "TokenPakGuard       disabled — runaway requests will not be blocked pre-send",
                 detail=f"Set spend_guard.enabled=true in {tokenpak_dir}/config.yaml or unset TOKENPAK_SPEND_GUARD_ENABLED=0",
             )
     except ImportError:
         _record(
             "spend_guard",
             "warn",
-            "Spend Guard         module not available — upgrade to TokenPak v1.5.1+",
+            "TokenPakGuard       module not available — upgrade to TokenPak v1.5.1+",
         )
     except Exception as _sg_e:
         _record(
             "spend_guard",
             "warn",
-            f"Spend Guard         could not load config: {type(_sg_e).__name__}",
+            f"TokenPakGuard       could not load config: {type(_sg_e).__name__}",
             detail=str(_sg_e),
         )
 

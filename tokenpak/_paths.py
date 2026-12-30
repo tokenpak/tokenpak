@@ -60,6 +60,7 @@ from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import IO, Any, Optional
+from urllib.parse import quote
 
 CANONICAL_DIRNAME = ".tpk"
 LEGACY_DIRNAME = ".tokenpak"
@@ -158,6 +159,7 @@ _MIGRATION_STATE_FILES: frozenset[str] = frozenset(
         "artifacts.db",
         "cost.db",
         "ctx_store.db",
+        "estimate_pairs.db",
         "execution_ledger.db",
         "memory.db",
         "metrics.db",
@@ -1003,6 +1005,26 @@ def _open_here() -> set[tuple[int, int]]:
     raise OSError("cannot list the files this process has open (no /proc/self/fd or /dev/fd)")
 
 
+def sqlite_uri(path: str | os.PathLike[str], options: str) -> str:
+    """Return a SQLite URI, with *options*, for the file ``sqlite3.connect(path)`` opens.
+
+    ``Path.as_uri()`` turns Windows extended-length (``\\\\?\\C:\\...``) and UNC
+    (``\\\\server\\share\\...``) paths into URI authorities that SQLite rejects or
+    reads as a local path, and an unencoded ``file:`` string ends the path at
+    ``?`` or ``#``. Percent-encoding every byte of the absolute native path
+    leaves nothing for SQLite to parse: it decodes the bytes back to that path.
+
+    ``os.path.abspath()`` removes ``..`` from the text. That is how Windows reads a path.
+    Elsewhere the system follows a linked folder first, so ``link/..`` is another folder.
+    """
+    native = os.fsencode(path)
+    if os.name == "nt":
+        native = os.path.abspath(native)
+    elif not os.path.isabs(native):  # The current folder can be gone; a full path needs none.
+        native = os.path.join(os.getcwdb(), native)
+    return f"file:{quote(native, safe='')}?{options}"
+
+
 def _create_private_file(path: Path) -> None:
     """Create an empty database that only the owner can read, or raise ``FileExistsError``.
 
@@ -1038,7 +1060,7 @@ def _copy_database_file(source: Path, copy: Path) -> None:
     if os.name == "nt":  # Locks belong to the handle there.
         shutil.copyfile(source, copy)
         return
-    uri = f"{source.absolute().as_uri()}?mode=ro&immutable=1"
+    uri = sqlite_uri(source, "mode=ro&immutable=1")
     with closing(sqlite3.connect(uri, uri=True)) as original, closing(sqlite3.connect(copy)) as new:
         original.execute("PRAGMA writable_schema=ON")
         new.execute("PRAGMA journal_mode=OFF")
@@ -1217,7 +1239,7 @@ def _is_rollback_mode_header(db_path: Path) -> bool:
     if os.name != "nt":
         # An exclusive connection to a WAL database must first lock the whole file. A
         # read-only descriptor cannot do that, so it fails before it makes a ``-wal``.
-        uri = f"{db_path.absolute().as_uri()}?mode=ro"
+        uri = sqlite_uri(db_path, "mode=ro")
         with closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn:
             conn.execute("PRAGMA locking_mode=EXCLUSIVE")
             try:
@@ -1281,7 +1303,7 @@ def _open_monitor_readonly(
         has_cold_persist_journal = True
     has_shm = shm.exists() and not shm.is_symlink() and shm.is_file()
     if os.name != "nt" and not immutable and wal_present and has_shm:
-        uri = f"{resolved.absolute().as_uri()}?mode=ro"
+        uri = sqlite_uri(resolved, "mode=ro")
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             yield conn
@@ -1293,15 +1315,14 @@ def _open_monitor_readonly(
             and not wal_present
             and _is_rollback_mode_header(resolved)
         )
-        suffix = "?mode=ro" if use_plain_ro else "?mode=ro&immutable=1"
-        uri = f"{resolved.absolute().as_uri()}{suffix}"
+        uri = sqlite_uri(resolved, "mode=ro" if use_plain_ro else "mode=ro&immutable=1")
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
             yield conn
         return
     total_bytes = resolved.stat().st_size + wal_size
     if total_bytes > _MAX_STAGED_PROBE_BYTES:
         if not immutable and has_shm:
-            uri = f"{resolved.absolute().as_uri()}?mode=ro"
+            uri = sqlite_uri(resolved, "mode=ro")
             with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
                 yield conn
             return
@@ -1470,7 +1491,7 @@ def monitor_db_candidates() -> list[dict[str, Any]]:
             )
             try:
                 # An ordinary connection could move the -wal into the database at its close.
-                uri = f"{candidate.resolve().as_uri()}?mode=ro"
+                uri = sqlite_uri(candidate.resolve(), "mode=ro")
                 conn = sqlite3.connect(uri, uri=True, timeout=2)
                 cur = conn.execute(f"SELECT COUNT(*) FROM {_MONITOR_TABLE}")
                 entry["rows"] = cur.fetchone()[0]

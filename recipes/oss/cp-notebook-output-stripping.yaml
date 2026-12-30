@@ -1,6 +1,6 @@
 name: cp-notebook-output-stripping
 category: common_patterns
-description: Strip base64 image payloads and compact Jupyter notebook JSON — cell sources stay intact, rendered outputs shrink to markers.
+description: 'Shorten image data and compact the JSON of a Jupyter notebook; images, run numbers and every run of 512 or more base64 characters are lost, also in a cell source.'
 pattern:
   match: extension
   extensions:
@@ -11,7 +11,7 @@ action:
     pattern: '("image/(?:png|jpeg|gif|bmp|svg\+xml)":\s*")[A-Za-z0-9+/=\s\\n]{64,}(")'
     replacement: '\1…\2'
   - type: regex_replace
-    pattern: '[A-Za-z0-9+/]{512,}={0,2}'
+    pattern: '(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{512,}={0,2}'
     replacement: '…'
   - type: regex_replace
     pattern: '"execution_count":\s*\d+'

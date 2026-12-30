@@ -13,11 +13,12 @@ import sys
 import threading
 import time
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
 
+from tests._loopback_server import LoopbackHTTPServer
 from tokenpak import _cli_core
 from tokenpak.cli.commands import uninstall
 from tokenpak.core.runtime import _storage_safety as storage
@@ -331,7 +332,7 @@ class _Answer(BaseHTTPRequestHandler):
 @pytest.fixture
 def program(monkeypatch):
     """A program on the port of the proxy, that no PID file names."""
-    with HTTPServer(("127.0.0.1", 0), _Answer) as server:
+    with LoopbackHTTPServer(("127.0.0.1", 0), _Answer) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         monkeypatch.setenv("TOKENPAK_PORT", str(server.server_port))
         yield server.server_port

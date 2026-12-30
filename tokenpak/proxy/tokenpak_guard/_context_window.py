@@ -20,6 +20,7 @@ importers of :func:`get_model_max_context`.
 from __future__ import annotations
 
 from tokenpak.models import get_registry
+from tokenpak.models._registry import _has_exact_window
 
 
 def get_model_max_context(model_id: str | None) -> int | None:
@@ -40,6 +41,9 @@ def get_model_max_context(model_id: str | None) -> int | None:
     4. Strip trailing 8-digit date suffix and retry exact match.
     5. Longest-prefix match against the registry keys.
 
+    GPT-5 and later models match only by their listed name, with or without a
+    provider prefix or a date. A new name of theirs is unknown.
+
     Examples::
 
         get_model_max_context("claude-opus-4-8")             # → 1_000_000
@@ -52,6 +56,26 @@ def get_model_max_context(model_id: str | None) -> int | None:
         get_model_max_context(None)                          # → None
     """
     return get_registry().get_max_context(model_id)
+
+
+def keeps_fixed_limits(model_id: str | None) -> bool:
+    """Whether the fixed token limits of the user count beside the window of a model.
+
+    That is so for GPT-5 and later models. They had no window before 1.40.0, so a
+    limit that the user set for them must not end with it. For all other models with
+    a window, the fixed limits never applied.
+    """
+    return get_model_max_context(model_id) is not None and _has_exact_window(model_id or "")
+
+
+def _reservation_window(model_id: str | None) -> int | None:
+    """The window that can make a reservation smaller, or None for no such window.
+
+    The number of GPT-5 and later models is the largest input alone. Their output comes
+    on top of it, so it says nothing about the output that is left. Without this number,
+    a reservation of theirs has the size that it had before 1.40.0.
+    """
+    return None if keeps_fixed_limits(model_id) else get_model_max_context(model_id)
 
 
 def known_models() -> list[str]:

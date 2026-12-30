@@ -238,11 +238,12 @@ def test_the_history_flag_and_the_byte_comparison_stay_separate(registry):
 
 def test_the_proxy_receipt_follows_the_bytes_and_not_the_history(proxy, registry):
     for body, history, wire in FOUR_WAYS:
-        changes = registry.schema_changes
+        before = registry.get_frozen_hash()
         status, sent = proxy(body)
         applied = _wait_for_receipt(proxy.server).applied_transforms
         assert status == 200
-        assert (registry.schema_changes > changes, sent != body) == (history, wire)
+        other_list = before is not None and registry.get_frozen_hash() != before
+        assert (other_list, sent != body) == (history, wire)
         assert (Transform.TOOL_SCHEMA_NORMALIZE in applied) is wire
 
 
@@ -251,7 +252,7 @@ def test_a_b_a_order_and_repeats(registry):
     results = [registry.normalize_request(body) for body in (a, b, a)]
     assert [changed for _, changed in results] == [False, True, True]
     assert results[0][0] == results[2][0]
-    assert registry.schema_changes == 2
+    assert registry.schema_changes == 1  # The first list again is not a new one.
 
     both = [
         tsr.ToolSchemaRegistry().normalize_request(_request(t))[0]
@@ -267,6 +268,67 @@ def test_a_b_a_order_and_repeats(registry):
     assert tsr.ToolSchemaRegistry().normalize_request(_compact({"tools": nested}))[0] == _compact(
         {"tools": nested}
     )
+
+
+def test_clients_that_take_turns_change_no_schema(registry, caplog):
+    a, b = _request([TOOL_A]), _request([TOOL_B])
+    with caplog.at_level("INFO", logger=tsr.__name__):
+        for body in (a, b) * 10:
+            assert registry.normalize_request(body)[0] == body
+        # The second client brought one list; its later turns count nothing.
+        assert registry.stats()["schema_changes"] == 1
+        registry.normalize_request(_request([{**TOOL_B, "description": "New"}]))
+    assert registry.stats()["schema_changes"] == 2
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+    assert "invalidated" not in caplog.text
+
+
+def test_the_known_lists_have_a_limit(registry):
+    def send(n: int) -> int:
+        registry.normalize_request(_request([{"name": f"tool_{n}"}]))
+        return registry.schema_changes
+
+    for n in range(200):
+        send(n)
+        send(0)  # A list in use stays known.
+    assert len(registry._known) == tsr._KNOWN_LISTS
+    assert registry.schema_changes == 199
+    assert send(199) == 199
+    assert send(1) == 200
+
+
+def _with_number(number: str, where: str = "temperature") -> bytes:
+    tool = '{"name":"b","input_schema":{"default":%s}}' % (number if where == "tool" else "1")
+    return (
+        '{ "model":"gpt-4o","temperature":%s,"messages":[{"role":"user","content":"hi"}],'
+        '"tools":[%s,{"name":"a"}]}' % (number if where == "temperature" else "1", tool)
+    ).encode()
+
+
+@pytest.mark.parametrize("where", ["temperature", "tool"])
+@pytest.mark.parametrize(
+    "number",
+    ["1e400", "-1e400", "0.12345678901234567890", "9007199254740993.0", "1e-400"]
+    + ["1e0", "1E5", "0.70", "-0", "NaN", "Infinity", "-Infinity"],
+)
+def test_a_number_that_would_change_leaves_the_body_as_it_is(registry, number, where):
+    body = _with_number(number, where)
+    assert registry.normalize_request(body) == (body, False)
+    assert registry.total_requests == 0
+
+
+@pytest.mark.parametrize("number", ["0", "-1", "1.0", "0.7", "-0.0", "1e-07", "1e+16", "9" * 30])
+def test_a_number_that_stays_the_same_does_not_stop_the_registry(registry, number):
+    sent, _ = registry.normalize_request(_with_number(number))
+    assert b'"temperature":%s,' % number.encode() in sent
+    assert [tool["name"] for tool in json.loads(sent)["tools"]] == ["a", "b"]
+
+
+@pytest.mark.parametrize("number", ["1e400", "0.12345678901234567890", "1e0"])
+def test_the_proxy_sends_the_number_of_the_client_without_the_guard(proxy, monkeypatch, number):
+    monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ENABLED", "0")
+    body = _with_number(number)
+    assert proxy(body) == (200, body)
 
 
 def test_the_estimates_do_not_change_with_normalization(registry):

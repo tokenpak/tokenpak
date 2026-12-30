@@ -20,7 +20,9 @@ import time
 from typing import Any
 
 from tokenpak.core._ledger_rows import ANSWERED, answered_only
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core._usage_facts import removed_sql
+from tokenpak.security.retention_policy import _redact_export_text
 from tokenpak.telemetry._sqlite_uri import connect_readonly
 
 __all__ = ["build_metrics_text", "PrometheusRegistry"]
@@ -81,6 +83,19 @@ def _histogram_lines(
     return lines
 
 
+def _merge_hidden(rows: list[tuple[Any, ...]], labels: int) -> list[tuple[Any, ...]]:
+    """The rows without a secret in the model, their first value.
+
+    Rows with the same first *labels* values become one sum.
+    """
+    merged: dict[tuple[Any, ...], list[Any]] = {}
+    for model, *rest in rows:
+        row = [_redact_export_text(str(model)), *rest]
+        key, counts = tuple(row[:labels]), row[labels:]
+        merged[key] = [a + b for a, b in zip(merged.get(key, [0] * len(counts)), counts)]
+    return [(*key, *counts) for key, counts in merged.items()]
+
+
 # ---------------------------------------------------------------------------
 # Main builder
 # ---------------------------------------------------------------------------
@@ -120,7 +135,7 @@ class PrometheusRegistry:
                 GROUP BY model, status
             """).fetchall()
             conn.close()
-            return [(r[0] or "unknown", r[1], r[2]) for r in rows]
+            return _merge_hidden([(r[0] or "unknown", r[1], r[2]) for r in rows], 2)
         except Exception:
             return []
 
@@ -165,15 +180,15 @@ class PrometheusRegistry:
             columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
             rows = conn.execute(f"""
                 SELECT model,
-                       COALESCE(SUM(input_tokens), 0),
-                       COALESCE(SUM(output_tokens), 0),
-                       COALESCE(SUM({removed_sql(columns)}), 0)
+                       {sum_sql("input_tokens")},
+                       {sum_sql("output_tokens")},
+                       {sum_sql(removed_sql(columns))}
                 FROM requests
                 WHERE {answered_only(conn)}
                 GROUP BY model
             """).fetchall()
             conn.close()
-            return [(r[0] or "unknown", r[1], r[2], max(0, r[3])) for r in rows]
+            return _merge_hidden([(r[0] or "unknown", r[1], r[2], max(0, r[3])) for r in rows], 1)
         except Exception:
             return []
 

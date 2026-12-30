@@ -188,7 +188,7 @@ _COMMAND_SUPPLEMENTAL_DOCS = {
         ">",
         "> Apply these limits:",
         ">",
-        "> - A build or test alone does not authorize a persistent service. Keep a requested preview available for the agreed review window. Check survival after the command and assistant turn end. Do not promise a lifetime the environment cannot provide.",
+        "> - A build or test alone does not authorize a persistent service. Keep a requested preview available for the agreed review window. Check that it survives the end of the command. Do not create a scheduled task, an automation or anything else in the user's account to check it later. Say that you did not check it after your answer. Do not promise a lifetime the environment cannot provide.",
         "> - Identify the actual worktree and build. Confirm a visible edit or marker and an interaction such as opening the editable draft. A matching title, HTTP 200 or open port alone is insufficient.",
         "> - Use only necessary local dependencies and sample data. Never publish, expose a parent directory, repurpose another process, kill a port owner or modify production. For a static site, serve only its intended public output if local serving is authorized.",
         "> - If browser navigation, data setup, a budget gate or approval prevents verification, report exactly what was checked and what remains unavailable. Do not bypass the restriction or silently substitute an export. If the user requests no hooks, distinguish automatic hooks from manual tool use and disclose any inability to honor that constraint.",

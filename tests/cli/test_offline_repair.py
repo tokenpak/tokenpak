@@ -149,7 +149,7 @@ def test_edited_item_remains_partial_after_recovery(home, monkeypatch):
     target, receipt = repair._paths("aider")
     target.write_bytes(
         target.read_bytes().replace(
-            b"anthropic-api-base: " + URL.encode(), b"anthropic-api-base: https://changed.invalid"
+            b"ANTHROPIC_API_BASE=" + URL.encode(), b"ANTHROPIC_API_BASE=https://changed.invalid"
         )
     )
     token = repair._inspect("aider")["confirmation"]
@@ -686,7 +686,8 @@ two.md
 ]
 notes: |
   openai-api-base: a text
-set-env: {A: "1"}
+set-env:
+  - A=1
 """
 
 
@@ -704,7 +705,7 @@ def test_lists_and_texts_of_aider_stay(home3, address, newline, when):
         lists = lists.replace(b"---" + newline, b"")
         target.write_bytes(target.read_bytes() + lists)
     settings = yaml.safe_load(target.read_bytes())
-    assert settings["anthropic-api-base"] == address
+    assert ("ANTHROPIC_API_BASE=" + address in settings["set-env"]) == (when == "before")
     assert settings["openai-api-base"] == f"{address}/v1"
     assert _undo("aider") == 0
     assert target.read_bytes() == (start if when == "before" else start + lists)
@@ -866,11 +867,9 @@ def test_runtime_offline_proof_via_sys_addaudithook(tmp_path, monkeypatch):
 
     home = tmp_path / "home"
     home.mkdir()
-    cursor_dir = (
-        home / "AppData" / "Cursor" / "User"
-        if os.name == "nt"
-        else home / ".config" / "Cursor" / "User"
-    )
+    # The child process looks where Cursor keeps its settings on this system.
+    cursor_root = {"win32": "AppData", "darwin": "Library/Application Support"}
+    cursor_dir = home / cursor_root.get(sys.platform, ".config") / "Cursor" / "User"
     cursor_dir.mkdir(parents=True)
     cursor_settings = cursor_dir / "settings.json"
     cursor_original = b'{"editor.fontSize": 16}\n'
@@ -1128,11 +1127,15 @@ def test_all_six_clients_zero_stale_owned_routes_and_user_bytes_preserved(
     user_rule = "\n# User appended rule\nAlways keep this rule intact.\n"
     agents_file.write_text(agents_file.read_text(encoding="utf-8") + user_rule, encoding="utf-8")
     codex_agents_md._install_agents_md(target="global", codex_home=codex_home)
-    monkeypatch.setattr(
-        codex_mcp.subprocess,
-        "run",
-        lambda *a, **kw: (_ for _ in ()).throw(PermissionError("unreadable PATH")),
-    )
+    run = subprocess.run
+
+    def without_codex(command, *args, **kwargs):
+        # On macOS, the lease of the home runs ``ps``, and that works.
+        if command[0] == "ps":
+            return run(command, *args, **kwargs)
+        raise PermissionError("unreadable PATH")
+
+    monkeypatch.setattr(subprocess, "run", without_codex)
     rc = codex_uninstall._run_global()
     assert rc is None  # local cleanup succeeded, MCP reported as unchecked
     remaining_agents = agents_file.read_text(encoding="utf-8")

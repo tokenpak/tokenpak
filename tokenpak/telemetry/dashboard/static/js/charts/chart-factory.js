@@ -406,6 +406,66 @@ function toggleChartDataset(el) {
 // Chart Action Handlers (CSV / PNG / Reset Zoom)
 // ─────────────────────────────────────────────────────────────────────────────
 
+// One cell of a CSV file. A text that a spreadsheet program could start as a formula gets
+// an apostrophe; a number stays a number. Same rule as tokenpak/core/_csv_cells.py.
+const CSV_FORMULA = /^(?: *[\t\r]|[\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u2060\ufeff]*[=+\-@\uff1d\uff0b\uff0d\uff20])/;
+const CSV_NUMBER = /^ *[+-]?(?:[0-9][0-9,]*(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?%? *$/;
+
+function csvCell(value) {
+  let text = String(value ?? '');
+  if (typeof value !== 'number' && CSV_FORMULA.test(text) && !CSV_NUMBER.test(text)) text = "'" + text;
+  // Without quotes, a comma or a line end in a name would start a new cell.
+  return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+}
+
+// The sortable heads of a table, on each page.
+window.sortTable = function(tableId, colIdx) {
+  const tbl = document.getElementById(tableId);
+  if (!tbl) return;
+  const tbody = tbl.querySelector('tbody');
+  const rows = Array.from(tbody.querySelectorAll('tr'));
+  const th = tbl.querySelectorAll('thead th')[colIdx];
+  const isStr = th.classList.contains('col-str');
+  const curDir = tbl.dataset.sortDir === 'asc' && parseInt(tbl.dataset.sortCol) === colIdx ? 'desc' : 'asc';
+  tbl.dataset.sortDir = curDir; tbl.dataset.sortCol = colIdx;
+
+  // Update all sort icons
+  tbl.querySelectorAll('.sort-icon').forEach(s => { s.className = 'sort-icon'; s.textContent = ''; });
+  const icon = th.querySelector('.sort-icon');
+  if (icon) { icon.className = 'sort-icon ' + (curDir === 'asc' ? 'sort-asc' : 'sort-desc'); icon.textContent = curDir === 'asc' ? '▲' : '▼'; }
+  th.setAttribute('aria-sort', curDir === 'asc' ? 'ascending' : 'descending');
+
+  rows.sort((a, b) => {
+    const aCell = a.cells[colIdx]; const bCell = b.cells[colIdx];
+    if (!aCell || !bCell) return 0;
+    let aVal = aCell.dataset.val !== undefined ? parseFloat(aCell.dataset.val) : NaN;
+    let bVal = bCell.dataset.val !== undefined ? parseFloat(bCell.dataset.val) : NaN;
+    if (isStr || isNaN(aVal)) {
+      aVal = aCell.textContent.trim().toLowerCase();
+      bVal = bCell.textContent.trim().toLowerCase();
+      return curDir === 'asc' ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
+    }
+    return curDir === 'asc' ? aVal - bVal : bVal - aVal;
+  });
+  rows.forEach(r => tbody.appendChild(r));
+};
+
+// The CSV button of a table, on each page.
+window.exportTableCSV = function(tableId, filename) {
+  const tbl = document.getElementById(tableId);
+  if (!tbl) return;
+  const rows = [];
+  tbl.querySelectorAll('thead tr, tbody tr, tfoot tr').forEach(tr => {
+    const cells = Array.from(tr.querySelectorAll('th, td')).map(c =>
+      csvCell(c.textContent.trim().replace(/[▲▼]/g,'').trim()));
+    rows.push(cells.join(','));
+  });
+  const blob = new Blob([rows.join('\n')], {type:'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = filename; a.click();
+  URL.revokeObjectURL(a.href);
+};
+
 document.addEventListener('click', function(e) {
   const btn = e.target.closest('.chart-action[data-action]');
   if (!btn) return;
@@ -425,7 +485,7 @@ document.addEventListener('click', function(e) {
     const datasets = chart.data.datasets || [];
     const headers = ['Date', ...datasets.map(d => d.label || 'Value')];
     const rows = labels.map((lbl, i) => [lbl, ...datasets.map(d => d.data[i] ?? '')]);
-    const csv = [headers, ...rows].map(r => r.join(',')).join('\n');
+    const csv = [headers, ...rows].map(r => r.map(csvCell).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv' });
     const a = document.createElement('a');
     a.download = (chartId || 'chart') + '.csv';
@@ -481,5 +541,6 @@ window.TokenPakCharts = {
   deepMerge,
   getBaseOptions,
   getTypeOptions,
-  escapeHtml
+  escapeHtml,
+  csvCell
 };

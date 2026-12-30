@@ -13,16 +13,16 @@ Guided first-run configuration. Prompts interactively when stdin is a terminal. 
 
 **Flags:**
 
-- `--profile` — TIP Control-Plane profile to use, instead of prompting — choices: `minimal`, `balanced`, `aggressive`
+- `--profile` — TPK Control-Plane profile to use, instead of prompting — choices: `minimal`, `balanced`, `aggressive`
 - `--port` — Proxy port to configure (default 8766)
-- `--reroute-mode` — TIP Session Reroute mode to write into config.yaml (off, advise, enforce) — choices: `off`, `advise`, `enforce`
+- `--reroute-mode` — Session Reroute mode to write into config.yaml (off, advise, enforce) — choices: `off`, `advise`, `enforce`
 - `--budget-daily` — Accepted for compatibility and not applied: the local proxy has no daily budget cap
 - `--yes` — Overwrite an existing config without confirming
 - `--start` — Also start the proxy after writing config (default: config only)
 
 ### `tokenpak start`
 
-Start the TokenPak local TIP Control-Plane proxy on localhost:PORT.
+Start the TokenPak local TPK Control-Plane proxy on localhost:PORT.
 Provides pre-send Spend Guard, automatic Session Reroute, prompt-cache
 forensics, calibrated forecasting, and optional context compaction.
 
@@ -55,8 +55,8 @@ See compression in action
 
 **Flags:**
 
-- `--list` — List the 57 baked-in recipes, plus any custom recipes you have added
-- `--category` — Filter by category (common_patterns, config, general, go, javascript, markdown, python, rust)
+- `--list` — List the 10 baked-in recipes, plus any custom recipes you have added
+- `--category` — Filter by category (common_patterns, config, general, python)
 - `--recipe` — Show details for a specific recipe by name
 - `--file` — Show which recipes match a given file path
 - `--seed` — Populate dashboard with 500 realistic demo events (24h window)
@@ -95,8 +95,8 @@ Check proxy health
 - `--full` — Expanded view with all details
 - `--by-source` — Breakdown by request source (Claude Code, Codex, API, etc.)
 - `--by-provider` — Breakdown by provider (Anthropic, OpenAI, Google, etc.)
-- `--tip-cache` — Show compact TIP cache attribution only
-- `--watch` — Live split-pane TIP Control-Plane HUD (refreshes every 2s)
+- `--tip-cache` — Show compact TPK cache attribution only
+- `--watch` — Live split-pane TPK Control-Plane HUD (refreshes every 2s)
 - `--interval` — Refresh interval in seconds for --watch (default: 2.0) (default: 2.0)
 - `--once` — ==SUPPRESS==
 - `--minimal` — One-line savings summary
@@ -305,7 +305,7 @@ Un-route (--soft) or purge state + remove package (--hard)
 - `--soft` — Un-route only (reversible via `tokenpak setup`); keep config/state/package
 - `--hard` — Soft + purge state (keeps journal/budget/capsules) + offer package removal
 - `--dry-run` — Show the exact operations that would run, change nothing
-- `--yes` — Skip confirmation (required for --hard in non-interactive use)
+- `--yes` — Skip confirmation (required for --hard in non-interactive use). Never removes an Aider or Continue route without a record
 - `--keep-data` — Under --hard, also retain all ~/.tpk user data (config + dbs)
 - `--json` — Emit a machine-readable receipt
 
@@ -325,7 +325,7 @@ Run diagnostics
 - `--deploy` — Push latest doctor to all agents (use with --fleet)
 - `--verbose`, `-v` — Show extra detail for each check
 - `--claude-code` — Run Claude Code integration checks (ENABLE_TOOL_SEARCH, mode, IDE detection)
-- `--conformance` — Run TIP self-conformance checks (alias for `tokenpak tip conformance`)
+- `--conformance` — Run TokenPak Protocol self-conformance checks (alias for `tokenpak protocol conformance`)
 - `--lifecycle` — Show only the compact lifecycle summary (installed/setup/routed/proxy/update)
 
 ### `tokenpak cleanup`
@@ -340,7 +340,8 @@ Shows what can go from the TokenPak home. Nothing changes without --apply. What 
 - `--json` — Emit a machine-readable receipt
 - `--recovery-record` — Limit cleanup to this listed failed request record. Repeat to select more.
 - `--guard-record` — Limit cleanup to this listed legacy TokenPakGuard held request record (optionally qualified with @STORE_PATH or --guard-store). Repeat to select more.
-- `--guard-store` — Limit Guard inventory, --guard-record, or --scrub-guard to this specific TokenPakGuard database path.
+- `--guard-store` — Limit Guard inventory, --guard-record, --scrub-guard, or --unfinished-spending to this specific TokenPakGuard database path.
+- `--unfinished-spending` — Limit cleanup to the spending records of TokenPakGuard that never got a result and are older than 30 days. TokenPak deletes them only here, with --apply and a yes
 - `--scrub-guard` — Retry physical WAL truncation and freelist compaction on TokenPakGuard store(s) after open readers close.
 - `--policy` — Show the validated retention and redaction policy, storage locations (including legacy homes), removal options, and external copy disclosures.
 
@@ -375,7 +376,7 @@ Live dashboard
 
 ### `tokenpak reroute`
 
-TIP Session Reroute: compare continuing a warm/expired/cold cached session against cold-starting a fresh session seeded with a compact TIP Handoff Pak.
+Session Reroute: compare continuing a warm/expired/cold cached session against cold-starting a fresh session seeded with a compact Handoff Pak.
 
 **Flags:**
 
@@ -402,7 +403,7 @@ TIP Session Reroute: compare continuing a warm/expired/cold cached session again
   - `--drift` — Explicit topic drift override (0.0-1.0)
   - `--horizon` — Forecast horizon in turns
   - `--db` — Path to monitor.db
-  - `--pack` — Print generated TIP Handoff Pak seed prompt
+  - `--pack` — Print generated Handoff Pak seed prompt
   - `--reader-capabilities` — Optional JSON file with host-authenticated target reader capabilities for gated export
   - `--authorization-record` — Optional JSON file with host-authenticated authorization scope and history
   - `--json` — Emit JSON output
@@ -528,7 +529,7 @@ yourself before you rely on it.
 >
 > Apply these limits:
 >
-> - A build or test alone does not authorize a persistent service. Keep a requested preview available for the agreed review window. Check survival after the command and assistant turn end. Do not promise a lifetime the environment cannot provide.
+> - A build or test alone does not authorize a persistent service. Keep a requested preview available for the agreed review window. Check that it survives the end of the command. Do not create a scheduled task, an automation or anything else in the user's account to check it later. Say that you did not check it after your answer. Do not promise a lifetime the environment cannot provide.
 > - Identify the actual worktree and build. Confirm a visible edit or marker and an interaction such as opening the editable draft. A matching title, HTTP 200 or open port alone is insufficient.
 > - Use only necessary local dependencies and sample data. Never publish, expose a parent directory, repurpose another process, kill a port owner or modify production. For a static site, serve only its intended public output if local serving is authorized.
 > - If browser navigation, data setup, a budget gate or approval prevents verification, report exactly what was checked and what remains unavailable. Do not bypass the restriction or silently substitute an export. If the user requests no hooks, distinguish automatic hooks from manual tool use and disclose any inability to honor that constraint.

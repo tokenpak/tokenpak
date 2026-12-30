@@ -218,12 +218,18 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
     :func:`_state_busy_outcome`; any other fault is a 402 that needs an
     operator.
     """
+    from .reservation import _ExplainedRefusal
+
     if _is_transient_lock_error(exc):
         return _state_busy_outcome(exc, retries=0)
+    explained = exc if isinstance(exc, _ExplainedRefusal) else None
+    kind = "ReservationUnavailable" if explained else type(exc).__name__
     payload = {
         "error": {
             "type": "tokenpak_spend_guard_blocked",
-            "message": (
+            "message": explained.message
+            if explained
+            else (
                 "TokenPakGuard hit an internal error and could not verify this "
                 "request, so it was blocked before provider send (fail "
                 "closed). This is a local guard-state fault, NOT a spend or "
@@ -233,7 +239,7 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
             ),
             "reason": "spend_guard_state_unavailable",
             "failure_kind": "spend_guard_internal_error",
-            "threshold_hit": f"internal_error:{type(exc).__name__}",
+            "threshold_hit": f"internal_error:{kind}",
             "projected_input_tokens": None,
             "projected_output_tokens": None,
             "projected_cost_usd": None,
@@ -245,7 +251,9 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
             "continuum_status": "not_active",
             "retryable": False,
             "recovery_status": "operator_action_required",
-            "recovery_actions": [
+            "recovery_actions": list(explained.actions)
+            if explained
+            else [
                 "run tokenpak doctor",
                 "repair or restore the local TokenPakGuard state store",
                 "restart the TokenPak proxy after repair",

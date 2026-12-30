@@ -22,7 +22,7 @@ Modes (mirrors TokenPakGuard):
   - ``enforce``: pauses before upstream send with HTTP 402
     (``error.type = "tokenpak_reroute_recommended"``) carrying the exact cost
     comparison, break-even turns, and ready-to-paste TIP Handoff Pak; callers
-    can continue anyway with ``[TIP: reroute=skip]`` or ``[TIP: allow=once]``.
+    can continue anyway with ``[TPK: reroute=skip]`` or ``[TPK: allow=once]``.
 """
 
 from __future__ import annotations
@@ -36,8 +36,10 @@ import re
 import sqlite3
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Union, cast
 
@@ -218,6 +220,55 @@ def _iter_file_paths(text: str) -> Iterator[str]:
         for match in _FILE_PATH_RE.finditer(text, start, end):
             yield match.group(match.lastgroup or 0)
         scanned_to = end
+
+
+class _OutOfTime(Exception):
+    """The recommendation for a held request takes too long."""
+
+
+class _TimeLimit:
+    """The time that the recommendation for one held request can take.
+
+    Python cannot stop a thread, so there is none: the work asks between its steps whether
+    it can go on. Nothing works on the request, or keeps it, after the answer.
+    """
+
+    def __init__(self, seconds: float, encoder: Any = None) -> None:
+        self.seconds = seconds
+        #: Counts the whole request, also if another thread loads the vocabulary meanwhile.
+        self.encoder = encoder
+        self.ends = time.perf_counter() + seconds
+        self.reached = False
+        #: The messages, the threshold and the result of the last topic check.
+        self.drift: Optional[tuple[list[Any], float, TopicDriftResult]] = None
+
+    def left(self) -> float:
+        return self.ends - time.perf_counter()
+
+    def check(self, share: float = 0.0) -> None:
+        """Stop unless more than this *share* of the time is left."""
+        if self.reached or self.left() <= self.seconds * share:
+            self.reached = True
+            raise _OutOfTime
+
+    def wait(self, longest: float) -> float:
+        """How long a database can make the request wait."""
+        return min(longest, max(0.0, self.left()))
+
+    def hold(self, conn: sqlite3.Connection) -> None:
+        """Let *conn* wait for a lock only once, and stop a query that reads a long table."""
+        conn.set_progress_handler(lambda: self.left() <= 0, 10_000)
+        conn.execute("BEGIN")
+
+
+#: Only the 402 of a held request sets it, for its own thread.
+_TIME_LIMIT: ContextVar[Optional[_TimeLimit]] = ContextVar("tokenpak_time_limit", default=None)
+
+
+def _check_time(share: float = 0.0) -> None:
+    limit = _TIME_LIMIT.get()
+    if limit is not None:
+        limit.check(share)
 
 
 _IDENT_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b")
@@ -552,11 +603,13 @@ def _approved_once(body: Mapping[str, Any], *, start: int = 0) -> bool:
 
 
 def _extract_terms_and_files(text: str) -> tuple[set[str], set[str], set[str]]:
+    _check_time()
     files = {path.lower() for path in _iter_file_paths(text)}
-    idents = {m.group(0).lower() for m in _IDENT_RE.finditer(text)}
-    words = {
-        m.group(0).lower() for m in _WORD_RE.finditer(text) if m.group(0).lower() not in _STOPWORDS
-    }
+    _check_time()
+    # A long conversation repeats most of its words, so change the case of each only once.
+    idents = {name.lower() for name in set(_IDENT_RE.findall(text))}
+    _check_time()
+    words = {word.lower() for word in set(_WORD_RE.findall(text))} - _STOPWORDS
     return words, files, idents
 
 
@@ -566,6 +619,16 @@ def compute_topic_drift(
     drift_threshold: float = 0.72,
 ) -> TopicDriftResult:
     """Detect whether the latest user turn pivots away from the session's cached history."""
+    limit = _TIME_LIMIT.get()
+    if limit is None:
+        return _topic_drift(messages, drift_threshold)
+    # The preview of a held request asks again, for the same messages.
+    if limit.drift is None or limit.drift[:2] != (messages, drift_threshold):
+        limit.drift = messages, drift_threshold, _topic_drift(messages, drift_threshold)
+    return limit.drift[2]
+
+
+def _topic_drift(messages: list[Any], drift_threshold: float) -> TopicDriftResult:
     if not messages or len(messages) < 2:
         return TopicDriftResult(
             score=0.0,
@@ -662,17 +725,45 @@ def compute_topic_drift(
     )
 
 
+#: How much text a held request counts between two looks at the time.
+_COUNT_CHARS = 100_000
+#: No token of the vocabulary goes from a letter to an ASCII character that is none. So the
+#: tokens of two parts that meet there are the tokens of the whole text.
+_PART_END = re.compile(r"[A-Za-z](?=[\x00-@\[-`{-\x7f])")
+
+
+def _count_in_time(text: str, encoder: Any) -> int:
+    """The result of ``count_tokens`` with this *encoder*, counted in parts."""
+    from tokenpak.proxy.token_cache import _token_count_cached
+
+    _check_time()
+    if encoder is None or not text:
+        return _token_count_cached(text, None) if text else 0
+    total = start = 0
+    while start < len(text):
+        _check_time()
+        found = _PART_END.search(text, start + _COUNT_CHARS)
+        end = found.end() if found else len(text)
+        total += _token_count_cached(text[start:end], encoder)
+        start = end
+    return total
+
+
 def _decompose(
     body: Mapping[str, Any], count: Optional[Callable[[str], int]] = None
 ) -> tuple[int, int, int, set[str], int]:
     """The tokens of each section, the cache markers, and the tokens up to the last one."""
     from tokenpak.proxy.token_cache import count_tokens
 
+    limit = _TIME_LIMIT.get()
+    if count is None and limit is not None:
+        count = partial(_count_in_time, encoder=limit.encoder)
     count = count or count_tokens
     counts = {"system": 0, "history": 0, "current": 0}
     markers: set[str] = set()
     marked = 0
     for section, text, marker in request_parts(body):
+        _check_time()
         counts[section] += count(text)
         if marker:
             markers.add(marker)
@@ -777,12 +868,15 @@ def _read_session_cache_context(
     if not path.is_file():
         return nothing
 
+    limit = _TIME_LIMIT.get()
     try:
-        conn = connect_readonly(path, timeout=2.0)
+        conn = connect_readonly(path, timeout=2.0 if limit is None else limit.wait(2.0))
     except Exception:
         return nothing
 
     try:
+        if limit is not None:
+            limit.hold(conn)  # The next step then sees the time.
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
         if not cols or "session_id" not in cols:
             return nothing
@@ -875,6 +969,9 @@ def _usd(tokens: float, rate_per_mtok: float) -> float:
 
 
 def _check_request(body: Mapping[str, Any], text: Optional[str], findings: Any = None) -> None:
+    # The longest step, and it cannot stop halfway. It takes about as long as all steps
+    # before it together, so it starts only in the first half of the time.
+    _check_time(0.5)
     check_json(text or json.dumps(body, ensure_ascii=False, default=str), found=findings)
 
 
@@ -912,8 +1009,7 @@ def _handoff_parts(
     savings_usd: float,
     max_summary_chars: int = 2400,
 ) -> tuple[dict[str, Any], str]:
-    from tokenpak.proxy._handoff_seed import _render_seed_with_stats, select_handoff_seed
-    from tokenpak.tip.pak import (
+    from tokenpak.protocol.pak import (
         Pak,
         PakAuthority,
         PakConfidence,
@@ -927,6 +1023,7 @@ def _handoff_parts(
         PakStatus,
         PakSubtype,
     )
+    from tokenpak.proxy._handoff_seed import _render_seed_with_stats, select_handoff_seed
 
     seed = select_handoff_seed(body)
     if seed.reported_state:
@@ -1263,6 +1360,7 @@ def evaluate_reroute(
     limit = output_limit(body)
     output_p50 = min(600, limit) if limit is not None else 600
     if db_path:
+        _check_time()
         try:
             from tokenpak.proxy.forecast_endpoint import estimate_output_tokens
 
@@ -1513,7 +1611,7 @@ def checked_decision(
 def build_reroute_block_response(decision: RerouteDecision) -> bytes:
     """Build structured HTTP 402 JSON response for ``reroute.mode == 'enforce'``."""
     if decision.seed_prompt:
-        fresh = "a fresh session with the generated TIP Handoff Pak"
+        fresh = "a fresh session with the generated Handoff Pak"
         start = "Start a new session with the seed_prompt below"
     else:
         fresh = "a fresh session"
@@ -1522,13 +1620,13 @@ def build_reroute_block_response(decision: RerouteDecision) -> bytes:
         "error": {
             "type": ERR_REROUTE_RECOMMENDED,
             "message": (
-                f"TIP Session Reroute paused this request before provider send: "
+                f"Session Reroute paused this request before provider send: "
                 f"starting {fresh} saves "
                 f"~${decision.savings_usd:.4f} ({decision.savings_pct:.1f}%) over the next "
                 f"{decision.horizon_turns} turns (break-even: turn {decision.break_even_turns}, "
                 f"cache={decision.cache_state}, drift={decision.topic_drift.label}). "
                 f"{start}, or prepend "
-                f"'[TIP: reroute=skip]' / '[TIP: allow=once]' to continue this session anyway."
+                f"'[TPK: reroute=skip]' / '[TPK: allow=once]' to continue this session anyway."
             ),
             "action": decision.action,
             "cache_state": decision.cache_state,
@@ -1543,7 +1641,7 @@ def build_reroute_block_response(decision: RerouteDecision) -> bytes:
             "handoff_pak_path": decision.handoff_pak_path,
             "seed_prompt": decision.seed_prompt,
             "retryable": True,
-            "bypass_directive": "[TIP: reroute=skip]",
+            "bypass_directive": "[TPK: reroute=skip]",
         }
     }
     return _json_output.dumps(payload).encode()

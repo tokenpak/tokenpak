@@ -29,6 +29,7 @@ EXPECTED = {
                 ".github/workflows/macos-smoke.yml",
                 "pyproject.toml",
                 "MANIFEST.in",
+                "scripts/release/upgrade_rehearsal.py",
                 "tokenpak/__init__.py",
                 "tokenpak/__main__.py",
                 "tokenpak/_cli_core.py",
@@ -61,10 +62,18 @@ EXPECTED = {
     },
     "jobs": {
         "macos-smoke": {
-            "name": "Packaged command (macOS, Python ${{ matrix.python-version }})",
-            "runs-on": "macos-latest",
-            "timeout-minutes": "15",
-            "strategy": {"fail-fast": "false", "matrix": {"python-version": ["3.10", "3.13"]}},
+            "name": "Packaged command (${{ matrix.system || 'macOS' }}, Python ${{ matrix.python-version }})",
+            "runs-on": "${{ matrix.runner || 'macos-latest' }}",
+            "timeout-minutes": "25",
+            "strategy": {
+                "fail-fast": "false",
+                "matrix": {
+                    "python-version": ["3.11", "3.13"],
+                    "include": [
+                        {"python-version": "3.12", "system": "Linux", "runner": "ubuntu-latest"}
+                    ],
+                },
+            },
             "defaults": {"run": {"shell": "bash"}},
             "steps": [
                 {
@@ -93,9 +102,24 @@ EXPECTED = {
                     "run": "cce8eadcfa58b5cc2e2b039542f3d68c8931a034c202fe2add9115a96ec89ff8",
                 },
                 {
+                    "name": "Rehearse the upgrade and the downgrade",
+                    "timeout-minutes": "12",
+                    "run": "71c289a8e3c4cf8a0e57f2b5f752efcac3bdaa4f0aa51bf75f2225ed212d7049",
+                },
+                {
+                    "name": "Upload the result of the rehearsal",
+                    "if": "${{ !cancelled() }}",
+                    "uses": "actions/upload-artifact@<commit>",
+                    "with": {
+                        "name": "upgrade-rehearsal-${{ runner.os }}-py${{ matrix.python-version }}",
+                        "path": "upgrade-rehearsal.json",
+                        "if-no-files-found": "ignore",
+                    },
+                },
+                {
                     "name": "Run platform tests from the checkout",
                     "if": "${{ !cancelled() && steps.guard.outcome == 'success' }}",
-                    "run": "f76ef01807098afa32a5d3f7cdc954b0f8cdffee6439f4ddbe01b6f28ac5d23b",
+                    "run": "63b02b636c2a3dd07a14ec102b144683b97d1f3ff668e243a0fa8811ef46a85c",
                 },
             ],
         }
@@ -143,8 +167,10 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         (f"- name: {TESTS}\n", f"- name: {TESTS}\n        continue-on-error: true\n"),
         (f"- name: {SMOKE}\n", f"- name: {SMOKE}\n        if: false\n"),
         (f"- name: {SMOKE}\n", f"- name: {SMOKE}\n        shell: bash +e {{0}}\n"),
-        ("    timeout-minutes: 15\n", "    timeout-minutes: 15\n    continue-on-error: true\n"),
+        ("    timeout-minutes: 25\n", "    timeout-minutes: 25\n    continue-on-error: true\n"),
         ("!cancelled() &&", "false &&"),
+        ("--output upgrade-rehearsal.json\n", "--output upgrade-rehearsal.json || true\n"),
+        ("        timeout-minutes: 12\n", "        continue-on-error: true\n"),
         ("        shell: bash\n", "        shell: sh {0}\n"),
         ('"$tokenpak" doctor\n', '"$tokenpak" doctor || true\n'),
         ('"$tokenpak" doctor\n', "set +e\n"),
@@ -158,6 +184,7 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         ('python - "$RUNNER_TEMP/tests.xml" "${tests[@]}"', 'python - "$RUNNER_TEMP/tests.xml"'),
         ("--durations=10", "--durations=10 -k test_paths"),
         ("            tests/companion/test_codex_session_home.py\n", ""),
+        ("            tests/cli/test_offline_repair.py\n", ""),
         ('          "$tokenpak" stop\n', ""),
         ("code=$?\n", "code=0\n"),
         ('  exit "$code"\n', '  code=0\n            exit "$code"\n'),
@@ -173,8 +200,9 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         (' == "loopback answer"\'\n', " or True'\n"),
         (f"{STILL_RUNS}            exit 1\n", STILL_RUNS),
         (f"{STILL_ANSWERS}            exit 1\n", STILL_ANSWERS),
-        ("['3.10', '3.13']", "['3.13']"),
-        ("runs-on: macos-latest", "runs-on: ubuntu-latest"),
+        ("['3.11', '3.13']", "['3.13']"),
+        ("|| 'macos-latest'", "|| 'ubuntu-latest'"),
+        ("runner: ubuntu-latest", "runner: macos-latest"),
         ("id: guard\n", "id: checked\n"),
         ("          ref: ${{ inputs.ref }}\n", "          ref: main\n"),
         ("permissions:\n", "env:\n  PYTEST_ADDOPTS: --co\npermissions:\n"),
@@ -196,7 +224,7 @@ def test_a_change_that_ignores_a_failure_is_found(old: str, new: str) -> None:
 
 def test_an_update_of_an_action_needs_no_change_here() -> None:
     updated, count = re.subn(r"@[0-9a-f]{40}\b", "@" + "0123456789" * 4, TEXT)
-    assert count == 2
+    assert count == 3
     assert _problems(updated) == []
 
 

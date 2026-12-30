@@ -44,6 +44,7 @@ def rows(path):
         return [dict(row) for row in conn.execute("SELECT * FROM requests ORDER BY model")]
 
 
+@pytest.mark.timeout(120)  # Many real processes: more than 30 seconds on a busy computer.
 @pytest.mark.parametrize("theirs", VERSIONS)
 @pytest.mark.parametrize("ours", VERSIONS)
 def test_no_row_is_lost_between_two_versions(homes, capsys, theirs, ours):

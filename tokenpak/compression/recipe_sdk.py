@@ -21,11 +21,15 @@ Programmatic usage::
 
 from __future__ import annotations
 
+import ast
+import io
 import json
 import os
 import re
 import time
+import tokenize
 import uuid
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -197,7 +201,10 @@ _REGEX_FLAG_NAMES = ("IGNORECASE", "MULTILINE", "DOTALL", "ASCII", "UNICODE", "V
 def _read_recipe(path: Path) -> object:
     """Parse *path*, reporting an unreadable file as a validation error."""
     if not path.exists():
-        raise RecipeValidationError(f"File not found: {path}")
+        from tokenpak.compression.recipes import _removed_recipe_message
+
+        removed = _removed_recipe_message(path.stem)
+        raise RecipeValidationError(f"File not found: {path}" + (f". {removed}" if removed else ""))
     try:
         return yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError) as exc:
@@ -269,21 +276,50 @@ def _regex_flag_names(op: dict[str, Any]) -> Any:
     return [flags] if flags in _REGEX_FLAG_NAMES else flags
 
 
+def _regex_flags(op: dict[str, Any]) -> int:
+    flags = 0
+    for name in _regex_flag_names(op):
+        flags |= getattr(re, name, 0)
+    return flags
+
+
+def _replacement_error(op: dict[str, Any]) -> Exception | None:
+    """Return why the replacement of a regex operation cannot work, for example a missing group."""
+    try:
+        pattern = re.compile(op.get("pattern", ""), _regex_flags(op))
+    except re.error:
+        return None  # The pattern itself is wrong.
+    try:
+        pattern.sub(op.get("replacement", ""), "")
+    except (re.error, IndexError) as exc:
+        return exc
+    return None
+
+
 def _check_operation(op: dict[str, Any]) -> list[str]:
     """Return warnings for a built-in operation; raise if it cannot run."""
     op_type = op["type"]
+    replacement_error = None
     try:
-        _, applied = _apply_operations("\n", [op])
+        if op_type == "regex_replace":
+            replacement_error = _replacement_error(op)
+        _, applied = _apply_operations("\n", [op]) if replacement_error is None else ("", [])
     except (TypeError, ValueError, LookupError, OverflowError, RecursionError) as exc:
         raise RecipeValidationError(f"'{op_type}' cannot run with these settings: {exc}") from exc
+    if replacement_error is not None:
+        raise RecipeValidationError(
+            f"the replacement does not fit the pattern: {replacement_error}"
+        ) from replacement_error
     if not applied and op_type == "regex_replace":
-        return ["the pattern or replacement is not a valid regular expression; it is skipped."]
+        return ["the pattern is not a valid regular expression; it is skipped."]
     if not applied and op_type == "keyword_filter":
         return ["keep_keywords is empty, so this operation does nothing."]
     if op_type == "regex_replace":
         if all(getattr(re, name, 0) for name in _regex_flag_names(op)):
             return []
         return [f"flags {op['flags']!r}: unknown flags have no effect. Use {_REGEX_FLAG_NAMES}."]
+    if op_type == "strip_comments" and op.get("language") not in (None, "python", "toml"):
+        return [f"language {op['language']!r} is unknown and has no effect. Use python or toml."]
     if op_type == "truncate_lines" and int(op.get("max_length", 120)) < 1:
         return ["max_length is below 1."]
     if op_type == "remove_empty_lines" and int(op.get("max_consecutive", 1)) < 0:
@@ -337,8 +373,13 @@ class RecipeSDK:
                 f"Domain example '{domain_example}' invalid. Valid: {list(DOMAIN_EXAMPLE_RECIPES)}"
             )
         ext = ext.strip().lstrip(".")
-        if not ext and match_mode not in ("any", "content"):
+        uses_ext = match_mode not in ("any", "content")
+        if uses_ext and not ext:
             raise RecipeValidationError("File extension must not be empty.")
+        if uses_ext and re.search(r"[\\/*?]", ext):
+            raise RecipeValidationError(
+                f"File extension '{ext}' must not have a path or a wildcard. Write it like 'py'."
+            )
         filename = f"{safe_name}.yaml"
         out = Path(output_dir) / filename
 
@@ -501,6 +542,8 @@ class RecipeSDK:
                 hint = action["compression_hint"]
                 lo, hi = RECIPE_SCHEMA["action_keys"]["compression_hint_range"]
                 try:
+                    if isinstance(hint, bool):
+                        raise TypeError("a truth value is not a number")
                     h = float(hint)
                     if not (lo <= h <= hi):
                         errors.append(f"action.compression_hint {h} out of range [{lo}, {hi}].")
@@ -531,13 +574,15 @@ class RecipeSDK:
         Args:
             recipe_file: Path to recipe YAML.
             input_text: Raw text to test against.
-            input_file: Path to a file to read as input.
+            input_file: Path to a file to read as input, in place of *input_text*.
             filename_hint: Filename to check pattern matching against.
 
         Returns:
             Dict with keys: valid, warnings, pattern_match, ops_applied,
             input_size, output_size, compression_ratio, output_preview.
         """
+        if input_text is not None and input_file is not None:
+            raise RecipeValidationError("Give an input text or an input file, not both.")
         path = Path(recipe_file)
         raw, warnings = self._load(path)
 
@@ -657,6 +702,129 @@ class RecipeSDK:
         }
 
 
+# ── Python source ─────────────────────────────────────────────────────────────
+
+# Comments that a tool can read: the general form is one or two words and a colon.
+_KEPT_COMMENT = re.compile(r"(?i)#(?::|\s*(?:noqa|nosec|pragma|[\w-]+:))")
+_ENCODING_LINE = re.compile(r"#.*?coding[:=]")
+
+
+#: The parser needs seconds for one long line of quotation marks. No written code has such a line.
+_MAX_PYTHON_LINE = 10_000
+
+
+def _python_tree(source: str) -> ast.Module:
+    """Parse *source*, which must also compile."""
+    if max(map(len, re.split(r"[\r\n]", source))) > _MAX_PYTHON_LINE:
+        raise ValueError("a line is too long")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        compile(source, "<recipe>", "exec", dont_inherit=True)
+        return ast.parse(source)
+
+
+def _active_encoding(source: str) -> str:
+    """Return the encoding that Python reads from the first two lines of *source*."""
+    data = re.sub(r"\r\n?", "\n", source).encode("utf-8")
+    return tokenize.detect_encoding(io.BytesIO(data).readline)[0]
+
+
+def _python_docstrings(tree: ast.Module) -> list[ast.Constant]:
+    """Return the docstring nodes of *tree*."""
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            first = node.body[0] if node.body else None
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                if isinstance(first.value.value, str):
+                    found.append(first.value)
+    return found
+
+
+def _line_starts(text: str) -> list[int]:
+    return [0, *(match.end() for match in re.finditer(r"\r\n?|\n", text))]
+
+
+def _replace_spans(text: str, spans: list[tuple[int, int, str]]) -> str:
+    parts, done = [], 0
+    for start, end, new in sorted(spans):
+        parts += [text[done:start], new]
+        done = end
+    return "".join([*parts, text[done:]])
+
+
+def _strip_python_comments(text: str) -> str:
+    """Remove comments; the syntax tree stays the same or *text* is returned."""
+    try:
+        tree = _python_tree(text)
+        starts = _line_starts(text)
+        spans = []
+        source = io.StringIO(re.sub(r"\r\n?", "\n", text))
+        for token in tokenize.generate_tokens(source.readline):
+            if token.type != tokenize.COMMENT or _KEPT_COMMENT.search(token.string):
+                continue
+            row, column = token.start
+            if row == 1 and token.string.startswith("#!"):
+                continue
+            if row <= 2 and _ENCODING_LINE.match(token.string):
+                continue
+            line, start = starts[row - 1], starts[row - 1] + column
+            end = start + len(token.string)
+            if text[start:end] != token.string:
+                return text  # The positions do not agree.
+            before = text[line:start]
+            if before.strip():
+                start = line + len(before.rstrip(" \t"))
+            else:  # The whole line goes.
+                start, end = line, starts[row] if row < len(starts) else len(text)
+            spans.append((start, end, ""))
+        result = _replace_spans(text, spans)
+        same = ast.dump(_python_tree(result)) == ast.dump(tree)
+        same = same and _active_encoding(result) == _active_encoding(text)
+    except Exception:  # Any problem of the parser or compiler: leave the text.
+        return text
+    return result if same else text
+
+
+def _compress_docstrings(text: str, mode: object) -> str:
+    """Shorten the docstrings; the other code stays the same or *text* is returned."""
+    if mode not in ("keep_summary", "remove"):
+        return text
+    try:
+        tree = _python_tree(text)
+        starts = _line_starts(text)
+        lines = [text[start:end] for start, end in zip(starts, [*starts[1:], len(text)])]
+        spans = []
+        for node in _python_docstrings(tree):
+            start, end = (
+                # The parser counts bytes.
+                starts[row - 1] + len(lines[row - 1].encode()[:column].decode())
+                for row, column in (
+                    (node.lineno, node.col_offset),
+                    (node.end_lineno or 0, node.end_col_offset or 0),
+                )
+            )
+            match = re.fullmatch(r"([rRuU]?)(\"{3}|'{3})([\s\S]*)\2", text[start:end])
+            if not match or match[2] in match[3]:
+                continue  # Another form, for example two joined strings.
+            summary = ""
+            if mode == "keep_summary":
+                inner = re.sub(r"\A\\(?:\r\n?|\n)", "", match[3])
+                summary = re.split(r"[\r\n]", inner.strip())[0].strip()
+                if summary.endswith((match[2][0], "\\")):
+                    summary += " "  # The last character must not join the closing quotes.
+            spans.append((start, end, f"{match[1]}{match[2]}{summary}{match[2]}"))
+        result = _replace_spans(text, spans)
+        new_tree = _python_tree(result)
+        for node in _python_docstrings(tree) + _python_docstrings(new_tree):
+            node.value = ""
+        same = ast.dump(new_tree) == ast.dump(tree)
+        same = same and _active_encoding(result) == _active_encoding(text)
+    except Exception:  # Any problem of the parser or compiler: leave the text.
+        return text
+    return result if same else text
+
+
 # ── Operation dispatcher ──────────────────────────────────────────────────────
 
 
@@ -671,10 +839,7 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
         if op_type == "regex_replace":
             pattern = op.get("pattern", "")
             replacement = op.get("replacement", "")
-            flag_names = _regex_flag_names(op)
-            flags = 0
-            for fn in flag_names:
-                flags |= getattr(re, fn, 0)
+            flags = _regex_flags(op)
             try:
                 result = re.sub(pattern, replacement, result, flags=flags)
                 applied.append(op_type)
@@ -682,8 +847,15 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
                 pass  # bad pattern — skip
 
         elif op_type == "strip_comments":
-            # Strip # single-line comments
-            result = re.sub(r"(?m)^\s*#.*\n?", "", result)
+            if op.get("language") == "python":
+                result = _strip_python_comments(result)
+            elif op.get("language") == "toml":
+                # A line that starts with # can be content between triple quotes.
+                if '"""' not in result and "'''" not in result:
+                    result = re.sub(r"(?m)^[ \t]*#[^\n]*(?:\n|\Z)", "", result)
+            else:
+                # Strip # single-line comments
+                result = re.sub(r"(?m)^\s*#.*\n?", "", result)
             applied.append(op_type)
 
         elif op_type == "deduplicate_lines":
@@ -715,19 +887,7 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
             applied.append(op_type)
 
         elif op_type == "python_docstring_compress":
-            mode = op.get("mode", "keep_summary")
-            if mode == "remove":
-                result = re.sub(r'"""[\s\S]*?"""', '""""""', result)
-                result = re.sub(r"'''[\s\S]*?'''", "''''''", result)
-            elif mode == "keep_summary":
-
-                def _compress_docstring(m: re.Match[str]) -> str:
-                    inner = m.group(0)[3:-3].strip()
-                    first_line = inner.split("\n")[0].strip()
-                    quote = m.group(0)[:3]
-                    return f"{quote}{first_line}{quote}"
-
-                result = re.sub(r'"""[\s\S]*?"""', _compress_docstring, result)
+            result = _compress_docstrings(result, op.get("mode", "keep_summary"))
             applied.append(op_type)
 
         elif op_type == "remove_filler_phrases":
@@ -749,8 +909,8 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
                 parsed = json.loads(result)
                 result = json.dumps(parsed, separators=(",", ":"))
                 applied.append(op_type)
-            except json.JSONDecodeError:
-                pass
+            except (ValueError, RecursionError):
+                pass  # not JSON, or too deep or too long a number for the reader
 
         elif op_type == "keyword_filter":
             keep_keywords = op.get("keep_keywords", [])

@@ -1,6 +1,6 @@
 name: cfg-toml-comment-stripping
 category: config
-description: Remove full-line comments and collapse blank runs in TOML files (pyproject.toml, Cargo.toml, and friends).
+description: 'Remove TOML lines that hold only a comment; the notes in them are lost. A file with triple quotes stays unchanged.'
 pattern:
   match: extension
   extensions:
@@ -8,6 +8,5 @@ pattern:
 action:
   operations:
   - type: strip_comments
-  - type: remove_empty_lines
-    max_consecutive: 1
+    language: toml
   compression_hint: 0.15

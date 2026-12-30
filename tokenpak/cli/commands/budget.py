@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, ContextManager, Optional
 
 from tokenpak import _json_output
+from tokenpak._paths import sqlite_uri
 from tokenpak.telemetry._budget_settings import (
     BudgetSettingsError,
     compare_share,
@@ -52,7 +53,7 @@ def _connect() -> Optional[sqlite3.Connection]:
     db = Path(_monitor_db())
     if not db.is_file():
         return None
-    conn = sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)
+    conn = sqlite3.connect(sqlite_uri(db, "mode=ro"), uri=True, timeout=1)
     conn.row_factory = sqlite3.Row
     return conn
 

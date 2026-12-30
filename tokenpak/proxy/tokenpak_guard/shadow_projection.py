@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import estimator
-from ._context_window import get_model_max_context
+from ._context_window import _reservation_window
 from ._gemini import guard_view
 from .usage_anchor import Projection, _continues_stored_history, _stored_input
 
@@ -332,7 +332,7 @@ def decompose_request(
         _strip_tool_history_in_place(parsed)
     visible_nf = _non_file_tokens(estimator.measure(parsed, model))
 
-    resolved_window = window if window is not None else get_model_max_context(model)
+    resolved_window = window if window is not None else _reservation_window(model)
     allowance = min(raw_allowance, resolved_window or _LARGEST_WINDOW) if raw_allowance else 0
 
     return ComponentBreakdown(

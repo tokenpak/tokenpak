@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``tokenpak reroute`` — Automatic continue-vs-cold-start forecasting and TIP Handoff Pak CLI.
+"""``tokenpak reroute`` — Automatic continue-vs-cold-start forecasting and Handoff Pak CLI.
 
 Subcommands:
   - ``tokenpak reroute status``   Show active reroute config + retrospective savings in monitor.db.
   - ``tokenpak reroute check``    Evaluate a session or request JSON for continue-vs-cold-start economics.
   - ``tokenpak reroute simulate`` Run an offline turn-by-turn break-even simulation.
-  - ``tokenpak reroute pack``     Emit a validated TIP-1.x Handoff Pak + paste-ready seed prompt.
+  - ``tokenpak reroute pack``     Emit a validated Handoff Pak + paste-ready seed prompt.
   - ``tokenpak reroute transfer`` Move a held request into a new session, after a confirmation.
 """
 
@@ -60,7 +60,7 @@ def _action_badge(action: str) -> str:
     from tokenpak.cli._ui import badge
 
     if action == "reroute":
-        return f"{badge('REROUTE', 'warn')} start fresh session with TIP Handoff Pak"
+        return f"{badge('REROUTE', 'warn')} start fresh session with Handoff Pak"
     if action == "warn_reroute":
         return f"{badge('ADVISE', 'warn')} cold-start wins over horizon"
     return f"{badge('CONTINUE', 'ok')} current session remains cheaper"
@@ -70,7 +70,7 @@ def _format_decision(
     dec: RerouteDecision, *, show_curve: bool = False, show_pack: bool = False
 ) -> str:
     lines: list[str] = []
-    lines.append("TIP Session Reroute Evaluation")
+    lines.append("Session Reroute Evaluation")
     lines.append("=" * 64)
     lines.append(f"  Verdict:          {_action_badge(dec.action)}")
     lines.append(f"  Model:            {dec.model or 'default'}")
@@ -91,7 +91,7 @@ def _format_decision(
         f"(system={dec.system_tokens:,}, history={dec.history_tokens:,}, turn={dec.current_turn_tokens:,})"
     )
     lines.append(
-        f"  TIP Handoff Pak:  ~{dec.effective_handoff_tokens:,} tokens "
+        f"  Handoff Pak:      ~{dec.effective_handoff_tokens:,} tokens "
         f"(sheds {dec.tokens_shed:,} stale history tokens)"
     )
     if dec.context_utilization_pct is not None:
@@ -137,7 +137,7 @@ def _format_decision(
 
     if show_pack and dec.seed_prompt:
         lines.append("")
-        lines.append("  TIP Handoff Pak seed prompt:")
+        lines.append("  Handoff Pak seed prompt:")
         lines.append("  " + "-" * 60)
         for row in dec.seed_prompt.splitlines():
             lines.append("  " + row)
@@ -176,7 +176,7 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
     from tokenpak.cli._ui import badge, fmt_usd, next_steps, render_table, section_header, style
 
     mode_badge = badge(cfg.mode.upper(), "ok" if cfg.enabled else "dim")
-    for line in section_header("TIP Session Reroute", f"mode: {cfg.mode}"):
+    for line in section_header("Session Reroute", f"mode: {cfg.mode}"):
         print(line)
     print(f"  Mode:                 {mode_badge} ({'active' if cfg.enabled else 'disabled'})")
     print(f"  Handoff preference:   {cfg.handoff.effective} ({cfg.handoff.reason})")
@@ -238,7 +238,7 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
         for line in next_steps(
             [
                 hint,
-                ("TOKENPAK_REROUTE_MODE=enforce", "auto-pause with HTTP 402 + TIP Handoff Pak"),
+                ("TOKENPAK_REROUTE_MODE=enforce", "auto-pause with HTTP 402 + Handoff Pak"),
                 ("tokenpak cache-audit", "inspect prompt-cache hit rate & invalidations"),
             ]
         ):
@@ -518,7 +518,7 @@ def cmd_reroute_pack(args: argparse.Namespace) -> int:
         print(json.dumps(json_payload, indent=2))
         return 0
 
-    print(f"Generated TIP Handoff Pak: {pak_dict['pak_id']} ({pak_dict['pak_type']})")
+    print(f"Generated Handoff Pak: {pak_dict['pak_id']} ({pak_dict['pak_type']})")
     if out_path:
         print(f"Written to: {out_path}")
     print("-" * 64)
@@ -1105,10 +1105,10 @@ def build_reroute_parser(sub: Any) -> None:
     """Register the ``tokenpak reroute`` subcommand family on ``sub``."""
     p_rr = sub.add_parser(
         "reroute",
-        help="Automatic continue-vs-cold-start session forecasting and TIP Handoff Pak generator",
+        help="Automatic continue-vs-cold-start session forecasting and Handoff Pak generator",
         description=(
-            "TIP Session Reroute: compare continuing a warm/expired/cold cached session "
-            "against cold-starting a fresh session seeded with a compact TIP Handoff Pak."
+            "Session Reroute: compare continuing a warm/expired/cold cached session "
+            "against cold-starting a fresh session seeded with a compact Handoff Pak."
         ),
     )
     rrsub = p_rr.add_subparsers(dest="reroute_action", required=False)
@@ -1159,7 +1159,7 @@ def build_reroute_parser(sub: Any) -> None:
     p_check.add_argument("--horizon", type=int, default=None, help="Forecast horizon in turns")
     p_check.add_argument("--db", default=None, help="Path to monitor.db")
     p_check.add_argument(
-        "--pack", action="store_true", help="Print generated TIP Handoff Pak seed prompt"
+        "--pack", action="store_true", help="Print generated Handoff Pak seed prompt"
     )
     p_check.add_argument(
         "--reader-capabilities",
@@ -1223,7 +1223,7 @@ def build_reroute_parser(sub: Any) -> None:
     # pack
     p_pack = rrsub.add_parser(
         "pack",
-        help="Generate a validated TIP-1.x Handoff Pak + seed prompt from a /v1/messages JSON payload",
+        help="Generate a validated Handoff Pak + seed prompt from a /v1/messages JSON payload",
     )
     p_pack.add_argument(
         "--request-json", required=True, help="Path to /v1/messages JSON file (or '-' for stdin)"

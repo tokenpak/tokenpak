@@ -84,7 +84,6 @@ __all__ = [
     "test_pro_wire",
     "test_processor_code",
     "test_processor_data",
-    "test_processor_image",
     "test_processor_text",
     "test_profile_resolution",
     "test_progressive_disclosure",

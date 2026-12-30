@@ -133,8 +133,7 @@ class TestAnthropicSeedModelsHaveContextWindows:
     def test_anthropic_dateless_seed_models_have_context_windows(self):
         """Every dateless, explicit Anthropic seed row must resolve a
         context window. Scoped to Anthropic only, and to non-date-suffixed
-        ids: pre-existing OpenAI/Gemini catalog gaps (newest gpt-5.x and
-        gemini-3 rows) are a separate, out-of-scope follow-on, and legacy
+        ids: TestPricedModelsHaveContextWindows covers every provider, and legacy
         date-suffixed snapshot rows are intentionally not enumerated in
         context_windows (their dateless family alias carries the window
         instead)."""
@@ -152,3 +151,111 @@ class TestAnthropicSeedModelsHaveContextWindows:
                 f"{model_id}: dateless Anthropic seed row has no context window"
             )
         assert checked > 0, "no dateless Anthropic seed rows found to check"
+
+
+#: Models without a context window, and why. Every other priced model needs its
+#: own ``context_windows`` entry: without one, TokenPakGuard cannot apply its
+#: percentage limits to the model.
+_ONLY_TOTAL = "its page states a total context window ({}) and no maximum input"
+_REASONING = (
+    "encrypted reasoning is counted too high: with its maximum input of 272,000 tokens, "
+    "a long session would be held far below its real size"
+)
+_NO_WINDOW = {
+    "codex": "not a provider model id; its alias codex-mini-latest retired on 2026-02-12",
+    "gemini-2-flash": "not a provider model id; its alias gemini-2.0-flash has the window",
+    "gemini-3-pro": "not a provider model id; its alias gemini-3-pro-preview retired on 2026-03-09",
+    "gpt-5.5": _ONLY_TOTAL.format("1,050,000"),
+    "gpt-5.5-pro": _ONLY_TOTAL.format("1,050,000"),
+    "gpt-5.4": _ONLY_TOTAL.format("1,050,000"),
+    "gpt-5.4-pro": _ONLY_TOTAL.format("1,050,000"),
+    "gpt-5.3": "its alias gpt-5.3-chat-latest has only a total context window (128,000)",
+    "gpt-5.3-chat-latest": _ONLY_TOTAL.format("128,000"),
+    "gpt-5.3-codex-spark": "its announcement states 128,000 tokens of context, no maximum input",
+    "gpt-5.2": _ONLY_TOTAL.format("400,000"),
+    "gpt-5.2-pro": _ONLY_TOTAL.format("400,000"),
+    "gpt-5.2-chat-latest": _ONLY_TOTAL.format("128,000"),
+    "gpt-5.1": _ONLY_TOTAL.format("400,000"),
+    "gpt-5.1-chat-latest": _ONLY_TOTAL.format("128,000"),
+    "gpt-5-pro": _ONLY_TOTAL.format("400,000"),
+    "gpt-5-chat-latest": _ONLY_TOTAL.format("128,000"),
+    "gpt-5.6-cyber": _REASONING,
+    "gpt-5.4-mini": _REASONING,
+    "gpt-5.4-nano": _REASONING,
+    "gpt-5.3-codex": _REASONING,
+    "gpt-5.2-codex": _REASONING,
+    "gpt-5": _REASONING,
+    "gpt-5-mini": _REASONING,
+    "gpt-5-nano": _REASONING,
+}
+
+#: "Maximum input tokens" on developers.openai.com/api/docs/models/<model>, 2026-12-29.
+_PUBLISHED_INPUT = {
+    922_000: "gpt-6.3-astra gpt-6.2-astra gpt-6-astra gpt-6.2-sol gpt-6.1-sol gpt-6-sol "
+    "gpt-6.1-terra gpt-6-luna gpt-5.6 gpt-5.6-sol gpt-5.6-terra gpt-5.6-luna",
+}
+
+
+class TestPricedModelsHaveContextWindows:
+    def test_each_priced_model_has_its_own_window_or_a_reason(self):
+        """An entry under the model's own id (a date at its end aside) is needed.
+        A window from the longest-prefix rule can be that of another model."""
+        raw = _seed_catalog_raw()
+        windows = raw["context_windows"]
+        missing = {
+            model_id
+            for model_id in raw["models"]
+            if model_id not in windows and _DATE_SUFFIX_RE.sub("", model_id) not in windows
+        }
+        assert missing <= _NO_WINDOW.keys(), (
+            "add the maximum input tokens that the provider publishes to context_windows, "
+            "or add the model to _NO_WINDOW with the reason"
+        )
+        assert not windows.keys() & _NO_WINDOW.keys(), "a model with a window needs no reason"
+
+    def test_a_model_without_a_window_does_not_get_that_of_another_model(self):
+        registry = get_registry()
+        for model_id in _NO_WINDOW:
+            assert registry.get_max_context(model_id) is None, model_id
+
+    def test_current_openai_windows_are_the_published_input_limits(self):
+        registry = get_registry()
+        listed = {
+            name: window for window, names in _PUBLISHED_INPUT.items() for name in names.split()
+        }
+        for name, window in listed.items():
+            for known in (name, f"openai/{name}", name.upper(), f" {name} "):
+                assert registry.get_max_context(known) == window, known
+            for date_ in ("2026-02-05", "20260205"):
+                assert registry.get_max_context(f"{name}-{date_}") == window, name
+                assert registry.get_max_context(f"openai/{name}-{date_}") == window, name
+        newer = re.compile(r"gpt-([5-9]|[1-9][0-9])")
+        in_catalog = {
+            name: window
+            for name, window in _seed_catalog_raw()["context_windows"].items()
+            if newer.match(name)
+        }
+        assert in_catalog == listed
+
+    def test_an_unknown_gpt_name_has_no_window(self):
+        registry = get_registry()
+        for name in (
+            "gpt-5.7 gpt-5.9-codex gpt-5-new gpt-5.6-nova gpt-5.60 gpt-50 gpt-6 gpt-6.3 gpt-7 "
+            "gpt-6.3-astra-mini gpt-5.3-codex-max gpt-5.3-codex-latest gpt-5-20269999 "
+            "gpt-5-2026-13-01 gpt-6.3-astra[1m] openai/gpt-5.7 gpt-5.5-2026-04-23 "
+            "gpt-5.3-codex-2026-02-05 openai/gpt-5-mini"
+        ).split():
+            assert registry.get_max_context(name) is None, name
+
+    def test_other_models_keep_the_prefix_rule(self):
+        registry = get_registry()
+        for name, window in {
+            "claude-opus-5-9": 1_000_000,
+            "claude-sonnet-4-5-latest": 200_000,
+            "claude-sonnet-4-5[1m]": 1_000_000,
+            "gemini-2.5-pro-preview-06-05": 1_048_576,
+            "gpt-4o-2024-08-06": 128_000,
+            "gpt-4.1-2025-04-14": 1_047_576,
+            "o3-pro": 200_000,
+        }.items():
+            assert registry.get_max_context(name) == window, name

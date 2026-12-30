@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from tokenpak.core._csv_cells import _csv_row
+
 # ---------------------------------------------------------------------------
 # DB helpers
 # ---------------------------------------------------------------------------
@@ -156,7 +158,7 @@ def _format_csv(rows: list[dict[str, Any]], summary: dict[str, Any]) -> str:
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=_FIELDS, extrasaction="ignore")
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows(dict(zip(row, _csv_row(row.values()))) for row in rows)
     s = summary
     buf.write(
         f"# summary: {s['total_requests']} requests, "

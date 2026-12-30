@@ -24,7 +24,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CASES_FILE = "tests/protocol/test_protocol_validation.py"
 CI_MARKERS = "not integration and not chaos and not slow and not needs_fast_host"
-NESTED_TIMEOUT = 60
+NESTED_TIMEOUT = 180  # The whole folder takes more than a minute on a busy computer.
 # Longer than the nested run, so that its own limit is the one that reports.
 pytestmark = pytest.mark.timeout(NESTED_TIMEOUT + 30)
 

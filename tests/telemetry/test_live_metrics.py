@@ -286,3 +286,81 @@ def test_a_later_event_takes_nothing_from_another_series(tmp_path):
         found = samples(PrometheusMetricsCollector(store).collect())
         assert value(found, "tokenpak_tokens_total", provider="openai", direction="saved") == 0
     store.close()
+
+
+# -- A secret in a name ----------------------------------------------------------------------
+
+AWS = ["AKIA" + "QZ7RTYLK3MNBV8W" + end for end in "XY"]
+HIDDEN = "[REDACTED:aws-access-key]"
+
+
+def hidden_samples(text):
+    """The samples, and a check without the text in its failure: a secret can be in it."""
+    leaked = [secret[:12] in text for secret in AWS]
+    assert leaked == [False, False]
+    names = [line.rsplit(" ", 1)[0] for line in text.splitlines() if line and line[0] != "#"]
+    assert len(names) == len(set(names))
+    return samples(text)
+
+
+@pytest.mark.parametrize("how", ["live", "registry"])
+def test_the_proxy_metrics_hide_a_secret_and_keep_the_sums(proxy, how):
+    names = [*AWS, "clean", "z" * 108 + " " + AWS[0]]  # A cut before the search leaves 19 letters.
+    proxy.add(*[(name, 200, 40, "proxy", 0, 2**n) for n, name in enumerate(names)])
+    if how == "live":
+        found = hidden_samples(ProxyMetricsCollector(proxy_server=proxy).collect())
+        labels = {"provider": "unknown"}
+        assert value(found, "tokenpak_tokens_saved_total", provider="unknown") == 15
+        check_histogram(found, "tokenpak_proxy_latency_ms", provider="unknown")
+    else:
+        found = hidden_samples(PrometheusRegistry({}, proxy.monitor).render())
+        labels = {"status": "success"}
+        assert value(found, "tokenpak_tokens_input_total", model=HIDDEN) == 20
+        assert value(found, "tokenpak_tokens_output_total", model=HIDDEN) == 0
+        assert value(found, "tokenpak_tokens_saved_total") == 15
+    assert value(found, "tokenpak_requests_total", model=HIDDEN, **labels) == 2
+    assert value(found, "tokenpak_requests_total", model="clean", **labels) == 1
+    assert sum(v for (name, _), v in found.items() if name == "tokenpak_requests_total") == 4
+
+
+@pytest.mark.parametrize("opened", [None, 0, 1])
+def test_the_telemetry_metrics_hide_a_secret_and_keep_the_sums(tmp_path, opened):
+    store = TelemetryDB(str(tmp_path / "telemetry.db"))
+    for number, name in enumerate([*AWS, "clean"]):
+        store._conn.execute(
+            "INSERT INTO tp_events (trace_id, request_id, event_type, ts, provider, status,"
+            " duration_ms) VALUES (?, 'r', 'end', strftime('%s', 'now'), ?, ?, ?)",
+            (f"t{number}", name, name, 200 * (number + 1)),
+        )
+        store._conn.execute(
+            "INSERT INTO tp_usage (trace_id, input_billed, output_billed) VALUES (?, 60, 5)",
+            (f"t{number}",),
+        )
+        store._conn.execute(
+            "INSERT INTO tp_costs (trace_id, cost_total, savings_total, baseline_input_tokens,"
+            " actual_input_tokens) VALUES (?, 0.5, 0.25, ?, 50)",
+            (f"t{number}", 100 * (number + 1)),
+        )
+    store._conn.commit()
+    # The breaker knows a provider by its stored name.
+    breaker = SimpleNamespace(get_state=lambda name: {"is_open": name == AWS[opened]})
+    collector = PrometheusMetricsCollector(store, None if opened is None else breaker)
+    found = hidden_samples(collector.collect())
+    store.close()
+
+    def of(name, provider, **labels):
+        return value(found, f"tokenpak_{name}", provider=provider, **labels)
+
+    for name, traces in ((HIDDEN, 2), ("clean", 1)):
+        assert of("requests_total", name, status=name) == traces
+        assert of("tokens_total", name, direction="input") == 60 * traces
+        assert of("tokens_total", name, direction="output") == 5 * traces
+        assert of("cost_usd_total", name) == 0.5 * traces
+        assert of("savings_usd_total", name) == 0.25 * traces
+    assert of("tokens_total", HIDDEN, direction="saved") == 200
+    assert of("compression_ratio", HIDDEN) == 0.6667  # 200 of 300, not a sum of two ratios.
+    buckets = check_histogram(found, "tokenpak_request_duration_seconds", provider=HIDDEN)
+    assert (buckets[0.25], buckets[0.5]) == (1, 2)
+    assert of("request_duration_seconds_sum", HIDDEN) == 0.6
+    assert of("circuit_state", HIDDEN) == (opened is not None)
+    assert of("circuit_state", "clean") == 0

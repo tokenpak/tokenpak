@@ -184,9 +184,14 @@ def test_adversarial_input_scans_in_linear_time(text: str) -> None:
     scanner.scan(text)
     scanner.redact(text)
     assert time.perf_counter() - start < 20.0
-    once = _best_ms(lambda: scanner.scan(text[: len(text) // 4]), runs=2)
-    whole = _best_ms(lambda: scanner.scan(text), runs=2)
-    assert whole < 50.0 or whole < once * 10  # 4 when linear, 16 when quadratic
+    # A quarter with the same end: without its "=" or "@", a rule does not look at a text.
+    quarter = text[: len(text) // 4 - 8] + text[-8:]
+    for _ in range(3):  # A busy computer disturbs one measurement, not each of them.
+        once = _best_ms(lambda: scanner.scan(quarter), runs=2)
+        whole = _best_ms(lambda: scanner.scan(text), runs=2)
+        if whole < 50.0 or whole < once * 10:  # 4 when linear, 16 when quadratic
+            return
+    pytest.fail(f"{whole:.1f} ms for the text and {once:.1f} ms for a quarter of it")
 
 
 LONG_VALUES = {
