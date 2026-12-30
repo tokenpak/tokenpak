@@ -267,6 +267,16 @@ class Rehearsal:
         with closing(sqlite3.connect(path, uri=True)) as db:
             return dict(db.execute("SELECT session_id, status FROM pending_requests"))
 
+    def hold_records(self) -> dict[str, tuple]:
+        """Each hold by its ID: status, end, session and the digest of the held request."""
+        path = (self.state / "spend_guard.db").as_uri() + "?mode=ro"
+        what = "pending_id, status, expires_at, session_id, request_hash, raw_request_blob"
+        with closing(sqlite3.connect(path, uri=True)) as db:
+            return {
+                key: (*rest, hashlib.sha256(body or b"").hexdigest())
+                for key, *rest, body in db.execute(f"SELECT {what} FROM pending_requests")
+            }
+
     def replace_database(self) -> str:
         """Put an identical copy of the database of the guard in the place of the file."""
         path, copy = self.state / "spend_guard.db", self.work / "copy.db"
@@ -275,10 +285,15 @@ class Rehearsal:
         assert not busy, "a part of the database is still in its log"
         shutil.copy2(path, copy)
         data = copy.read_bytes()
+        old = path.stat()
         try:
             os.replace(copy, path)
+            new = path.stat()
+            assert (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino), "it is the same file"
             how = "another file with the same bytes"
-        except PermissionError:  # Windows, while the proxy has the file open.
+        except PermissionError:
+            if not WINDOWS:  # Only Windows refuses it while the proxy has the file open.
+                raise
             with path.open("r+b") as file:
                 file.write(data)
             how = "the same bytes, written over the open file"
@@ -384,12 +399,15 @@ class Hold:
         assert list(rows.values()) == [wanted], f"the hold is {rows}"
         return "open"
 
-    def yes(self, word: str = "yes") -> int:
+    def reply(self, word: str) -> tuple[int, bytes]:
         reply = [
             {"role": "assistant", "content": "The request is held."},
             {"role": "user", "content": word},
         ]
-        return self.rehearsal.request(self.session, self.messages + reply)[0]
+        return self.rehearsal.request(self.session, self.messages + reply)[:2]
+
+    def yes(self) -> int:
+        return self.reply("yes")[0]
 
     def approve(self) -> str:
         self.waits()
@@ -413,11 +431,15 @@ class Hold:
     def decline(self) -> str:
         self.waits()
         self.rehearsal.delivered(0)
-        status = self.yes("no")
+        status, answer = self.reply("no")
         self.rehearsal.delivered(0)
+        assert status == 200, f"HTTP {status}: {answer[:300]!r}"
+        notice = json.loads(answer).get("spend_guard") or {}
+        found = notice.get("type"), notice.get("pending_id")
+        assert found == ("tokenpak_spend_guard_cancelled", self.id), f"the answer is {notice}"
         self.waits("discarded")
         self.answered = True
-        return f"HTTP {status}"
+        return "the answer confirms the end of this hold"
 
     def _transfer(self, *more: str, code: int = 0) -> str:
         command = ("tokenpak", "reroute", "transfer", "--hold-id", self.id, *more)
@@ -602,10 +624,15 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         return action
 
     def only_report(*command: str, code: int | None = 0) -> str:
-        """What the command would do. It changes no file and leaves the proxy alone."""
-        before = r.files()
+        """What the command would do. It changes no file and no hold, and leaves the proxy alone."""
+        before, holds = r.files(), r.hold_records()
+        assert "pending" in {status for status, *_ in holds.values()}, "no hold is open"
         text = r.run(*command, code=code)
-        after = r.files()
+        after, left = r.files(), r.hold_records()
+        assert left.keys() == holds.keys(), "the command added or removed a hold"
+        for key, hold in holds.items():
+            # The proxy itself ends a hold when its time is over.
+            assert left[key] == hold or hold[1] <= time.time(), "the command changed a hold"
         changed = [name for name in before | after if before.get(name) != after.get(name)]
         assert not changed, f"changed: {changed}"
         assert r.health()["pid"] == r.pid, "this is another proxy"
@@ -618,12 +645,27 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         states = {route["client"]: route["status"] for route in report["routes"]}
         assert states and not open_items, open_items
         assert not {"partial", "unverified"} & set(states.values()), states
-        return ", ".join(f"{client}: {state}" for client, state in states.items())
+        # Not checked by the command, so no proof: the report names them.
+        manual = ", ".join(report["manual_checks"]) or "none"
+        storage = ", ".join(
+            f"{place['location']} {place['status']} ({', '.join(place['uncertainties']) or 'known'})"
+            for place in report["storage"]
+        )
+        routes = ", ".join(f"{client} {state}" for client, state in states.items())
+        return f"routes: {routes}; for a person: {manual}; storage: {storage}"
 
     def uninstall_reports():
         for how in "--soft", "--hard":
             text = only_report("tokenpak", "uninstall", how, "--dry-run")
-            assert "WOULD: Un-route Claude Code" in text, text[-600:]
+            assert f"tokenpak uninstall {how}  (dry-run" in text, f"another mode: {text[:300]}"
+            for step in "Un-route Claude Code", "Stop running proxy":
+                assert f"WOULD: {step}" in text, f"{how} has no step {step!r}"
+            deleted = {Path(line).name for line in re.findall(r"(?m)WOULD: Delete (.+?)\s*$", text)}
+            data = {"config.yaml", "monitor.db", "spend_guard.db"}
+            if how == "--hard":
+                assert data <= deleted, f"--hard keeps {data - deleted}"
+            else:
+                assert not deleted and "WOULD: Purge" not in text, f"--soft deletes {deleted}"
 
     def first_holds(mode: str):
         """The time from a request to its hold, each in a session of its own."""
@@ -635,7 +677,11 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
             status, answer, _ = r.request(name, conversation(name, text))
             milliseconds = 1000 * (time.perf_counter() - start)
             assert status == 402, (status, answer[:300])
-            handoff = json.loads(answer)["error"].get("handoff") or {}
+            error = json.loads(answer)["error"]
+            assert error["type"] == "tokenpak_spend_guard_blocked", error["type"]
+            hold = r.hold_records().get(error["pending_id"])
+            assert hold and hold[0] == "pending", "this answer has no open hold"
+            handoff = error.get("handoff") or {}
             return milliseconds, bool(handoff.get("recommended"))
 
         def action():
@@ -753,7 +799,7 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         ("second upgrade: client settings stay, requests arrive", kept),
         ("time to the first hold, handoff preference confirm", first_holds("confirm")),
         ("time to the first hold, handoff preference advise", first_holds("advise")),
-        ("tokenpak-repair: a report without open items, no change", repair_report),
+        ("tokenpak-repair: a report without open routes, no change", repair_report),
         ("uninstall --dry-run: a plan for soft and hard, no change", uninstall_reports),
         ("soft uninstall: client settings are as before, data stays", uninstall),
         ("hard uninstall: only files of TokenPak are gone", purge),

@@ -128,6 +128,10 @@ class _World(script.Rehearsal):
             return ""
         if self.broken("a report that writes") and ("dry-run" in text or "repair" in text):
             (self.home / "notes.txt").write_text("changed")
+        if self.broken("a report that deletes holds"):
+            self.holds.clear()
+        if self.broken("a report that ends holds"):
+            self.holds = {name: ("discarded", body) for name, (_, body) in self.holds.items()}
         if "pip install" in text:
             self._install(command)
         elif "sysconfig" in text:
@@ -147,11 +151,23 @@ class _World(script.Rehearsal):
                 routes[0]["unresolved"] = 1
             if self.broken("not verified"):
                 routes[0]["status"] = "partial"
-            return "run `tokenpak integrate aider --apply`\n" + json.dumps({"routes": routes})
+            place = {"location": "canonical", "status": "partial", "uncertainties": ["side"]}
+            report = {"routes": routes, "manual_checks": ["claude"], "storage": [place]}
+            if self.broken("no inventory"):
+                del report["storage"]
+            return "run `tokenpak integrate aider --apply`\n" + json.dumps(report)
         elif "transfer" in text:
             return self._transfer(command, code)
         elif "--dry-run" in text:
-            return "WOULD: Un-route Claude Code"
+            how = "--hard" if "--hard" in text else "--soft"
+            how = {"only the soft plan": "--soft", "only the hard plan": "--hard"}.get(
+                self.fault if self.broken(self.fault) else "", how
+            )
+            if self.broken("the hard mode with the soft steps"):
+                return self._plan(how, "--soft")
+            if self.broken("the soft mode with the hard steps"):
+                return self._plan(how, "--hard")
+            return self._plan(how, how)
         elif "usage" in text:
             return json.dumps({"request_count": len(self.requests)})
         elif "uninstall" in text:
@@ -171,6 +187,18 @@ class _World(script.Rehearsal):
             if not self.live or self.broken("old process stays"):
                 self._start()
         return ""
+
+    def _plan(self, mode, steps):
+        plan = ["Un-route Claude Code settings.json", "Stop running proxy (if any)"]
+        if steps == "--hard":
+            names = "config.yaml", "monitor.db", "spend_guard.db"
+            plan += [f"Delete {self.state / name}" for name in names]
+        lines = [f"tokenpak uninstall {mode}  (dry-run)", *(f"  WOULD: {step}" for step in plan)]
+        return "\n".join(lines)
+
+    def hold_records(self):
+        never = float("inf")
+        return {str(hash(body)): (status, never) for status, body in self.holds.values()}
 
     def _transfer(self, command, code):
         (session,) = (s for s, (_, body) in self.holds.items() if command[4] == str(hash(body)))
@@ -287,7 +315,14 @@ class _World(script.Rehearsal):
         elif word == "no":
             if not self.broken("not declined"):
                 self.holds[session] = ("discarded", self.holds[session][1])
-            return 200, b"", body
+            key = "another" if self.broken("another hold") else str(hash(self.holds[session][1]))
+            notice = {"type": "tokenpak_spend_guard_cancelled", "pending_id": key}
+            if self.broken("cancel incomplete"):
+                error = {"type": "tokenpak_guard_cancel_incomplete", "pending_id": key}
+                return 402, json.dumps({"error": error}).encode(), body
+            if self.broken("no confirmation"):
+                notice = None
+            return 200, json.dumps({"spend_guard": notice}).encode(), body
         else:
             status, held = self.holds[session]
             if status == "pending":
@@ -300,6 +335,9 @@ class _World(script.Rehearsal):
                     self._deliver(held)
                 return 200, b"", body
         error = {"type": "tokenpak_spend_guard_blocked", "pending_id": str(hash(body))}
+        if self.broken("hard block"):
+            self.holds.pop(session, None)
+            error = {"type": "tokenpak_spend_guard_hard_blocked"}
         return 402, json.dumps({"error": error}).encode(), body
 
 
@@ -397,7 +435,13 @@ FAULTS = [
             "replaced database: a second yes does not send hold seven again",
             "downgrade: a late yes does not send hold five",
         ): ("double delivery",),
-        ("upgrade: no ends hold five, nothing is sent",): ("lost", "not declined"),
+        ("upgrade: no ends hold five, nothing is sent",): (
+            "lost",
+            "not declined",
+            "cancel incomplete",
+            "another hold",
+            "no confirmation",
+        ),
         ("upgrade: hold six moves to another session once, nothing is sent",): (
             "lost",
             "no transfer",
@@ -421,8 +465,11 @@ FAULTS = [
         (
             "time to the first hold, handoff preference confirm",
             "time to the first hold, handoff preference advise",
-        ): ("no restart", "no hold", "early delivery"),
-        ("tokenpak-repair: a report without open items, no change",): (
+        ): ("no restart", "no hold", "early delivery", "hard block", "not kept"),
+        ("tokenpak-repair: a report without open routes, no change",): (
+            "no inventory",
+            "a report that deletes holds",
+            "a report that ends holds",
             "no tokenpak-repair",
             "open item",
             "not verified",
@@ -430,6 +477,12 @@ FAULTS = [
         ),
         ("uninstall --dry-run: a plan for soft and hard, no change",): (
             "no uninstall",
+            "only the soft plan",
+            "only the hard plan",
+            "the hard mode with the soft steps",
+            "the soft mode with the hard steps",
+            "a report that deletes holds",
+            "a report that ends holds",
             "a report that writes",
         ),
         (
@@ -489,6 +542,34 @@ def test_the_result_says_that_no_real_client_was_used(run, capsys):
     assert "plain HTTP client" in capsys.readouterr().out
 
 
+def test_a_hold_that_ends_in_time_is_no_change_by_the_command(tmp_path, monkeypatch):
+    """The proxy ends it. A hold that still has time must stay as it was."""
+    records = _World.hold_records
+    ended = script.time.time() - 1
+
+    def with_an_old_one(world):
+        world.looks = getattr(world, "looks", 0) + 1
+        status = "pending" if world.looks % 2 else "expired"
+        return {**records(world), "old": (status, ended)}
+
+    monkeypatch.setattr(_World, "hold_records", with_an_old_one)
+    checks = _rehearse(tmp_path, monkeypatch)
+    assert {e["result"] for e in checks.values()} == {"passed"}
+
+
+def test_the_records_of_the_holds_name_the_held_request(tmp_path):
+    world = script.Rehearsal(tmp_path, 1)
+    world.state.mkdir()
+    names = "pending_id, status, expires_at, session_id, request_hash, raw_request_blob"
+    with script.closing(script.sqlite3.connect(world.state / "spend_guard.db")) as db, db:
+        db.execute(f"CREATE TABLE pending_requests ({names})")
+        db.execute("INSERT INTO pending_requests VALUES ('a', 'pending', 5, 's', 'h', x'00')")
+        db.execute("INSERT INTO pending_requests VALUES ('b', 'consumed', 5, 's', 'h', NULL)")
+    first = world.hold_records()
+    assert first["a"][:4] == ("pending", 5, "s", "h") and first["a"] != first["b"]
+    assert first["a"][4] == hashlib.sha256(b"\0").hexdigest()
+
+
 def _database(tmp_path):
     world = script.Rehearsal(tmp_path, 1)
     world.state.mkdir()
@@ -508,13 +589,31 @@ def test_the_database_gets_another_file_with_the_same_holds(tmp_path):
     assert world.rows() == {"one": "pending"}
 
 
-def test_an_open_database_is_written_over_if_the_system_refuses_another_file(tmp_path, monkeypatch):
+def refuse(*_):
+    raise PermissionError("refused")
+
+
+def test_the_same_file_is_no_replacement(tmp_path, monkeypatch):
+    world, _ = _database(tmp_path)
+    monkeypatch.setattr(script.os, "replace", lambda *_: None)
+    with pytest.raises(AssertionError, match="the same file"):
+        world.replace_database()
+
+
+def test_a_refused_replacement_fails_on_macos_and_linux(tmp_path, monkeypatch):
     world, path = _database(tmp_path)
-
-    def refuse(*_):
-        raise PermissionError
-
+    before = path.read_bytes()
     monkeypatch.setattr(script.os, "replace", refuse)
+    monkeypatch.setattr(script, "WINDOWS", False)
+    with pytest.raises(PermissionError, match="refused"):
+        world.replace_database()
+    assert path.read_bytes() == before
+
+
+def test_windows_writes_over_an_open_database(tmp_path, monkeypatch):
+    world, path = _database(tmp_path)
+    monkeypatch.setattr(script.os, "replace", refuse)
+    monkeypatch.setattr(script, "WINDOWS", True)
     before = path.stat().st_ino
     assert world.replace_database().startswith("the same bytes, written over")
     assert path.stat().st_ino == before
