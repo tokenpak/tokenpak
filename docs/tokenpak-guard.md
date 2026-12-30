@@ -54,15 +54,21 @@ continue to apply to approved requests.
 TokenPakGuard makes no request to a provider to count tokens. When Anthropic,
 OpenAI or Google itself gave an input count with a complete, successful answer,
 the guard uses that count again for later requests with the same session ID and
-model that continue the conversation: the counted part has the provider's number,
-and only the new part is an estimate. If a request has another history, for
-example after a compaction or from a new subagent, the guard estimates all of it,
-and the earlier count can only raise that estimate. The guard only estimates when
-it has no such count: for the first request of a session or of a model in it,
-without a session ID, for each request of an Anthropic batch, behind a gateway or
-a custom provider, and after a restart of the proxy. The text of a request never
-counts for less than the guard's own estimate, and a file whose size the request
-does not show is a separate allowance until the provider has counted it.
+model that continue the conversation, as long as it still holds the count and the
+request still names the stored content that the count includes (such as
+`cachedContent`). The counted part then has the provider's number, and only the
+new part is an estimate. If a request has another history, for example after a
+compaction or from a new subagent, the guard estimates all of it, and the earlier
+count can only raise that estimate.
+
+An answer through a gateway or a custom provider sets no count, but a count from
+an earlier direct answer in the same session still applies there. The guard only
+estimates when it has no count that applies: for example for the first request of
+a session or of a model in it, without a session ID, for each request of an
+Anthropic batch, and after a restart of the proxy. The text of a request never
+counts for less than the guard's own estimate. Tokens of a file or an image that
+the guard cannot work out from the request are a separate allowance until the
+provider has counted them.
 
 [Observed usage anchors](spend-guard-estimates.md#observed-usage-anchors) has the details.
 
