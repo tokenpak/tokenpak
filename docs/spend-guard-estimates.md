@@ -312,11 +312,13 @@ python scripts/eval/guard_pairs.py
 Read the marks with care:
 
 - Only requests to the official addresses of Anthropic, OpenAI, ChatGPT and Google are evidence. Requests to a
-  server on this computer and to other addresses are in sections of their own.
+  server on this computer and to other addresses are in sections of their own. After such an
+  answer, the later requests with the same session and model are no evidence either until the proxy restarts,
+  because the guard can use the earlier count.
 - A held request that was never sent has no provider count, so the report cannot show it.
 - TokenPak keeps no text to compare. A history that continues no earlier request is `unmatched`: the
   client rewrote it, or it is another conversation of the session, such as a subagent. A `likely`
   compaction is such a history of at most half the size. `marked` means that the request has a compaction item.
 - A cache is `expired` if the provider read nothing from it for a continued request after 5 minutes or more,
   and `missed` before that.
-- A group under 20 rows shows only `too few`. The result is the sample of one user, not a general error rate.
+- A group under 20 rows shows only `too few`, and a section under 20 pairs has no numbers of missing rows. The result is the sample of one user, not a general error rate.

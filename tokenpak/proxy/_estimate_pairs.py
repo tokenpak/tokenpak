@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from tokenpak import _paths
@@ -71,6 +71,7 @@ class _Job:
     usage: Mapping[str, object] | None
     observed: Mapping[str, object]
     started_at: float
+    mixed: bool = False
 
 
 _jobs: queue.Queue[_Job] = queue.Queue(maxsize=_MOST_WAITING)
@@ -78,6 +79,10 @@ _lock = threading.Lock()
 _worker: threading.Thread | None = None
 _waiting_bytes = 0
 _skipped = 0
+# Sessions with a model that another server than the provider answered. The guard keeps the
+# counts of 256, so a note outlives the count.
+_mixed: dict[int, bool] = {}
+_MOST_MIXED = 4_096
 
 
 def is_enabled() -> bool:
@@ -119,6 +124,13 @@ def after(before: _Before, **answer: Any) -> None:
         if job.provider not in _OFFICIAL:
             return
         with _lock:
+            key = hash((before.session, job.model))
+            mixed = _mixed.pop(key, False) or _target(job.provider, job.target_url) != "provider"
+            if mixed and before.session:
+                _mixed[key] = True  # The last one now.
+                if len(_mixed) > _MOST_MIXED:
+                    del _mixed[next(iter(_mixed))]
+                job = replace(job, mixed=True)
             if _waiting_bytes + len(job.body) > _MOST_BYTES or _jobs.full():
                 _skipped += 1
                 return
@@ -237,12 +249,14 @@ def _pair(job: _Job) -> dict[str, Any] | None:
     wrote = job.observed.get("provider_output_tokens") if counted else None
     files = parts.files + parts.allowance
     tools = parts.tools + parts.tool_history
+    target = _target(job.provider, job.target_url)
     return {
         "estimator": ESTIMATOR_VERSION,
         "route": _route(job.provider, field, body),
         "model": _shown(model),
         "window": get_model_max_context(model),
-        "target": _target(job.provider, job.target_url),
+        # The guard can use an earlier count of the other server in this estimate.
+        "target": "other" if job.mixed and target == "provider" else target,
         "sent_as_measured": job.sent == body,
         "provider_input": counted or None,
         "provider_cached": read,

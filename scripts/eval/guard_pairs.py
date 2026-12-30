@@ -38,7 +38,8 @@ TARGETS = {
     ),
     "other": (
         "Other targets, not evidence",
-        "Another server than the provider's own gave these counts, not evidence. ",
+        "Another server than the provider's own gave these counts or earlier ones of the same "
+        "session and model, not evidence. ",
     ),
 }
 METHODS = {
@@ -171,7 +172,11 @@ def section(rows: list[Row], config: Any) -> list[str]:
     changed = sum(not row["sent_as_measured"] for row in rows)
     note = "One user's sample."
     if missing or skipped:
-        note += f" PARTIAL: {missing} without a complete provider count, {skipped} not measured."
+        note += " PARTIAL: "
+        if len(pairs) < FEWEST:
+            note += "some requests have no complete provider count or were not measured."
+        else:
+            note += f"{missing} without a complete provider count, {skipped} not measured."
     note = TARGETS[rows[0]["target"]][1] + note
     total = f"{len(pairs)}. Sent other than measured: {changed}" if len(pairs) >= FEWEST else FEW
     out = [f"Pairs: {total}. {note}", ""]
@@ -227,6 +232,10 @@ def report(rows: list[Row], config: Any) -> str:
         "and nobody approved has no provider count, so the largest estimates can be missing.",
         "",
     ]
+    known = [row for row in rows if "target" in row]
+    if len(known) < len(rows):
+        out += ["Rows of an earlier version, which do not say who counted, are skipped.", ""]
+    rows = known
     groups: dict[tuple[str, int], list[Row]] = defaultdict(list)
     for row in rows:
         groups[row["target"], row["estimator"]].append(row)

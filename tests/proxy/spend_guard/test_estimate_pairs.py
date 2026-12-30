@@ -41,6 +41,7 @@ def clean(monkeypatch):
     usage_anchor.reset_for_testing()
     monkeypatch.delenv("TOKENPAK_ESTIMATE_PAIRS", raising=False)
     monkeypatch.setattr(pairs, "_skipped", 0)
+    monkeypatch.setattr(pairs, "_mixed", {}, raising=False)
     yield
     assert pairs.flush()
     usage_anchor.reset_for_testing()
@@ -426,6 +427,56 @@ def test_what_does_not_fit_is_counted_and_not_kept(monkeypatch, tmp_path):
     assert [row["skipped_before"] for row in rows(tmp_path)] == [2]
 
 
+OFFICIAL = "https://api.openai.com/v1/responses"
+
+
+def test_a_count_of_another_server_is_in_no_later_evidence(monkeypatch, tmp_path):
+    """The guard finds a count by session and model, also when another server gave it."""
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    first = json.dumps({"input": [say("hello")]}).encode()
+    later = json.dumps({"input": [say("hello"), say("hi", "assistant"), say("next")]}).encode()
+
+    def send(body, url, model="gpt-4o", session=SESSION, counted=9_000):
+        usage = {"input_tokens": counted}
+        before = pairs._Before(session, usage_anchor.counts_of(session), None)
+        sent = {**answer(body, model, usage=usage), "target_url": url}
+        usage_anchor.record_completed(
+            body, model, session, usage, provider="openai", started_at=sent["started_at"]
+        )
+        pairs.after(before, **sent)
+        assert pairs.flush()
+        return rows(tmp_path)[-1]
+
+    assert send(first, OFFICIAL, session="clean")["target"] == "provider"
+    for number, url in enumerate(("http://127.0.0.1:9/v1", "https://gateway.example/v1")):
+        session = f"{SESSION}-{number}"
+        assert send(first, url, session=session)["target"] == ("loopback", "other")[number]
+        for _ in range(2):
+            found = send(later, OFFICIAL, session=session, counted=30)
+            assert found["target"] == "other"
+        assert send(later, OFFICIAL, MODEL, session)["target"] == "provider"
+    assert send(later, OFFICIAL, session="clean")["target"] == "provider"
+    # A request without a session has no earlier count.
+    send(first, "http://127.0.0.1:9/v1", session="")
+    assert send(first, OFFICIAL, session="")["target"] == "provider"
+
+
+def test_a_skipped_answer_of_another_server_is_noted_too(monkeypatch, tmp_path):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setattr(pairs, "_MOST_MIXED", 2)
+    body, before = b'{"input": "hello"}', pairs._Before(SESSION, {}, (1, 1, 0, 0))
+    monkeypatch.setattr(pairs, "_MOST_BYTES", 1)
+    pairs.after(before, **answer(body, MODEL))
+    monkeypatch.setattr(pairs, "_MOST_BYTES", 1_000)
+    pairs.after(before, **{**answer(body, MODEL), "target_url": OFFICIAL})
+    assert pairs.flush()
+    assert [row["target"] for row in rows(tmp_path)] == ["other"]
+    for number in range(5):
+        pairs.after(pairs._Before(f"s{number}", {}, (1, 1, 0, 0)), **answer(body, MODEL))
+        assert pairs.flush()
+    assert len(pairs._mixed) == 2
+
+
 def test_old_rows_go(monkeypatch, tmp_path):
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
     now = time.time()
@@ -549,6 +600,22 @@ def test_each_table_says_whose_sample_it_is_and_what_is_missing():
     assert shown.count("PARTIAL") == shown.count("### ") + 1
 
 
+def test_a_small_incomplete_section_has_no_numbers():
+    for found in ([row(None)] * 19, [*[row()] * 17, row(None), row(skipped_before=17)]):
+        shown = text(*found).split("### Live observations")[0]
+        assert shown.count("PARTIAL: some requests") == shown.count("### ") + 1
+        assert not {"17", "18", "19"} & set(shown.replace(".", " ").split())
+
+
+def test_rows_without_a_target_are_skipped_with_one_line():
+    old = {name: value for name, value in row().items() if name != "target"}
+    shown = text(*[old] * 20)
+    assert shown.count("of an earlier version") == 1 and "No rows." in shown
+    shown = text(*[old] * 20, *[row()] * 20)
+    assert shown.count("of an earlier version") == 1 and "Pairs: 20." in shown
+    assert "of an earlier version" not in text(*[row()] * 20)
+
+
 MIXED = [row(target="loopback")] * 20 + [row(target="other")] * 20
 
 
@@ -562,7 +629,7 @@ def test_versions_and_test_data_stay_apart():
         "## Other targets, not evidence, estimator version 1",
     ]
     assert "not evidence about real use" in shown.split(heads[2])[1].split(heads[3])[0]
-    assert "gave these counts, not evidence" in shown.split(heads[3])[1]
+    assert "gave these counts or earlier ones" in shown.split(heads[3])[1]
     assert "not evidence" not in shown.split(heads[2])[0]
 
 
