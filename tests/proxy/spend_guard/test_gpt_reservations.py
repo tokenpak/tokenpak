@@ -18,6 +18,8 @@ from tokenpak.proxy.tokenpak_guard.request_accounting import RequestAccounting
 from . import reservation_grid
 
 FIXTURE = Path(__file__).parents[2] / "fixtures" / "guard_reservations_e0efae90.json"
+# It got its own row after that commit; before, it had the lower price of an unknown model.
+OWN_PRICE = "gpt-5.6-cyber"
 LARGE = "gpt-6.3-astra"
 # Decisions that differ on purpose: the fixed hard stop counted the output and encrypted
 # reasoning. Now both ask, and the reservation counts them in full.
@@ -47,7 +49,10 @@ def test_each_reservation_is_that_of_the_last_commit_before():
     for model, cases in before.items():
         assert now[model].keys() == cases.keys()
         for case, old in cases.items():
-            if now[model][case] != old:
+            if model == OWN_PRICE and isinstance(old, list):
+                assert now[model][case][:2] == old[:2], (model, case)
+                assert now[model][case][2] > old[2], (model, case)
+            elif now[model][case] != old:
                 assert old == FIXED_STOP, (model, case)
                 new.setdefault(case, {})[model] = now[model][case]
     windows = {name for name in now if get_model_max_context(name) == 922_000}
