@@ -101,7 +101,7 @@ def test_an_active_route_ends_with_a_config_yaml(folder, monkeypatch, capsys):
 
 def test_the_question_does_not_claim_an_effect(folder, monkeypatch, capsys):
     (folder / "config.yaml").write_bytes(YAML)
-    (folder / "config.json").write_bytes(repair.installed("continue", b"{}", URL))
+    (folder / "config.json").write_bytes(repair.installed("continue", b"{}", URL, 1))
     monkeypatch.setattr("builtins.input", lambda *_: "n")
     repair.ask_unproven(repair.find_unproven("continue"), uninstalling=True)
     out = capsys.readouterr().out
@@ -112,3 +112,49 @@ def test_the_question_does_not_claim_an_effect(folder, monkeypatch, capsys):
 def test_the_printed_instructions_name_the_file_that_continue_reads(folder, capsys):
     text = integrate._instr_continue(URL)
     assert "config.yaml" in text and text.count(f"apiBase: {URL}/v1") == 3
+
+
+@pytest.mark.parametrize("url", [URL, "https://gateway.invalid/x"])
+def test_the_old_form_without_v1_is_corrected_and_undone(folder, capsys, url):
+    """Continue adds only ``messages`` to the address, and TokenPak has no such path."""
+    prior = b'{"models": [], "mine": 1.50}'
+    path = folder / "config.json"
+    backup = folder / "config.json.bak.1000"
+    backup.write_bytes(prior)
+    old = repair.installed("continue", prior, url, 1)
+    bases = [entry["apiBase"] for entry in json.loads(old)["models"]]
+    assert bases == [url, url, url + "/v1"]
+    path.write_bytes(old)
+    if url == URL:
+        record = repair._entry("continue", backup, url, old, form=1)
+    else:
+        record = {
+            "client": "continue",
+            "version": 1,
+            "state": "custom",
+            "backup": backup.name,
+            "before": repair._hash(prior),
+            "after": repair._hash(old),
+        }
+    receipt = repair._paths("continue")[1]
+    receipt.write_bytes(repair._json(record))
+    ok, message = verify_integration_target("continue", url)
+    assert not ok and "/v1" in message
+
+    assert run(apply=True, proxy_url=url) == 0
+    models = json.loads(path.read_bytes())["models"]
+    assert [entry["apiBase"] for entry in models] == [url + "/v1"] * 3
+    assert json.loads(receipt.read_bytes())["version"] == 2
+    assert verify_integration_target("continue", url)[0]
+    assert run(revert=True) == 0
+    assert path.read_bytes() == prior
+
+
+def test_an_old_receipt_can_still_be_undone(folder):
+    path = folder / "config.json"
+    old = repair.installed("continue", b"", URL, 1)
+    path.write_bytes(old)
+    record = repair._entry("continue", None, URL, old, form=1)
+    repair._paths("continue")[1].write_bytes(repair._json(record))
+    assert run(revert=True) == 0
+    assert path.read_bytes() == b"{}\n"

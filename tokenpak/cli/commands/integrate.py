@@ -1223,25 +1223,26 @@ def _apply_continue(proxy_url: str) -> ApplyResult:
                 error="models_not_list",
             )
 
-        openai_base = proxy_url.rstrip("/") + "/v1"
+        # Continue adds only ``messages`` or ``chat/completions`` to the address.
+        base = proxy_url.rstrip("/") + "/v1"
         tp_entries = [
             {
                 "title": "tokenpak-sonnet",
                 "provider": "anthropic",
                 "model": "claude-sonnet-4-6",
-                "apiBase": proxy_url,
+                "apiBase": base,
             },
             {
                 "title": "tokenpak-opus",
                 "provider": "anthropic",
                 "model": "claude-opus-4-7",
-                "apiBase": proxy_url,
+                "apiBase": base,
             },
             {
                 "title": "tokenpak-gpt4o",
                 "provider": "openai",
                 "model": "gpt-4o",
-                "apiBase": openai_base,
+                "apiBase": base,
             },
         ]
 
@@ -1519,6 +1520,16 @@ def _verify_continue(proxy_url: str) -> tuple[bool, str]:
             for m in config.get("models", [])
             if isinstance(m, dict) and str(m.get("title", "")).startswith("tokenpak-")
         ]
+        if any(
+            m.get("provider") == "anthropic"
+            and not str(m.get("apiBase")).rstrip("/").endswith("/v1")
+            for m in tp_models
+        ):
+            return (
+                False,
+                "The Anthropic tokenpak-* models in config.json do not work: their apiBase needs "
+                "/v1 at the end. Run `tokenpak integrate continue --apply`, or add it yourself",
+            )
         if tp_models:
             return (True, f"{len(tp_models)} tokenpak-* model entries present — proxy route active")
         return (False, "No tokenpak-* model entries found in config.json")

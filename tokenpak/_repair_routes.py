@@ -28,7 +28,8 @@ _MODELS = {
     "tokenpak-gpt4o": ("openai", "gpt-4o"),
 }
 #: What an installation writes, by the version in its record. The last one is current.
-FORMS: dict[str, tuple[int, ...]] = {"aider": (1, 2)}
+#: Continue: the first form had no ``/v1`` in the address of the Anthropic models.
+FORMS: dict[str, tuple[int, ...]] = {"aider": (1, 2), "continue": (1, 2)}
 MAX_MANAGED_ITEMS: dict[str, int] = {
     "aider": len((_OPENAI, _ANTHROPIC)),
     "continue": len(_MODELS),
@@ -427,7 +428,7 @@ def installed(client: str, prior: bytes, proxy_url: str, form: int | None = None
             "title": title,
             "provider": provider,
             "model": model,
-            "apiBase": openai if provider == "openai" else proxy_url,
+            "apiBase": proxy_url if form == 1 and provider == "anthropic" else openai,
         }
         if title not in titles:
             models.append(item)
@@ -515,8 +516,11 @@ def _restore_continue(prior: bytes, applied: bytes, current: bytes) -> tuple[byt
     data, present = _continue(current)
     if "tokenpak-sonnet" not in managed:
         raise ValueError("Missing Continue installation record")
-    url = wrote["models"][managed["tokenpak-sonnet"]].get("apiBase")
-    if installed("continue", prior, url) != applied:
+    if not any(
+        installed("continue", prior, url, form) == applied
+        for form in FORMS["continue"]
+        for url in managed_addresses("continue", applied)
+    ):
         raise ValueError("Inconsistent Continue installation record")
     prior_text = _text(prior)
     spans = _spans(prior_text, _array_start(prior_text, before)) if original else []
