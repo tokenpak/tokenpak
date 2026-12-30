@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import hashlib
+import importlib.util
 import json
 import os
+import re
 import shlex
 import sqlite3
 import sys
@@ -32,7 +35,7 @@ from tests.proxy.test_transfer_cli import NO_TASK, ask
 from tokenpak._cli_core import build_parser
 from tokenpak.config import check
 from tokenpak.core._handoff_mode import HANDOFF_VARIABLE, resolve_handoff_mode
-from tokenpak.proxy import held_route, reroute, token_cache
+from tokenpak.proxy import _handoff_transfer, forecast_endpoint, held_route, reroute, token_cache
 from tokenpak.proxy.tokenpak_guard.contracts import GuardOutcome
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 from tokenpak.sdk.client import parse_control_plane_error
@@ -762,15 +765,17 @@ def test_a_locked_or_long_ledger_does_not_use_more_than_the_limit(tmp_path, monk
             "INSERT INTO requests SELECT i, '2026-12-01T10:00:00', 'm', 'other', 9, 9, 200 FROM n"
         )
 
-        def read(seconds):
-            limit = reroute._TimeLimit(seconds)
-            token = reroute._TIME_LIMIT.set(limit)
+        def in_time(seconds, function, *args):
+            token = reroute._TIME_LIMIT.set(reroute._TimeLimit(seconds))
             started = time.perf_counter()
             try:
-                found = reroute._read_session_cache_context(path, "s")
+                found = function(*args)
             finally:
                 reroute._TIME_LIMIT.reset(token)
             return found, time.perf_counter() - started
+
+        def read(seconds):
+            return in_time(seconds, reroute._read_session_cache_context, path, "s")
 
         nothing = (None,) * 5
         assert reroute._read_session_cache_context(path, "s")[0] == "cold"
@@ -779,15 +784,129 @@ def test_a_locked_or_long_ledger_does_not_use_more_than_the_limit(tmp_path, monk
         conn.execute("BEGIN EXCLUSIVE")
         found, seconds = read(0.1)
         assert found == nothing and seconds < 1.5  # Without a limit it waits two seconds.
+        found, seconds = in_time(0.1, forecast_endpoint.estimate_output_tokens, "m", None, path)
+        assert found == (500, 1500, 0, "default") and seconds < 1.5
         conn.execute("ROLLBACK")
 
+        args = "m", None, path, "s"
+        assert forecast_endpoint.estimate_output_tokens(*args)[:3] == (9, 9, 201)
+        assert in_time(60, forecast_endpoint.estimate_output_tokens, *args)[0][:3] == (9, 9, 201)
 
-def test_the_forecast_of_a_hold_loads_no_vocabulary(proxy, monkeypatch):
-    """It can need a download, which has no limit."""
+        # A lock that comes between two queries does not start another wait.
+        original = forecast_endpoint._fetch_recent_rows
+
+        def then_locked(reader, *more, **options):
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("PRAGMA busy_timeout = 0")
+                conn.execute("BEGIN EXCLUSIVE")
+            return original(reader, *more, **options)
+
+        monkeypatch.setattr(forecast_endpoint, "_fetch_recent_rows", then_locked)
+        assert in_time(60, forecast_endpoint.estimate_output_tokens, *args)[0][:3] == (9, 9, 201)
+
+
+def test_a_preview_that_ends_late_is_not_offered(proxy, monkeypatch):
     error, _raw = proxy.hold(handoff_mode="confirm")
+    original = _handoff_transfer.preview_held_transfer
+
+    def late(*args, **options):
+        found = original(*args, **options)
+        reroute._TIME_LIMIT.get().ends = 0.0
+        return found
+
+    monkeypatch.setattr(_handoff_transfer, "preview_held_transfer", late)
+    check_late(ask_directly(error["pending_id"]))
+
+
+class Vocabulary:
+    """Splits a text into words, numbers, signs and spaces as cl100k_base does."""
+
+    pieces = re.compile(
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|(?:[^\r\n\w]|_)?[^\W\d_]+|\d{1,3}"
+        r"| ?(?:[^\s\w]|_)+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+
+    def encode_ordinary(self, text):
+        return self.pieces.findall(text)
+
+
+@pytest.fixture
+def vocabulary(tmp_path, monkeypatch):
+    """A process that has loaded no vocabulary. `copy` is where tiktoken keeps its copy."""
+    folder, loads = tmp_path / "vocabulary", []
+
+    def load(name):
+        loads.append(name)
+        return Vocabulary()
+
+    monkeypatch.setitem(sys.modules, "tiktoken", SimpleNamespace(get_encoding=load))
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(folder))
     monkeypatch.setattr(token_cache, "_LOADED", False)
-    monkeypatch.setattr(token_cache, "_encoder", lambda: 1 / 0)
+    monkeypatch.setattr(token_cache, "_ENC", None)
+    monkeypatch.setattr(token_cache, "_COPY_SHA256", hashlib.sha256(b"ranks").hexdigest())
+    folder.mkdir()
+    return SimpleNamespace(copy=folder / token_cache._COPY, loads=loads)
+
+
+TEXTS = {
+    "one piece too many": "test " * 20_000 + ".",
+    "words": " hello, it's a_b don't\r\n\n  12345 caf\u00e9 na\u00efve \ud800 x\t" * 5_000,
+    "code": "".join(f"def f{n}(a, b):\n    return a['k{n}'] + b  # {n}\n\n" for n in range(9_000)),
+    "no place to cut": "a" * 250_000,
+    "no letters": "12 34,  \n" * 30_000,
+    "other letters": "\u6f22\u5b57 \u304b\u306a\u3002" * 40_000,
+    "empty": "",
+}
+
+
+@pytest.mark.parametrize("kind", ["chars/4", "words", "cl100k_base"])
+@pytest.mark.parametrize("name", TEXTS)
+def test_counting_in_parts_gives_the_count_of_the_whole_text(name, kind):
+    if kind == "cl100k_base" and not (
+        importlib.util.find_spec("tiktoken") and token_cache._copy_on_disk()
+    ):
+        pytest.skip("needs tiktoken and its copy of the vocabulary")
+    encoder = {"chars/4": lambda: None, "words": Vocabulary}.get(kind, token_cache._encoder)()
+    text = TEXTS[name]
+    whole = token_cache._token_count_cached(text, encoder) if text else 0
+    token = reroute._TIME_LIMIT.set(reroute._TimeLimit(60, encoder))
+    try:
+        body = {"input": [{"role": "assistant", "content": text}, {"role": "user", "content": "k"}]}
+        assert reroute._decompose(body)[1] == whole
+    finally:
+        reroute._TIME_LIMIT.reset(token)
+
+
+@pytest.mark.parametrize("copy", [b"ranks", b"damaged", None])
+def test_the_forecast_of_a_hold_loads_only_a_vocabulary_of_this_disk(
+    proxy, monkeypatch, vocabulary, copy
+):
+    """A download has no time limit. A good copy is loaded before the clock starts."""
+    error, _raw = proxy.hold(handoff_mode="advise")
+    proxy.configure(handoff_mode="confirm")
+    # As after a restart: the forecast of an ordinary request can have loaded one before.
+    monkeypatch.setattr(token_cache, "_LOADED", False)
+    monkeypatch.setattr(token_cache, "_ENC", None)
+    vocabulary.loads.clear()
+    if copy is not None:
+        vocabulary.copy.write_bytes(copy)
+    found, original = [], held_route._forecast
+
+    def forecast(held, body, cfg):
+        assert len(vocabulary.loads) == (copy == b"ranks")
+        monkeypatch.setattr(token_cache, "_LOADED", True)  # Another request loads one now.
+        monkeypatch.setattr(token_cache, "_ENC", Vocabulary())
+        found.append((body, reroute._decompose(body)))
+        return original(held, body, cfg)
+
+    monkeypatch.setattr(held_route, "_forecast", forecast)
     assert ask_directly(error["pending_id"])["handoff"]["recommended"] is True
+    ((body, counted),) = found
+    count = token_cache.count_tokens if copy == b"ranks" else token_cache.estimate_tokens
+    assert counted == reroute._decompose(body, count)
+    assert reroute._decompose(body, token_cache.count_tokens) != reroute._decompose(
+        body, token_cache.estimate_tokens
+    )
 
 
 def test_the_topic_of_a_held_request_is_compared_once(proxy, monkeypatch):

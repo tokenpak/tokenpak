@@ -39,6 +39,7 @@ import uuid
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Union, cast
 
@@ -232,8 +233,10 @@ class _TimeLimit:
     it can go on. Nothing works on the request, or keeps it, after the answer.
     """
 
-    def __init__(self, seconds: float) -> None:
+    def __init__(self, seconds: float, encoder: Any = None) -> None:
         self.seconds = seconds
+        #: Counts the whole request, also if another thread loads the vocabulary meanwhile.
+        self.encoder = encoder
         self.ends = time.perf_counter() + seconds
         self.reached = False
         #: The messages, the threshold and the result of the last topic check.
@@ -247,6 +250,15 @@ class _TimeLimit:
         if self.reached or self.left() <= self.seconds * share:
             self.reached = True
             raise _OutOfTime
+
+    def wait(self, longest: float) -> float:
+        """How long a database can make the request wait."""
+        return min(longest, max(0.0, self.left()))
+
+    def hold(self, conn: sqlite3.Connection) -> None:
+        """Let *conn* wait for a lock only once, and stop a query that reads a long table."""
+        conn.set_progress_handler(lambda: self.left() <= 0, 10_000)
+        conn.execute("BEGIN")
 
 
 #: Only the 402 of a held request sets it, for its own thread.
@@ -715,17 +727,25 @@ def _topic_drift(messages: list[Any], drift_threshold: float) -> TopicDriftResul
 
 #: How much text a held request counts between two looks at the time.
 _COUNT_CHARS = 100_000
+#: No token of the vocabulary goes from a letter to an ASCII character that is none. So the
+#: tokens of two parts that meet there are the tokens of the whole text.
+_PART_END = re.compile(r"[A-Za-z](?=[\x00-@\[-`{-\x7f])")
 
 
-def _count_in_time(text: str) -> int:
-    """``count_tokens`` in parts. Does not load the vocabulary, which can need a download."""
-    from tokenpak.proxy import token_cache
+def _count_in_time(text: str, encoder: Any) -> int:
+    """The result of ``count_tokens`` with this *encoder*, counted in parts."""
+    from tokenpak.proxy.token_cache import _token_count_cached
 
-    count = token_cache.count_tokens if token_cache._LOADED else token_cache.estimate_tokens
-    total = 0
-    for start in range(0, len(text), _COUNT_CHARS):
+    _check_time()
+    if encoder is None or not text:
+        return _token_count_cached(text, None) if text else 0
+    total = start = 0
+    while start < len(text):
         _check_time()
-        total += count(text[start : start + _COUNT_CHARS])
+        found = _PART_END.search(text, start + _COUNT_CHARS)
+        end = found.end() if found else len(text)
+        total += _token_count_cached(text[start:end], encoder)
+        start = end
     return total
 
 
@@ -735,7 +755,10 @@ def _decompose(
     """The tokens of each section, the cache markers, and the tokens up to the last one."""
     from tokenpak.proxy.token_cache import count_tokens
 
-    count = count or (_count_in_time if _TIME_LIMIT.get() else count_tokens)
+    limit = _TIME_LIMIT.get()
+    if count is None and limit is not None:
+        count = partial(_count_in_time, encoder=limit.encoder)
+    count = count or count_tokens
     counts = {"system": 0, "history": 0, "current": 0}
     markers: set[str] = set()
     marked = 0
@@ -846,17 +869,14 @@ def _read_session_cache_context(
         return nothing
 
     limit = _TIME_LIMIT.get()
-    wait = 2.0 if limit is None else min(2.0, max(0.0, limit.left()))
     try:
-        conn = connect_readonly(path, timeout=wait)
+        conn = connect_readonly(path, timeout=2.0 if limit is None else limit.wait(2.0))
     except Exception:
         return nothing
 
     try:
         if limit is not None:
-            # Stops a query that reads a long table. The next step then sees the time.
-            left = limit.left
-            conn.set_progress_handler(lambda: left() <= 0, 10_000)
+            limit.hold(conn)  # The next step then sees the time.
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
         if not cols or "session_id" not in cols:
             return nothing

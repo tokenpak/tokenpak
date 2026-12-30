@@ -91,8 +91,14 @@ def _open_history_ro(db_path: Union[str, object]) -> tuple[sqlite3.Connection, s
         path = Path(str(db_path)).absolute()
         if not path.is_file():
             return None
-        conn = _connect_ro(str(path))
+        from tokenpak.proxy.reroute import _TIME_LIMIT
+
+        # Only the recommendation for a held request has one.
+        limit = _TIME_LIMIT.get()
+        conn = _connect_ro(str(path), timeout=2.0 if limit is None else limit.wait(2.0))
         try:
+            if limit is not None:
+                limit.hold(conn)
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
             if not cols:
                 conn.close()

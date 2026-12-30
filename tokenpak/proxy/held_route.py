@@ -254,10 +254,12 @@ def _transfer_places(cfg: RerouteConfig) -> tuple[str, str]:
 def _in_time(work: Callable[[], _Result]) -> tuple[_Result | None, bool]:
     """The result of *work*, or ``None`` and ``True`` if it stopped at its time limit."""
     from tokenpak.proxy.reroute import _TIME_LIMIT, _OutOfTime, _TimeLimit
+    from tokenpak.proxy.token_cache import encoder_without_network
 
     for name in _RECOMMENDATION_MODULES:
         import_module(name)
-    limit = _TimeLimit(_RECOMMENDATION_SECONDS)
+    encoder = encoder_without_network()
+    limit = _TimeLimit(_RECOMMENDATION_SECONDS, encoder)
     before = _TIME_LIMIT.set(limit)
     try:
         return work(), False
@@ -322,7 +324,9 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
                 return None
             _check_time()
             preview = preview_held_transfer(hold_id, destination="new-session", audit_db_path=store)
-            return decision, preview, len(request_messages(body))
+            count = len(request_messages(body))
+            _check_time()  # The last step can take longer than the time that was left.
+            return decision, preview, count
 
         found_in_time, late = _in_time(recommend)
         if late:
