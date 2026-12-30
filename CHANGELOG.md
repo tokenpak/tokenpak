@@ -6,6 +6,11 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **TokenPakGuard**
+  - A request of a Codex sub-agent, or of `/review` in Codex, that would need your approval is no longer held. It gets HTTP 402 at once, with a text that says what you can do. Nobody can type in these threads in Codex 0.180.0, so such a hold could only expire. A `yes` that a lead agent sends to its sub-agent can no longer approve anything. A sub-agent above the `max` of a grant no longer ends that grant. Both are now the same as for Claude Code.
+
 ## [1.39.2] — 2026-12-29
 
 This release repairs `tokenpak update`, the prices of new models and the reading of databases. It adds no new feature. **Install it if you use Claude Opus 5.6 or Sonnet 5.6, or `tokenpak update`, above all with Python 3.10.** TokenPak 1.40 will need Python 3.11 or newer. When it is out, `tokenpak update` of 1.39.1 or earlier can say on Python 3.10 that it installed 1.40, although pip installed an older version or nothing. From 1.39.2 on, the command names the version that is really installed.

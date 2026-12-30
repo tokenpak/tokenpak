@@ -2390,12 +2390,27 @@ def _question(pending: PendingRequest, body: bytes) -> str:
     return f"{pending.pending_id}:{approval_turn(body)}"
 
 
+#: What Codex 0.180.0 sends in ``x-openai-subagent`` for a thread in which nobody can type:
+#: an agent that another agent started, and ``/review``. It sends no marker for ``/compact``.
+#: Another value stays unknown, so its request is held in its own thread.
+_CODEX_SUBAGENTS = frozenset({"collab_spawn", "review"})
+
+
 def _subagent(headers: Optional[dict[str, str]]) -> str:
-    """The subagent in the user's session that Claude Code sends this request for, or ""."""
+    """The subagent in the user's session that Claude Code or Codex sends this request for, or "".
+
+    The marker only takes rights away: such a request is never held and approves nothing.
+    So it also counts without a usable thread, or with the thread of the main conversation.
+    """
+    codex = ""
     for name, value in (headers or {}).items():
-        if str(name).lower() == "x-claude-code-agent-id":
+        lower = str(name).lower()
+        if lower == "x-claude-code-agent-id":
             return str(value).strip()
-    return ""
+        if lower == "x-openai-subagent":
+            kinds = {kind.strip().lower() for kind in str(value).split(",")}
+            codex = codex or min(kinds & _CODEX_SUBAGENTS, default="")
+    return codex and (thread_of(headers or {}) or codex)
 
 
 def _without_approval(tip: TIPDirective) -> TIPDirective:

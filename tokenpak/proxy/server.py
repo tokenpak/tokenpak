@@ -3368,9 +3368,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         headers = {k: v for k, v in dict(self.headers).items() if k.lower() != beta}
         merged = _merge_repeated_header_items(self.headers)
         headers.update((k, v) for k, v in merged if k.lower() == beta)
-        threads = [v for k, v in self.headers.items() if k.lower() == "thread-id"]
-        if len(threads) > 1:  # They name no thread, so no hold may match them.
-            headers["thread-id"] = ",".join(threads)
+        # Several threads name none, so no hold may match them. Of several markers, each counts.
+        for name in ("thread-id", "x-openai-subagent"):
+            values = [v for k, v in self.headers.items() if k.lower() == name]
+            if len(values) > 1:
+                headers[name] = ",".join(values)
         return headers
 
     def _apply_guard_replay_headers(self, held: PendingRequest) -> None:
