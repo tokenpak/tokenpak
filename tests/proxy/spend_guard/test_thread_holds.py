@@ -24,6 +24,7 @@ from tests.proxy.spend_guard.test_reroute_limit_precedence import (
     _isolated,  # noqa: F401
     _Rig,
 )
+from tokenpak.proxy.tokenpak_guard import orchestrator
 
 pytestmark = pytest.mark.needs_proxy
 
@@ -131,6 +132,8 @@ def _error(response: httpx.Response) -> dict[str, Any]:
 def client(tmp_path, monkeypatch: pytest.MonkeyPatch, reservations: str):
     monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    # The guard marks overdue holds every five minutes, which can be during any test.
+    monkeypatch.setattr(orchestrator, "_LAST_EXPIRE_SWEEP", time.time())
     made: list[_Rig] = []
     clients: list[_Client] = []
 

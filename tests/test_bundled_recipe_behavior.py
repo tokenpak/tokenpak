@@ -271,6 +271,8 @@ SLOW = [
     ' style="b"', " data-", ' id="0', "<p>", "<p ", "<script", "<script>", "</script", "<!--", "&lt;",
     '"image/png": "', '"image/png": "A', "sha512-", "a = 1  # b\n", "x = (\n", "def f():\n  '''a\n  b'''\n",
 ]  # fmt: skip
+if sys.version_info < (3, 12):  # Its own compiler gets slow with thousands of functions.
+    SLOW.remove("def f():\n  '''a\n  b'''\n")
 TIMER = """
 import json, sys, time
 from tokenpak.compression.recipe_sdk import _apply_operations

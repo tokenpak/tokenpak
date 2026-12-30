@@ -24,6 +24,7 @@ import pytest
 pytestmark = pytest.mark.needs_proxy
 
 from tests.proxy._proxy_subprocess import free_port
+from tokenpak.proxy.readiness import find_problems
 from tokenpak.proxy.server import ProxyServer
 
 # ---------------------------------------------------------------------------
@@ -337,7 +338,7 @@ def test_legacy_mixin_health_preserves_v113_schema_and_one_second_cache(monkeypa
 @pytest.mark.quick
 def test_health_status_ok(proxy):
     _, data = _get_health()
-    assert data["status"] == "ok"
+    assert data["status"] == "ok", find_problems(proxy)
 
 
 # ---------------------------------------------------------------------------
