@@ -21,14 +21,6 @@ def _no_user_recipes(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "route", [RouteClass.STATUS_CHECK, RouteClass.SUMMARIZATION, RouteClass.RESEARCH]
-)
-def test_prose_routes_resolve_the_filler_recipe(route):
-    recipes = select_recipes(DEFAULT_POLICIES[route], engine=CompressionRecipeEngine())
-    assert [r.name for r in recipes] == ["gen-filler-phrase-removal"]
-
-
-@pytest.mark.parametrize(
     "route",
     [
         RouteClass.GIT_DIFF_REVIEW,
@@ -39,6 +31,9 @@ def test_prose_routes_resolve_the_filler_recipe(route):
         RouteClass.SHELL_COMMAND_ANALYSIS,
         RouteClass.CONFIGURATION_INSPECTION,
         RouteClass.DOCUMENTATION_GENERATION,
+        RouteClass.STATUS_CHECK,
+        RouteClass.SUMMARIZATION,
+        RouteClass.RESEARCH,
     ],
 )
 def test_routes_without_a_shipped_recipe_leave_the_text_unchanged(route):

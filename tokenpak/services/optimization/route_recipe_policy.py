@@ -266,14 +266,14 @@ DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.STATUS_CHECK: RoutePolicy(
         route_class=RouteClass.STATUS_CHECK,
         fidelity=FidelityTier.SEMANTIC_SAFE,
-        recipe_names=("gen-filler-phrase-removal",),
+        recipe_names=(),
         protected_span_types=(),
         notes="lightweight summarization; response reuse is encouraged",
     ),
     RouteClass.SUMMARIZATION: RoutePolicy(
         route_class=RouteClass.SUMMARIZATION,
         fidelity=FidelityTier.SEMANTIC_SAFE,
-        recipe_names=("gen-filler-phrase-removal",),
+        recipe_names=(),
         protected_span_types=(SpanType.URL, SpanType.FILE_PATH),
         notes="prose-heavy; aggressive trimming OK as long as URLs/paths survive",
     ),
@@ -287,7 +287,7 @@ DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.RESEARCH: RoutePolicy(
         route_class=RouteClass.RESEARCH,
         fidelity=FidelityTier.SEMANTIC_SAFE,
-        recipe_names=("gen-filler-phrase-removal",),
+        recipe_names=(),
         protected_span_types=(SpanType.URL, SpanType.FILE_PATH),
     ),
     RouteClass.PLANNING: RoutePolicy(

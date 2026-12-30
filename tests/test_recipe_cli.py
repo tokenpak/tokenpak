@@ -29,7 +29,7 @@ def test_recipe_list_lists_baked_in_catalog() -> None:
 
     assert result.returncode == 0, result.stderr
     assert "Baked-in Compression Recipes" in result.stdout
-    assert "Total recipes: 21" in result.stdout
+    assert "Total recipes: 11" in result.stdout
     assert "py-docstring-to-signature" in result.stdout
 
 
@@ -37,9 +37,9 @@ def test_recipe_list_filters_by_category() -> None:
     result = _run_tokenpak("recipe", "list", "--category", "python")
 
     assert result.returncode == 0, result.stderr
-    assert "python (3)" in result.stdout
+    assert "python (2)" in result.stdout
     assert "py-docstring-to-signature" in result.stdout
-    assert "go (1)" not in result.stdout
+    assert "config (2)" not in result.stdout
 
 
 def _shipped_recipe_facts() -> tuple[int, set[str]]:
