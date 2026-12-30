@@ -81,18 +81,6 @@ from json import dumps as _dumps
 from json import loads as _loads
 from pathlib import Path as _Path
 
-try:
-    import resource as _resource
-except ImportError:  # Windows has no such limit.
-    pass
-else:
-    # Databases of earlier tests can stay open for the whole run. With the usual limit of
-    # 1,024 files the health answer of a later proxy is then "degraded", which is correct.
-    _soft, _hard = _resource.getrlimit(_resource.RLIMIT_NOFILE)
-    _files = 8192 if _hard == _resource.RLIM_INFINITY else min(_hard, 8192)
-    if _soft != _resource.RLIM_INFINITY and _soft < _files:
-        _resource.setrlimit(_resource.RLIMIT_NOFILE, (_files, _hard))
-
 _REAL_HOME = _Path(_os.path.expanduser("~"))
 # Prefer tmpfs (/dev/shm) for the fake home when available: SQLite state
 # files created there (monitor.db schema migration alone issues ~20
@@ -154,6 +142,16 @@ def _remove_temp_root(root, owner_pid, identity):
                 except OSError:
                     pass
     _shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_warning_recorded(warning_message):
+    """Release the object that a ``ResourceWarning`` names.
+
+    pytest keeps each warning until the end of the run. Python 3.13 warns about each SQLite
+    connection that nobody closed, so all of them stayed open: thousands of files.
+    """
+    warning_message.source = None
 
 
 @pytest.hookimpl(tryfirst=True)

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import errno
 import os
-import selectors
+import select
 import signal
 import sqlite3
 import subprocess
@@ -68,10 +68,7 @@ def _sqlite_holder(db: Path, mode: str = "exclusive"):
     )
     try:
         assert process.stdout is not None
-        # select.select() refuses a file number above 1023, which a long test run can reach.
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            readable = selector.select(10)
+        readable, _, _ = select.select([process.stdout], [], [], 10)
         if not readable:
             stderr = process.stderr.read() if process.poll() is not None and process.stderr else ""
             pytest.fail(f"SQLite holder did not become ready: {stderr}")
