@@ -29,6 +29,7 @@ import asyncio
 import hmac
 import json
 import logging
+import math
 import os
 import sqlite3
 import time
@@ -1205,11 +1206,12 @@ def _as_float(value: object) -> float:
 
 def _number(value: object) -> Optional[float]:
     """The stored number, or None when there is none."""
-    if isinstance(value, (str, bytes, int, float)):
+    if isinstance(value, (str, bytes, int, float)) and not isinstance(value, bool):
         try:
-            return float(value)
-        except ValueError:
+            number = float(value)
+        except (ValueError, OverflowError):
             return None
+        return number if math.isfinite(number) else None
     return None
 
 
@@ -1218,17 +1220,19 @@ _SENT_INPUT = ("input_tokens", "prompt_tokens", "input")
 _SENT_OUTPUT = ("output_tokens", "completion_tokens", "output")
 
 
-def _token_counts(row: Mapping[str, object]) -> tuple[object, object]:
-    """Input and output. A stored 0 counts only if the client sent it, else it is None."""
-    counts = row.get("input_billed"), row.get("output_billed")
-    if all(counts):
-        return counts
+def _sent_usage(row: Mapping[str, object]) -> Mapping[str, object]:
+    """What the client sent as the usage. A row has it only if one of its numbers is 0."""
+    raw = row.get("usage_raw")
     try:
-        sent = json.loads(str(row.get("usage_raw")))
+        sent = json.loads(raw) if isinstance(raw, str) else None
     except (ValueError, RecursionError):
         sent = None
-    if not isinstance(sent, dict):
-        sent = {}
+    return sent if isinstance(sent, dict) else {}
+
+
+def _token_counts(row: Mapping[str, object], sent: Mapping[str, object]) -> tuple[object, object]:
+    """Input and output. A stored 0 counts only if the client sent it, else it is None."""
+    counts = row.get("input_billed"), row.get("output_billed")
     first, second = (
         count or (0 if any(_number(sent.get(name)) == 0 for name in names) else None)
         for count, names in zip(counts, (_SENT_INPUT, _SENT_OUTPUT))
@@ -1244,11 +1248,17 @@ def _format_trace_for_export(row: Mapping[str, object]) -> ExportTrace:
     row = _redact_export_row(row)
 
     # The same numbers as "Raw Tok", "Out Tok", "Actual $" and "Savings $" on the audit page.
-    raw_input, output = _token_counts(row)
+    sent = _sent_usage(row)
+    raw_input, output = _token_counts(row, sent)
     actual = _number(row.get("actual_cost"))
+    sent_cost = sent.get("cost")
+    if isinstance(sent_cost, dict):
+        sent_cost = sent_cost.get("total")
     # A recalculation of the costs does not change the total that the page shows.
-    if not actual and (
-        row.get("cost_source") == "unknown" or _number(row.get("recalculated_cost"))
+    if (
+        not actual
+        and _number(sent_cost) != 0
+        and (row.get("cost_source") == "unknown" or _number(row.get("recalculated_cost")))
     ):
         actual = None
     savings = _number(row.get("savings_total"))

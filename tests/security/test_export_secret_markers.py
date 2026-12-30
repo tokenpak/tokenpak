@@ -211,6 +211,21 @@ def test_a_joined_key_with_an_escape_or_a_great_length_is_hidden():
     assert right == [True] * 4
 
 
+def test_a_key_in_a_name_in_lower_case_is_hidden():
+    """The ingest stores a provider so."""
+    wrong = []
+    starts = {word.lower() for word, _rule, _length in retention_policy._KEY_STARTS}
+    for number, (key, rule) in enumerate(fixed_starts()):
+        if rule == "private-key-block":
+            continue  # Nobody can read it from its Base64 text in lower case.
+        assert key.lower().startswith(tuple(starts))
+        for name in ("{}", "team_{}", "team/{}", "{}_prod", "a-{}-b"):
+            shown = retention_policy._redact_export_text(name.format(key).lower())
+            if f"[REDACTED:{rule}]" not in shown or key.lower()[4:16] in shown:
+                wrong.append((number, rule, name))
+    assert wrong == []
+
+
 def test_ordinary_names_stay():
     catalogue = json.loads(
         (Path(models.__file__).parent / "data" / "seed_catalog.json").read_text(encoding="utf-8")
@@ -251,6 +266,8 @@ def test_ordinary_names_stay():
         ),
         *("hf_mirror_deepseek-r1-distill-llama-70b", "signed X-Amz-Credential=" + "ASIA" + AWS[4:]),
     }
+    more |= {"asia-northeast1", "asiapacific", "asia_pacific_southeast_1", "sg.team.model"}
+    more |= {name.lower() for name in found | joined | under | more if "Credential" not in name}
     changed = [
         name
         for name in sorted(found | joined | under | more)

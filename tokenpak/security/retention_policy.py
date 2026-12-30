@@ -870,6 +870,42 @@ _KEY_STARTS = [
 ]
 
 
+#: The starts that have a capital letter, for a name that was stored in lower case.
+_LOWERED = {
+    word.lower(): (word, re.compile(rule.pattern.pattern, re.IGNORECASE), rule, length)
+    for word, rule, length in _KEY_STARTS
+    if word != word.lower()
+}
+_LOWERED_START = re.compile(
+    r"(?<![A-Za-z0-9])(?:" + "|".join(map(re.escape, _LOWERED)) + ")", re.IGNORECASE
+)
+#: A longer text is no name.
+_LONGEST_NAME = 512
+
+
+def _redact_lowered(text: str) -> str:
+    """*text*, if it is a name, without a key in lower case.
+
+    The ingest stores a provider in lower case. An AWS key ID has only capitals, so anybody
+    can read it from that. The scan of a request does not look for this.
+    """
+    if len(text) > _LONGEST_NAME:
+        return text
+    parts, done = [], 0
+    for start in _LOWERED_START.finditer(text):
+        at = start.start()
+        word, pattern, rule, length = _LOWERED[start[0].lower()]
+        if at < done or start[0] == word:
+            continue  # The scanner looked at this one itself.
+        ends = length and text.startswith(_JOINTS, at + length)
+        match = pattern.match(text[at : at + length] if ends else text[at:])
+        if match is None or not (rule.accept is None or rule.accept(match)):
+            continue
+        parts += [text[done:at], f"[REDACTED:{rule.rule_id}]"]
+        done = at + match.end()
+    return "".join([*parts, text[done:]])
+
+
 def _joined_keys(text: str) -> list[tuple[int, int, str]]:
     """The keys with a fixed start that are joined to a name: ``model_<key>``, ``<key>_x``.
 
@@ -931,7 +967,7 @@ def _redact_text(scanner: DLPScanner, text: str, name: str = "") -> str:
     ``api_key``, ``Authorization``.
     """
     # First the joined keys: after "-" the scanner finds only a part of some of them.
-    text = scanner.redact(_redact_joined(scanner, text))
+    text = _redact_lowered(scanner.redact(_redact_joined(scanner, text)))
     if name:
         text = _redact_named(scanner, name, text)
     if "[" in text or "\\" in text:

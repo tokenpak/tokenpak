@@ -463,6 +463,22 @@ def routes_of(routes, prefix=""):
                 yield f"{method} {prefix}{route.path}"
 
 
+@pytest.fixture
+def runs(monkeypatch):
+    """The name of each function of a route that ran."""
+    from fastapi import routing
+
+    names = []
+    run = routing.run_endpoint_function
+
+    async def counted(*, dependant, **more):
+        names.append(dependant.call.__name__)
+        return await run(dependant=dependant, **more)
+
+    monkeypatch.setattr(routing, "run_endpoint_function", counted)
+    return names
+
+
 def ask(client, method, path, options):
     """The last answer, and whether a header of one before it, or of itself, has a secret.
 
@@ -484,7 +500,7 @@ def ask(client, method, path, options):
     return answer, seen
 
 
-def assert_each_route_hides_the_names(client, table):
+def assert_each_route_hides_the_names(client, table, runs):
     assert sorted(routes_of(client.app.routes)) == sorted(table)  # A new route needs a row.
     wrong = []
     for _ in range(2):  # The second answer can come from the cache.
@@ -501,9 +517,13 @@ def assert_each_route_hides_the_names(client, table):
             query = {**options.get("params", {}), "note": f"m {AWS}"}
             other = path[:-1] if path.endswith("/") else f"{path}/"
             for address in (path, other):
-                _, in_header = ask(client, method, address, {**options, "params": query})
+                runs.clear()
+                found, in_header = ask(client, method, address, {**options, "params": query})
                 if in_header:
                     wrong.append((route, address == other, "header"))
+                # A write runs once, and with its body: without one, it answers 422.
+                if method != "GET" and (found.status_code, len(runs)) != (200, 1):
+                    wrong.append((route, address == other, found.status_code, len(runs)))
             # A request ID stays as it is, as in the trace bundle.
             text = answer.text.replace(f"trace-0-{GITHUB}", "")
             found = (answer.status_code, leaks(text), "[REDACTED:" in text)
@@ -512,15 +532,15 @@ def assert_each_route_hides_the_names(client, table):
     assert wrong == []
 
 
-def test_each_route_of_the_telemetry_server_hides_a_stored_name(stored_names, home, dlp):
+def test_each_route_of_the_telemetry_server_hides_a_stored_name(stored_names, home, dlp, runs):
     from tokenpak.telemetry.cost import CostEngine
 
     name = f"m {AWS}"
     CostEngine(db_path=str(home / "telemetry.db")).add_pricing(name, name, 1.0, 2.0, source=name)
-    assert_each_route_hides_the_names(stored_names, TELEMETRY_ROUTES)
+    assert_each_route_hides_the_names(stored_names, TELEMETRY_ROUTES, runs)
 
 
-def test_each_route_of_the_query_server_hides_a_stored_name(home, monkeypatch, dlp):
+def test_each_route_of_the_query_server_hides_a_stored_name(home, monkeypatch, dlp, runs):
     pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
     from starlette.testclient import TestClient
 
@@ -537,7 +557,7 @@ def test_each_route_of_the_query_server_hides_a_stored_name(home, monkeypatch, d
         assert kept == [True] * 4
         # The session ID stays as it is, so the entry must not have one for this check.
         (home / f"{DATES[1]}.jsonl").write_text(json.dumps({**entry, "session_id": "s"}) + "\n")
-        assert_each_route_hides_the_names(client, QUERY_ROUTES)
+        assert_each_route_hides_the_names(client, QUERY_ROUTES, runs)
 
 
 @pytest.mark.parametrize("page", ["finops", "engineering", "audit"])
@@ -585,6 +605,93 @@ def test_the_first_answer_has_the_clean_address(stored_names, page, slash):
     plain = stored_names.get(f"/dashboard/{page}/?model=clean", follow_redirects=False)
     assert plain.status_code == 307
     assert plain.headers["location"].endswith(f"/dashboard/{page}?model=clean")
+
+
+@pytest.mark.parametrize("trace", ["run%2F42", "run%252F42", "a b+c", "é"])
+def test_an_encoded_id_does_not_open_the_redirect(stored_names, trace):
+    """The path is decoded once, as the server does it, and its bytes stay as they are."""
+    from urllib.parse import quote, unquote
+
+    from tokenpak.telemetry.models import Cost, TelemetryEvent, Usage
+
+    event = TelemetryEvent(trace_id=trace, request_id=trace, ts=time.time(), provider="p")
+    storage = stored_names.app.state.storage
+    storage.insert_trace(event, Usage(trace_id=trace), Cost(trace_id=trace, cost_total=1.0), [])
+    paths = []
+    app = stored_names.app.middleware_stack
+
+    async def outer(scope, receive, send):
+        # The test client decodes it twice, a real server once.
+        scope["path"] = unquote(scope["raw_path"].decode())
+        await app(scope, receive, send)
+        paths.append(scope["raw_path"])
+
+    stored_names.app.middleware_stack = outer
+    address = f"/v1/trace/{quote(trace, safe='')}"
+    for query in (f"m_{AWS}", f"m {AWS}"):
+        answer = stored_names.get(f"{address}/", params={"model": query}, follow_redirects=False)
+        in_header = leaks(repr(answer.headers.multi_items()))
+        assert (answer.status_code, in_header) == (200, False)
+        assert answer.json()["trace"]["event"]["trace_id"] == trace
+    assert paths == [f"{address}/".encode()] * 2
+    plain = stored_names.get(f"{address}/?model=clean", follow_redirects=False)
+    assert plain.status_code == 307
+
+
+def test_the_slash_middleware_keeps_the_encoded_path():
+    import asyncio
+
+    pytest.importorskip("fastapi", reason="fastapi is optional (install [serve] or [telemetry])")
+    from tokenpak.telemetry._slash_redirect import _NoSecretInSlashRedirect
+
+    asked = []
+
+    async def app(scope, receive, send):
+        asked.append((scope["path"], scope.get("raw_path")))
+        if len(asked) == 1:
+            headers = [(b"location", b"anything")]
+            await send({"type": "http.response.start", "status": 307, "headers": headers})
+        else:
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    query = f"model=m_{AWS}".encode()
+    for path, raw, right in (
+        ("/t/a%2Fb/", b"/t/a%252Fb/", ("/t/a%2Fb", b"/t/a%252Fb")),
+        ("/t/a", b"/t/%61", ("/t/a/", b"/t/%61/")),
+        ("/t/a/", b"/t/a%2F", ("/t/a", b"/t/a")),
+        ("/t/a/", None, ("/t/a", None)),
+    ):
+        asked.clear()
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "path": path, "query_string": query}
+        if raw is not None:
+            scope["raw_path"] = raw
+        asyncio.run(_NoSecretInSlashRedirect(app)(scope, None, send))
+        assert asked[1:] == [right]
+        assert [message.get("status") for message in sent] == [200, None]
+
+
+def test_a_key_in_a_provider_is_hidden_after_the_ingest(stored_names):
+    """The ingest stores a provider in lower case, and the ID has only capitals."""
+    for number, provider in enumerate((f"team_{AWS}", AWS, "Azure_OpenAI")):
+        event = {"trace_id": f"low-{number}", "provider": provider, "model": "m"}
+        answer = stored_names.post("/v1/telemetry/ingest", json={"events": [event]})
+        assert answer.json()["processed"] == 1
+    for path in (
+        *("/v1/providers", "/v1/traces", "/v1/filters/options", "/metrics", "/v1/trace/low-0"),
+        *("/dashboard/audit", "/dashboard/engineering", "/dashboard/export/json"),
+        *("/dashboard/export/csv", "/dashboard/export/trace/low-0", "/v1/exports/trace/low-0"),
+    ):
+        text = stored_names.get(path).text.lower()
+        hidden = AWS.lower() not in text
+        assert hidden, path
+    names = stored_names.get("/v1/providers").json()["providers"]
+    assert "azure_openai" in names and "team_[REDACTED:aws-access-key]" in names
 
 
 def test_a_stored_name_that_looks_like_a_stand_in_is_a_name(stored_names):

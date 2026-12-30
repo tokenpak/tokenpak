@@ -192,6 +192,49 @@ def test_a_damaged_usage_record_does_not_stop_an_export(client, storage, raw):
     assert flat(client.get("/dashboard/export/trace/free").json()["trace"])[:3] == [40, None, None]
 
 
+@pytest.mark.parametrize(
+    ("cost", "expected"),
+    [
+        ({"cost": {"total": 0}}, 0.0),
+        ({"cost": {"total": 0.0, "input": 0}}, 0.0),
+        ({"cost": {"total": 0.25}}, 0.25),
+        ({"cost": {"total": None}}, None),
+        ({"cost": {}}, None),
+        ({"cost": {"input": 0}}, None),
+        ({}, None),
+    ],
+)
+@pytest.mark.parametrize("output", [0, 9])
+def test_a_cost_of_zero_that_the_client_sent_stays(client, storage, cost, expected, output):
+    sent = {"input_tokens": 40, "output_tokens": output, **cost}
+    events = [event("zero", usage=sent)]
+    answer = client.post("/v1/telemetry/ingest", json={"events": events}).json()
+    assert answer["processed"] == 1
+    for recalculated in (0, 0.5):
+        storage._conn.execute(
+            "UPDATE tp_costs SET actual_cost = ? WHERE trace_id = 'zero'", (recalculated,)
+        )
+        storage._conn.commit()
+        one = client.get("/dashboard/export/trace/zero").json()["trace"]
+        data = client.get("/dashboard/export/json").json()["data"]
+        assert one in data and one["cost"]["actual"] == expected
+        cell = "" if expected is None else str(expected)
+        assert from_csv(client)["zero"]["actual_cost"] == cell
+
+
+@pytest.mark.parametrize("damaged", ["false", "true", "1e999", "NaN", "1" + "0" * 400, '"x"', "[]"])
+def test_a_value_that_is_no_number_is_missing(client, storage, damaged):
+    raw = f'{{"output_tokens": {damaged}, "cost": {{"total": {damaged}}}}}'
+    storage._conn.execute(
+        "UPDATE tp_usage SET provider_usage_raw = ? WHERE trace_id = 'free'", (raw,)
+    )
+    storage._conn.execute("UPDATE tp_costs SET savings_total = 9e999 WHERE trace_id = 'free'")
+    storage._conn.commit()
+    one = client.get("/dashboard/export/trace/free").json()["trace"]
+    assert flat(one)[:6] == [40, None, None, None, None, None]
+    assert from_csv(client)["free"]["output_tokens"] == ""
+
+
 def test_a_baseline_that_is_not_stored_is_missing(client, storage):
     storage.insert_trace(
         TelemetryEvent(trace_id="part", request_id="r", ts=NOW, provider="openai", model="m"),
