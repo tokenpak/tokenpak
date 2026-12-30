@@ -149,6 +149,10 @@ You can also configure a client manually:
  override for this invocation. Codex retains ownership of its OAuth login and
  selected/default model.
 
+ Codex ignores `OPENAI_BASE_URL` (tested with Codex CLI 0.180.0). If you set only
+ this variable, its requests do not go through TokenPak. For a plain `codex`, see
+ the manual way in `tokenpak integrate codex`.
+
 === "Any HTTP client"
  Replace your provider base URL with `http://localhost:8766`, keeping any path
  suffix your client expects: OpenAI-compatible clients append `/chat/completions`

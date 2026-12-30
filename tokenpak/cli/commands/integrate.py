@@ -419,10 +419,20 @@ def _instr_litellm(proxy_url: str) -> str:
 
 def _instr_codex(proxy_url: str) -> str:
     return (
-        f"Codex CLI reads OpenAI creds from ~/.codex/auth.json.\n"
-        f"Point it at tokenpak with:\n\n"
-        f"    {_env('OPENAI_BASE_URL', proxy_url + '/v1')}\n"
-        f'    codex exec "your prompt"\n\n'
+        f"Recommended: start Codex with the launcher. It sets up the connection for this\n"
+        f"start and says whether requests go through TokenPak:\n\n"
+        f"    tokenpak codex\n\n"
+        f"Manual way, for a plain `codex`: add this line to ~/.codex/config.toml (or to\n"
+        f"config.toml in CODEX_HOME), above the first line that starts with [ :\n\n"
+        f'    openai_base_url = "{proxy_url.rstrip("/")}/v1"\n\n'
+        f"  - The proxy must run (`tokenpak start`). Without it, Codex gets no answer.\n"
+        f"  - The first answer can take some seconds longer: Codex tries WebSocket first.\n"
+        f"  - The line has no effect if your config selects another model_provider.\n"
+        f"  - Tested with Codex CLI 0.180.0 and an API key. With a ChatGPT login, only the\n"
+        f"    route was tested, with a made-up login and without OpenAI.\n\n"
+        f"Did you set OPENAI_BASE_URL for Codex, as this text said before? Codex ignores it:\n"
+        f"your requests went directly to the provider, without TokenPak and its limits. Use\n"
+        f"one of the two ways above, and remove the variable if no other program needs it.\n\n"
         f"TokenPak does not edit your Codex config or print credentials for this target."
     )
 
