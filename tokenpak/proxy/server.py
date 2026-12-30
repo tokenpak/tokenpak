@@ -8091,7 +8091,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     GROUP BY session_id
                     ORDER BY request_count DESC
                     LIMIT 20
-                """).fetchall()
+                """).fetchall()  # nosec B608 - fixed column names
 
                 # Single batched latency scan instead of 20 separate per-session scans.
                 sids = [str(r["session_id"]) for r in rows]
