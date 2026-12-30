@@ -149,7 +149,7 @@ def test_edited_item_remains_partial_after_recovery(home, monkeypatch):
     target, receipt = repair._paths("aider")
     target.write_bytes(
         target.read_bytes().replace(
-            b"anthropic-api-base: " + URL.encode(), b"anthropic-api-base: https://changed.invalid"
+            b"ANTHROPIC_API_BASE=" + URL.encode(), b"ANTHROPIC_API_BASE=https://changed.invalid"
         )
     )
     token = repair._inspect("aider")["confirmation"]
@@ -686,7 +686,8 @@ two.md
 ]
 notes: |
   openai-api-base: a text
-set-env: {A: "1"}
+set-env:
+  - A=1
 """
 
 
@@ -704,7 +705,7 @@ def test_lists_and_texts_of_aider_stay(home3, address, newline, when):
         lists = lists.replace(b"---" + newline, b"")
         target.write_bytes(target.read_bytes() + lists)
     settings = yaml.safe_load(target.read_bytes())
-    assert settings["anthropic-api-base"] == address
+    assert ("ANTHROPIC_API_BASE=" + address in settings["set-env"]) == (when == "before")
     assert settings["openai-api-base"] == f"{address}/v1"
     assert _undo("aider") == 0
     assert target.read_bytes() == (start if when == "before" else start + lists)

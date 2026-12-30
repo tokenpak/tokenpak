@@ -276,7 +276,7 @@ def test_aider_revert_preserves_intervening_edits_and_crlf(tmp_home: Path) -> No
     assert "model: claude-opus-4-7" in lines
     assert "dark-mode: true" in lines
     assert "openai-api-base: https://custom.example/v1" in lines
-    assert not any(ln.startswith("anthropic-api-base:") for ln in lines)
+    assert not any("ANTHROPIC_API_BASE" in ln for ln in lines)
 
 
 # ---------------------------------------------------------------------------

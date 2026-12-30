@@ -475,8 +475,8 @@ def test_b8_partial_repair_preserves_evidence_and_reports_idempotent_manual_revi
 
     # User edits one of the two routes -> repair removes the other and becomes partial.
     edited = target.read_bytes().replace(
-        f"anthropic-api-base: {PROXY_1}".encode(),
-        b"anthropic-api-base: https://user-choice.invalid",
+        f"ANTHROPIC_API_BASE={PROXY_1}".encode(),
+        b"ANTHROPIC_API_BASE=https://user-choice.invalid",
     )
     target.write_bytes(edited)
 

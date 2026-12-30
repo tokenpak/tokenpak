@@ -33,4 +33,12 @@ def _interactive_menu_allowed() -> bool:
         return False
     if os.environ.get("TERM", "") == "dumb":
         return False
-    return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    return _has_terminal()
+
+
+def _has_terminal() -> bool:
+    """Whether input and output are a terminal. A stream that was closed is none."""
+    try:
+        return all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout))
+    except ValueError:  # The stream was closed after the start.
+        return False
