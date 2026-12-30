@@ -108,7 +108,7 @@ def web():
 
 
 @pytest.fixture
-def mail():
+def mail(monkeypatch):
     """A mail receiver on this computer."""
     letters: list[str] = []
 
@@ -127,6 +127,9 @@ def mail():
                     letters.append("".join(lines))
                 self.wfile.write(b"250 ok\r\n")
 
+    # smtplib looks up the name of this computer for its greeting. That needs a name server,
+    # which a test must not ask.
+    monkeypatch.setattr("socket.getfqdn", lambda *args: "test.invalid")
     server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     server.letters = letters
@@ -460,6 +463,27 @@ def routes_of(routes, prefix=""):
                 yield f"{method} {prefix}{route.path}"
 
 
+def ask(client, method, path, options):
+    """The last answer, and whether a header of one before it, or of itself, has a secret.
+
+    A client that follows a redirect shows only the last headers. This looks at each one.
+    """
+    from urllib.parse import unquote_plus
+
+    seen = False
+    answer = client.request(method, path, follow_redirects=False, **options)
+    for _ in range(5):
+        # The IDs in a path stay as they are.
+        seen = seen or leaks(unquote_plus(repr(answer.headers.multi_items())))
+        if answer.status_code not in (301, 302, 303, 307, 308):
+            break
+        method = "GET" if answer.status_code == 303 else method
+        target = str(answer.request.url.join(answer.headers["location"]))
+        body = {} if method == "GET" else {"json": options.get("json")}
+        answer = client.request(method, target, follow_redirects=False, **body)
+    return answer, seen
+
+
 def assert_each_route_hides_the_names(client, table):
     assert sorted(routes_of(client.app.routes)) == sorted(table)  # A new route needs a row.
     wrong = []
@@ -470,7 +494,16 @@ def assert_each_route_hides_the_names(client, table):
             path = path.replace("{notification_id}", "none")
             if method == "MOUNT":
                 method, path = "GET", f"{path}/js/filters.js"
-            answer = client.request(method, path, **options)
+            answer, in_header = ask(client, method, path, options)
+            if in_header:
+                wrong.append((route, "header"))
+            # The router sends an address with another slash at the end to the right one.
+            query = {**options.get("params", {}), "note": f"m {AWS}"}
+            other = path[:-1] if path.endswith("/") else f"{path}/"
+            for address in (path, other):
+                _, in_header = ask(client, method, address, {**options, "params": query})
+                if in_header:
+                    wrong.append((route, address == other, "header"))
             # A request ID stays as it is, as in the trace bundle.
             text = answer.text.replace(f"trace-0-{GITHUB}", "")
             found = (answer.status_code, leaks(text), "[REDACTED:" in text)
@@ -518,11 +551,11 @@ def test_the_address_of_a_page_has_no_secret_and_keeps_its_filter(stored_names, 
     shown = dict(parse_qsl(address.query))
     hidden = [leaks(str(answer.url)), leaks(answer.text), leaks(repr(shown))]
     assert hidden == [False] * 3
-    assert shown.keys() == dict(query).keys() and shown["days"] == "30"
+    assert shown.keys() == {"days", *(f"{key}_ref" for key in FILTERS)} and shown["days"] == "30"
     # The same filter of another process finds nothing instead of everything.
-    unknown = shown["model"][:-32] + "0" * 32
+    unknown = shown["model_ref"][:-32] + "0" * 32
     refreshed = stored_names.get(f"/dashboard/{page}", params={**shown, "partial": 1})
-    other = stored_names.get(f"/dashboard/{page}", params={"model": unknown, "partial": 1})
+    other = stored_names.get(f"/dashboard/{page}", params={"model_ref": unknown, "partial": 1})
     if page != "finops":  # This page has no filter for its data.
         for text, expected in ((answer.text, True), (refreshed.text, True), (other.text, False)):
             found = ["trace-0" in text, "trace-1" in text]
@@ -535,9 +568,74 @@ def test_the_address_of_a_page_has_no_secret_and_keeps_its_filter(stored_names, 
     # Of a repeated filter, the page and its scripts use the last one.
     twice = stored_names.get(f"/dashboard/{page}?model=clean&model=m+{AWS}&days=7&days=30")
     query_twice = parse_qs(urlsplit(str(twice.url)).query)
-    assert_same(query_twice, {"model": [shown["model"]], "days": ["30"]})
+    assert_same(query_twice, {"model_ref": [shown["model_ref"]], "days": ["30"]})
     clean = stored_names.get(f"/dashboard/{page}?days=30&model=clean", follow_redirects=False)
     assert clean.status_code == 200
+
+
+@pytest.mark.parametrize("page", ["finops", "engineering", "audit"])
+@pytest.mark.parametrize("slash", ["", "/"])
+def test_the_first_answer_has_the_clean_address(stored_names, page, slash):
+    address = f"/dashboard/{page}{slash}"
+    first = stored_names.get(address, params={"model": f"m {AWS}"}, follow_redirects=False)
+    location = first.headers["location"]
+    clean = location.startswith("?model_ref=tokenpak-hidden-name-")
+    assert first.status_code == 303 and clean
+    # Without a secret, the router sends the address as before.
+    plain = stored_names.get(f"/dashboard/{page}/?model=clean", follow_redirects=False)
+    assert plain.status_code == 307
+    assert plain.headers["location"].endswith(f"/dashboard/{page}?model=clean")
+
+
+def test_a_stored_name_that_looks_like_a_stand_in_is_a_name(stored_names):
+    """Anybody can store the text of a stand-in as a name. A filter with it finds that name."""
+    from urllib.parse import parse_qsl, urlsplit
+
+    from tokenpak.telemetry.models import Cost, TelemetryEvent, Usage
+
+    asked = stored_names.get("/dashboard/audit", params={"model": f"m {AWS}"})
+    ((_key, stand_in),) = parse_qsl(urlsplit(str(asked.url)).query)
+    other = stand_in[:-32] + "0" * 32  # As one of an earlier process.
+    for key, name in (("trace-like", stand_in), ("trace-old", other)):
+        event = TelemetryEvent(trace_id=key, request_id=key, ts=time.time(), provider="p")
+        event.model = name
+        storage = stored_names.app.state.storage
+        storage.insert_trace(event, Usage(trace_id=key), Cost(trace_id=key, cost_total=1.0), [])
+
+    def found(**query):
+        pages = [
+            stored_names.get(f"/dashboard/{page}", params=query).text
+            for page in ("audit", "engineering", "export/json", "export/csv")
+        ]
+        keys = ("trace-0", "trace-1", "trace-like", "trace-old")
+        rows = [[key for key in keys if key in text] for text in pages]
+        assert rows == [rows[0]] * 4
+        return rows[0]
+
+    assert found(model=stand_in) == ["trace-like"]
+    assert found(model=other) == ["trace-old"]
+    assert found(model_ref=stand_in) == ["trace-0"]
+    # What stands for no stored name finds nothing, also with the text of a name.
+    for unknown in (other, "clean", f"m {AWS}", stand_in + "0"):
+        assert found(model_ref=unknown) == []
+    # A page that sets a name itself does not know of the hidden one before it.
+    assert found(model=stand_in, model_ref=stand_in) == ["trace-like"]
+    assert found(model="", model_ref=stand_in) == ["trace-0"]
+    assert found(model="", model_ref="") == ["trace-0", "trace-1", "trace-like", "trace-old"]
+
+
+def test_a_request_reads_the_names_for_a_stand_in_once(stored_names, monkeypatch):
+    from tokenpak.telemetry.dashboard import dashboard
+
+    asked = stored_names.get("/dashboard/audit", params={"model": f"m {AWS}"})
+    made = []
+    stand_in = dashboard._stand_in
+    monkeypatch.setattr(dashboard, "_stand_in", lambda name: made.append(1) or stand_in(name))
+    query = asked.url.query.decode()
+    for page in ("finops", "engineering", "audit", "export/json", "export/csv"):
+        made.clear()
+        assert stored_names.get(f"/dashboard/{page}?{query}").status_code == 200
+        assert 1 <= len(made) <= 2, page  # There are two names.
 
 
 def test_the_json_routes_keep_ids_numbers_and_clean_names(stored_names):

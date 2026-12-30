@@ -55,6 +55,7 @@ class CapsuleBody(BaseModel):
     retrieval_chunks: list[_Utf8String] = Field(default_factory=list)
 
 
+from ._slash_redirect import _NoSecretInSlashRedirect
 from .cache import (
     TTL_FILTER_OPTIONS,
     TTL_SUMMARY,
@@ -233,6 +234,8 @@ def create_app(
         rollups: Optional pre-constructed RollupEngine instance (for testing).
     """
     app = FastAPI(title="TokenPak Telemetry", version="1.1.0")
+    # Behind the guard: the one that is added last is the first to see a request.
+    app.add_middleware(_NoSecretInSlashRedirect)
     app.add_middleware(_LocalHttpGuard)
     if not db_path:
         from tokenpak.core.paths import get_db_path

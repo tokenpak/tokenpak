@@ -404,11 +404,62 @@ def test_a_hidden_name_has_no_click(monkeypatch):
     assert json.loads(kept)["hidden"] == ["model"]
     # The list has the filter as its value, so Refresh asks for the same rows.
     options = [attrs for tag, attrs in filtered.tags if tag == "option" and "selected" in attrs]
-    assert json.loads(kept)["filters"]["model"] in [attrs["value"] for attrs in options]
+    refs = [attrs["data-ref"] for attrs in options if "data-ref" in attrs]
+    (reload,) = [
+        attrs["hx-get"] for _tag, attrs in filtered.tags if attrs.get("id") == "main-content"
+    ]
+    asked = parse_qs(urlsplit(reload).query)
+    assert len(refs) == 1 and asked["model_ref"] == refs and "model" not in asked
     if NODE:
         script = (DASHBOARD / "static/js/click-actions.js").read_text(encoding="utf-8")
         ((_go, address),) = run_node(CLICKS, script, [{"click": "audit", "traceId": "t0"}])
         assert parse_qs(urlsplit(address).query) == {"search": ["t0"]}
+
+
+FILTERS = r"""
+const [script, search, lists, pick] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const listen = {};
+const parts = {};
+for (const [key, options] of Object.entries(lists)) parts['filter-' + key] = {
+  options: options.map(([value, ref]) => ({ value, dataset: ref ? { ref } : {} })), selectedIndex: 0,
+  get selectedOptions() { return this.options.slice(this.selectedIndex, this.selectedIndex + 1); },
+  get value() { return this.options[this.selectedIndex]?.value ?? ''; },
+  addEventListener(_kind, found) { listen[key] = found; },
+};
+const asked = [];
+const main = { dataset: { basePath: '/dashboard/audit' }, setAttribute: (_name, value) => asked.push(value) };
+parts['main-content'] = main;
+global.window = { location: { pathname: '/dashboard/audit', search }, addEventListener() {} };
+global.history = { replaceState: (_state, _title, url) => asked.push(url) };
+global.htmx = { process() {}, trigger() {} };
+global.setTimeout = run => run();
+global.document = { readyState: 'complete', querySelectorAll: () => [], addEventListener() {},
+  getElementById: id => parts[id] ?? null };
+eval(script);
+const first = parts['filter-model'].selectedIndex;
+if (pick !== null) parts['filter-model'].selectedIndex = pick;
+listen.model();
+console.log(JSON.stringify([first, ...asked.map(url => Object.fromEntries(new URLSearchParams(url.split('?').slice(1).join('?'))))]));
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="needs Node.js")
+def test_the_filter_lists_keep_a_hidden_name_apart_from_a_name():
+    script = (DASHBOARD / "static/js/filters.js").read_text(encoding="utf-8")
+    hidden = [["", None], ["S", "S"], ["S", None], ["clean", None]]
+    lists = {"provider": [["", None]], "model": hidden, "agent": [["", None]]}
+
+    def after(search, pick=None):
+        first, address, reload = run_node(FILTERS, script, search, lists, pick)
+        names = {key: value for key, value in reload.items() if key.startswith("model") and value}
+        assert {key: value for key, value in address.items() if key.startswith("model")} == names
+        return first, names
+
+    assert after("?model_ref=S") == (1, {"model_ref": "S"})
+    assert after("?model=S") == (2, {"model": "S"})
+    assert after("?model=clean&model_ref=S") == (3, {"model": "clean"})
+    # A name that is picked takes the place of the hidden one, also with the same text.
+    assert after("?model_ref=S", 2) == (1, {"model": "S"})
 
 
 SORT = r"""

@@ -62,12 +62,12 @@
   <!-- Context: active filters + row count -->
   <div class="table-context">
     <span class="table-count">{{ "{:,}".format(trace_count) }} traces</span>
-    {% if filter_provider %}<span class="filter-chip">Provider: {{ filter_names.provider }} <a href="#" data-click="clear-filter" data-key="provider">×</a></span>{% endif %}
-    {% if filter_model %}<span class="filter-chip">Model: {{ filter_names.model }} <a href="#" data-click="clear-filter" data-key="model">×</a></span>{% endif %}
-    {% if filter_agent %}<span class="filter-chip">Agent: {{ filter_names.agent }} <a href="#" data-click="clear-filter" data-key="agent">×</a></span>{% endif %}
-    {% if filter_status and filter_status != 'all' %}<span class="filter-chip">Status: {{ filter_names.status }} <a href="#" data-click="clear-filter" data-key="status">×</a></span>{% endif %}
+    {% if filter_names.provider %}<span class="filter-chip">Provider: {{ filter_names.provider }} <a href="#" data-click="clear-filter" data-key="provider">×</a></span>{% endif %}
+    {% if filter_names.model %}<span class="filter-chip">Model: {{ filter_names.model }} <a href="#" data-click="clear-filter" data-key="model">×</a></span>{% endif %}
+    {% if filter_names.agent %}<span class="filter-chip">Agent: {{ filter_names.agent }} <a href="#" data-click="clear-filter" data-key="agent">×</a></span>{% endif %}
+    {% if filter_names.status != 'all' %}<span class="filter-chip">Status: {{ filter_names.status }} <a href="#" data-click="clear-filter" data-key="status">×</a></span>{% endif %}
     {% if search %}<span class="filter-chip">ID: {{ search }}… <a href="#" data-click="clear-filter" data-key="search">×</a></span>{% endif %}
-    {% if filter_provider or filter_model or filter_agent or search %}
+    {% if filter_names.provider or filter_names.model or filter_names.agent or search %}
     <a class="clear-all-link" href="#" data-click="clear-filters">Clear all</a>
     {% endif %}
   </div>
@@ -272,6 +272,7 @@
   function clearFilter(key) {
     const url = new URL(window.location.href);
     url.searchParams.delete(key);
+    url.searchParams.delete(key + '_ref');  // The filter with a hidden name.
     url.searchParams.set('page', '1');
     window.location.href = url.toString();
   }
@@ -279,7 +280,10 @@
 
   function clearAllFilters() {
     const url = new URL(window.location.href);
-    ['provider', 'model', 'agent', 'status', 'search', 'page'].forEach(k => url.searchParams.delete(k));
+    ['provider', 'model', 'agent', 'status', 'search', 'page'].forEach(k => {
+      url.searchParams.delete(k);
+      url.searchParams.delete(k + '_ref');
+    });
     window.location.href = url.toString();
   }
   window.clearAllFilters = clearAllFilters;

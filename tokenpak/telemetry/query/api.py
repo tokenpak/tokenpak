@@ -48,6 +48,7 @@ from tokenpak.security.retention_policy import (
     _redact_export_row,
     _redact_export_value,
 )
+from tokenpak.telemetry._slash_redirect import _NoSecretInSlashRedirect
 from tokenpak.vault import _entries
 
 logger = logging.getLogger(__name__)
@@ -547,6 +548,8 @@ def create_query_app(prefix: str = "") -> Any:
         version="5.0.0",
         description="Phase 5B: Agent usage data query and analysis",
     )
+    # Behind the guard: the one that is added last is the first to see a request.
+    app.add_middleware(_NoSecretInSlashRedirect)
     app.add_middleware(_LocalHttpGuard)
     app.include_router(router, prefix=prefix)
 

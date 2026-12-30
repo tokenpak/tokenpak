@@ -305,7 +305,7 @@ def hidden_samples(text):
 
 @pytest.mark.parametrize("how", ["live", "registry"])
 def test_the_proxy_metrics_hide_a_secret_and_keep_the_sums(proxy, how):
-    names = [*AWS, "clean", "z" * 120 + " " + AWS[0]]  # The last one is cut inside the secret.
+    names = [*AWS, "clean", "z" * 108 + " " + AWS[0]]  # A cut before the search leaves 19 letters.
     proxy.add(*[(name, 200, 40, "proxy", 0, 2**n) for n, name in enumerate(names)])
     if how == "live":
         found = hidden_samples(ProxyMetricsCollector(proxy_server=proxy).collect())

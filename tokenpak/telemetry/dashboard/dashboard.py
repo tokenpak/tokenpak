@@ -136,8 +136,10 @@ class _HiddenName(str):
 
 templates.env.tests["redacted"] = lambda name: isinstance(name, _HiddenName)
 
-# In the address of a page, a filter with a secret has this in its place. The key is new in
-# each process, so nobody can test a guess. After a restart, the filter finds nothing.
+# In the address of a page, a filter with a secret is ``model_ref=<this>`` instead of
+# ``model=<name>``, so ``model`` always has the stored name itself. The key is new in each
+# process, so nobody can test a guess. After a restart, the filter finds nothing.
+_REF = "_ref"
 _STAND_IN = "tokenpak-hidden-name-"
 _STAND_IN_KEY = os.urandom(32)
 
@@ -274,12 +276,35 @@ def _stand_in(name: str) -> str:
     return _STAND_IN + found.hexdigest()[:32]
 
 
-def _stored_name(storage: TelemetryDB, column: str, value: Optional[str]) -> Optional[str]:
-    """The stored name that a stand-in means. Any other value stays as it is."""
-    if not value or not value.startswith(_STAND_IN):
-        return value
-    names = storage._conn.execute(f"SELECT DISTINCT {column} FROM tp_events").fetchall()
-    return next((str(name) for (name,) in names if _stand_in(str(name)) == value), value)
+#: The filters of a page, with the column of those that select rows.
+_FILTERS = {
+    "provider": "provider",
+    "model": "model",
+    "agent": "agent_id",
+    "status": "",
+    "compression": "",
+}
+#: A filter with a stand-in that means no stored name.
+_UNKNOWN = _HiddenName("hidden name")
+
+
+def _stored_filters(storage: TelemetryDB, query: Mapping[str, str]) -> dict[str, str]:
+    """The stored name of each filter, "" for no filter. A name itself wins over a stand-in.
+
+    This reads all names for a stand-in, so ask only once for each request.
+    """
+    filters = {}
+    for key, column in _FILTERS.items():
+        filters[key] = query.get(key, "")
+        wanted = query.get(key + _REF, "")
+        if filters[key] or not wanted:
+            continue
+        filters[key] = _UNKNOWN
+        if column and wanted.startswith(_STAND_IN):
+            names = storage._conn.execute(f"SELECT DISTINCT {column} FROM tp_events").fetchall()
+            found = (str(name) for (name,) in names if name and _stand_in(str(name)) == wanted)
+            filters[key] = next(found, _UNKNOWN)
+    return filters
 
 
 def _clean_address(request: Request) -> Optional[RedirectResponse]:
@@ -288,15 +313,31 @@ def _clean_address(request: Request) -> Optional[RedirectResponse]:
     The scripts of a page read, change and keep the address. They must see the value that
     the server uses, which is the last one, and never a secret.
     """
-    query = {
-        _redact_export_text(key): _stand_in(value)
-        if isinstance(_hide_name(value), _HiddenName)
-        else value
-        for key, value in dict(request.query_params).items()
-    }
+    given = dict(request.query_params)
+    query = {}
+    for key, value in given.items():
+        clean = _redact_export_text(value)
+        if key.endswith(_REF):
+            if given.get(key[: -len(_REF)]):
+                continue  # The page now has a name itself for this filter.
+            value = clean
+        elif clean != value:
+            key, value = key + _REF, _stand_in(value)
+        query[_redact_export_text(key)] = value
     if list(query.items()) == request.query_params.multi_items():
         return None
     return RedirectResponse(f"?{urlencode(query)}", status_code=303)
+
+
+def _find_traces(
+    storage: TelemetryDB, limit: int, query: Mapping[str, str], for_export: bool = False
+) -> tuple[list[dict[str, object]], dict[str, str]]:
+    """The traces for the filters of an address, and the stored names of these filters."""
+    filters = _stored_filters(storage, query)
+    names = [filters[key] for key in ("provider", "model", "agent")]
+    if any(name is _UNKNOWN for name in names):
+        return [], filters
+    return _safe_list_traces(storage, limit, *names, for_export), filters
 
 
 def _safe_list_traces(
@@ -312,9 +353,9 @@ def _safe_list_traces(
         return storage.list_traces(
             limit=limit,
             offset=0,
-            provider=_stored_name(storage, "provider", provider) or None,
-            model=_stored_name(storage, "model", model) or None,
-            agent_id=_stored_name(storage, "agent_id", agent) or None,
+            provider=provider or None,
+            model=model or None,
+            agent_id=agent or None,
             since_ts=None,
             **({"for_export": True} if for_export else {}),
         )
@@ -496,38 +537,25 @@ def create_dashboard_router(
             return [], [], []
 
     def _filter_ctx(
-        days: int,
-        provider: Optional[str],
-        model: Optional[str],
-        agent: Optional[str],
-        status: Optional[str],
-        compression: Optional[str],
+        days: int, query: Mapping[str, str], stored: Mapping[str, str]
     ) -> dict[str, object]:
         """Build shared filter context dict for all views."""
         providers, models, agents = _get_filter_options()
         # As in the address, see _clean_address.
-        filters = {
-            "provider": provider or "",
-            "model": model or "",
-            "agent": agent or "",
-            "status": status or "all",
-            "compression": compression or "all",
+        refs = {key: query[key + _REF] for key in _FILTERS if stored[key] and not query.get(key)}
+        filters = {key: query.get(key, "") for key in _FILTERS}
+        for key in ("status", "compression"):
+            filters[key] = filters[key] or "all"
+        names = {
+            key: _HiddenName(_redact_export_text(stored[key])) if key in refs else value
+            for key, value in filters.items()
         }
-        names: dict[str, str] = dict(filters)
-        for key, value in filters.items():
-            if value.startswith(_STAND_IN):
-                column = {"agent": "agent_id"}.get(key, key)
-                stored = value if key in ("status", "compression") else ""
-                stored = stored or str(_stored_name(storage, column, value))
-                names[key] = _HiddenName(
-                    "hidden name" if stored == value else _redact_export_text(stored)
-                )
-        hidden = [key for key, name in names.items() if isinstance(name, _HiddenName)]
         return {
             "days": days,
             **{f"filter_{key}": value for key, value in filters.items()},
             "filter_names": names,
-            "filter_state": {"filters": {"days": str(days), **filters}, "hidden": hidden},
+            "filter_refs": refs,
+            "filter_state": {"filters": {"days": str(days), **filters}, "hidden": list(refs)},
             "providers": providers,
             "models": models,
             "agents": agents,
@@ -566,6 +594,8 @@ def create_dashboard_router(
         if clean := _clean_address(request):
             return clean
         loop = asyncio.get_event_loop()
+        query = request.query_params
+        stored = await loop.run_in_executor(_executor, _stored_filters, storage, query)
 
         summary = await loop.run_in_executor(_executor, rollups.get_summary, days)
         cost_ts = await loop.run_in_executor(
@@ -629,7 +659,7 @@ def create_dashboard_router(
                 {"id": m.id, "label": m.label, "milestone_type": m.milestone_type}
                 for m in pending_milestones
             ],
-            **_filter_ctx(days, provider, model, agent, status, compression),
+            **_filter_ctx(days, query, stored),
         }
 
         tmpl = "finops_partial.html" if partial else "finops.html"
@@ -665,8 +695,9 @@ def create_dashboard_router(
 
         totals = summary.get("totals", {})
         # Top token offenders (largest requests) for engineering drilldown
-        top_traces_raw = await loop.run_in_executor(
-            _executor, _safe_list_traces, storage, 50, provider, model, agent
+        query = request.query_params
+        top_traces_raw, stored = await loop.run_in_executor(
+            _executor, _find_traces, storage, 50, query
         )
         top_traces = sorted(
             top_traces_raw,
@@ -688,7 +719,7 @@ def create_dashboard_router(
             "error_timeseries": [],  # Placeholder - error tracking not yet implemented
             "token_composition": [],  # Placeholder - composition breakdown not yet implemented
             "top_traces": _redact_names(top_traces),
-            **_filter_ctx(days, provider, model, agent, status, compression),
+            **_filter_ctx(days, query, stored),
         }
 
         tmpl = "engineering_partial.html" if partial else "engineering.html"
@@ -719,6 +750,7 @@ def create_dashboard_router(
 
     @router.get("/export/csv")
     async def export_csv(
+        request: Request,
         days: int = Query(default=7, ge=1, le=365),
         provider: Optional[str] = Query(default=""),
         model: Optional[str] = Query(default=""),
@@ -733,22 +765,15 @@ def create_dashboard_router(
         from fastapi.responses import Response
 
         loop = asyncio.get_event_loop()
-        traces = await loop.run_in_executor(
-            _executor,
-            _safe_list_traces,
-            storage,
-            limit,
-            provider if provider else None,
-            model if model else None,
-            agent if agent else None,
-            True,
+        traces, stored = await loop.run_in_executor(
+            _executor, _find_traces, storage, limit, request.query_params, True
         )
 
         filters = {
             "days": days,
-            "provider": _stored_name(storage, "provider", provider),
-            "model": _stored_name(storage, "model", model),
-            "agent": _stored_name(storage, "agent_id", agent),
+            "provider": stored["provider"],
+            "model": stored["model"],
+            "agent": stored["agent"],
             "status": status,
         }
         csv_content = _build_csv_export(traces, filters)
@@ -762,6 +787,7 @@ def create_dashboard_router(
 
     @router.get("/export/json")
     async def export_json(
+        request: Request,
         days: int = Query(default=7, ge=1, le=365),
         provider: Optional[str] = Query(default=""),
         model: Optional[str] = Query(default=""),
@@ -776,22 +802,15 @@ def create_dashboard_router(
         from fastapi.responses import Response
 
         loop = asyncio.get_event_loop()
-        traces = await loop.run_in_executor(
-            _executor,
-            _safe_list_traces,
-            storage,
-            limit,
-            provider if provider else None,
-            model if model else None,
-            agent if agent else None,
-            True,
+        traces, stored = await loop.run_in_executor(
+            _executor, _find_traces, storage, limit, request.query_params, True
         )
 
         filters = {
             "days": days,
-            "provider": _stored_name(storage, "provider", provider),
-            "model": _stored_name(storage, "model", model),
-            "agent": _stored_name(storage, "agent_id", agent),
+            "provider": stored["provider"],
+            "model": stored["model"],
+            "agent": stored["agent"],
             "status": status,
         }
         json_content = _build_json_export(traces, filters)
@@ -855,9 +874,8 @@ def create_dashboard_router(
         loop = asyncio.get_event_loop()
 
         summary = await loop.run_in_executor(_executor, rollups.get_summary, days)
-        traces = await loop.run_in_executor(
-            _executor, _safe_list_traces, storage, 100, provider, model, agent
-        )
+        query = request.query_params
+        traces, stored = await loop.run_in_executor(_executor, _find_traces, storage, 100, query)
 
         # Pagination defaults (100 traces per page)
         page = 1
@@ -874,7 +892,7 @@ def create_dashboard_router(
             "page": page,
             "per_page": per_page,
             "total_pages": total_pages,
-            **_filter_ctx(days, provider, model, agent, status, compression),
+            **_filter_ctx(days, query, stored),
         }
 
         tmpl = "audit_partial.html" if partial else "audit.html"
