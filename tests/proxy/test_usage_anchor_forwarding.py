@@ -307,6 +307,32 @@ def test_only_the_count_of_a_provider_settles_a_file(proxy_domain, monkeypatch, 
     assert send(messages=history)[0] == (402 if gateway else 200)
 
 
+def test_a_direct_count_still_applies_behind_a_gateway(proxy_domain, monkeypatch):
+    """The gateway sets no count of its own, but it does not remove the earlier one."""
+    send, received, behavior = proxy_domain
+    behavior["usage"] = {"input_tokens": 565, "cache_read_input_tokens": 0}  # 600 with 35 written
+    history = [_user(_text("read this"))]
+    assert send(messages=history)[0] == 200
+    behavior["url"] = "https://gateway.example/v1/messages"
+    hosts = router.INTERCEPT_HOSTS | {"gateway.example"}
+    monkeypatch.setattr(router, "INTERCEPT_HOSTS", hosts)
+    monkeypatch.setattr(server, "INTERCEPT_HOSTS", hosts)
+    behavior["usage"] = {"input_tokens": 915, "cache_read_input_tokens": 0}
+    # The count of the gateway (915 of 1000) would hold the second request.
+    for text in ("next", "more"):
+        history += [{"role": "assistant", "content": "ok"}, _user(_text(text))]
+        status, response, _ = send(messages=history)
+        assert status == 200, response
+    # About 400 tokens by estimate alone.
+    history += [{"role": "assistant", "content": "ok"}, _user(_text("x" * 1_600))]
+    status, response, _ = send(messages=history)
+    assert status == 402, response
+    error = json.loads(response)["error"]
+    assert error["projected_input_tokens"] >= 1_000
+    assert error["input_breakdown"]["prior_provider_input_tokens"] == 600
+    assert len(received) == 3
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("scope", ["once", "session"])
 def test_one_directive_is_enough_for_a_file_of_unknown_size(proxy_domain, stream, scope):
