@@ -14,13 +14,21 @@ import yaml
 __all__: list[str] = []
 
 _OPENAI = "openai-api-base"
+# Releases before 1.40.0 wrote this name. Aider has no such setting and does not
+# start with it (tested with 0.82.3, 0.86.1 and 0.86.2).
 _ANTHROPIC = "anthropic-api-base"
+# Aider hands these variables to its provider library, which reads this one.
+_SET_ENV = "set-env"
+_ENV = "ANTHROPIC_API_BASE="
+_ENV_LINE = re.compile(r'(?:set-env: \[|[ ]*- )(?P<item>"' + _ENV + r'.*")\]?')
 _CURSOR_KEYS = ("cursor.general.openaiBaseUrl", "cursor.general.anthropicBaseUrl")
 _MODELS = {
     "tokenpak-sonnet": ("anthropic", "claude-sonnet-4-6"),
     "tokenpak-opus": ("anthropic", "claude-opus-4-7"),
     "tokenpak-gpt4o": ("openai", "gpt-4o"),
 }
+#: What an installation writes, by the version in its record. The last one is current.
+FORMS: dict[str, tuple[int, ...]] = {"aider": (1, 2)}
 MAX_MANAGED_ITEMS: dict[str, int] = {
     "aider": len((_OPENAI, _ANTHROPIC)),
     "continue": len(_MODELS),
@@ -95,7 +103,75 @@ def _aider(raw: bytes) -> tuple[list[str], dict[str, int]]:
         ):
             raise ValueError("Unsupported structured Aider value")
         keys[name.value] = index
+    items = [
+        item
+        for name, node in settings
+        if name.value == _SET_ENV
+        for item in (node.value if isinstance(node, yaml.SequenceNode) else [node])
+        if isinstance(item, yaml.ScalarNode) and item.value.lstrip().startswith(_ENV)
+    ]
+    if items:
+        if len(items) > 1 or items[0].start_mark.line != items[0].end_mark.line:
+            raise ValueError("Unsupported or duplicate Aider variable")
+        keys[_SET_ENV] = items[0].start_mark.line
     return lines, keys
+
+
+def _env_nodes(raw: bytes) -> list[yaml.Node]:
+    """The values of ``set-env`` in settings that ``_aider`` accepts."""
+    root = yaml.compose(_text(raw), Loader=yaml.SafeLoader)
+    return [node for name, node in root.value if name.value == _SET_ENV] if root else []
+
+
+def env_selects(raw: bytes, name: str) -> bool:
+    """Whether ``set-env`` gives a value to the variable *name*."""
+    return any(
+        item.value.strip().startswith(name + "=")
+        for node in _env_nodes(raw)
+        for item in (node.value if isinstance(node, yaml.SequenceNode) else [node])
+        if isinstance(item, yaml.ScalarNode)
+    )
+
+
+def _env_address(line: str) -> str | None:
+    """The address in a line that the installer could have written."""
+    match = _ENV_LINE.fullmatch(line)
+    if not match or line.startswith(_SET_ENV) != line.endswith("]"):
+        return None
+    try:
+        return json.loads(match["item"]).removeprefix(_ENV)
+    except ValueError:
+        return None
+
+
+def _with_env(prior: bytes, lines: list[str], index: int | None, address: str) -> list[str]:
+    """Set the Anthropic address in ``set-env`` and keep the other variables."""
+    item = json.dumps(_ENV + address, ensure_ascii=False)
+    if index is not None:
+        match = _ENV_LINE.fullmatch(lines[index])
+        if not match or _env_address(lines[index]) is None:
+            raise ValueError("Unsupported Aider variable")
+        start, end = match.span("item")
+        changed = lines[index][:start] + item + lines[index][end:]
+        return [*lines[:index], changed, *lines[index + 1 :]]
+    nodes = _env_nodes(prior)
+    if not nodes:
+        return [*lines, f"{_SET_ENV}: [{item}]"]
+    node = nodes[0]
+    if len(nodes) > 1 or not isinstance(node, yaml.SequenceNode) or node.flow_style:
+        raise ValueError(
+            "set-env in Aider settings is not a list with one item on each line. "
+            "Nothing was changed. Write it as such a list and run this command again."
+        )
+    first = node.start_mark
+    return [*lines[: first.line], " " * first.column + "- " + item, *lines[first.line :]]
+
+
+def _keeps_env_list(result: bytes) -> bytes:
+    """Refuse to leave a ``set-env`` without a value."""
+    if any(isinstance(n, yaml.ScalarNode) and not n.value for n in _env_nodes(result)):
+        raise ValueError("The list would be empty")
+    return result
 
 
 def _pairs(pairs: list[tuple[str, object]]) -> dict:
@@ -151,7 +227,7 @@ def _cursor(raw: bytes) -> dict:
 def has_managed_route(client: str, raw: bytes) -> bool:
     """Recognize possible routes without inferring who installed them."""
     if client == "aider":
-        return bool({_OPENAI, _ANTHROPIC}.intersection(_aider(raw)[1]))
+        return bool(_aider(raw)[1])
     if client == "cursor":
         return bool(set(_CURSOR_KEYS).intersection(_cursor(raw)))
     if client != "continue":
@@ -167,6 +243,8 @@ def managed_addresses(client: str, raw: bytes) -> list[str]:
             lines[keys[key]].rstrip("\r\n").removeprefix(key + ": ") if key in keys else None
             for key in (_ANTHROPIC, _OPENAI)
         ]
+        if _SET_ENV in keys:
+            values.append(_env_address(lines[keys[_SET_ENV]].rstrip("\r\n")))
     elif client == "cursor":
         data = _cursor(raw)
         values = [data.get(key) for key in reversed(_CURSOR_KEYS)]
@@ -213,15 +291,16 @@ def local_routes(client: str, raw: bytes) -> list[LocalRoute]:
         bases = {
             key: _written_base(text.removeprefix(key + ": "), openai=key == _OPENAI)
             for key, text in texts.items()
+            if key != _SET_ENV
         }
         # Other local programs use one of these settings too. Another address
         # counts only if both lines name it, as the installer wrote them.
-        pair = len(set(bases.values())) == 1 and len(bases) == 2
+        pair = _ANTHROPIC in bases and bases[_ANTHROPIC] == bases.get(_OPENAI)
         return [
             LocalRoute(
                 key,
                 text,
-                bases[key] is not None and (pair or bases[key] == _DEFAULT_ADDRESS),
+                bases.get(key) is not None and (pair or bases[key] == _DEFAULT_ADDRESS),
                 keys[key],
             )
             for key, text in texts.items()
@@ -286,8 +365,8 @@ def without_route(client: str, raw: bytes, route: LocalRoute) -> bytes:
     return result
 
 
-def installed(client: str, prior: bytes, proxy_url: str) -> bytes:
-    """Predict the existing installer's output without reading client files."""
+def installed(client: str, prior: bytes, proxy_url: str, form: int | None = None) -> bytes:
+    """Predict the installer's output without reading client files. *form* is in ``FORMS``."""
     try:
         if type(proxy_url) is not str or re.search(r"[\s\x00-\x1f\x7f?#]", proxy_url):
             raise ValueError
@@ -307,12 +386,15 @@ def installed(client: str, prior: bytes, proxy_url: str) -> bytes:
         lines, keys = _aider(prior)
         original = [line.rstrip("\r\n") for line in lines]
         after = original.copy()
-        for key, value in ((_OPENAI, openai), (_ANTHROPIC, proxy_url)):
+        old = form == 1
+        for key, value in ((_OPENAI, openai), (_ANTHROPIC, proxy_url))[: 2 if old else 1]:
             item = f"{key}: {value}"
             if key in keys:
                 after[keys[key]] = item
             else:
                 after.append(item)
+        if not old:
+            after = _with_env(prior, after, keys.get(_SET_ENV), proxy_url)
         if after == original:
             return prior
         newline = "\r\n" if b"\r\n" in prior else "\n"
@@ -354,13 +436,15 @@ def _restore_aider(prior: bytes, applied: bytes, current: bytes) -> tuple[bytes,
     before, original = _aider(prior)
     wrote, managed = _aider(applied)
     lines, present = _aider(current)
-    if _ANTHROPIC not in managed:
-        raise ValueError("Missing Aider installation record")
-    url = wrote[managed[_ANTHROPIC]].rstrip("\r\n").removeprefix(_ANTHROPIC + ": ")
-    if installed("aider", prior, url) != applied:
+    if not any(
+        installed("aider", prior, url, form) == applied
+        for form in FORMS["aider"]
+        if (_ANTHROPIC if form == 1 else _SET_ENV) in managed
+        for url in managed_addresses("aider", applied)
+    ):
         raise ValueError("Inconsistent Aider installation record")
     restored = unresolved = 0
-    for key in (_OPENAI, _ANTHROPIC):
+    for key in managed:
         old = before[original[key]].rstrip("\r\n") if key in original else None
         new = wrote[managed[key]].rstrip("\r\n")
         now = lines[present[key]].rstrip("\r\n") if key in present else None
@@ -372,7 +456,9 @@ def _restore_aider(prior: bytes, applied: bytes, current: bytes) -> tuple[bytes,
         index = present[key]
         lines[index] = old + lines[index][len(new) :] if old is not None else ""
         restored += 1
-    return prior if current == applied else "".join(lines).encode(), restored, unresolved
+    if current == applied:
+        return prior, restored, unresolved
+    return _keeps_env_list("".join(lines).encode()), restored, unresolved
 
 
 def _spans(text: str, start: int) -> list[tuple[int, int, int]]:

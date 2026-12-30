@@ -888,7 +888,7 @@ def _check_aider_gateway(
 ) -> None:
     """Require a deliberate routing choice before replacing an Aider gateway."""
     from tokenpak._offline_repair import _prior_install
-    from tokenpak._repair_routes import _aider
+    from tokenpak._repair_routes import _aider, env_selects, installed
 
     _validate_client_proxy_url(proxy_url)
     _check_env_gateways(
@@ -899,6 +899,15 @@ def _check_aider_gateway(
     previous = _prior_install("aider", original, receipt)
     if previous is None and original:
         lines, keys = _aider(original)
+        for name in ("ANTHROPIC_API_BASE", "OPENAI_API_BASE"):
+            if env_selects(original, name):
+                raise ValueError(
+                    f"{name} in set-env of the Aider settings selects an existing gateway. "
+                    "Keep that gateway or switch to TokenPak? Nothing was changed. "
+                    "To switch, first review the gateway and its credentials, then remove "
+                    "the existing address yourself and rerun this command."
+                )
+        installed("aider", original, proxy_url)  # Refuses a set-env that it cannot extend.
         for key in ("openai-api-base", "anthropic-api-base"):
             if key in keys:
                 val = lines[keys[key]].split(":", 1)[1].strip()
@@ -1058,79 +1067,71 @@ def _apply_cline(proxy_url: str) -> ApplyResult:
 
 
 def _apply_aider(proxy_url: str) -> ApplyResult:
-    """Write Aider config to ~/.aider.conf.yml (simple key:value YAML).
+    """Write the Aider routes to ~/.aider.conf.yml.
 
-    Aider accepts a yaml config with api-base entries per provider. We only
-    set the base URLs — the user keeps their own API keys in ~/.aider.conf.yml
-    or env vars.
+    ``openai-api-base`` is the setting for OpenAI models. Aider has none for
+    Anthropic, but it hands the variables in ``set-env`` to its provider
+    library, which reads ``ANTHROPIC_API_BASE``. We only set the addresses:
+    the user keeps their own API keys in the file or in the environment.
     """
     conf = Path.home() / ".aider.conf.yml"
-    openai_base = proxy_url.rstrip("/") + "/v1"
-
     bak: Optional[Path] = None
+    changes: list[str] = []
     try:
-        from tokenpak._offline_repair import _bounded, _rollback_hint, _route_input, _write_route
+        from tokenpak._offline_repair import (
+            _bounded,
+            _rollback_hint,
+            _route_input,
+            _write_route,
+            replace_older_aider,
+        )
+        from tokenpak._repair_routes import installed
 
-        original, receipt = _route_input("aider")
         try:
+            if replace_older_aider(
+                proxy_url, lambda raw: _check_aider_gateway(raw, None, proxy_url)
+            ):
+                changes.append("removed the older routes with anthropic-api-base (see the note)")
+            original, receipt = _route_input("aider")
             _check_aider_gateway(original, receipt, proxy_url)
         except ValueError as exc:
-            return ApplyResult(ok=False, summary=str(exc))
-        existing = (original or b"").decode("utf-8")
+            return ApplyResult(ok=False, summary=str(exc), changes=changes)
 
-        newline = "\r\n" if "\r\n" in existing else "\n"
-        # Simple key-rewrite over the YAML text. Aider's config is flat, so we
-        # can safely do top-level line matching for the two keys we manage
-        # without needing a YAML parser. Any key we didn't write is preserved.
-        lines = existing.splitlines() if existing else []
-        managed_keys = {
-            "openai-api-base": openai_base,
-            "anthropic-api-base": proxy_url,
-        }
-        seen: dict[str, int] = {}
-        changes: list[str] = []
-        for i, line in enumerate(lines):
-            if line != line.lstrip():
-                continue
-            for key, val in managed_keys.items():
-                if line.startswith(f"{key}:"):
-                    desired = f"{key}: {val}"
-                    if line != desired:
-                        lines[i] = desired
-                        changes.append(f"set {key}: {_shown(val)}")
-                    seen[key] = i
-                    break
-
-        for key, val in managed_keys.items():
-            if key not in seen:
-                lines.append(f"{key}: {val}")
-                changes.append(f"added {key}: {_shown(val)}")
-
-        if not changes:
+        result = _bounded(installed("aider", original or b"", proxy_url))
+        if result == original:
             existing_bak = _latest_file_backup(conf)
             return ApplyResult(
                 ok=True,
                 summary="Aider already configured — no changes.",
                 backup_path=str(existing_bak) if existing_bak else None,
             )
-
-        result = _bounded((newline.join(lines) + newline).encode())
+        changes += [
+            f"set openai-api-base: {_shown(proxy_url.rstrip('/') + '/v1')}",
+            f"set ANTHROPIC_API_BASE={_shown(proxy_url)} in set-env",
+        ]
         bak = _create_timestamped_backup(conf)
         _write_route("aider", conf, bak, proxy_url, result, original, receipt)
 
-        rollback = _rollback_hint("aider", proxy_url)
         return ApplyResult(
             ok=True,
             summary=f"Updated {conf} ({len(changes)} change{'s' if len(changes) != 1 else ''}). "
-            f"Your API key must still be set (env var or --api-key).",
+            "Your API key must still be set (env var or --api-key). "
+            "An .aider.conf.yml of a project with its own set-env or openai-api-base "
+            "replaces these addresses there."
+            + (
+                " Note: Aider has no setting anthropic-api-base and did not start with it."
+                if len(changes) > 2
+                else ""
+            ),
             changes=changes,
             backup_path=str(bak) if bak else None,
-            rollback_cmd=rollback,
+            rollback_cmd=_rollback_hint("aider", proxy_url),
         )
     except Exception as exc:
         return ApplyResult(
             ok=False,
             summary="Aider apply failed.",
+            changes=changes,
             error=str(exc),
             backup_path=str(bak) if bak else None,
         )
@@ -1351,25 +1352,26 @@ def _preview_cursor(proxy_url: str) -> str:
 
 def _preview_aider(proxy_url: str) -> str:
     conf = Path.home() / ".aider.conf.yml"
+    replaced = None
     try:
-        from tokenpak._offline_repair import _route_input
+        from tokenpak._offline_repair import _route_input, plan_replacement
 
-        original, receipt = _route_input("aider")
-        _check_aider_gateway(original, receipt, proxy_url)
+        replaced = plan_replacement(
+            proxy_url, lambda raw: _check_aider_gateway(raw, None, proxy_url)
+        )
+        if replaced is None:
+            original, receipt = _route_input("aider")
+            _check_aider_gateway(original, receipt, proxy_url)
     except ValueError as exc:
         return f"  Cannot apply — {exc}"
     except Exception:
-        return f"  Will update anthropic-api-base in {conf}"
-    if not conf.exists():
-        return f"  Will create {conf} with anthropic-api-base: {_shown(proxy_url)}"
-    try:
-        for line in conf.read_text(encoding="utf-8").splitlines():
-            if line.strip().startswith("anthropic-api-base:"):
-                current = line.split(":", 1)[1].strip()
-                return f"  File:  {conf}\n  anthropic-api-base: {_shown(current)!r} → {_shown(proxy_url)!r}"
-        return f"  File:  {conf}\n  Will add anthropic-api-base: {_shown(proxy_url)}"
-    except Exception:
-        return f"  Will update anthropic-api-base in {conf}"
+        pass
+    lines = [f"  File:  {conf}" if conf.exists() else f"  Will create {conf}"]
+    if replaced is not None:
+        lines.append("  Will remove the older routes. Aider does not start with anthropic-api-base")
+    lines.append(f"  Will set openai-api-base: {_shown(proxy_url.rstrip('/') + '/v1')}")
+    lines.append(f"  Will set ANTHROPIC_API_BASE={_shown(proxy_url)} in set-env")
+    return "\n".join(lines)
 
 
 def _preview_continue(proxy_url: str) -> str:
@@ -1433,16 +1435,27 @@ def _verify_aider(proxy_url: str) -> tuple[bool, str]:
     if not conf.exists():
         return (False, ".aider.conf.yml not found after apply")
     try:
-        for line in conf.read_text(encoding="utf-8").splitlines():
-            if line.strip().startswith("anthropic-api-base:"):
-                got = line.split(":", 1)[1].strip()
-                if got == proxy_url:
-                    return (True, f"anthropic-api-base={_shown(got)} — proxy route active")
-                return (
-                    False,
-                    f"anthropic-api-base={_shown(got)!r} (expected {_shown(proxy_url)!r})",
-                )
-        return (False, "anthropic-api-base key not found in .aider.conf.yml")
+        import yaml
+
+        settings = yaml.safe_load(conf.read_bytes()) or {}
+        if "anthropic-api-base" in settings:
+            return (
+                False,
+                "Aider does not start with anthropic-api-base in .aider.conf.yml; "
+                "run `tokenpak integrate aider --apply`",
+            )
+        variables = settings.get("set-env") or []
+        found = dict(
+            item.split("=", 1) for item in variables if isinstance(item, str) and "=" in item
+        )
+        for name, got, expected in (
+            ("openai-api-base", settings.get("openai-api-base"), proxy_url.rstrip("/") + "/v1"),
+            ("ANTHROPIC_API_BASE in set-env", found.get("ANTHROPIC_API_BASE"), proxy_url),
+        ):
+            if got != expected:
+                shown = _shown(got) if isinstance(got, str) else "(unset)"
+                return (False, f"{name}={shown!r} (expected {_shown(expected)!r})")
+        return (True, f"OpenAI and Anthropic addresses={_shown(proxy_url)} — proxy route active")
     except Exception as exc:
         return (False, f"verify read failed: {exc}")
 

@@ -331,11 +331,11 @@ def test_r3_b3_interrupted_repair_rejects_inconsistent_counts_and_retains_eviden
         # Both Aider routes remain installed in target.
         current = target.read_bytes()
     else:
-        # Remove openai route, leave anthropic route user-edited (1 unresolved item).
+        # Remove openai route, leave Anthropic route user-edited (1 unresolved item).
         lines = target.read_text(encoding="utf-8").splitlines(keepends=True)
         edited_lines = [
-            "anthropic-api-base: https://user-choice.invalid\n"
-            if line.startswith("anthropic-api-base:")
+            'set-env: ["ANTHROPIC_API_BASE=https://user-choice.invalid"]\n'
+            if line.startswith("set-env:")
             else line
             for line in lines
             if not line.startswith("openai-api-base:")

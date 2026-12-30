@@ -41,7 +41,7 @@ An entry with a comment, quotes, another field or another order is only reported
 
 If you answer Yes, TokenPak makes a backup beside the file (`.bak.` and a number), checks that the file is still the one that it showed, and removes only this entry. All other bytes stay. After that:
 
-- Aider sends the requests directly to the provider, or to the address in `OPENAI_API_BASE` or `ANTHROPIC_API_BASE`. It needs your own provider key.
+- Aider sends the requests directly to the provider, or to the address in `OPENAI_API_BASE` or `ANTHROPIC_API_BASE`. It needs your own provider key. With the line `anthropic-api-base` in its settings, Aider does not start at all (see below).
 - Continue loses the model. If no model stays, add one with your own provider key.
 - No limit of TokenPak applies to these requests, also when TokenPak stays installed.
 
@@ -50,5 +50,28 @@ If you answer No, the route stays. After an uninstall, the client cannot connect
 Without a terminal, and with `--json`, `--dry-run` or `--yes`, nobody is asked and no route changes. The report then lists what to edit. `--yes` confirms the other steps of `tokenpak uninstall`, but never the removal of a route without a receipt. With `--hard --yes` the package is removed and the route stays.
 
 `tokenpak uninstall` does not remove a route that has a receipt. It names the command that does. Run that command before you remove the package.
+
+## Aider does not start: unrecognized arguments --anthropic-api-base
+
+Versions 1.5.1 to 1.39.1 wrote the line `anthropic-api-base: ADDRESS` to `~/.aider.conf.yml`. Aider has no such setting, and stops with this message. This was tested with Aider 0.82.3, 0.86.1 and 0.86.2. TokenPak now writes these two settings, which these Aider versions use for OpenAI and for Anthropic models:
+
+```yaml
+openai-api-base: http://localhost:8766/v1
+set-env: ["ANTHROPIC_API_BASE=http://localhost:8766"]
+```
+
+If you already have a `set-env` list with one item on each line, TokenPak adds its item to the list. If `set-env` has another form, or already names an address, nothing is changed and the message says what to do.
+
+To repair an old file, choose one:
+
+- Keep Aider on TokenPak: `tokenpak integrate aider --apply`. It replaces the old lines if a receipt proves them, or if they have exactly the old form with the usual address or the address that you give with `--proxy-url`. Your other settings stay, and a backup is made.
+- Use Aider without TokenPak: `tokenpak-repair --client aider`. For a route with a receipt, confirm its preview. For a route without a receipt, answer the question.
+- In all other cases, remove the line `anthropic-api-base` yourself.
+
+An `.aider.conf.yml` in a project replaces the settings of your home folder. If it has its own `set-env`, requests to Anthropic models from this project go directly to the provider, without limits by TokenPak. Add the same item there.
+
+## Continue: config.yaml comes first
+
+TokenPak writes its models to `~/.continue/config.json`. Current Continue versions call this file deprecated, and read it only if `~/.continue/config.yaml` does not exist. If both files exist, the TokenPak models in `config.json` have no effect. Add them to `config.yaml` yourself; `tokenpak integrate continue` prints them.
 
 The inventory reports counts for known locations. A skipped store is an unknown. Exit status 1 means a partial or unverified operation. A success for a selected client says nothing about other clients. Verify every dependent client and its settings independently before any decision to stop a proxy.

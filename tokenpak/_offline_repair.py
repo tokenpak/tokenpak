@@ -24,8 +24,12 @@ from ._repair_inventory import _read as _safe_read
 from ._repair_inventory import cursor_settings_path as _default_cursor_settings_path
 from ._repair_inventory import inventory as _inventory
 from ._repair_routes import (
+    _ANTHROPIC,
+    _DEFAULT_ADDRESS,
+    FORMS,
     MAX_MANAGED_ITEMS,
     LocalRoute,
+    _aider,
     has_managed_route,
     installed,
     local_routes,
@@ -158,23 +162,36 @@ def _replace(
         Path(name).unlink(missing_ok=True)
 
 
+def _forms(client: str) -> tuple[int, ...]:
+    return FORMS.get(client, (1,))
+
+
+def _form(client: str, record: dict) -> int:
+    form = record.get("version")
+    if type(form) is not int or form not in _forms(client):
+        raise ValueError("unrecognized recovery record")
+    return form
+
+
 def _entry(
     client: str,
     backup: Path | None,
     proxy_url: str,
     result: bytes,
     target: Path | None = None,
+    form: int | None = None,
 ) -> dict:
     _paths(client, target)
     match = _LOCAL.fullmatch(proxy_url)
     if not match or not 0 < int(match[1]) <= 65535:
         raise ValueError("unqualified address")
     prior = b"" if backup is None else _read(backup)
-    if installed(client, prior, proxy_url) != result:
+    form = form or _forms(client)[-1]
+    if installed(client, prior, proxy_url, form) != result:
         raise ValueError("unrecognized installation")
     return {
         "client": client,
-        "version": 1,
+        "version": form,
         "proxy": proxy_url,
         "backup": backup.name if backup else None,
         "before": _hash(prior),
@@ -193,7 +210,7 @@ def _custom_record(client: str, raw: bytes | None) -> dict | None:
         set(record) != {"client", "version", "state", "backup", "before", "after"}
         or record["client"] != client
         or type(record["version"]) is not int
-        or record["version"] != 1
+        or record["version"] not in _forms(client)
         or not all(isinstance(d, str) and re.fullmatch(r"[a-f0-9]{64}", d) for d in digests)
     ):
         raise ValueError("unrecognized recovery record")
@@ -204,7 +221,7 @@ def _custom_applied(client: str, record: dict, prior: bytes, current: bytes) -> 
     """What the recorded installation wrote, or None if the settings do not name its address."""
     for address in managed_addresses(client, current):
         try:
-            applied = installed(client, prior, address)
+            applied = installed(client, prior, address, _form(client, record))
         except ValueError:
             continue
         if _hash(applied) == record["after"]:
@@ -314,7 +331,7 @@ def _write_route(
                 raise ValueError("unrecognized installation")
             record = {
                 "client": client,
-                "version": 1,
+                "version": _forms(client)[-1],
                 "state": "custom",
                 "backup": backup.name if backup else None,
                 "before": _hash(before or b""),
@@ -378,8 +395,9 @@ def _verified(client: str, record: dict, target: Path | None = None) -> tuple[Pa
     proxy = record.get("proxy")
     if not isinstance(proxy, str) or not _LOCAL.fullmatch(proxy):
         raise ValueError("invalid record")
-    applied = installed(client, prior, proxy)
-    expected = _entry(client, backup, proxy, applied, target=resolved)
+    form = _form(client, record)
+    applied = installed(client, prior, proxy, form)
+    expected = _entry(client, backup, proxy, applied, target=resolved, form=form)
     fields = set(expected)
     max_items = MAX_MANAGED_ITEMS[client]
     state = record.get("state")
@@ -540,7 +558,12 @@ def _inspect(client: str, confirmation: str | None = None, target: Path | None =
         resolved_target, _, applied_bytes = _verified(client, base_record, target=resolved)
         backup_path, _ = _original_backup(resolved_target, base_record)
         expected_entry = _entry(
-            client, backup_path, base_record["proxy"], applied_bytes, target=resolved_target
+            client,
+            backup_path,
+            base_record["proxy"],
+            applied_bytes,
+            target=resolved_target,
+            form=_form(client, base_record),
         )
         core = {k: expected_entry[k] for k in expected_entry if k != "state"}
         max_items = MAX_MANAGED_ITEMS[client]
@@ -663,6 +686,7 @@ def _revert_owned(client: str, target: Path | None = None) -> bool | None:
     return report["status"] == "restored"
 
 
+_BROKEN = f"Aider does not start, because it has no setting with the name {_ANTHROPIC}"
 _NAMES = {"aider": "Aider", "continue": "Continue"}
 
 
@@ -701,7 +725,7 @@ class Unproven:
             else:
                 steps.append(
                     f"{file}: check {entry}. It names a local address, but not in a form that "
-                    "TokenPak wrote. Change it only if you used it for TokenPak"
+                    "versions before 1.39.0 wrote. Change it only if you used it for TokenPak"
                 )
         return steps
 
@@ -790,7 +814,13 @@ def _effect(found: Unproven, route: LocalRoute, *, uninstalling: bool) -> list[s
             f"{provider.upper()}_API_BASE is set, that address is used instead.",
         ]
         if provider == "Anthropic":
-            yes.append("Current Aider versions have no setting with this name and can refuse it.")
+            no = f"If you keep it, {_BROKEN}."
+            if not uninstalling:
+                no += (
+                    " To use Aider with TokenPak, answer No and run "
+                    "`tokenpak integrate aider --apply`, which replaces this line."
+                )
+            return [*yes, no]
     else:
         data = json.loads(found.raw)
         left = len(data["models"]) - 1
@@ -874,7 +904,96 @@ def ask_unproven(found: Unproven, *, uninstalling: bool) -> None:
         print(f"  Removed. Backup: {backup}")
 
 
+def _has_broken_line(raw: bytes) -> bool:
+    try:
+        return _ANTHROPIC in _aider(raw)[1]
+    except ValueError:
+        return False
+
+
+def plan_replacement(
+    proxy_url: str, check: Callable[[bytes], None]
+) -> tuple[bytes, Unproven | None] | None:
+    """Aider settings without the routes of an older form. None if there is no such line.
+
+    Read only. The old line goes only if a record or its exact form proves it, with
+    the usual address or *proxy_url*. `tokenpak-repair` asks about another address.
+    *check* refuses what would be left, before anything is written.
+    """
+    target, receipt = _paths("aider")
+    raw = _read(target) if _plain(target) else b""
+    if not _has_broken_line(raw):
+        return None
+    refuse = (
+        f"{_BROKEN}. TokenPak cannot replace this line safely, because it cannot prove that it "
+        "wrote it, or the routes were edited. Nothing was changed. Remove the line yourself, "
+        "or see `tokenpak-repair --client aider`, and run this command again."
+    )
+    proof = _read(receipt) if _plain(receipt) else None
+    found = None
+    try:
+        if proof is not None and _custom_record("aider", proof) is not None:
+            record = json.loads(proof)
+            _, prior = _original_backup(target, record)
+            applied = _custom_applied("aider", record, prior, raw)
+            if applied is None:
+                raise ValueError
+            result, _, unresolved = restore("aider", prior, applied, raw)
+        elif (
+            proof is None
+            or proof == _json({"state": "superseded", "client": "aider"})
+            or _is_restored("aider", proof)
+        ):
+            found = find_unproven("aider")
+            usual = {f"{_ANTHROPIC}: {url}" for url in (_DEFAULT_ADDRESS, proxy_url)}
+            if found is None or found.problem or not usual & {r.text for r in found.routes}:
+                raise ValueError
+            result, unresolved = raw, 0
+            for route in found.routes:
+                if route.written:
+                    result = without_route("aider", result, route)
+        else:
+            _, _, _, result, _, unresolved = _plan("aider")
+        if unresolved or _has_broken_line(result):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        raise ValueError(refuse) from None
+    check(result)
+    return result, found
+
+
+def replace_older_aider(proxy_url: str, check: Callable[[bytes], None]) -> bool:
+    """Remove the routes of an older form, with a backup. The caller then writes new ones."""
+    plan = plan_replacement(proxy_url, check)
+    if plan is None:
+        return False
+    result, found = plan
+    if found is None:
+        done = bool(_revert_owned("aider"))
+    else:
+        for route in found.routes:
+            if route.written:
+                found.raw, _ = _remove_unproven(found, route)
+        done = True
+    if not done or _read(_paths("aider")[0]) != result:
+        raise ValueError("settings changed during the replacement; run tokenpak-repair")
+    return True
+
+
 def _report_unproven(client: str, report: dict, ask: bool) -> dict:
+    report = _report_routes(client, report, ask)
+    try:
+        target = _paths(client)[0]
+        if client == "aider" and _plain(target) and _has_broken_line(_read(target)):
+            report["note"] = (
+                f"{_BROKEN}. `tokenpak integrate aider --apply` replaces it, if TokenPak wrote it"
+            )
+    except (OSError, ValueError):
+        pass
+    return report
+
+
+def _report_routes(client: str, report: dict, ask: bool) -> dict:
     """Add the local routes without a record to a report, after the questions."""
     found = find_unproven(client)
     if found is None or found.recorded:

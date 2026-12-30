@@ -125,9 +125,11 @@ def written(client, raw):
 @pytest.mark.parametrize("client", RAW)
 def test_each_released_form_is_recognized(client):
     assert written(client, RAW[client]) == KEYS[client]
-    # The installer of today still writes the same entries.
+    # Releases 1.39.0 and 1.39.1 still wrote the same entries.
     for url in (URL, "http://127.0.0.1:9000", "http://localhost:9000/"):
-        assert sorted(written(client, routes.installed(client, b"", url))) == sorted(KEYS[client])
+        assert sorted(written(client, routes.installed(client, b"", url, 1))) == sorted(
+            KEYS[client]
+        )
 
 
 @pytest.mark.parametrize(

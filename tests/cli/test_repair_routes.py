@@ -21,7 +21,7 @@ OWNER = b'{"title": "owned by user", "text": "}, [ \\"models\\":]"}'
     [
         ("aider", b"", 2, False),
         ("aider", b"# mine\r\nmodel: gpt-4o\nopenai-api-base: https://custom.invalid", 2, True),
-        ("aider", b"anthropic-api-base: http://127.0.0.1:8766\n", 1, True),
+        ("aider", b"anthropic-api-base: http://127.0.0.1:8766\n", 2, True),
         ("continue", b"", 3, False),
         ("continue", b' { "models" : [] , "x" : true }\r\n', 3, False),
         ("continue", b'{"models":[' + OWNER + b"," + PREVIOUS + b"]}", 3, True),
