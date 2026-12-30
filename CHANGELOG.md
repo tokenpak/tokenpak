@@ -8,7 +8,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [1.40.1] — 2026-12-30
 
-This is the first published version of 1.40. The tag `v1.40.0` exists, but nobody could install 1.40.0: its release run stopped, because two test files needed FastAPI, which a plain install does not have. 1.40.1 repairs these tests ([#978](https://github.com/tokenpak/tokenpak/pull/978)). The program is the same.
+This is the first published version of 1.40. The tag `v1.40.0` exists, but 1.40.0 was never published: its release run stopped, because two test files needed FastAPI, which a plain install does not have. 1.40.1 repairs these tests ([#978](https://github.com/tokenpak/tokenpak/pull/978)). The program is the same.
 
 TokenPak now needs Python 3.11 or newer. TokenPakGuard knows the context window of the GPT-6 and GPT-5.6 models, counts each hard stop as you wrote it, and refuses a Codex sub-agent at once in place of a hold that nobody can answer.
 
@@ -99,7 +99,7 @@ TokenPak now needs Python 3.11 or newer. TokenPakGuard knows the context window 
 - The handoff of a held request can say "Not selected" although the answer said that it has a task. Name the task yourself in the new session. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
 - `tokenpak start` still says "already routed" when only `OPENAI_BASE_URL` is set for Codex. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
 - The filters for days and status do not change the trace table or its exports. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
-- The [release log](docs/release-log/v1.40.0.md#known-issues) has the full list.
+- The [release log](docs/release-log/v1.40.1.md#known-issues) has the full list.
 
 ### Security
 
