@@ -499,7 +499,7 @@ Only the thread that caused the hold. A thread is the conversation of one agent 
   - Nothing in a sub-agent approves or cancels a hold, also not a `yes` that the lead agent sends to it. The limits (`max=`) and `estimate=on` in its text still count.
   - After an upgrade from an earlier version, a hold that is still open for a sub-agent gets no answer there. It expires, and it stops no other conversation.
   - With another marker or none, the thread has its own holds, as described above.
-- **Claude Code:** a request with `X-Claude-Code-Agent-Id` is from a sub-agent. It is never held for an answer and cannot answer the hold of the main agent.
+- **Claude Code:** a request with `X-Claude-Code-Agent-Id` is from a sub-agent. It is never held for an answer and cannot answer the hold of the main agent. The limits (`max=`) and `estimate=on` in its text count, also in a later text block.
 - **Grants and sub-agents:** a `15m` or `session` grant in the main conversation also covers the sub-agents of the same session on the same model, in Codex and in Claude Code. It releases the context limit only, not a limit in tokens or dollars and not the hard stop. A sub-agent above the `max` of a grant is refused and does not end the grant.
 - **Other clients:** without one of these headers, all requests with the same session ID are one thread. To separate two agents, give each its own `X-TokenPak-Session`. Their session limits are then separate too.
 
