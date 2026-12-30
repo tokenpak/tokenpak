@@ -433,6 +433,7 @@ OFFICIAL = "https://api.openai.com/v1/responses"
 def test_a_count_of_another_server_is_in_no_later_evidence(monkeypatch, tmp_path):
     """The guard finds a count by session and model, also when another server gave it."""
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setenv("TOKENPAK_ESTIMATE_PAIRS", "1")
     first = json.dumps({"input": [say("hello")]}).encode()
     later = json.dumps({"input": [say("hello"), say("hi", "assistant"), say("next")]}).encode()
 
@@ -440,6 +441,7 @@ def test_a_count_of_another_server_is_in_no_later_evidence(monkeypatch, tmp_path
         usage = {"input_tokens": counted}
         before = pairs._Before(session, usage_anchor.counts_of(session), None)
         sent = {**answer(body, model, usage=usage), "target_url": url}
+        pairs.note_count(session, model, usage, "openai", url)
         usage_anchor.record_completed(
             body, model, session, usage, provider="openai", started_at=sent["started_at"]
         )
@@ -461,19 +463,44 @@ def test_a_count_of_another_server_is_in_no_later_evidence(monkeypatch, tmp_path
     assert send(first, OFFICIAL, session="")["target"] == "provider"
 
 
-def test_a_skipped_answer_of_another_server_is_noted_too(monkeypatch, tmp_path):
-    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+@pytest.mark.needs_proxy
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_count_from_before_the_guard_was_on_is_noted(ask, monkeypatch, stream):
+    """The guard keeps the counts of answers while it is off. Then there is no pair."""
+    monkeypatch.setenv("TOKENPAK_ESTIMATE_PAIRS", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", "0")
+    assert ask([say("hello")], counted=9_000, stream=stream)[0] == 200
+    assert rows(ask.folder) == []
+    assert usage_anchor.counts_of(SESSION)
+    monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", "1")
+    monkeypatch.setattr(pairs, "_target", lambda *_: "provider")
+    assert ask([say("hello"), say("hi", "assistant"), say("next")], stream=stream)[0] == 200
+    ask.session = "clean"
+    assert ask([say("hello")], stream=stream)[0] == 200
+    found = [(row["counted_before"], row["target"]) for row in rows(ask.folder)]
+    assert found == [(9_000, "other"), (None, "provider")]
+
+
+@pytest.mark.needs_proxy
+def test_with_the_setting_off_nothing_is_noted_or_looked_at(ask, monkeypatch):
+    looked = []
+    monkeypatch.setattr(pairs, "_target", lambda *given: looked.append(given) or "other")
+    monkeypatch.setattr(pairs, "after", lambda *given, **_: looked.append(given))
+    assert ask([say("hello")])[0] == 200
+    assert usage_anchor.counts_of(SESSION)
+    assert (looked, pairs._mixed) == ([], {})
+    assert not (ask.folder / pairs.FILE).exists()
+
+
+def test_the_notes_are_bounded_and_no_error_leaves(monkeypatch):
+    monkeypatch.setenv("TOKENPAK_ESTIMATE_PAIRS", "1")
     monkeypatch.setattr(pairs, "_MOST_MIXED", 2)
-    body, before = b'{"input": "hello"}', pairs._Before(SESSION, {}, (1, 1, 0, 0))
-    monkeypatch.setattr(pairs, "_MOST_BYTES", 1)
-    pairs.after(before, **answer(body, MODEL))
-    monkeypatch.setattr(pairs, "_MOST_BYTES", 1_000)
-    pairs.after(before, **{**answer(body, MODEL), "target_url": OFFICIAL})
-    assert pairs.flush()
-    assert [row["target"] for row in rows(tmp_path)] == ["other"]
     for number in range(5):
-        pairs.after(pairs._Before(f"s{number}", {}, (1, 1, 0, 0)), **answer(body, MODEL))
-        assert pairs.flush()
+        pairs.note_count(f"s{number}", MODEL, {"input_tokens": 1}, "openai", "http://127.0.0.1:9")
+    assert len(pairs._mixed) == 2
+    pairs.note_count(SESSION, MODEL, None, "openai", "http://127.0.0.1:9")  # No count is kept.
+    monkeypatch.setattr(pairs, "_target", fail)
+    pairs.note_count(SESSION, MODEL, {"input_tokens": 1}, "openai", "http://127.0.0.1:9")
     assert len(pairs._mixed) == 2
 
 

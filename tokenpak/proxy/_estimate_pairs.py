@@ -79,8 +79,8 @@ _lock = threading.Lock()
 _worker: threading.Thread | None = None
 _waiting_bytes = 0
 _skipped = 0
-# Sessions with a model that another server than the provider answered. The guard keeps the
-# counts of 256, so a note outlives the count.
+# Sessions with a model for which the guard kept a count of another server than the provider. It
+# keeps the counts of 256, so a note outlives the count.
 _mixed: dict[int, bool] = {}
 _MOST_MIXED = 4_096
 
@@ -115,6 +115,21 @@ def before(headers: Mapping[str, str], decision: object) -> _Before | None:
         return None
 
 
+def note_count(session: str, model: str, usage: object, provider: str, target_url: str) -> None:
+    """Before the guard keeps a count: note a session and model with one of another server."""
+    try:
+        if not (session and usage and provider in _OFFICIAL and is_enabled()):
+            return
+        with _lock:
+            key = hash((session, model))
+            if _mixed.pop(key, False) or _target(provider, target_url) != "provider":
+                _mixed[key] = True  # The last one now.
+                if len(_mixed) > _MOST_MIXED:
+                    del _mixed[next(iter(_mixed))]
+    except Exception as exc:
+        _log.debug("estimate pairs: not noted: %s", type(exc).__name__)
+
+
 def after(before: _Before, **answer: Any) -> None:
     """Queue the pair of an answered request. ``usage`` None: no complete count came."""
     global _worker, _waiting_bytes, _skipped
@@ -124,13 +139,7 @@ def after(before: _Before, **answer: Any) -> None:
         if job.provider not in _OFFICIAL:
             return
         with _lock:
-            key = hash((before.session, job.model))
-            mixed = _mixed.pop(key, False) or _target(job.provider, job.target_url) != "provider"
-            if mixed and before.session:
-                _mixed[key] = True  # The last one now.
-                if len(_mixed) > _MOST_MIXED:
-                    del _mixed[next(iter(_mixed))]
-                job = replace(job, mixed=True)
+            job = replace(job, mixed=hash((before.session, job.model)) in _mixed)
             if _waiting_bytes + len(job.body) > _MOST_BYTES or _jobs.full():
                 _skipped += 1
                 return

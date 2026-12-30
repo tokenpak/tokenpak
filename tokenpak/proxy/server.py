@@ -6704,10 +6704,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         ):
                             if not is_streaming or sse_observation_buffer:
                                 _response_completed = True
+                            _anchor_session = _resolve_session_id(self.headers, "")
+                            _estimate_pairs.note_count(
+                                _anchor_session,
+                                _sg_admit_model,
+                                provider_usage_object,
+                                _usage_parser_provider,
+                                target_url,
+                            )
                             record_completed(
                                 _sg_anchor_body,
                                 _sg_admit_model,
-                                _resolve_session_id(self.headers, ""),
+                                _anchor_session,
                                 provider_usage_object,
                                 provider=_usage_parser_provider,
                                 started_at=t0,
