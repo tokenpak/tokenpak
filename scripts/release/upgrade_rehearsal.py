@@ -267,15 +267,13 @@ class Rehearsal:
         with closing(sqlite3.connect(path, uri=True)) as db:
             return dict(db.execute("SELECT session_id, status FROM pending_requests"))
 
-    def hold_records(self) -> dict[str, tuple]:
-        """Each hold by its ID: status, end, session and the digest of the held request."""
+    def hold_records(self) -> dict[str, dict]:
+        """Each hold by its ID, with every column that the table has."""
         path = (self.state / "spend_guard.db").as_uri() + "?mode=ro"
-        what = "pending_id, status, expires_at, session_id, request_hash, raw_request_blob"
         with closing(sqlite3.connect(path, uri=True)) as db:
-            return {
-                key: (*rest, hashlib.sha256(body or b"").hexdigest())
-                for key, *rest, body in db.execute(f"SELECT {what} FROM pending_requests")
-            }
+            db.row_factory = sqlite3.Row
+            rows = map(dict, db.execute("SELECT * FROM pending_requests"))
+            return {row["pending_id"]: row for row in rows}
 
     def replace_database(self) -> str:
         """Put an identical copy of the database of the guard in the place of the file."""
@@ -366,6 +364,21 @@ class Rehearsal:
         # Only a process of this environment has this file.
         assert self.pid and (self.work / "started" / str(self.pid)).is_file()
         os.kill(self.pid, signal.SIGTERM if WINDOWS else signal.SIGKILL)  # Both end it at once.
+
+
+def expired(hold: dict) -> dict:
+    """This open hold after its time is over: the proxy removes the held request and its route."""
+    kept = ("x-tokenpak-agent", "x-tokenpak-fleet", "thread-id")
+    headers = json.loads(hold["raw_request_headers"])
+    return {
+        **hold,
+        "status": "expired",
+        "raw_request_blob": b"",
+        "raw_request_headers": json.dumps({k: v for k, v in headers.items() if k.lower() in kept}),
+        "target_url": "",
+        "held_route": "",
+        "block_response": None,
+    }
 
 
 class Hold:
@@ -626,13 +639,16 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
     def only_report(*command: str, code: int | None = 0) -> str:
         """What the command would do. It changes no file and no hold, and leaves the proxy alone."""
         before, holds = r.files(), r.hold_records()
-        assert "pending" in {status for status, *_ in holds.values()}, "no hold is open"
+        assert "pending" in {hold["status"] for hold in holds.values()}, "no hold is open"
         text = r.run(*command, code=code)
         after, left = r.files(), r.hold_records()
         assert left.keys() == holds.keys(), "the command added or removed a hold"
         for key, hold in holds.items():
-            # The proxy itself ends a hold when its time is over.
-            assert left[key] == hold or hold[1] <= time.time(), "the command changed a hold"
+            if hold["status"] == "pending" and hold["expires_at"] <= time.time():
+                if left[key]["status"] == "expired":  # The proxy did this, not the command.
+                    hold = expired(hold)
+            fields = [name for name in hold | left[key] if hold.get(name) != left[key].get(name)]
+            assert not fields and hold.keys() == left[key].keys(), f"changed in a hold: {fields}"
         changed = [name for name in before | after if before.get(name) != after.get(name)]
         assert not changed, f"changed: {changed}"
         assert r.health()["pid"] == r.pid, "this is another proxy"
@@ -680,7 +696,8 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
             error = json.loads(answer)["error"]
             assert error["type"] == "tokenpak_spend_guard_blocked", error["type"]
             hold = r.hold_records().get(error["pending_id"])
-            assert hold and hold[0] == "pending", "this answer has no open hold"
+            assert hold and hold["status"] == "pending", "this answer has no open hold"
+            assert hold["session_id"] == name, "this is the hold of another session"
             handoff = error.get("handoff") or {}
             return milliseconds, bool(handoff.get("recommended"))
 

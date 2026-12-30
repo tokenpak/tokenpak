@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from scripts.release import upgrade_rehearsal as script
+from tokenpak.proxy.tokenpak_guard import pending
 
 
 @pytest.fixture
@@ -99,6 +100,20 @@ def no_bodies(monkeypatch):
     monkeypatch.setattr(script.Provider, "bodies", [])
 
 
+def _hold(**fields):
+    return {
+        "status": "pending",
+        "expires_at": float("inf"),
+        "raw_request_blob": b"body",
+        "raw_request_headers": '{"thread-id": "t", "accept": "json"}',
+        "target_url": "http://127.0.0.1:1",
+        "held_route": '["route"]',
+        "block_response": b"402",
+        "projected_tokens": 5,
+        **fields,
+    }
+
+
 class _World(script.Rehearsal):
     """A small TokenPak in memory, with real files. One ``fault`` in one ``step`` breaks it."""
 
@@ -109,6 +124,7 @@ class _World(script.Rehearsal):
         self.site = work / "site"
         self.live, self.next, self.requests = {}, 100, set()
         self.holds, self.saved = {}, {}
+        self.route = '["the held route"]'
 
     def check(self, name, action):
         self.current = name
@@ -130,6 +146,8 @@ class _World(script.Rehearsal):
             (self.home / "notes.txt").write_text("changed")
         if self.broken("a report that deletes holds"):
             self.holds.clear()
+        if self.broken("a report that clears the route"):
+            self.route = ""
         if self.broken("a report that ends holds"):
             self.holds = {name: ("discarded", body) for name, (_, body) in self.holds.items()}
         if "pip install" in text:
@@ -197,8 +215,14 @@ class _World(script.Rehearsal):
         return "\n".join(lines)
 
     def hold_records(self):
-        never = float("inf")
-        return {str(hash(body)): (status, never) for status, body in self.holds.values()}
+        rows = {}
+        for session, (status, body) in self.holds.items():
+            if self.broken("hold of another session"):
+                session = "another"
+            key = str(hash(body))
+            rows[key] = _hold(pending_id=key, session_id=session, status=status)
+            rows[key]["held_route"] = self.route
+        return rows
 
     def _transfer(self, command, code):
         (session,) = (s for s, (_, body) in self.holds.items() if command[4] == str(hash(body)))
@@ -465,11 +489,19 @@ FAULTS = [
         (
             "time to the first hold, handoff preference confirm",
             "time to the first hold, handoff preference advise",
-        ): ("no restart", "no hold", "early delivery", "hard block", "not kept"),
+        ): (
+            "no restart",
+            "no hold",
+            "early delivery",
+            "hard block",
+            "not kept",
+            "hold of another session",
+        ),
         ("tokenpak-repair: a report without open routes, no change",): (
             "no inventory",
             "a report that deletes holds",
             "a report that ends holds",
+            "a report that clears the route",
             "no tokenpak-repair",
             "open item",
             "not verified",
@@ -483,6 +515,7 @@ FAULTS = [
             "the soft mode with the hard steps",
             "a report that deletes holds",
             "a report that ends holds",
+            "a report that clears the route",
             "a report that writes",
         ),
         (
@@ -542,32 +575,76 @@ def test_the_result_says_that_no_real_client_was_used(run, capsys):
     assert "plain HTTP client" in capsys.readouterr().out
 
 
-def test_a_hold_that_ends_in_time_is_no_change_by_the_command(tmp_path, monkeypatch):
-    """The proxy ends it. A hold that still has time must stay as it was."""
+@pytest.mark.parametrize(
+    ("change", "result"),
+    [
+        ({}, "passed"),
+        (None, "passed"),  # The proxy did not come to it yet.
+        ({"projected_tokens": 6}, "failed"),
+        ({"held_route": '["another"]'}, "failed"),
+        ({"raw_request_headers": "{}"}, "failed"),
+        ({"status": "discarded"}, "failed"),
+        ({"new_column": 1}, "failed"),
+    ],
+)
+def test_only_the_end_of_its_time_may_change_a_hold(tmp_path, monkeypatch, change, result):
     records = _World.hold_records
-    ended = script.time.time() - 1
+    old = _hold(expires_at=script.time.time() - 1)
+    new = old if change is None else {**script.expired(old), **change}
 
     def with_an_old_one(world):
-        world.looks = getattr(world, "looks", 0) + 1
-        status = "pending" if world.looks % 2 else "expired"
-        return {**records(world), "old": (status, ended)}
+        world.looks = getattr(world, "looks", 0) + ("report" in world.current)
+        return {**records(world), "old": new if world.looks == 2 else old}
 
     monkeypatch.setattr(_World, "hold_records", with_an_old_one)
     checks = _rehearse(tmp_path, monkeypatch)
-    assert {e["result"] for e in checks.values()} == {"passed"}
+    report = checks["tokenpak-repair: a report without open routes, no change"]
+    assert report["result"] == result, report
 
 
-def test_the_records_of_the_holds_name_the_held_request(tmp_path):
+def test_a_damaged_hold_that_the_proxy_did_not_end_is_a_change(tmp_path, monkeypatch):
+    records = _World.hold_records
+    old = _hold(expires_at=script.time.time() - 1)
+
+    def with_an_old_one(world):
+        world.looks = getattr(world, "looks", 0) + ("report" in world.current)
+        return {**records(world), "old": {**old, "projected_tokens": world.looks}}
+
+    monkeypatch.setattr(_World, "hold_records", with_an_old_one)
+    checks = _rehearse(tmp_path, monkeypatch)
+    report = checks["tokenpak-repair: a report without open routes, no change"]
+    assert report["detail"] == "AssertionError: changed in a hold: ['projected_tokens']"
+
+
+def test_the_expected_end_of_a_hold_is_that_of_the_product(tmp_path):
+    """The real store: each column of the table is read, and the sweep changes what we expect."""
     world = script.Rehearsal(tmp_path, 1)
+    path = world.state / "spend_guard.db"
     world.state.mkdir()
-    names = "pending_id, status, expires_at, session_id, request_hash, raw_request_blob"
-    with script.closing(script.sqlite3.connect(world.state / "spend_guard.db")) as db, db:
-        db.execute(f"CREATE TABLE pending_requests ({names})")
-        db.execute("INSERT INTO pending_requests VALUES ('a', 'pending', 5, 's', 'h', x'00')")
-        db.execute("INSERT INTO pending_requests VALUES ('b', 'consumed', 5, 's', 'h', NULL)")
-    first = world.hold_records()
-    assert first["a"][:4] == ("pending", 5, "s", "h") and first["a"] != first["b"]
-    assert first["a"][4] == hashlib.sha256(b"\0").hexdigest()
+    store = pending.PendingStore(str(path))
+    route = pending.HELD_ROUTE.set('["http://127.0.0.1:1/v1", "http://127.0.0.1:1/v1", {}]')
+    try:
+        hold = store.store(
+            body=b'{"model": "m", "messages": [{"role": "user", "content": "hi"}]}',
+            headers={"Thread-Id": "t", "x-tokenpak-agent": "a", "accept": "json"},
+            session_id="s",
+            target_url="http://127.0.0.1:1/v1",
+            provider="anthropic",
+            model="m",
+            projected_tokens=5,
+            projected_cost_usd=0.5,
+            block_response_builder=lambda _: b"402",
+        )
+        with script.closing(script.sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE pending_requests SET expires_at = 5")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(pending_requests)")}
+        before = world.hold_records()[hold.pending_id]
+        assert before.keys() == columns and before["held_route"]
+        assert store.expire_old() == 1
+        assert world.hold_records()[hold.pending_id] == script.expired(before)
+    finally:
+        pending.HELD_ROUTE.reset(route)
+        pending.reset_schema_cache_for_testing()
 
 
 def _database(tmp_path):
