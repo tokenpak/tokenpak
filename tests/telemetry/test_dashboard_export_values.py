@@ -142,6 +142,68 @@ def test_each_export_has_the_stored_values(client):
         assert one["timestamp"] == rows[key]["timestamp"] == shown
 
 
+@pytest.mark.parametrize(
+    ("sent", "expected"),
+    [
+        ({"input_tokens": 1200}, [1200, None]),
+        ({"output_tokens": 300}, [None, 300]),
+        ({"input_tokens": 1200, "output_tokens": 0}, [1200, 0]),
+        ({"input_tokens": 0, "output_tokens": 300}, [0, 300]),
+        ({"input_tokens": 0, "output_tokens": 0}, [0, 0]),
+        ({"input_tokens": 0}, [0, None]),
+        ({"input_tokens": 1200, "output_tokens": None}, [1200, None]),
+        ({"input": 7}, [7, None]),
+        ({"input": 7, "output": 0}, [7, 0]),
+        ({}, [None, None]),
+    ],
+)
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "other"])
+def test_a_count_that_the_client_did_not_send_is_missing(client, provider, sent, expected):
+    if provider == "openai":
+        names = {"input_tokens": "prompt_tokens", "output_tokens": "completion_tokens"}
+        sent = {names.get(key, key): value for key, value in sent.items()}
+    if provider == "anthropic" and "input" in sent:
+        # The ingest does not read these names for this provider, so it stores no count.
+        expected = [None, 0 if "output" in sent else None]
+    events = [{**event("one", usage=sent), "provider": provider}]
+    answer = client.post("/v1/telemetry/ingest", json={"events": events}).json()
+    if answer["processed"] != 1:
+        assert None in sent.values()  # The ingest does not take a null.
+        return
+    one = client.get("/dashboard/export/trace/one").json()["trace"]
+    (listed,) = [
+        row
+        for row in client.get("/dashboard/export/json").json()["data"]
+        if row["trace_id"] == "one"
+    ]
+    row = from_csv(client)["one"]
+    assert [one["tokens"]["raw_input"], one["tokens"]["output"]] == expected
+    assert listed == one
+    cells = ["" if value is None else str(value) for value in expected]
+    assert [row["raw_input_tokens"], row["output_tokens"]] == cells
+
+
+@pytest.mark.parametrize("raw", ["", "no json", "[0]", "[" * 100_000, '{"input_tokens": {}}'])
+def test_a_damaged_usage_record_does_not_stop_an_export(client, storage, raw):
+    storage._conn.execute(
+        "UPDATE tp_usage SET provider_usage_raw = ? WHERE trace_id = 'free'", (raw,)
+    )
+    storage._conn.commit()
+    assert flat(client.get("/dashboard/export/trace/free").json()["trace"])[:3] == [40, None, None]
+
+
+def test_a_baseline_that_is_not_stored_is_missing(client, storage):
+    storage.insert_trace(
+        TelemetryEvent(trace_id="part", request_id="r", ts=NOW, provider="openai", model="m"),
+        Usage(trace_id="part", input_billed=60, output_billed=9),
+        Cost(trace_id="part", cost_total=0.5, savings_total=0.25),
+    )
+    one = client.get("/dashboard/export/trace/part").json()["trace"]
+    assert one["cost"] == {"baseline": None, "actual": 0.5, "savings": 0.25, "savings_pct": None}
+    row = from_csv(client)["part"]
+    assert [row[name] for name in COLUMNS[7:11]] == ["", "0.5", "0.25", ""]
+
+
 def test_an_unknown_trace_has_no_export(client):
     answer = client.get("/dashboard/export/trace/none")
     assert (answer.status_code, answer.json()) == (404, {"error": "Trace not found"})

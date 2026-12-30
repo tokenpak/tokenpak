@@ -49,6 +49,11 @@ tokenpak cost --month --json > costs.json
 CSV contains rows and JSON contains a summary. Check `available` before using
 `spent_usd`. Review identifying details before sharing either file.
 
+The CSV and JSON exports of the dashboard have the stored values. A value that
+nobody stored is empty in CSV and `null` in JSON, also the baseline and the
+savings percentage. The FinOps page always shows a baseline: it calculates the
+actual cost plus the savings.
+
 ---
 
 ## Savings Reports

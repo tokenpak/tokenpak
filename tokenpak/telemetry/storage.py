@@ -860,7 +860,8 @@ class TelemetryDB:
 
         where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
         more = """,
-            u.usage_source,
+            CASE WHEN u.input_billed AND u.output_billed THEN NULL
+                 ELSE u.provider_usage_raw END AS usage_raw,
             c.cost_source,
             c.baseline_cost,
             c.actual_input_tokens,

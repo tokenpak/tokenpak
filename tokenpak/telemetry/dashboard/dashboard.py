@@ -27,6 +27,7 @@ __all__ = (
 
 import asyncio
 import hmac
+import json
 import logging
 import os
 import sqlite3
@@ -1212,6 +1213,29 @@ def _number(value: object) -> Optional[float]:
     return None
 
 
+#: What the clients call the two counts of a request.
+_SENT_INPUT = ("input_tokens", "prompt_tokens", "input")
+_SENT_OUTPUT = ("output_tokens", "completion_tokens", "output")
+
+
+def _token_counts(row: Mapping[str, object]) -> tuple[object, object]:
+    """Input and output. A stored 0 counts only if the client sent it, else it is None."""
+    counts = row.get("input_billed"), row.get("output_billed")
+    if all(counts):
+        return counts
+    try:
+        sent = json.loads(str(row.get("usage_raw")))
+    except (ValueError, RecursionError):
+        sent = None
+    if not isinstance(sent, dict):
+        sent = {}
+    first, second = (
+        count or (0 if any(_number(sent.get(name)) == 0 for name in names) else None)
+        for count, names in zip(counts, (_SENT_INPUT, _SENT_OUTPUT))
+    )
+    return first, second
+
+
 def _format_trace_for_export(row: Mapping[str, object]) -> ExportTrace:
     """Convert a row of ``list_traces(for_export=True)``, without a secret in its names.
 
@@ -1220,9 +1244,7 @@ def _format_trace_for_export(row: Mapping[str, object]) -> ExportTrace:
     row = _redact_export_row(row)
 
     # The same numbers as "Raw Tok", "Out Tok", "Actual $" and "Savings $" on the audit page.
-    raw_input, output = row.get("input_billed"), row.get("output_billed")
-    if not raw_input and not output and row.get("usage_source") == "unknown":
-        raw_input = output = None
+    raw_input, output = _token_counts(row)
     actual = _number(row.get("actual_cost"))
     # A recalculation of the costs does not change the total that the page shows.
     if not actual and (
@@ -1231,11 +1253,8 @@ def _format_trace_for_export(row: Mapping[str, object]) -> ExportTrace:
         actual = None
     savings = _number(row.get("savings_total"))
     baseline = _number(row.get("baseline_cost")) or None
-    if baseline is None:
-        if not savings:
-            savings = None  # Without a baseline, nobody calculated it.
-        elif actual is not None:
-            baseline = actual + savings  # As on the FinOps page.
+    if baseline is None and not savings:
+        savings = None  # Without a baseline, nobody calculated it.
     percent = savings / baseline * 100 if savings is not None and baseline else None
 
     def rounded(value: Optional[float], digits: int = 4) -> Optional[float]:
