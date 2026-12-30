@@ -23,7 +23,7 @@ class CompressionPolicy:
 
     Fields:
     - ``recipe_ids``: ordered list of compression recipe identifiers to
-      apply (e.g. ``["gen-filler-phrase-removal"]``). Empty = no compression.
+      apply (e.g. ``["gen-whitespace-normalization"]``). Empty = no compression.
     - ``target_ratio``: desired compression ratio (0.0–1.0). ``None`` means
       "apply recipe defaults".
     - ``protected_span_types``: content categories that MUST be preserved

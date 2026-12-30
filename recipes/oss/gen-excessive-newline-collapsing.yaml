@@ -1,14 +1,11 @@
 name: gen-excessive-newline-collapsing
 category: general
-description: Collapse 3+ consecutive blank lines down to 2.
+description: 'Reduce 2 or more blank lines to 1, also inside strings and code blocks; this saves very little.'
 pattern:
   match: any
 action:
   operations:
   - type: regex_replace
-    pattern: \n{3,}
-    replacement: '
-
-
-      '
+    pattern: '(\r?\n)(?:\r?\n){2,}'
+    replacement: '\1\1'
   compression_hint: 0.05

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from tokenpak.compression.recipes import CompressionRecipeEngine
+from tokenpak.compression.recipes import _REMOVED_UNSAFE_RECIPES, CompressionRecipeEngine
 from tokenpak.services.optimization.route_recipe_policy import (
     DEFAULT_POLICIES,
     RouteClass,
@@ -21,14 +21,6 @@ def _no_user_recipes(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "route", [RouteClass.STATUS_CHECK, RouteClass.SUMMARIZATION, RouteClass.RESEARCH]
-)
-def test_prose_routes_resolve_the_filler_recipe(route):
-    recipes = select_recipes(DEFAULT_POLICIES[route], engine=CompressionRecipeEngine())
-    assert [r.name for r in recipes] == ["gen-filler-phrase-removal"]
-
-
-@pytest.mark.parametrize(
     "route",
     [
         RouteClass.GIT_DIFF_REVIEW,
@@ -39,6 +31,9 @@ def test_prose_routes_resolve_the_filler_recipe(route):
         RouteClass.SHELL_COMMAND_ANALYSIS,
         RouteClass.CONFIGURATION_INSPECTION,
         RouteClass.DOCUMENTATION_GENERATION,
+        RouteClass.STATUS_CHECK,
+        RouteClass.SUMMARIZATION,
+        RouteClass.RESEARCH,
     ],
 )
 def test_routes_without_a_shipped_recipe_leave_the_text_unchanged(route):
@@ -49,10 +44,26 @@ def test_routes_without_a_shipped_recipe_leave_the_text_unchanged(route):
     assert apply_policy(text, route_class=route, engine=engine).text == text
 
 
-def test_every_default_policy_recipe_is_bundled():
+@pytest.mark.parametrize(
+    "route", [RouteClass.STATUS_CHECK, RouteClass.SUMMARIZATION, RouteClass.RESEARCH]
+)
+def test_prose_routes_apply_an_own_recipe_with_the_removed_name(route, tmp_path):
+    (tmp_path / "recipes").mkdir()
+    (tmp_path / "recipes" / "own.yaml").write_text(
+        "name: gen-filler-phrase-removal\ncategory: general\ndescription: Own\n"
+        "pattern: {match: any}\naction: {operations: [{type: remove_filler_phrases}]}\n",
+        encoding="utf-8",
+    )
+    result = apply_policy(
+        "Please note that hello", route_class=route, engine=CompressionRecipeEngine()
+    )
+    assert result.text == "hello"
+
+
+def test_every_default_policy_recipe_is_bundled_or_was_removed():
     engine = CompressionRecipeEngine()
     engine.load_from_dir()  # only the bundled recipes
-    bundled = set(engine.list_recipes())
+    bundled = set(engine.list_recipes()) | _REMOVED_UNSAFE_RECIPES
     missing = {
         route: sorted(set(policy.recipe_names) - bundled)
         for route, policy in DEFAULT_POLICIES.items()

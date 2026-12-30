@@ -1,17 +1,14 @@
 name: gen-whitespace-normalization
 category: general
-description: 'Normalize excessive whitespace: collapse multiple spaces/tabs to one, trim trailing whitespace from lines.'
+description: 'Reduce repeated spaces and tabs inside a line to the first one and remove them at the end of a line; indentation stays, but strings, tables and Markdown line breaks can change.'
 pattern:
   match: any
 action:
   operations:
   - type: regex_replace
-    pattern: '[ \t]+'
-    replacement: ' '
-    scope: inline
-  - type: regex_replace
-    pattern: '[ \t]+$'
+    pattern: '(?m)(?<![ \t])[ \t]+(?=\r?$)'
     replacement: ''
-    scope: line
-    flags: multiline
+  - type: regex_replace
+    pattern: '(?<=\S)([ \t])[ \t]+'
+    replacement: '\1'
   compression_hint: 0.05

@@ -10146,7 +10146,7 @@ def _build_demo_parser(sub: Subparsers) -> None:
     p_rlist.add_argument(
         "--category",
         default=None,
-        help="Filter by category (common_patterns, config, general, go, javascript, python, rust)",
+        help="Filter by category (common_patterns, config, general, python)",
     )
     p_rlist.set_defaults(func=cmd_recipe_list)
 
@@ -10229,12 +10229,12 @@ def _build_demo_parser(sub: Subparsers) -> None:
     p_demo.add_argument(
         "--list",
         action="store_true",
-        help="List the 21 baked-in recipes, plus any custom recipes you have added",
+        help="List the 10 baked-in recipes, plus any custom recipes you have added",
     )
     p_demo.add_argument(
         "--category",
         default=None,
-        help="Filter by category (common_patterns, config, general, go, javascript, python, rust)",
+        help="Filter by category (common_patterns, config, general, python)",
     )
     p_demo.add_argument("--recipe", default=None, help="Show details for a specific recipe by name")
     p_demo.add_argument("--file", default=None, help="Show which recipes match a given file path")
@@ -10588,7 +10588,7 @@ def cmd_recipe_create(args: CommandArgs) -> None:
             category=args.category or "general",
             description=args.description or "",
             match_mode=args.match_mode or "extension",
-            ext=args.ext or "txt",
+            ext="txt" if args.ext is None else args.ext,
             domain_example=args.domain_example,
         )
     except RecipeValidationError as exc:

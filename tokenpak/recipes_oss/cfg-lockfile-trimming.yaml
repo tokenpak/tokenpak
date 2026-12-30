@@ -1,6 +1,6 @@
 name: cfg-lockfile-trimming
 category: config
-description: Compact dependency lock files and shorten integrity hashes — lock files are reference context, never editable content.
+description: 'Compact a dependency lock file; hashes, commit IDs, comment lines and blank lines are lost, so it cannot be used to install.'
 pattern:
   match: filename
   filenames:
@@ -23,7 +23,7 @@ action:
     pattern: '\b[a-f0-9]{40,}\b'
     replacement: '…'
   - type: regex_replace
-    pattern: '(?m)^\s*#.*$\n?'
+    pattern: '(?m)^[ \t]*#.*$\n?'
     replacement: ''
   - type: remove_empty_lines
     max_consecutive: 1

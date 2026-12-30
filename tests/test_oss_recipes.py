@@ -27,6 +27,7 @@ from tokenpak.compression.recipe_sdk import RecipeSDK, RecipeValidationError, _a
 from tokenpak.compression.recipes import (
     _OSS_RECIPES_DIR,
     _REMOVED_RECIPES,
+    _REMOVED_UNSAFE_RECIPES,
     CompressionRecipe,
     CompressionRecipeEngine,
 )
@@ -61,11 +62,11 @@ def test_recipes_dir_is_the_directory_the_loader_reads():
 
 def test_shipped_yaml_file_count():
     files = list(RECIPES_DIR.glob("*.yaml")) + list(RECIPES_DIR.glob("*.yml"))
-    assert len(files) == 21, f"Expected 21 recipe files, found {len(files)}"
+    assert len(files) == 10, f"Expected 10 recipe files, found {len(files)}"
 
 
 def test_engine_loads_all_shipped_recipes(engine):
-    assert len(engine.list_recipes()) == 21
+    assert len(engine.list_recipes()) == 10
 
 
 def _recipe_bytes(root: Path) -> dict[str, bytes]:
@@ -114,7 +115,7 @@ def test_no_duplicate_names(engine):
 
 def test_summary_total(engine):
     s = engine.summary()
-    assert s["total"] == 21
+    assert s["total"] == 10
 
 
 def _write_user_recipe(path: Path, *, name: str, ext: str = ".user") -> None:
@@ -145,7 +146,7 @@ def test_default_engine_loads_tokenpak_home_recipes(tmp_path, monkeypatch):
     eng = CompressionRecipeEngine()
 
     assert "zz-user-local" in eng.list_recipes()
-    assert len(eng.list_recipes()) == 22
+    assert len(eng.list_recipes()) == 11
     assert "zz-user-local" in [r.name for r in eng.recipes_for_file("sample.zz")]
 
 
@@ -172,15 +173,11 @@ def test_user_recipes_shadow_packaged_names(tmp_path, monkeypatch):
 
 
 def test_category_general_count(engine):
-    assert len(engine.by_category("general")) == 5
+    assert len(engine.by_category("general")) == 2
 
 
 def test_category_python_count(engine):
-    assert len(engine.by_category("python")) == 3
-
-
-def test_category_javascript_count(engine):
-    assert len(engine.by_category("javascript")) == 3
+    assert len(engine.by_category("python")) == 2
 
 
 def test_category_config_count(engine):
@@ -188,15 +185,7 @@ def test_category_config_count(engine):
 
 
 def test_category_common_patterns_count(engine):
-    assert len(engine.by_category("common_patterns")) == 6
-
-
-def test_category_go_count(engine):
-    assert len(engine.by_category("go")) == 1
-
-
-def test_category_rust_count(engine):
-    assert len(engine.by_category("rust")) == 1
+    assert len(engine.by_category("common_patterns")) == 4
 
 
 def test_categories_cover_every_shipped_recipe(engine):
@@ -204,10 +193,7 @@ def test_categories_cover_every_shipped_recipe(engine):
         "common_patterns",
         "config",
         "general",
-        "go",
-        "javascript",
         "python",
-        "rust",
     ]
 
 
@@ -220,13 +206,6 @@ def test_gen_whitespace_normalization_exists(engine):
     assert r.match_mode == "any"
 
 
-def test_gen_filler_phrase_removal_has_operation(engine):
-    r = engine.get_recipe("gen-filler-phrase-removal")
-    assert r is not None
-    ops = r.operations
-    assert any(op.get("type") == "regex_replace" for op in ops)
-
-
 # ─── PYTHON recipes ──────────────────────────────────────────────────────────
 
 
@@ -235,9 +214,6 @@ def test_py_docstring_to_signature_matches_py(engine):
     assert r is not None
     assert r.matches(filename="models.py")
     assert not r.matches(filename="index.html")
-
-
-# ─── JAVASCRIPT recipes ───────────────────────────────────────────────────────
 
 
 # ─── CONFIG recipes ───────────────────────────────────────────────────────────
@@ -251,14 +227,6 @@ def test_cp_html_to_text_matches_html(engine):
     assert r is not None
     assert r.matches(filename="index.html")
     assert r.matches(filename="page.htm")
-
-
-def test_js_console_log_removal_matches_js_ts(engine):
-    r = engine.get_recipe("js-console-log-removal")
-    assert r is not None
-    assert r.matches(filename="app.js")
-    assert r.matches(filename="app.ts")
-    assert not r.matches(filename="app.py")
 
 
 def test_cfg_toml_matches_toml(engine):
@@ -284,8 +252,9 @@ def test_every_shipped_operation_is_carried_out(engine):
 
 
 def test_removed_recipes_are_not_shipped(engine):
-    assert len(_REMOVED_RECIPES) == 36
-    assert not _REMOVED_RECIPES & set(engine.list_recipes())
+    assert len(_REMOVED_RECIPES) == 36 and len(_REMOVED_UNSAFE_RECIPES) == 10
+    assert not (_REMOVED_RECIPES | _REMOVED_UNSAFE_RECIPES) & set(engine.list_recipes())
+    assert "gen-long-url-shortening" not in engine.list_recipes()
 
 
 def test_demo_explains_a_removed_recipe(capsys, monkeypatch, tmp_path):
@@ -293,6 +262,8 @@ def test_demo_explains_a_removed_recipe(capsys, monkeypatch, tmp_path):
     monkeypatch.setattr(recipes, "_oss_engine", None)
     for name, expected in (
         ("cp-git-diff-compression", "no longer included in TokenPak"),
+        ("js-console-log-removal", "js-console-log-removal.yaml at the tag v1.39.1"),
+        ("gen-long-url-shortening", "it left most files unchanged. The old file is"),
         ("no-such-recipe", "Recipe 'no-such-recipe' not found."),
     ):
         args = _cli_core.build_parser().parse_args(["demo", "--recipe", name])
@@ -300,16 +271,17 @@ def test_demo_explains_a_removed_recipe(capsys, monkeypatch, tmp_path):
         assert expected in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("name", ["cp-git-diff-compression", "cp-base64-truncation"])
 @pytest.mark.parametrize("action", ["validate", "test", "benchmark"])
-def test_sdk_explains_a_removed_recipe_file(action):
+def test_sdk_explains_a_removed_recipe_file(action, name):
     with pytest.raises(RecipeValidationError, match="File not found.*no longer included"):
-        getattr(RecipeSDK(), action)(RECIPES_DIR / "cp-git-diff-compression.yaml")
+        getattr(RecipeSDK(), action)(RECIPES_DIR / f"{name}.yaml")
 
 
-def test_own_recipe_may_use_a_removed_name(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["cp-git-diff-compression", "gen-filler-phrase-removal"])
+def test_own_recipe_may_use_a_removed_name(tmp_path, monkeypatch, name):
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
     (tmp_path / "recipes").mkdir()
-    name = "cp-git-diff-compression"
     _write_user_recipe(tmp_path / "recipes" / f"{name}.yaml", name=name)
     recipe = CompressionRecipeEngine().get_recipe(name)
     assert recipe is not None and recipe.category == "user"

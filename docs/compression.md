@@ -66,7 +66,7 @@ The segmentizer classifies message content into typed blocks:
 | `json` | JSON objects/arrays | Schema + sampling |
 | `tool_call` | Tool use / function calls | Keep as-is |
 | `tool_result` | Tool outputs | Truncation |
-| `system` | System prompt | Recipe-based |
+| `system` | System prompt | No recipe; the instruction table can replace a repeated prompt with a short mark |
 | `text` | Plain prose | Token filtering |
 
 Each segment carries metadata: estimated token count, language (for code), and priority score.
@@ -75,27 +75,8 @@ Each segment carries metadata: estimated token count, language (for code), and p
 
 ### Stage 3: Directives
 
-Directives are declarative compression instructions attached to a recipe. Each directive targets a segment type and describes what to do.
-
-Example directive (`recipes/oss/code-review.yaml`):
-
-```yaml
-directives:
- - type: code
- action: signature_only # keep function signatures, strip bodies
- language: [python, js, ts]
- preserve_docstrings: true
-
- - type: markdown
- action: keep_headers # strip body text, keep heading structure
- max_depth: 3
-
- - type: text
- action: filter_tokens
- ratio: 0.6 # keep top 60% by importance score
-```
-
-Built-in recipes live in `recipes/oss/`.
+The last stage hands the messages to a `DirectiveApplier`. In this version it returns them
+unchanged. It does not read recipe files.
 
 ---
 
@@ -180,33 +161,40 @@ Hooks run in the order in which you add them, after the deduplication, alias and
 
 ## Recipe Development
 
-Recipes are YAML files in `recipes/oss/` that define directives for a specific use case.
+A recipe is a YAML file that says which files it is for and which operations shorten them.
+Today, only `tokenpak recipe test` and `tokenpak recipe benchmark` apply the operations.
+They show what a recipe does to a sample; they do not change requests or files.
 
 Minimal recipe:
 
 ```yaml
-# recipes/oss/my-recipe.yaml
 name: my-recipe
-version: "1.0"
-description: Custom compression for my workflow
+category: general
+description: Trim log files
 
-directives:
- - type: text
- action: filter_tokens
- ratio: 0.7
+pattern:
+  match: extension
+  extensions: [.log]
 
- - type: code
- action: signature_only
- language: [python]
+action:
+  compression_hint: 0.1
+  operations:
+    - type: collapse_whitespace
+    - type: truncate_lines
+      max_length: 200
 ```
 
-Apply a recipe:
+Check it and try it on a file:
 
 ```bash
-tokenpak template use my-recipe
+tokenpak recipe validate my-recipe.yaml
+tokenpak recipe test my-recipe.yaml --input-file app.log
 ```
 
-See [Recipe Development](guides/recipes.md) for the full directive schema reference.
+The bundled recipes are in `tokenpak/recipes_oss/`. Put your own in the `recipes/` folder of
+your TokenPak home to see them in `tokenpak recipe list`.
+
+See [Recipe Development](guides/recipes.md) for all match modes and operations.
 
 ---
 

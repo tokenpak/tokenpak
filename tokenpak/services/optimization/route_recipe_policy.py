@@ -185,6 +185,9 @@ _DOC_SPANS: Tuple[str, ...] = (
 )
 
 
+# TokenPak no longer ships this recipe. A user's own recipe with the name still applies.
+_OWN_FILLER_RECIPE = ("gen-filler-phrase-removal",)
+
 DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.GIT_DIFF_REVIEW: RoutePolicy(
         route_class=RouteClass.GIT_DIFF_REVIEW,
@@ -266,14 +269,14 @@ DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.STATUS_CHECK: RoutePolicy(
         route_class=RouteClass.STATUS_CHECK,
         fidelity=FidelityTier.SEMANTIC_SAFE,
-        recipe_names=("gen-filler-phrase-removal",),
+        recipe_names=_OWN_FILLER_RECIPE,
         protected_span_types=(),
         notes="lightweight summarization; response reuse is encouraged",
     ),
     RouteClass.SUMMARIZATION: RoutePolicy(
         route_class=RouteClass.SUMMARIZATION,
         fidelity=FidelityTier.SEMANTIC_SAFE,
-        recipe_names=("gen-filler-phrase-removal",),
+        recipe_names=_OWN_FILLER_RECIPE,
         protected_span_types=(SpanType.URL, SpanType.FILE_PATH),
         notes="prose-heavy; aggressive trimming OK as long as URLs/paths survive",
     ),
@@ -287,7 +290,7 @@ DEFAULT_POLICIES: Dict[str, RoutePolicy] = {
     RouteClass.RESEARCH: RoutePolicy(
         route_class=RouteClass.RESEARCH,
         fidelity=FidelityTier.SEMANTIC_SAFE,
-        recipe_names=("gen-filler-phrase-removal",),
+        recipe_names=_OWN_FILLER_RECIPE,
         protected_span_types=(SpanType.URL, SpanType.FILE_PATH),
     ),
     RouteClass.PLANNING: RoutePolicy(

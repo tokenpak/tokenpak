@@ -675,8 +675,8 @@ sudo apt install python3-dev libjpeg-dev zlib1g-dev
 # macOS
 brew install libjpeg zlib
 
-# Then retry
-pip install tokenpak
+# Then install the optional package
+pip install pillow
 ```
 
 ---

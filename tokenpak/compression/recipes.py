@@ -6,6 +6,7 @@ Adapted from TokenPak recipe_engine.py. No external package references.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, cast
@@ -253,13 +254,37 @@ _REMOVED_RECIPES = frozenset(
 )
 
 
+# Recipes that older versions shipped although their simple rules could damage the text.
+_REMOVED_UNSAFE_RECIPES = frozenset(
+    {
+        "cp-base64-truncation",
+        "cp-shell-script-comment-stripping",
+        "gen-filler-phrase-removal",
+        "gen-markdown-formatting-normalization",
+        "go-comment-density-reduction",
+        "js-console-log-removal",
+        "js-css-in-js-extraction",
+        "js-react-prop-types-compression",
+        "py-fstring-simplification",
+        "rs-comment-density-reduction",
+    }
+)
+
+
 def _removed_recipe_message(name: str) -> str | None:
     """Explain why the bundled recipe *name* is gone; None if it was not removed."""
-    if name not in _REMOVED_RECIPES:
+    if name in _REMOVED_RECIPES:
+        reason = "it used operations that TokenPak does not support."
+    elif name in _REMOVED_UNSAFE_RECIPES:
+        reason = "its simple rules could damage the text."
+    elif name == "gen-long-url-shortening":
+        reason = "it left most files unchanged."
+    else:
         return None
     return (
-        f"Recipe '{name}' is no longer included in TokenPak: "
-        "it used operations that TokenPak does not support."
+        f"Recipe '{name}' is no longer included in TokenPak: {reason} "
+        f"The old file is tokenpak/recipes_oss/{name}.yaml at the tag v1.39.1 of the "
+        "TokenPak repository; you can keep it as your own recipe."
     )
 
 
@@ -291,13 +316,21 @@ class CompressionRecipe:
             raise ValueError(f"CompressionRecipe in {source} has empty name")
         if not category:
             raise ValueError(f"CompressionRecipe in {source} has empty category")
-        return cls(
+        recipe = cls(
             name=name,
             category=category,
             description=str(data["description"]).strip(),
             pattern=dict(cast(Mapping[str, object], data["pattern"])),
             action=dict(cast(Mapping[str, object], data["action"])),
         )
+        try:
+            # The reports show it as a percentage.
+            usable = math.isfinite(recipe.compression_hint * 100)
+        except (TypeError, ValueError, OverflowError):
+            usable = False
+        if not usable or isinstance(recipe.action.get("compression_hint"), bool):
+            raise ValueError(f"CompressionRecipe in {source} compression_hint must be a number")
+        return recipe
 
     @property
     def compression_hint(self) -> float:
