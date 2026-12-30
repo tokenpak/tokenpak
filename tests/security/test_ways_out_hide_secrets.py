@@ -680,12 +680,15 @@ def test_a_key_in_a_provider_is_hidden_after_the_ingest(stored_names):
     """The ingest stores a provider in lower case, and the ID has only capitals."""
     for number, provider in enumerate((f"team_{AWS}", AWS, "Azure_OpenAI")):
         event = {"trace_id": f"low-{number}", "provider": provider, "model": "m"}
+        event["messages"] = [{"role": "user", "content": "Repair the test. " * 40}]
         answer = stored_names.post("/v1/telemetry/ingest", json={"events": [event]})
         assert answer.json()["processed"] == 1
     for path in (
         *("/v1/providers", "/v1/traces", "/v1/filters/options", "/metrics", "/v1/trace/low-0"),
         *("/dashboard/audit", "/dashboard/engineering", "/dashboard/export/json"),
         *("/dashboard/export/csv", "/dashboard/export/trace/low-0", "/v1/exports/trace/low-0"),
+        *("/v1/trace/low-0/events", "/dashboard/audit/trace/low-0"),
+        "/dashboard/audit/trace/low-0?format=json",
     ):
         text = stored_names.get(path).text.lower()
         hidden = AWS.lower() not in text

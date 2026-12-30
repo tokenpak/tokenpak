@@ -222,6 +222,38 @@ def test_a_cost_of_zero_that_the_client_sent_stays(client, storage, cost, expect
         assert from_csv(client)["zero"]["actual_cost"] == cell
 
 
+@pytest.mark.parametrize(
+    ("sent", "expected"),
+    [
+        ({"duration_ms": 0}, 0.0),
+        ({"latency_ms": 0}, 0.0),
+        ({"duration_ms": 0.0, "latency_ms": None}, 0.0),
+        ({"duration_ms": 0, "latency_ms": 12}, 12.0),
+        ({"duration_ms": 850}, 850.0),
+        ({"duration_ms": None}, None),
+        ({"duration_ms": False}, None),
+        ({}, None),
+    ],
+)
+def test_a_latency_of_zero_that_the_client_sent_stays(client, sent, expected):
+    answer = client.post("/v1/telemetry/ingest", json={"events": [event("quick", **sent)]})
+    assert answer.json()["processed"] == 1
+    one = client.get("/dashboard/export/trace/quick").json()["trace"]
+    assert one in client.get("/dashboard/export/json").json()["data"]
+    assert one["latency_ms"] == expected
+    cell = "" if expected is None else str(expected)
+    assert from_csv(client)["quick"]["latency_ms"] == cell
+
+
+@pytest.mark.parametrize(
+    "payload", ["", "no json", "[]", "{}", '{"raw": 7}', '{"raw": {"duration_ms": {}}}']
+)
+def test_a_damaged_event_has_no_latency(client, storage, payload):
+    storage._conn.execute("UPDATE tp_events SET payload = ? WHERE trace_id = 'free'", (payload,))
+    storage._conn.commit()
+    assert client.get("/dashboard/export/trace/free").json()["trace"]["latency_ms"] is None
+
+
 @pytest.mark.parametrize("damaged", ["false", "true", "1e999", "NaN", "1" + "0" * 400, '"x"', "[]"])
 def test_a_value_that_is_no_number_is_missing(client, storage, damaged):
     raw = f'{{"output_tokens": {damaged}, "cost": {{"total": {damaged}}}}}'

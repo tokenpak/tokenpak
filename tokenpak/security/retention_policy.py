@@ -19,6 +19,7 @@ from __future__ import annotations
 
 __all__: list[str] = []
 
+import json
 import os
 import re
 from collections.abc import Collection, Mapping
@@ -901,9 +902,40 @@ def _redact_lowered(text: str) -> str:
         match = pattern.match(text[at : at + length] if ends else text[at:])
         if match is None or not (rule.accept is None or rule.accept(match)):
             continue
+        if word in ("ASIA", "ABIA", "ACCA") and not re.search("[0-9]", match[0]):
+            continue  # A word: "asiapacificnortheast" has the length of a key ID.
         parts += [text[done:at], f"[REDACTED:{rule.rule_id}]"]
         done = at + match.end()
     return "".join([*parts, text[done:]])
+
+
+#: As ``_LOWERED_START``, also after an escape such as ``\\n``.
+_LOWERED_ANYWHERE = re.compile("|".join(map(re.escape, _LOWERED)), re.IGNORECASE)
+#: A text in JSON with its quotes. The end of all counts too, so no text is read twice.
+_JSON_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?\Z)', re.DOTALL)
+
+
+def _is_json_record(text: str) -> bool:
+    if text.lstrip()[:1] not in ("{", "["):
+        return False
+    try:
+        json.loads(text, parse_int=str)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _redact_lowered_in(found: re.Match[str]) -> str:
+    """A name inside a stored record. Only a text with a key changes, nothing around it."""
+    text = _redact_lowered(found[0])
+    if "\\" not in text:
+        return text
+    try:
+        value = json.loads(text, strict=False)
+    except ValueError:
+        return text
+    clean = _redact_lowered(value)
+    return text if clean == value else json.dumps(clean)
 
 
 def _joined_keys(text: str) -> list[tuple[int, int, str]]:
@@ -967,7 +999,12 @@ def _redact_text(scanner: DLPScanner, text: str, name: str = "") -> str:
     ``api_key``, ``Authorization``.
     """
     # First the joined keys: after "-" the scanner finds only a part of some of them.
-    text = _redact_lowered(scanner.redact(_redact_joined(scanner, text)))
+    given = text
+    text = scanner.redact(_redact_joined(scanner, text))
+    if len(text) <= _LONGEST_NAME:
+        text = _redact_lowered(text)
+    elif _LOWERED_ANYWHERE.search(text) and _is_json_record(given):
+        text = _JSON_STRING.sub(_redact_lowered_in, text)
     if name:
         text = _redact_named(scanner, name, text)
     if "[" in text or "\\" in text:

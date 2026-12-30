@@ -1230,6 +1230,13 @@ def _sent_usage(row: Mapping[str, object]) -> Mapping[str, object]:
     return sent if isinstance(sent, dict) else {}
 
 
+def _latency(row: Mapping[str, object]) -> object:
+    """The stored duration. A 0 counts only if the client sent it, else it is None."""
+    raw = row.get("sent_durations")
+    sent = json.loads(raw) if isinstance(raw, str) else []
+    return row.get("duration_ms") or (0.0 if any(_number(value) == 0 for value in sent) else None)
+
+
 def _token_counts(row: Mapping[str, object], sent: Mapping[str, object]) -> tuple[object, object]:
     """Input and output. A stored 0 counts only if the client sent it, else it is None."""
     counts = row.get("input_billed"), row.get("output_billed")
@@ -1286,7 +1293,7 @@ def _format_trace_for_export(row: Mapping[str, object]) -> ExportTrace:
             "savings": rounded(savings),
             "savings_pct": rounded(percent, 1),
         },
-        "latency_ms": row.get("duration_ms") or None,
+        "latency_ms": _latency(row),
         "status": row.get("status", "unknown"),
         "data_source": "estimated",
     }

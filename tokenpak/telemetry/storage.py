@@ -862,6 +862,9 @@ class TelemetryDB:
         more = """,
             CASE WHEN u.input_billed AND u.output_billed AND c.cost_total THEN NULL
                  ELSE u.provider_usage_raw END AS usage_raw,
+            CASE WHEN e.duration_ms OR NOT json_valid(e.payload) THEN NULL
+                 ELSE json_extract(e.payload, '$.raw.duration_ms', '$.raw.latency_ms')
+                 END AS sent_durations,
             c.cost_source,
             c.baseline_cost,
             c.actual_input_tokens,

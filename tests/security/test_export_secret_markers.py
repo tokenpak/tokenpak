@@ -226,6 +226,39 @@ def test_a_key_in_a_name_in_lower_case_is_hidden():
     assert wrong == []
 
 
+def test_a_long_record_hides_a_key_in_lower_case_and_keeps_its_bytes():
+    low = AWS.lower()
+    message = 'say "hi"\\n\u00e9 ' * 80
+    record = {"z": 1.50, "a": [1e3, None, True], "text": message, "p": "openai", "n": 10**30}
+    ordinary = [
+        json.dumps(record),
+        json.dumps(record, indent=3, ensure_ascii=False),
+        json.dumps(record, separators=(",", ":")) + " \n",
+        '{"b":1.0,  "a" : 1E+2, "a":0.10, "asia": "asiapacificnortheast \\u00e9\\/", "t": "'
+        + "eyj sg. " * 90
+        + '"}',
+    ]
+    same = [retention_policy._redact_export_text(text) == text for text in ordinary]
+    assert same == [True] * 4
+    for text in ordinary:
+        for joined, shown in (
+            (f"team_{low}", "team_[REDACTED:aws-access-key]"),
+            (low, "[REDACTED:aws-access-key]"),
+        ):
+            for form in ('"q": "{}",', '"{}": 1,', '"q": ["{}"],'):
+                given, wanted = (
+                    text.replace("{", "{" + form.replace("{}", name), 1) for name in (joined, shown)
+                )
+                right = retention_policy._redact_export_text(given) == wanted
+                assert right
+    # Also after an escape. A text that is no record stays, and so does a long value.
+    escaped = retention_policy._redact_export_text(json.dumps({**record, "q": f"x\n{low}"}))
+    assert json.loads(escaped)["q"] == "x\n[REDACTED:aws-access-key]"
+    for text in ("w " * 300 + low, "{" + "w " * 300 + low, json.dumps(["w " * 300 + low])):
+        same = retention_policy._redact_export_text(text) == text
+        assert same
+
+
 def test_ordinary_names_stay():
     catalogue = json.loads(
         (Path(models.__file__).parent / "data" / "seed_catalog.json").read_text(encoding="utf-8")
@@ -266,7 +299,13 @@ def test_ordinary_names_stay():
         ),
         *("hf_mirror_deepseek-r1-distill-llama-70b", "signed X-Amz-Credential=" + "ASIA" + AWS[4:]),
     }
-    more |= {"asia-northeast1", "asiapacific", "asia_pacific_southeast_1", "sg.team.model"}
+    more |= {
+        "asia-northeast1",
+        "asiapacific",
+        "asia_pacific_southeast_1",
+        "asiapacificnortheast",
+        "sg.team.model",
+    }
     more |= {name.lower() for name in found | joined | under | more if "Credential" not in name}
     changed = [
         name
