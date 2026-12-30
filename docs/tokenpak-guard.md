@@ -49,6 +49,23 @@ The per-request and session dollar limits shown above are disabled at `0.0`.
 Set a positive limit to opt in. Rolling caps are configured separately and
 continue to apply to approved requests.
 
+### Provider counts and estimates
+
+TokenPakGuard makes no request to a provider to count tokens. When Anthropic,
+OpenAI or Google itself gave an input count with a complete, successful answer,
+the guard uses that count again for later requests with the same session ID and
+model that continue the conversation: the counted part has the provider's number,
+and only the new part is an estimate. If a request has another history, for
+example after a compaction or from a new subagent, the guard estimates all of it,
+and the earlier count can only raise that estimate. The guard only estimates when
+it has no such count: for the first request of a session or of a model in it,
+without a session ID, for each request of an Anthropic batch, behind a gateway or
+a custom provider, and after a restart of the proxy. The text of a request never
+counts for less than the guard's own estimate, and a file whose size the request
+does not show is a separate allowance until the provider has counted it.
+
+[Observed usage anchors](spend-guard-estimates.md#observed-usage-anchors) has the details.
+
 ### Context-window thresholds
 
 When the selected model has a known context window, TokenPakGuard compares the
