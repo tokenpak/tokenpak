@@ -190,6 +190,32 @@ def test_each_open_hold_gets_only_the_answer_of_its_own_thread(client, kind):
     assert len(c.sent) == 2
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
+@pytest.mark.parametrize("answer", ["yes", ALLOW, "no", "[TPK: cancel]"])
+def test_two_open_holds_of_claude_code(client, answer, late):
+    """Two conversations are two sessions. A sub-agent of one gets no hold and answers neither."""
+    c = client("claude")
+    sessions = {name: [("X-Claude-Code-Session-Id", name)] for name in (LEAD, "other")}
+    held = {
+        name: _error(c.post(c.body("Question.", large="same"), headers))["pending_id"]
+        for name, headers in sessions.items()
+    }
+    assert held[LEAD] != held["other"]
+    if late:
+        c.expire()
+    for name, headers in sessions.items():
+        agent = [*headers, ("X-Claude-Code-Agent-Id", A)]
+        assert _error(c.post(c.body("Question.", large="same"), agent))["pending_id"] is None
+        c.answer(LEAD, answer, large="same", headers=agent)
+    assert (c.status(), c.sent) == (dict.fromkeys(held.values(), "pending"), [])
+    approved = answer in ("yes", ALLOW)
+    for count, (name, other) in enumerate(((LEAD, "pending"), ("other", None)), 1):
+        assert c.post(c.body(answer), sessions[name]).status_code == 200
+        assert c.status()[held[name]] == ("consumed" if approved else "discarded")
+        assert other is None or c.status()[held["other"]] == other
+        assert len(c.sent) == (count if approved else 0)
+
+
 @pytest.mark.parametrize("kind", CLIENTS[:2])
 @pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
 @pytest.mark.parametrize("questions", ["same", "different"])
