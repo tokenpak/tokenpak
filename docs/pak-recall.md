@@ -81,7 +81,7 @@ Exit codes: `0` success, `1` user-facing error (missing Pak, Pro required, key f
 
 ### Secrets in a Pak
 
-`pak create` and `pak export` look for secrets in all that they would write, also in file names and field names.
+`pak create` and `pak export` look for secrets in all that they would write, also in file names and field names. `pak import` and `pak migrate` do not do this check.
 
 A key with a fixed format stops the command: a provider key (such as Anthropic, OpenAI, GitHub, Google, Slack or Stripe), an AWS key or a private key block. Nothing is written, each file and rule is named, and the exit code is 1:
 

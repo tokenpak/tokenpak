@@ -49,6 +49,9 @@ PER_CASE = 4
 GATE = 0.05
 #: The default of ``pak create --max-bytes``.
 MAX_BYTES = 2_000_000
+#: The names that these rules look for. The report counts the texts with one of them, with or
+#: without a value. The gate does not use this count.
+NAMES = re.compile(r"(?i)password|passwd|passphrase|pwd|_pass|secret|token|authorization")
 RULES = frozenset({"http-auth-header", "password", "generic-secret", "access-token"})
 #: Files of the change that this script measures, and of nothing else.
 OWN_FILES = frozenset(
@@ -426,6 +429,7 @@ class Result(NamedTuple):
     number: int
     rules: tuple[str, ...]  # The rules of the set that find something, as today.
     refused: tuple[tuple[str, int], ...]  # Rule and line of each value that looks random.
+    named: bool = False  # One of ``NAMES`` is in the text.
 
 
 def measure(cases: Iterable[Case]) -> Iterator[Result]:
@@ -443,6 +447,7 @@ def measure(cases: Iterable[Case]) -> Iterator[Result]:
                 for m in found
                 if looks_random(m.match_text)
             ),
+            NAMES.search(case.text) is not None,
         )
 
 
@@ -451,16 +456,26 @@ def _rate(part: int, whole: int) -> str:
 
 
 def _table(title: str, results: list[Result], key: Callable[[Result], str]) -> list[str]:
-    total, seen, refused = Counter(), Counter(), Counter()  # type: ignore[var-annotated]
+    total: Counter[str] = Counter()
+    named: Counter[str] = Counter()
+    seen: Counter[str] = Counter()
+    refused: Counter[str] = Counter()
     for result in results:
         name = key(result)
         total[name] += 1
+        named[name] += result.named
         seen[name] += bool(result.rules)
         refused[name] += bool(result.refused)
-    lines = ["", f"| {title} | Texts | With such a pattern | Refused |", "|---|---:|---:|---:|"]
-    lines += [f"| {k} | {total[k]} | {seen[k]} | {refused[k]} |" for k in total]
-    sums = (sum(total.values()), sum(seen.values()), sum(refused.values()))
-    return [*lines, f"| **All** | {sums[0]} | {sums[1]} | {sums[2]} |"]
+    counts = (total, named, seen, refused)
+    rows = [(kind, *(count[kind] for count in counts)) for kind in total]
+    rows.append(("**All**", *(sum(count.values()) for count in counts)))
+    head = f"| {title} | Texts | With a name | With such a pattern | Refused |"
+    return [
+        "",
+        head,
+        "|---|---:|---:|---:|---:|",
+        *(f"| {' | '.join(map(str, r))} |" for r in rows),
+    ]
 
 
 def gate(results: Iterable[Result]) -> tuple[int, int, bool]:

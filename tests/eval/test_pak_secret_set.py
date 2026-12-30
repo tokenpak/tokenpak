@@ -43,16 +43,21 @@ def test_the_gate_counts_only_texts_with_such_a_pattern(tool):
 def test_most_secrets_after_a_name_are_refused(tool):
     results = [r for r in tool.measure(tool.secrets()) if not r.case.place.startswith("open:")]
     missed = [result.number for result in results if not result.refused]
-    assert len(missed) <= len(results) * 0.2, f"{len(missed)} missed, first cases {missed[:9]}"
+    total = len(results)
+    del results  # A failure shows numbers of cases, no texts.
+    assert len(missed) <= total * 0.2, f"{len(missed)} missed, first cases {missed[:9]}"
 
 
-def test_the_report_of_a_failed_gate(tool, tmp_path, monkeypatch, capsys):
+def test_the_report_of_a_failed_gate(tool, monkeypatch, capsys):
     """It ends with 1, names file, line and rule, and shows no value."""
     value = tool.SECRET_VALUES["letters and digits, 40"](tool.random.Random(5))
-    (tmp_path / "a.txt").write_text(f"one\npassword={value}\n")
-    monkeypatch.setattr(tool, "repository_files", lambda root: iter(()))
-    code = tool.main(["--files", str(tmp_path), "--show-refused"])
+    texts = (f"one\npassword={value}\n", "The password is empty.\n", "Nothing.\n")
+    cases = [tool.Case("made", f"{name}.txt", text) for name, text in zip("abc", texts)]
+    monkeypatch.setattr(tool, "repository_files", lambda root: iter(cases))
+    code = tool.main(["--show-refused"])
     out = capsys.readouterr().out
     shown = value in out
+    del value, texts
     assert (code, shown) == (1, False)
+    assert "| made | 3 | 2 | 1 | 1 |" in out
     assert "- Files: 1/1 (100.0%), FAIL" in out and "a.txt:2 password" in out
