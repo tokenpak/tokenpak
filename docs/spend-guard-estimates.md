@@ -109,7 +109,7 @@ Other binary files get an allowance of one token per byte.
 
 An allowance stands for input whose size the guard cannot see. It is never
 larger than the model's context window, or 1,000,000 tokens when the window is
-unknown. The session cap and rolling caps count it. A request that reaches the
+unknown and for the GPT-6 and GPT-5.6 models with a window. The session cap and rolling caps count it. A request that reaches the
 context hard stop, the token hard stop or `hard_block_cost_usd` only with its
 allowance is held for approval instead of refused. `yes` and `[TPK: allow=once]`
 release it; a persistent grant does not lift a dollar limit. A client that sends
@@ -142,6 +142,12 @@ as text. Audio counts by its length. How many seconds that is depends on the
 encoding, so one token per 19,200 bytes counts as known, and the rest up to one
 token per 125 bytes as an allowance. Audio that is not in the request gets an
 allowance of 200,000 tokens.
+
+Encrypted reasoning (the `encrypted_content` of an item with the type `reasoning`) in the input
+of an OpenAI Responses request counts as one token for each 4 characters, most often more than its real size. It counts in every hold and every limit in
+dollars, but not in a hard stop by tokens. `input_breakdown` shows it as
+`encrypted_reasoning_tokens`. It is a part of `estimated_input_without_allowance`,
+not of the allowance. After an answer, the provider's count has its real size.
 
 Thinking and redacted-thinking content also count. Other text, including code
 and tool JSON, uses a character heuristic and may undercount without a usage
@@ -221,13 +227,15 @@ observed input.
 
 Every approval, including a bare `yes`, re-checks the request against current
 limits before sending. A one-request approval lifts the context-percent soft
-block, the token soft band used when the model's window is unknown, and the
+block, the token soft band (used when the model's window is unknown, or when you
+set it for a GPT-6 or GPT-5.6 model with a window), and the
 opt-in `block_cost_usd` soft band. Context and token hard stops,
 `hard_block_cost_usd`, the session cap and rolling caps remain binding. These
 unliftable blocks return `requires_approval: false`, offer no approval prompt
 and store no hold. The exception is a request that reaches a hard stop or
 `hard_block_cost_usd` only with its
-[allowance](#sizes-that-the-request-does-not-show): it is held, and a one-request
+[allowance](#sizes-that-the-request-does-not-show), or a token hard stop only with
+its [encrypted reasoning](#other-content): it is held, and a one-request
 approval releases it. An estimator error blocks the request before provider send.
 
 Put a `[TPK: ...]` directive at the start of the first text segment in the **latest user
@@ -266,3 +274,51 @@ scope does not block the current request. After expiry, new text supersedes
 the hold and receives a fresh evaluation; `no` or `[TPK: cancel]` clears it.
 Late approvals still obey the growth boundary and all current caps. Background
 turns in the same scope continue to re-show the held response.
+
+## Compare estimates with provider counts
+
+You can let the proxy record how far its estimates are from what the provider counted. This is
+off by default. Switch it on in the config file and restart the proxy:
+
+```yaml
+estimate_pairs:
+  enabled: true
+```
+
+`TOKENPAK_ESTIMATE_PAIRS=1` does the same and wins over the file. The record changes no decision, no
+request and no answer. It needs an enabled TokenPakGuard. After the answer was sent, a background
+thread measures the request and writes one row to `estimate_pairs.db` in the TokenPak home:
+
+- the estimate that the guard used, the estimate of the request alone, and the last provider count plus
+  the new part, with the version of the estimator
+- the input, cached input and output that the provider counted, or that no complete count came
+- the route, the context window, and the name of the model, or `other` if the model catalog does not have it
+- the estimated tokens of visible text, encrypted reasoning, tools, tool history, files, the allowance
+  and the output
+- which part is the largest, and marks for a warm or expired cache, a changed history, a compaction, new
+  encrypted reasoning and a changed model
+
+A row has no text, session, path or file name. A new row removes rows older than 90 days and
+all but the newest 20,000. Each start of the proxy removes rows older than 90 days too, also when the setting
+is off. To delete all of them, switch the setting off, stop the proxy and delete the file.
+
+From a source checkout, this prints the errors by route and shape and how often an estimate and the real
+count are on different sides of your present token limits:
+
+```bash
+python scripts/eval/guard_pairs.py
+```
+
+Read the marks with care:
+
+- Only requests to the official addresses of Anthropic, OpenAI, ChatGPT and Google are evidence. Requests to a
+  server on this computer and to other addresses are in sections of their own. After such an
+  answer, the later requests with the same session and model are no evidence either until the proxy restarts,
+  because the guard can use the earlier count.
+- A held request that was never sent has no provider count, so the report cannot show it.
+- TokenPak keeps no text to compare. A history that continues no earlier request is `unmatched`: the
+  client rewrote it, or it is another conversation of the session, such as a subagent. A `likely`
+  compaction is such a history of at most half the size. `marked` means that the request has a compaction item.
+- A cache is `expired` if the provider read nothing from it for a continued request after 5 minutes or more,
+  and `missed` before that.
+- A group under 20 rows shows only `too few`, and a section under 20 pairs has no numbers of missing rows. The result is the sample of one user, not a general error rate.

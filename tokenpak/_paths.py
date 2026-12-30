@@ -159,6 +159,7 @@ _MIGRATION_STATE_FILES: frozenset[str] = frozenset(
         "artifacts.db",
         "cost.db",
         "ctx_store.db",
+        "estimate_pairs.db",
         "execution_ledger.db",
         "memory.db",
         "metrics.db",

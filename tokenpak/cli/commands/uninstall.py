@@ -3086,6 +3086,7 @@ _HARD_PURGE_NAMES = (
     "debug.log",
     "telemetry.db",
     "monitor.db",
+    "estimate_pairs.db",
     "requests.jsonl",
     "pinned_blocks.json",
     "update_check.json",

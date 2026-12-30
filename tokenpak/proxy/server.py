@@ -133,7 +133,7 @@ from tokenpak.telemetry.footer import render_footer_oneline
 from tokenpak.telemetry.monitoring.request_logger import log_request
 from tokenpak.telemetry.monitoring.request_logger import new_request_id as _new_request_id
 
-from . import _compliance_route, _model_gateway, _named_routes, _sdk_transforms
+from . import _compliance_route, _estimate_pairs, _model_gateway, _named_routes, _sdk_transforms
 from . import creds_injection as _creds_injection_mod
 from ._cache_attribution import cache_markers, cache_origin, price_request, whole_prompt
 from ._dashboard_access import is_from_web_page as _is_from_web_page
@@ -2389,13 +2389,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             import sqlite3 as _sq_sg
             from contextlib import closing as _closing_sg
 
+            from tokenpak.proxy._guard_limit_rules import recent_model_limits
             from tokenpak.proxy.tokenpak_guard.policy import load_config as _sg_load_cfg
+            from tokenpak.proxy.tokenpak_guard.request_accounting import _admission_config
 
             summary = self._dashboard_summary()
             hours_sg = cast("int | None", summary["window_hours"])
+            # None: the settings or the ledger cannot be read.
+            model_limits: list[dict[str, Any]] | None = None
 
             try:
-                sg_cfg = _sg_load_cfg()
+                sg_cfg = _admission_config(getattr(ps, "_guard_serving_basis", None))
                 cfg_out: dict[str, Any] = {
                     "enabled": bool(getattr(sg_cfg, "enabled", True)),
                     "default_basis": str(
@@ -2414,9 +2418,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     "session_block_cost_usd": float(getattr(sg_cfg, "session_block_cost_usd", 0.0)),
                 }
                 audit_path = Path(os.path.expanduser(str(getattr(sg_cfg, "audit_db_path", ""))))
+                model_limits = recent_model_limits(sg_cfg, _handler_monitor_db_path(self), hours_sg)
             except Exception:
                 cfg_out = {"enabled": True, "default_basis": "context_window_percent"}
-                audit_path = Path(_paths.write_home() / "spend_guard.db")
+                try:  # Admission refuses now. The events are still those from the start.
+                    audit_path = Path(os.path.expanduser(_sg_load_cfg().audit_db_path))
+                except Exception:
+                    audit_path = Path(_paths.write_home() / "spend_guard.db")
 
             # Read TokenPakGuard audit rows strictly read-only if DB exists.
             counts = {
@@ -2472,6 +2480,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     "window": summary["window"],
                     "counts": counts,
                     "recent_events": recent_events,
+                    "model_limits": model_limits,
                 }
             )
             return
@@ -3799,6 +3808,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_durable_guard = False
         _sg_inbound_model = ""
         _sg_admit_model = ""
+        _pair_before: _estimate_pairs._Before | None = None
         _is_guard_replay = False
         _sg_anchor_body = body
         _sg_client_body = body
@@ -5228,6 +5238,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _sg_session,
                                 self._headers_for_hold(),
                                 before_admission=_sg_before_admission,
+                                request_id=self._tokenpak_request_id or "",
                                 **_sg_config,
                             )
                         else:
@@ -5252,7 +5263,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         elif not _sg_ctx.spent:
                             held_route._remember_skip(_sg_route, _sg_ctx.tip_directive)
                         _sg_outcome = _sg_admit_final(
-                            _sg_ctx,
+                            _sg_ctx.named(self._tokenpak_request_id),
                             body,
                             _sg_guard_model,
                             target_url=target_url,
@@ -5418,6 +5429,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _retry_policy.approved_once = True
                         _sg_anchor_body = body
                         _sg_admit_model = _sg_guard_model
+                        _pair_before = _estimate_pairs.before(self.headers, _sg_outcome_decision)
                         model = _logged_model
                     else:
                         if (
@@ -6694,16 +6706,36 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         ):
                             if not is_streaming or sse_observation_buffer:
                                 _response_completed = True
+                            _anchor_session = _resolve_session_id(self.headers, "")
+                            _estimate_pairs.note_count(
+                                _anchor_session,
+                                _sg_admit_model,
+                                provider_usage_object,
+                                _usage_parser_provider,
+                                target_url,
+                            )
                             record_completed(
                                 _sg_anchor_body,
                                 _sg_admit_model,
-                                _resolve_session_id(self.headers, ""),
+                                _anchor_session,
                                 provider_usage_object,
                                 provider=_usage_parser_provider,
                                 started_at=t0,
                             )
                     except Exception:
                         logger.debug("TokenPakGuard usage anchor unavailable", exc_info=True)
+                    if _pair_before is not None:
+                        _estimate_pairs.after(
+                            _pair_before,
+                            body=_sg_anchor_body,
+                            sent=body,
+                            model=_sg_admit_model,
+                            provider=_usage_parser_provider,
+                            target_url=target_url,
+                            usage=provider_usage_object if _response_completed else None,
+                            observed=_provider_usage,
+                            started_at=t0,
+                        )
                 _effective_log_model = _logged_model
                 _cost_observed = _cost_observation(
                     provider=_usage_parser_provider,
@@ -9021,6 +9053,7 @@ class ProxyServer:
                         "previous proxy restart."
                     )
                 _erase_expired_holds()
+                _estimate_pairs.forget_old()
                 _warn_of_unknown_reroute_mode()
                 server = _ThreadedHTTPServer((self.host, self.port), _ProxyHandler)
             except Exception:

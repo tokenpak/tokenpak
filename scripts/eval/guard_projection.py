@@ -148,6 +148,9 @@ def compare(case, disabled=frozenset()):
     reason = shadow_result.reason
 
     def band(estimate):
+        # The cases were built for hard stops that count encrypted reasoning, as in
+        # 1.39. The guard leaves it out of them now; its own tests cover that.
+        estimate = replace(estimate, encrypted_reasoning_tokens=0)
         decision = policy.decide(estimate, cases.DEFAULTS, model_max_context_tokens=window).decision
         return {"block": "soft", "hard_block": "hard"}.get(decision, "clear")
 

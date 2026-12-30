@@ -32,7 +32,7 @@ tokenpak_guard:  # legacy alias: spend_guard:
  hard_stop_context_window_percent: 100 # terminal block at or above this point
  warn_tokens: 100000 # advisory only — no UX surface yet
  warn_cost_usd: 2.0
- block_tokens: 500000 # hold when the context window is unavailable
+ block_tokens: 500000 # hold when the context window is unavailable (see "Fixed token limits")
  hard_block_tokens: 1000000 # hard stop when the context window is unavailable
  block_cost_usd: 0.0 # opt-in per-request hold
  hard_block_cost_usd: 0.0 # opt-in per-request hard stop
@@ -88,6 +88,7 @@ directive can release the request.
 | 128,000 | 115,200 | 128,000 |
 | 200,000 | 180,000 | 200,000 |
 | 500,000 | 450,000 | 500,000 |
+| 922,000 | 829,800 | 922,000 |
 | 1,000,000 | 900,000 | 1,000,000 |
 | 2,000,000 | 1,800,000 | 2,000,000 |
 
@@ -95,13 +96,81 @@ The audit field `threshold_hit` identifies the context check with
 `default_context_window_percent>=90` or `hard_stop_context_window_percent>=100`
 and includes the window size and projected input count.
 
-### Legacy token fallback
+Of the GPT-5 and later models, only the GPT-6 and GPT-5.6 models with a published maximum
+input of 922,000 tokens have a window in TokenPak. It counts for the exact name and its dated
+versions. A new name that only starts like a known one has none. All other GPT-5 models use the
+[fixed token limits](#fixed-token-limits):
+
+- `gpt-5.5`, `gpt-5.4` and others: their pages state only a total of input and output.
+- `gpt-5.6-cyber`, `gpt-5.4-mini`, `gpt-5.4-nano`, `gpt-5.3-codex`, `gpt-5.2-codex`, `gpt-5`,
+ `gpt-5-mini` and `gpt-5-nano`: their maximum input is 272,000 tokens, but encrypted reasoning is
+ counted too high. With this window, TokenPakGuard would hold long sessions too early.
+
+### Encrypted reasoning
+
+Codex sends the encrypted reasoning of earlier turns back to OpenAI. Its size in
+tokens is not visible, so TokenPakGuard takes one token for each 4 characters. That is
+most often too high. This part of the estimate can hold a request, and you can
+answer `yes`, but it never causes a hard stop by tokens, with a window or with fixed limits.
+Limits in dollars, rolling caps and the session cap count it.
+
+It is the `encrypted_content` of each item with `"type": "reasoning"` in the `input` list of a
+Responses request to an OpenAI model (a name that starts with `gpt-`, `chatgpt-`, `codex-`, or `o` and
+a number). Other encrypted items, such as `"type": "compaction"`, count as normal input, also for
+a hard stop. The rule is the same for older OpenAI models with a window, such as `o3` and `gpt-4o`:
+encrypted reasoning alone can hold a request at their window, but does not refuse it.
+
+The answer to a held request shows the number in
+`input_breakdown.encrypted_reasoning_tokens`. Its message says so when the request would stay
+below the limit that holds it without this part. A long session with much reasoning can be held before its real
+size needs it, and then for each request. For a model with a window, `[TPK: allow=session]` in front of
+a message approves the window hold for the session. The hard stop and all other limits still apply.
+
+### Fixed token limits
 
 When the model's context window is unavailable, the proxy uses the **sum of
 projected input and output tokens**. By default it holds at 500,000 tokens
 (`block_tokens_fallback>=500000`) and hard-stops at 1,000,000
-(`hard_block_tokens>=1000000`). The hard stop takes precedence. These fixed
-limits apply only to requests without a known context window.
+(`hard_block_tokens>=1000000`). The hard stop takes precedence.
+
+A model on fixed limits can have a smaller maximum input than these limits. For example,
+`gpt-5.3-codex` accepts 272,000 tokens. The provider can then refuse a request before the default
+limits hold it. Set a lower `block_tokens` if you want a hold before that point.
+
+For the GPT-6 and GPT-5.6 models **with** a window, a fixed limit that you set
+yourself, in the config file or the environment, applies in addition to the
+window. It can only make the limits stricter, because the window still counts.
+It counts input plus output. Each limit counts on its own: if you set only `block_tokens`, the built-in hard stop of 1,000,000 does
+not apply, and if you set only `hard_block_tokens`, the built-in hold does not. A
+value counts as set also when it is equal to the default. A `hard_block_tokens`
+counts as you wrote it for these models, also below 500,000 or below your `block_tokens`; 0
+switches this hard stop off. It refuses a request only if the
+input without encrypted reasoning and the allowance, plus the output, reaches it; else the request is held.
+For a model without a window, a `hard_block_tokens` of 0 gets the value of `block_tokens`. Any other
+hard stop that you wrote, in tokens or in dollars, counts as written, also when it is below the hold.
+A `block_tokens` of 0 holds each request that it applies to.
+
+A limit is a number of 0 or more, and a whole number for tokens and seconds. Any other value, such as
+`"600,000"`, `false`, `0.5` tokens or `.inf`, never replaces a valid one: the value in
+another section, in the config file, in an older config file or, with durable reservations, from the
+start of the proxy stays in effect. A shorter window than the built-in one does not stay, because it
+makes its limit weaker. If `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
+built-in 500,000 and 1,000,000 also count for the GPT-6 and GPT-5.6 models, for each of the two
+that you did not set. A dollar limit without a valid value is off, as when it is not set. The log
+names a limit that is ignored, and `tokenpak config check` finds it.
+
+For all other models with a known window, such as Claude and Gemini, the fixed
+limits do not apply, also when you set them.
+
+`tokenpak doctor`, the dashboard (TokenPakGuard tab) and `model_limits` in
+`GET /v1/guard/summary` show which rules apply to the models that you used last:
+`window_percent`, `user_fixed_limit` (yours) or `default_fixed_limit`. A secret in the name of a
+model is hidden. The dashboard and the summary use the settings that decide a request at that
+time: with `reservations_enabled`, the current config file, else the settings from the start of
+the proxy. `tokenpak doctor` asks the running proxy for the rules. If it gets no answer, or
+if the proxy is an older version without `model_limits`, it uses the config file and its own environment.
+If the running proxy says that the guard is off, doctor says so and shows no rules. `model_limits` is
+`null` if the request ledger cannot be read, or if the settings do not work and the proxy refuses requests.
 
 The legacy `derive_block_threshold()` helper still exposes the 0.80 ratio
 through `DEFAULT_BLOCK_RATIO` for custom integrations. The proxy uses the
@@ -353,13 +422,33 @@ FROM spend_guard_audit
 WHERE event_type = 'block'
 GROUP BY session_id
 ORDER BY blocks DESC;
+
+-- Cause of each hold and of each request that met an open hold
+SELECT
+ datetime(ts, 'unixepoch', 'localtime') AS local_time,
+ session_id, event_type, pending_id,
+ COALESCE(json_extract(NULLIF(extra_json, ''), '$.cause'), 'unknown') AS cause
+FROM spend_guard_audit
+WHERE event_type IN ('block', 'anti_loop_hit', 'pending_waiting')
+ORDER BY id DESC LIMIT 50;
 ```
 
 Event types: `block`, `hard_block`, `warn`, `allow`, `tip_bypass`, `approve_yes`, `cancel_no`, `cancel`, `replay`, `reprompt`, `estimate`, `expire`, `anti_loop_hit`, `pending_waiting`, `replay_race`, `rolling_cap_block`, `limit_unmeasurable`, `reservation_block`.
 
 `tip_bypass` is a request that went on with a directive that approves (`allow=`, `bypass` or `max=`). A directive that approves nothing, because it is invalid or has only a `reason=`, gives `allow` instead. That does not count as an approval.
 
-The audit writer is best-effort and non-blocking — guard decisions never wait on the audit row, and IO errors are swallowed at DEBUG level.
+The `cause` says what the held request was:
+
+- `question`: its newest item is a text of the user.
+- `tool_result`: its newest item is the result of a tool, so the agent went on with its task.
+- `retry`: it is the held request again, with no new item.
+- `unknown`: TokenPak cannot tell. Rows of earlier versions have no cause, and the query above shows `unknown` for them too.
+
+Repeats of a request with an open hold write an `anti_loop_hit` row in the first 30 seconds. After that they write at most one `pending_waiting` row for each hold and cause in 30 seconds.
+
+The row of an approval has the ID of the request that it released, as `request_id` in `extra_json`. This is the `replay` row, or the `tip_bypass` row for a directive in the request itself and for a late reply to an expired hold. With durable reservations, `budget_reservations` has the same `request_id`. A later request that a `15m` or `session` grant lets through has no such row.
+
+The audit writer is best-effort: an IO error is logged at DEBUG level and changes no decision. The rows of warnings and grants go to a background queue. The rows of a held, refused or approved request are written before its answer, which can wait up to 3 seconds when another process locks the database.
 
 ---
 
@@ -380,7 +469,7 @@ To override locally without waiting for the next default-tuning rollout: set the
 **"My request was hard-blocked but I really need to send it."**
 Check `threshold_hit` to see which limit fired. For a context-window hard stop,
 reduce the input or select a model with a larger context window. For an
-unknown-window token stop or an opt-in dollar stop, check
+fixed token stop or an opt-in dollar stop, check
 `hard_block_tokens` or `hard_block_cost_usd` in your TokenPak config. A hard
 stop cannot be bypassed at request time.
 

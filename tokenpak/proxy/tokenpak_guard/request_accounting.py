@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import asdict, replace
 from typing import Any
 
 from tokenpak.core import shared_json
+from tokenpak.proxy._failed_send import NOT_SENT_EXCEPTIONS as _NOT_SENT_EXCEPTIONS
 from tokenpak.proxy._failed_send import was_not_processed as _was_not_processed
 
 from .contracts import GuardOutcome, _cost, _micros, _usd
@@ -56,6 +58,19 @@ def _request_config(intent=None):
     return config
 
 
+def _admission_config(intent=None):
+    """The settings that decide a request now, for a display of them.
+
+    With durable reservations, admission reads the file for each request. Without them
+    it uses the settings from the start. Raises when admission refuses each request
+    because the settings do not work.
+    """
+    from .policy import load_config
+
+    config = _request_config(intent)
+    return config if config.enabled and config.reservations_enabled else load_config()
+
+
 class RequestAccounting:
     _finished = False
 
@@ -71,6 +86,7 @@ class RequestAccounting:
         self.ref = None
         self.attempts = 0
         self.unreached = 0
+        self.unsent = 0  # Attempts of which no part left this host.
         self.batch_settled = False
         self.admission_ticket = None
         self.workload = None
@@ -160,7 +176,7 @@ class RequestAccounting:
             or _resolve_agent_id(headers) != self.agent_id
         ):
             raise ValueError("forward attribution changed during preflight")
-        from ._context_window import get_model_max_context
+        from ._context_window import _reservation_window, get_model_max_context
         from ._gemini import guard_view
         from .block_response import hard_block
         from .estimator import answer_count, estimate
@@ -192,11 +208,10 @@ class RequestAccounting:
                 # Preserve the estimator's explicit passthrough exception. The
                 # send is still persisted as unmeasurable coverage, never zero.
                 return None
-        context = get_model_max_context(model)
         if precomputed_decision is not None:
             decision = precomputed_decision
         else:
-            decision = decide(est, config, model_max_context_tokens=context)
+            decision = decide(est, config, model_max_context_tokens=get_model_max_context(model))
         if decision.decision == "hard_block":
             return GuardOutcome(
                 kind="hard_block",
@@ -217,6 +232,7 @@ class RequestAccounting:
             or len(set(declared)) > 1
         ):
             raise ValueError("ambiguous or invalid output-token limit")
+        context = _reservation_window(model)
         output = pessimistic_output_reservation(
             declared[0] if declared else None, context, est.projected_input_tokens
         ) * answer_count(payload)
@@ -343,6 +359,9 @@ class RequestAccounting:
         """
         if _was_not_processed(exc, answer):
             self.unreached += 1
+        # A refusal of the provider is no such case: it got the request.
+        if answer is None and isinstance(exc, _NOT_SENT_EXCEPTIONS):
+            self.unsent += 1
 
     def release_refused(self) -> None:
         """End the holds of a request that the provider refused and that gets no usage row."""
@@ -486,7 +505,17 @@ class RequestAccounting:
             strict = self.config.accounting_basis == "provider_tokens"
             if self.ref is not None and self.attempts <= (0 if strict else self.unreached):
                 self.store.release_unsent(self.ref)
-            self.store.finish_request(self.coverage_id)
+            if self.attempts and self.attempts == self.unsent and not strict:
+                # No usage row can follow. The count goes down only when it is that of
+                # this request, else the row stays unresolved.
+                self.store._update_coverage(
+                    "UPDATE budget_guard_coverage SET state='unsent', attempts=0, ended_at=? "
+                    "WHERE attempts=? AND coverage_id=? AND ledger_key=?",
+                    self.coverage_id,
+                    (time.time(), self.attempts),
+                )
+            else:
+                self.store.finish_request(self.coverage_id)
             self._finished = True
         except Exception:
             # The durable preflight/hold remains unresolved. Never convert a

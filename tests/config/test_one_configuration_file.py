@@ -246,10 +246,12 @@ def test_set_tells_when_another_value_is_in_effect(home, monkeypatch, capsys, va
 
 
 def test_set_tells_when_another_limit_changes_the_value(home, monkeypatch, capsys):
-    """The guard raises a hard limit to the limit for a question."""
-    _put(home / "config.yaml", "spend_guard: {block_cost_usd: 10}\n")
+    """A hard stop of 0 gets the value of the hold. Any other one counts as written."""
+    _put(home / "config.yaml", "spend_guard: {block_tokens: 600000, block_cost_usd: 10}\n")
+    assert _run(monkeypatch, "config", "set", "spend_guard.hard_block_tokens", "0") == 0
+    assert "In effect is spend_guard.hard_block_tokens = 600000" in capsys.readouterr().err
     assert _run(monkeypatch, "config", "set", "spend_guard.hard_block_cost_usd", "5") == 0
-    assert "In effect is spend_guard.hard_block_cost_usd = 10.0" in capsys.readouterr().err
+    assert "In effect" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("command", [("debug", "on"), ("config", "init", "--force")])

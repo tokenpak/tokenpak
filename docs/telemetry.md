@@ -209,6 +209,11 @@ limits. If you still have an old home (`~/.tokenpak`), a later `tokenpak home mi
 deleted: `cleanup` then removes only old launch folders and free space in the
 databases, and marks old handoffs as expired.
 
+If you switch on `estimate_pairs.enabled`, `estimate_pairs.db` keeps
+[numbers about token estimates](spend-guard-estimates.md#compare-estimates-with-provider-counts)
+in at most 20,000 rows. A new row and each start of the proxy remove the rows that are older than
+90 days, the start also when the setting is off.
+
 ---
 
 ## Keep No Records

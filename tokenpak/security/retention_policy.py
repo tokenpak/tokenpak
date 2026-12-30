@@ -499,6 +499,17 @@ def managed_stores(
             "Stop proxy and run `tokenpak cleanup --older-than=90d --apply`.",
         ),
         _entry(
+            "estimate_pairs",
+            "Token estimates and provider counts (estimate_pairs.db)",
+            "Numbers and fixed words about sent requests, if `estimate_pairs.enabled` is on.",
+            active_home / "estimate_pairs.db",
+            ("estimate_pairs.db",),
+            "no",
+            "At most 20,000 rows. A new row and each start of TokenPak remove rows over 90 days old.",
+            "Has no text, session, path or file name. A model outside the catalog is `other`.",
+            "Switch the setting off, stop TokenPak and delete `estimate_pairs.db`.",
+        ),
+        _entry(
             "telemetry_db",
             "Telemetry event store (telemetry.db)",
             "Local telemetry rollup metrics, token usage counters, and cost statistics when telemetry storage is enabled.",

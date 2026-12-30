@@ -21,6 +21,7 @@ __all__ = (
 
 import json as _json
 import locale
+import logging
 import math
 import os
 import re
@@ -133,13 +134,47 @@ _CANONICAL_GUARD_SECTIONS = ("tokenpak_guard",)
 GUARD_SECTIONS = (*_LEGACY_GUARD_SECTIONS, *_CANONICAL_GUARD_SECTIONS)
 
 
-def is_number(name: str, value: object) -> bool:
-    """Whether the guard can read *value* for this limit: dollars or a whole number."""
-    number = float if name.endswith("_usd") else int
+def plain_number(value: object, kind: type) -> int | float | None:
+    """*value*, or its text, as a finite number of this *kind*. ``None`` if it is none.
+
+    True and false are no numbers, and 0.5 is no whole number.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
     try:
-        return value is not True and math.isfinite(number(cast(Any, value)))
-    except (OverflowError, TypeError, ValueError):
+        number = int(value) if kind is int else float(value)
+        whole = isinstance(value, str) or number == value
+        return number if whole and math.isfinite(number) else None
+    except (OverflowError, ValueError):
+        return None
+
+
+def limit_number(name: str, value: object) -> int | float | None:
+    """*value* as the guard uses it for this limit. ``None`` if it cannot be one.
+
+    The check of the configuration, the merge of the sources and the guard all ask
+    this function. A value that it refuses replaces no other value.
+    """
+    number = plain_number(value, float if name.endswith("_usd") else int)
+    return number if number is not None and number >= 0 else None
+
+
+REPORTED_LIMITS: set[tuple[str, str]] = set()
+
+
+def report_ignored(
+    name: str, value: object, effect: str, reported: set[tuple[str, str]] = REPORTED_LIMITS
+) -> bool:
+    """Say once in the log that a value is no limit. False for an empty value, which sets none."""
+    if value is None or not str(value).strip():
         return False
+    shown = repr(value)[:40]
+    if (name, shown) not in reported:
+        reported.add((name, shown))
+        logging.getLogger(__name__).warning(
+            "spend_guard: %s is not a valid number (%s) and sets no limit. %s", name, shown, effect
+        )
+    return True
 
 
 def _rolling_caps(block: Mapping[str, object]) -> Iterator[tuple[str, object]]:
@@ -157,7 +192,21 @@ def _rolling_caps(block: Mapping[str, object]) -> Iterator[tuple[str, object]]:
 
 
 _SWITCH_AND_WINDOW = ("rolling_caps_enabled", "rolling_caps_window_seconds")
-_LIMITS = ("rolling_caps_per_agent_", "rolling_caps_per_fleet_", "rolling_caps_window_seconds")
+#: The token and dollar limits of a request or a session, and the window of the session.
+FIXED_LIMITS = (
+    "block_tokens",
+    "hard_block_tokens",
+    "block_cost_usd",
+    "hard_block_cost_usd",
+    "session_block_cost_usd",
+    "session_window_seconds",
+)
+_LIMITS = (
+    "rolling_caps_per_agent_",
+    "rolling_caps_per_fleet_",
+    "rolling_caps_window_seconds",
+    *FIXED_LIMITS,
+)
 
 
 def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
@@ -166,13 +215,18 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
     Each setting has its flat name here, so one spelling cannot hide a limit in
     another one. In one configuration the nested names win, as for the guard.
     What the guard ignores replaces nothing: a name without a value, and a
-    limit or a window that is not a number.
+    limit or a window that ``limit_number`` refuses.
     """
     merged: ConfigDict = {}
 
     def add(name: str, value: object) -> None:
-        limit = name.startswith(_LIMITS)
-        if name not in merged or (value is not None and (not limit or is_number(name, value))):
+        if name in merged and name.startswith(_LIMITS) and limit_number(name, value) is None:
+            if report_ignored(name, value, "An earlier value counts."):
+                earlier = limit_number(name, merged[name])
+                if name.endswith("window_seconds") and earlier is not None:
+                    # Not a window that is shorter than the built-in one: it is weaker.
+                    merged[name] = max(earlier, 3600)
+        elif name not in merged or value is not None:
             merged[name] = value
 
     for source in sources:
