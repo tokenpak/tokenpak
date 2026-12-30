@@ -118,6 +118,7 @@ from tokenpak.core.route_plan import (
     classify_observed_cache_window,
     write_session_cache_snapshot,
 )
+from tokenpak.core.runtime import _running_proxy
 from tokenpak.dashboard.export_api import ExportAPI
 from tokenpak.dashboard.session_filter import (
     FilterParams,
@@ -8942,8 +8943,30 @@ class ProxyServer:
         """Start the proxy server."""
         self._start(blocking)
 
+    #: Shows `tokenpak cleanup` that a proxy uses this home.
+    _home_sign: _running_proxy.Sign | None = None
+    _home_sign_lock = threading.Lock()
+
     def _start(self, blocking: bool, on_listening: Callable[[], None] | None = None) -> None:
         """Start, and call *on_listening* when the port is ours, before the first request."""
+        with self._home_sign_lock:
+            first = self._home_sign is None  # A second start must not end the sign of the first.
+            if first:
+                self._home_sign = _running_proxy.hold()
+        try:
+            self._start_listener(blocking, on_listening)
+        finally:
+            if first:
+                self._end_home_sign()
+
+    def _end_home_sign(self) -> None:
+        """End the sign, unless the listener is still there."""
+        with self._home_sign_lock:  # A stop and the end of a start can both come here.
+            if self._server is None and self._home_sign is not None:
+                self._home_sign.end()
+                self._home_sign = None
+
+    def _start_listener(self, blocking: bool, on_listening: Callable[[], None] | None) -> None:
         previous_signal_handlers: dict[int, Any] = {}
 
         def _restore_start_signals() -> None:
@@ -9173,7 +9196,10 @@ class ProxyServer:
     def stop(self) -> None:
         """Serialize repeated/concurrent stop calls around the owned lifecycle."""
         with self._stop_lock:
-            self._stop_locked()
+            try:
+                self._stop_locked()
+            finally:
+                self._end_home_sign()
 
     def _stop_locked(self) -> None:
         """

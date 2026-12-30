@@ -7238,6 +7238,7 @@ def cmd_cleanup(args: CommandArgs) -> int:
         guard_store=getattr(args, "guard_store", None),
         scrub_guard=getattr(args, "scrub_guard", False),
         show_policy=getattr(args, "policy", False),
+        unfinished_spending=getattr(args, "unfinished_spending", False),
     )
 
 
@@ -7639,8 +7640,17 @@ def _build_cleanup_parser(sub: Subparsers) -> None:
         dest="guard_store",
         metavar="PATH",
         help=(
-            "Limit Guard inventory, --guard-record, or --scrub-guard to this specific "
-            "TokenPakGuard database path."
+            "Limit Guard inventory, --guard-record, --scrub-guard, or --unfinished-spending to "
+            "this specific TokenPakGuard database path."
+        ),
+    )
+    p.add_argument(
+        "--unfinished-spending",
+        dest="unfinished_spending",
+        action="store_true",
+        help=(
+            "Limit cleanup to the spending records of TokenPakGuard that never got a result and "
+            "are older than 30 days. TokenPak deletes them only here, with --apply and a yes"
         ),
     )
     p.add_argument(
