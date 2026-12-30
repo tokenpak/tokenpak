@@ -6,7 +6,9 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [1.40.0] — 2026-12-30
+## [1.40.1] — 2026-12-30
+
+This is the first published version of 1.40. The tag `v1.40.0` exists, but 1.40.0 was never published: its release run stopped, because two test files needed FastAPI, which a plain install does not have. 1.40.1 repairs these tests ([#978](https://github.com/tokenpak/tokenpak/pull/978)). The program is the same.
 
 TokenPak now needs Python 3.11 or newer. TokenPakGuard knows the context window of the GPT-6 and GPT-5.6 models, counts each hard stop as you wrote it, and refuses a Codex sub-agent at once in place of a hold that nobody can answer.
 
@@ -97,12 +99,16 @@ TokenPak now needs Python 3.11 or newer. TokenPakGuard knows the context window 
 - The handoff of a held request can say "Not selected" although the answer said that it has a task. Name the task yourself in the new session. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
 - `tokenpak start` still says "already routed" when only `OPENAI_BASE_URL` is set for Codex. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
 - The filters for days and status do not change the trace table or its exports. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
-- The [release log](docs/release-log/v1.40.0.md#known-issues) has the full list.
+- The [release log](docs/release-log/v1.40.1.md#known-issues) has the full list.
 
 ### Security
 
 - The telemetry server and the dashboard hide a known key that is part of a stored model, provider, agent or status name: on the pages, in JSON answers, metrics, filters, addresses and exports. This also finds a key that is joined to a name with an underscore, or that was stored in lower case. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
 - A name in a CSV export can no longer run as a formula in a spreadsheet program. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
+
+## [1.40.0] — not published
+
+Tagged on 2026-12-30, but never published: the [release run](https://github.com/tokenpak/tokenpak/actions/runs/52777017269) failed in a test. All its changes are in 1.40.1.
 
 ## [1.39.2] — 2026-12-29
 

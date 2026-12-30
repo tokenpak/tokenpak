@@ -466,7 +466,8 @@ def routes_of(routes, prefix=""):
 @pytest.fixture
 def runs(monkeypatch):
     """The name of each function of a route that ran."""
-    from fastapi import routing
+    reason = "fastapi is optional (install [serve] or [telemetry])"
+    routing = pytest.importorskip("fastapi.routing", reason=reason)
 
     names = []
     run = routing.run_endpoint_function
