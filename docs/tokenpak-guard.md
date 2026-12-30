@@ -59,7 +59,10 @@ request still names the stored content that the count includes (such as
 `cachedContent`). The counted part then has the provider's number, and only the
 new part is an estimate. If a request has another history, for example after a
 compaction or from a new subagent, the guard estimates all of it, and the earlier
-count can only raise that estimate.
+count can only raise that estimate. An OpenAI request with
+`previous_response_id` or `conversation` continues a history that OpenAI stores:
+the guard adds an estimate of the new input to the latest count that it holds for
+the session and model, also if that count came from another conversation.
 
 An answer through a gateway or a custom provider sets no count, but a count from
 an earlier direct answer in the same session still applies there. The guard only
