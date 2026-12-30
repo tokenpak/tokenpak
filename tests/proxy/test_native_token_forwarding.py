@@ -337,6 +337,113 @@ def _lose_the_result(domain, *days):
             conn.execute(f"INSERT INTO budget_reservations VALUES ({marks})", list(row.values()))
 
 
+def test_the_shown_time_is_never_too_early(domain):
+    domain[6]["missing_usage"] = True
+    for second in (0, 1, 59):
+        end = (time.time() - 86_400) // 60 * 60 + second
+        with contextlib.suppress(sqlite3.OperationalError):  # no store yet
+            with contextlib.closing(sqlite3.connect(domain[1])) as conn, conn:
+                conn.execute("DELETE FROM budget_reservations")
+        _lose_the_result(domain, 1)
+        with contextlib.closing(sqlite3.connect(domain[1])) as conn, conn:
+            conn.execute("UPDATE budget_reservations SET expires_at=?", (end,))
+        shown = _refusal(domain)[0].split(" days, from ")[1].split(" on.")[0]
+        at = time.mktime(time.strptime(shown, "%Y-%m-%d %H:%M"))
+        assert 0 < at - (end + 30 * 86_400) <= 60
+
+
+def test_the_shown_time_counts_the_end_of_the_request(domain, monkeypatch):
+    """As the cleanup does: a request can end long after its time limit."""
+    _lose_the_result(domain, 40)
+    ended = time.time() - 86_400
+    with contextlib.closing(sqlite3.connect(domain[1])) as conn, conn:
+        conn.execute(
+            "UPDATE budget_reservations SET reservation_id=(SELECT reservation_id "
+            "FROM budget_guard_coverage WHERE reservation_id != '')"
+        )
+        conn.execute("UPDATE budget_guard_coverage SET ended_at=?", (ended,))
+    message, _ = _refusal(domain)
+    day = time.strftime("%Y-%m-%d", time.localtime(ended + 30 * 86_400 + 60))
+    assert "ended 40 days ago" in message and f"from {day}" in message
+    assert "remove it now" not in message
+
+
+def test_a_far_time_limit_does_not_break_the_message(domain):
+    _lose_the_result(domain, 1)
+    for far in (1e18, 1e300):
+        with contextlib.closing(sqlite3.connect(domain[1])) as conn, conn:
+            conn.execute("UPDATE budget_reservations SET status='expired', expires_at=?", (far,))
+        message, actions = _refusal(domain)
+        assert "after 30 days" in message and "from" not in message.split("after 30 days")[1][:9]
+        assert any("--unfinished-spending" in action for action in actions)
+
+
+@pytest.mark.parametrize("name", ["session", "rolling_caps"])
+def test_every_reader_names_the_days_of_the_longest_window(domain, monkeypatch, name):
+    from tokenpak.core import config_loader
+    from tokenpak.proxy.tokenpak_guard.reservation import ReservationStore, ReservationUnavailable
+
+    _lose_the_result(domain, 31)
+    config = json.loads(domain[2].read_text())
+    config["tip_spend_guard"][f"{name}_window_seconds"] = 45 * 86_400
+    domain[2].write_text(json.dumps(config))
+    monkeypatch.setattr(config_loader, "_config", None)  # as at the start of a proxy
+    path = domain[0].monitor.db_path
+    store = ReservationStore(domain[1], path, accounting_basis="provider_tokens")
+    for read in (
+        lambda: store.read_active(""),
+        lambda: store.token_snapshot("session-a", 3600, owner_instance_id="instance-a"),
+    ):
+        with pytest.raises(ReservationUnavailable) as refused:
+            read()
+        assert "after 45 days" in refused.value.message
+    assert "after 45 days" in _refusal(domain)[0]
+
+
+def test_recorded_tokens_inside_the_window_keep_their_records(domain, monkeypatch):
+    """The proxy died between the ledger and the settlement. The next check needs both."""
+    config = json.loads(domain[2].read_text())
+    guard = config["tip_spend_guard"]
+    guard["rolling_caps_window_seconds"] = 30 * 86_400
+    for scope in ("fleet", "agent"):
+        guard[f"rolling_caps_per_{scope}_max_tokens_total"] *= 2
+    domain[2].write_text(json.dumps(config))
+    assert send(domain)[0] == 200
+    settled(domain)
+    start = time.time() - 30 * 86_400 - 60
+
+    def change(path, statement, *values):
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+            return conn.execute(statement, values).fetchall()
+
+    def recorded_at(second):
+        then = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(second))
+        change(domain[0].monitor.db_path, "UPDATE requests SET timestamp=?", then)
+
+    def records():
+        tables = ("budget_reservations", "budget_guard_coverage")
+        return [change(domain[1], f"SELECT COUNT(*) FROM {name}")[0][0] for name in tables]
+
+    change(
+        domain[1],
+        "UPDATE budget_reservations SET status='active', settled_at=NULL, actual_tokens=NULL, "
+        "actual_cache_read_tokens=NULL, expires_at=?",
+        start,
+    )
+    change(
+        domain[1],
+        "UPDATE budget_guard_coverage SET state='sending', started_at=?, ended_at=NULL",
+        start - 1,
+    )
+    recorded_at(start + 180)
+    assert _confirmed_cleanup(monkeypatch, domain) == 0
+    assert records() == [1, 1]
+    assert send(domain)[0] == 200
+    recorded_at(start - 3 * 86_400)
+    assert _confirmed_cleanup(monkeypatch, domain) == 0
+    assert records() == [1, 1]
+
+
 def _refusal(domain):
     sent = len(domain[3])
     status, raw = send(domain)
@@ -348,9 +455,10 @@ def _refusal(domain):
     return error["message"], error["recovery_actions"]
 
 
-def _confirmed_cleanup(monkeypatch):
+def _confirmed_cleanup(monkeypatch, domain):
     from tokenpak.cli.commands import cleanup
 
+    monkeypatch.setenv("TOKENPAK_DB", str(domain[0].monitor.db_path))
     monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
     options = {"apply": True, "yes": True, "older_than": None, "output_json": False}
     return cleanup.run_cleanup(**options, unfinished_spending=True)
@@ -363,7 +471,7 @@ def test_an_old_open_record_refuses_with_the_way_out(domain, monkeypatch):
     assert "31 days ago" in message and "You can remove it now" in message
     assert "`tokenpak cleanup --unfinished-spending --apply`" in message
     assert any("remove the old records" in action for action in actions)
-    assert _confirmed_cleanup(monkeypatch) == 0
+    assert _confirmed_cleanup(monkeypatch, domain) == 0
     assert send(domain)[0] == 200
 
 
@@ -373,7 +481,7 @@ def test_a_young_open_record_refuses_with_the_time_of_the_way_out(domain, monkey
     assert "24 hours ago" in message and "remove it now" not in message
     end = time.strftime("%Y-%m-%d", time.localtime(time.time() + 29 * 86_400))
     assert f"can remove it after 30 days, from {end}" in message
-    assert _confirmed_cleanup(monkeypatch) == 0
+    assert _confirmed_cleanup(monkeypatch, domain) == 0
     _refusal(domain)
 
 
@@ -383,7 +491,7 @@ def test_old_and_young_open_records_are_told_apart(domain, monkeypatch):
     assert "3 earlier requests have no known token count" in message
     assert "The oldest time limit ended 40 days ago" in message
     assert "You can remove 2 of them now" in message and "can remove the last one after" in message
-    assert _confirmed_cleanup(monkeypatch) == 0
+    assert _confirmed_cleanup(monkeypatch, domain) == 0
     message, _ = _refusal(domain)
     assert "1 earlier request has" in message and "2 days ago" in message
 

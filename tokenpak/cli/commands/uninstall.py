@@ -2891,6 +2891,23 @@ def _stop_proxy() -> "tuple[str, str]":
     return (_OUTCOME_DONE, "; ".join(done)) if done else (_OUTCOME_NOOP, "no running proxy")
 
 
+def _proxy_without_pid_file() -> Optional[str]:
+    """Why a proxy can use this home, whatever its port is. ``None``: no proxy does."""
+    from tokenpak.core.runtime import _running_proxy
+
+    for pid_path in _proxy_pid_paths():
+        file = _running_proxy.path(pid_path.parent)
+        try:
+            if _running_proxy.runs(pid_path.parent):
+                return (
+                    "a TokenPak proxy of this home runs, and no PID file names it. End the "
+                    "program that started it, for example `tokenpak serve` with Ctrl+C"
+                )
+        except OSError as exc:
+            return f"cannot tell whether a proxy of this home runs: {file} ({exc})"
+    return None
+
+
 def _check_recorded_proxy_alive() -> "tuple[str, str]":
     """Read-only check whether any recorded proxy PID file names a live process.
 
@@ -2925,6 +2942,9 @@ def _check_recorded_proxy_alive() -> "tuple[str, str]":
             continue
         if lifecycle.pid_alive(pid):
             return _OUTCOME_FAIL, f"recorded proxy PID {pid} ({pid_path}) is still running"
+    unnamed = _proxy_without_pid_file()
+    if unnamed:
+        return _OUTCOME_FAIL, unnamed
     return _OUTCOME_NOOP, "no live recorded proxy PID"
 
 
@@ -2933,6 +2953,9 @@ def _check_no_proxy() -> "tuple[str, str]":
     from tokenpak.core.runtime import lifecycle
     from tokenpak.core.runtime._proxy_port import selected_port
 
+    unnamed = _proxy_without_pid_file()
+    if unnamed:
+        return _OUTCOME_FAIL, unnamed
     port = selected_port(strict=False)
     if not lifecycle.port_in_use(port):
         return _OUTCOME_NOOP, f"no TokenPak proxy on port {port}"

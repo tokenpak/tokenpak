@@ -117,6 +117,7 @@ from tokenpak.core.route_plan import (
     classify_observed_cache_window,
     write_session_cache_snapshot,
 )
+from tokenpak.core.runtime import _running_proxy
 from tokenpak.dashboard.export_api import ExportAPI
 from tokenpak.dashboard.session_filter import (
     FilterParams,
@@ -8941,8 +8942,26 @@ class ProxyServer:
         """Start the proxy server."""
         self._start(blocking)
 
+    #: Shows `tokenpak cleanup` that a proxy uses this home.
+    _home_sign: _running_proxy.Sign | None = None
+
     def _start(self, blocking: bool, on_listening: Callable[[], None] | None = None) -> None:
         """Start, and call *on_listening* when the port is ours, before the first request."""
+        if self._home_sign is None:
+            self._home_sign = _running_proxy.hold()
+        try:
+            self._start_listener(blocking, on_listening)
+        finally:
+            self._end_home_sign()
+
+    def _end_home_sign(self) -> None:
+        """End the sign, unless the listener is still there."""
+        if self._server is None:  # A stop and the end of a start can both come here.
+            sign, self._home_sign = self._home_sign, None
+            if sign is not None:
+                sign.end()
+
+    def _start_listener(self, blocking: bool, on_listening: Callable[[], None] | None) -> None:
         previous_signal_handlers: dict[int, Any] = {}
 
         def _restore_start_signals() -> None:
@@ -9172,7 +9191,10 @@ class ProxyServer:
     def stop(self) -> None:
         """Serialize repeated/concurrent stop calls around the owned lifecycle."""
         with self._stop_lock:
-            self._stop_locked()
+            try:
+                self._stop_locked()
+            finally:
+                self._end_home_sign()
 
     def _stop_locked(self) -> None:
         """

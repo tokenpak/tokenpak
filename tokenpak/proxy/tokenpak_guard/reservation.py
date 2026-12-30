@@ -82,10 +82,11 @@ class _ReservationStoreFull(_ExplainedRefusal):
 class _UnresolvedReservations(_ExplainedRefusal):
     """Holds passed their time limit without a result, so the tokens they used are unknown."""
 
-    def __init__(self, ended: list[float], now: float, window_seconds: int):
+    def __init__(self, ended: list[float], now: float, window_seconds: int, last: list[float]):
+        """*ended* are the time limits. *last* has the end of the request where that is later."""
         super().__init__("unresolved expired reservation")
-        days = _cleanup_days(window_seconds)
-        old = sum(end < now - days * 86_400 for end in ended)
+        days = _cleanup_days(max(window_seconds, _longest_window()))
+        old = sum(end < now - days * 86_400 for end in last)
         count = len(ended)
         one = count == 1
         age = max(0.0, now - min(ended))
@@ -108,10 +109,18 @@ class _UnresolvedReservations(_ExplainedRefusal):
             actions = ["stop the proxy: tokenpak stop", f"remove the old records: {command}"]
             actions.append("start the proxy again")
         if old < count:
-            last = time.strftime("%Y-%m-%d %H:%M", time.localtime(max(ended) + days * 86_400))
             which = "it" if one else "the last one"
-            text += f" `{command}` can remove {which} after {days} days, from {last} on."
-            actions.append(f"from {last} on, with the proxy stopped: {command}")
+            text += f" `{command}` can remove {which} after {days} days"
+            try:
+                # The next full minute, because the cleanup takes nothing before the exact time.
+                end = (max(last) + days * 86_400) // 60 * 60 + 60
+                shown = time.strftime("%Y-%m-%d %H:%M", time.localtime(end))
+            except (ValueError, OverflowError, OSError):  # a time that no calendar has
+                text += "."
+                actions.append(f"after {days} days, with the proxy stopped: {command}")
+            else:
+                text += f", from {shown} on."
+                actions.append(f"from {shown} on, with the proxy stopped: {command}")
         off = "reservations_enabled: false and accounting_basis: priced_usage"
         text += (
             f" To go on without this accounting, set {off} in the spend_guard settings and "
@@ -119,6 +128,17 @@ class _UnresolvedReservations(_ExplainedRefusal):
         )
         actions.append(f"or switch this accounting off in the spend_guard settings: {off}")
         self.message, self.actions = text, tuple(actions)
+
+
+def _longest_window() -> int:
+    """The longest configured time that a limit looks back, in seconds. 0 if it is unknown."""
+    from .policy import load_config
+
+    try:
+        limits = load_config()
+        return max(limits.session_window_seconds, limits.rolling_caps_window_seconds)
+    except Exception:
+        return 0  # Only the days in a text depend on it.
 
 
 def _cleanup_days(window_seconds: int) -> int:
@@ -645,12 +665,24 @@ class ReservationStore:
             for key, _, _ in _DIMENSIONS
             if self.accounting_basis == "priced_usage" or not key.endswith("usd")
         }
+        ends = {}
+        if not admission:
+            ends = dict(
+                conn.execute(
+                    "SELECT r.reservation_id, MAX(c.ended_at) FROM budget_reservations r "
+                    "JOIN budget_guard_coverage c ON c.reservation_id=r.reservation_id "
+                    "AND c.ledger_key=r.ledger_key WHERE r.ledger_key=? "
+                    "AND r.status IN ('active', 'expired') AND r.expires_at <= ? "
+                    "AND typeof(c.ended_at) IN ('integer', 'real') GROUP BY r.reservation_id",
+                    (self.ledger_key, now),
+                ).fetchall()
+            )
         rows = conn.execute(
             "SELECT * FROM budget_reservations WHERE ledger_key=? "
             "AND status IN ('active', 'expired') AND expires_at >= ?",
             (self.ledger_key, oldest),
         )
-        unresolved = []
+        unresolved, last = [], []
         for row in rows:
             if row["reservation_id"] in committed:
                 if committed[row["reservation_id"]] != (row["session_id"], row["agent_id"]):
@@ -660,6 +692,7 @@ class ReservationStore:
             if expiry <= now or row["status"] == "expired":
                 if not admission:
                     unresolved.append(expiry)
+                    last.append(max(expiry, ends.get(row["reservation_id"], expiry)))
                 continue
             projection = Projection(
                 row["reserved_cost_usd"],
@@ -674,7 +707,7 @@ class ReservationStore:
                     result[key] = _add_usd(result[key], add) if usd else result[key] + add
                     _number(result[key], key)
         if unresolved:
-            raise _UnresolvedReservations(unresolved, now, window_seconds)
+            raise _UnresolvedReservations(unresolved, now, window_seconds, last)
         return result
 
     def reserve(

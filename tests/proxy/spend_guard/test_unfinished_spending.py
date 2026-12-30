@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import time
 from contextlib import closing
+from datetime import datetime
 
 import httpx
 import pytest
@@ -44,6 +45,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setenv("TOKENPAK_HOME", str(home))
     for name in ("TOKENPAK_CONFIG", "TOKENPAK_GUARD_AUDIT_DB", "TOKENPAK_SPEND_GUARD_AUDIT_DB"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TOKENPAK_DB", str(tmp_path / "monitor.db"))
     monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
     return ReservationStore(home / "spend_guard.db", ledger(tmp_path / "monitor.db"))
 
@@ -179,7 +181,7 @@ def test_the_coverage_goes_and_stays_with_its_open_reservation(store, capsys):
     run(capsys, unfinished_spending=True, apply=True, yes=True)
     assert left(store) == keys((coverage, ref))
     sql(store, f"UPDATE {RESERVATIONS} SET expires_at=0")
-    sql(store, f"UPDATE {COVERAGE} SET ended_at=?", time.time())
+    sql(store, f"UPDATE {COVERAGE} SET ended_at=1")
     run(capsys, unfinished_spending=True, apply=True, yes=True)
     assert left(store) == (set(), set())
 
@@ -251,6 +253,113 @@ def test_another_process_can_change_the_store_after_the_look(store):
     assert left(store) == keys(*old)
 
 
+CHANGES = {
+    "its request ends": "UPDATE {} SET ended_at=2, state='awaiting_usage'",
+    "its workload is recorded": "UPDATE {} SET workload_json='changed'",
+    "its request goes": "DELETE FROM {}",
+}
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_a_change_of_the_linked_request_changes_the_list(store, change):
+    """Every row that goes is compared, not only those that are counted."""
+    request(store, 31, ended=False)
+    before = time.time() - 30 * DAY
+    found = _historical.find_unfinished(store.path, before)
+    sql(store, CHANGES[change].format(COVERAGE))
+    now = left(store)
+    with pytest.raises(_historical.SelectionChanged):
+        _historical.delete_unfinished(store.path, before, found.fingerprint, confirmed=True)
+    assert left(store) == now
+
+
+def test_a_request_that_ends_after_the_list(store):
+    coverage, ref = request(store, 31, ended=False)
+    before = time.time() - 30 * DAY
+    found = _historical.find_unfinished(store.path, before)
+    store.finish_request(coverage)
+    with pytest.raises(_historical.SelectionChanged):
+        _historical.delete_unfinished(store.path, before, found.fingerprint, confirmed=True)
+    assert left(store) == keys((coverage, ref))
+
+
+def commit(store, ref, days):
+    """The usage is in the ledger, but the proxy died before the settlement."""
+    then = datetime.fromtimestamp(time.time() - days * DAY).isoformat()
+    with closing(sqlite3.connect(store.monitor_path)) as db, db:
+        db.execute(
+            "INSERT INTO requests (timestamp, model, request_type, guard_reservation_id, "
+            "guard_ledger_key) VALUES (?, 'm', 'chat', ?, ?)",
+            (then, ref.reservation_id, store.ledger_key),
+        )
+
+
+@pytest.mark.parametrize("status", ["active", "settled"])
+def test_recorded_usage_inside_the_window_keeps_its_records(store, capsys, status):
+    """The time limit ended before the window. The usage has a time inside it."""
+    kept, gone = request(store, 30.001, ended=False), request(store, 33, ended=False)
+    commit(store, kept[1], 29.999)
+    commit(store, gone[1], 32)
+    sql(store, f"UPDATE {RESERVATIONS} SET status=?, settled_at=?", status, time.time())
+    run(capsys, unfinished_spending=True, apply=True, yes=True)
+    coverage, reservations = left(store)
+    assert coverage == keys(kept)[0]
+    assert reservations == keys(*([kept] if status == "active" else [kept, gone]))[1]
+
+
+def test_a_request_that_ended_inside_the_window_keeps_its_hold(store, capsys):
+    kept = request(store, 40)
+    sql(store, f"UPDATE {COVERAGE} SET ended_at=?", time.time() - 29 * DAY)
+    assert "none is older" in run(capsys, unfinished_spending=True, apply=True, yes=True)
+    assert left(store) == keys(kept)
+
+
+def test_without_their_ledger_they_stay_for_a_second_window(store, capsys, monkeypatch):
+    """Nothing tells then whether usage was recorded after the time limit."""
+    kept, _ = request(store, 59), request(store, 61)
+    monkeypatch.setenv("TOKENPAK_DB", str(store.path.with_name("other.db")))
+    assert "1 unfinished" in run(capsys, unfinished_spending=True, apply=True, yes=True)
+    assert left(store) == keys(kept)
+
+
+def test_a_ledger_that_cannot_be_read_stops_the_cleanup(store, capsys):
+    old = request(store, 31)
+    store.monitor_path.write_bytes(b"no database" * 1000)
+    out = run(capsys, 1, unfinished_spending=True, apply=True, yes=True)
+    assert "request ledger" in out and left(store) == keys(old)
+
+
+def test_usage_that_is_recorded_after_the_question_keeps_them(store, capsys, monkeypatch):
+    old = request(store, 31, ended=False)
+    monkeypatch.setattr(cleanup, "_ask", lambda *_: commit(store, old[1], 1) or True)
+    monkeypatch.setattr(_interactive, "_interactive_menu_allowed", lambda: True)
+    out = run(capsys, 1, unfinished_spending=True, apply=True)
+    assert "nothing was deleted" in out and left(store) == keys(old)
+
+
+@pytest.mark.parametrize("name", ["ROLLING", "SESSION", "file"])
+def test_a_longer_window_after_the_question_keeps_them(store, capsys, monkeypatch, name):
+    old = request(store, 31)
+    config = store.path.with_name("config.json")
+    config.write_text("{}")
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(config))
+
+    def ask(*_):
+        if name == "file":
+            limit = {"rolling_caps_window_seconds": 60 * DAY}
+            config.write_text(json.dumps({"spend_guard": limit}))
+        else:
+            variable = f"TOKENPAK_SPEND_GUARD_{name}_WINDOW_SECONDS"
+            monkeypatch.setenv(variable, str(60 * DAY))
+        return True
+
+    monkeypatch.setattr(cleanup, "_ask", ask)
+    monkeypatch.setattr(_interactive, "_interactive_menu_allowed", lambda: True)
+    out = run(capsys, 1, unfinished_spending=True, apply=True)
+    assert "nothing was deleted" in out and "60 days" in out
+    assert left(store) == keys(old)
+
+
 def test_a_wrong_setting_is_named_in_the_list(store, capsys, monkeypatch):
     old = request(store, 31)
     monkeypatch.setenv("TOKENPAK_SPEND_GUARD_ROLLING_WINDOW_SECONDS", "soon")
@@ -298,6 +407,10 @@ def test_a_store_full_of_unfinished_records_names_the_cleanup(
             f"UPDATE {RESERVATIONS} SET status='active', settled_at=NULL, expires_at=?", then
         )
         db.execute(f"UPDATE {COVERAGE} SET ended_at=?, state='awaiting_usage'", then)
+    with closing(sqlite3.connect(tmp_path / "monitor.db")) as db, db:
+        sent = datetime.fromtimestamp(time.time() - (days + 2) * DAY).isoformat()
+        db.execute("UPDATE requests SET timestamp=?", (sent,))
+    monkeypatch.setenv("TOKENPAK_DB", str(tmp_path / "monitor.db"))
     monkeypatch.setattr(Small, "limit", 2)
     refused = send()
     assert refused.status == 402 and len(recording_proxy.received) == 2

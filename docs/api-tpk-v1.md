@@ -122,10 +122,17 @@ reservation is not open.
 
 TokenPak never deletes unfinished records by itself, whatever their age. With the proxy
 stopped, `tokenpak cleanup --unfinished-spending` shows how many are older than 30 days (or
-the rolling window if longer) and the sum of their estimates. The time starts when the
-reservation expires, or when the request started if it has no open reservation. With
-`--apply` the command asks, and then deletes them. `--apply --yes` does not ask. An
-unfinished record has these effects while it stays:
+the longest window of a limit) and the sum of their estimates. The time starts when the
+reservation expires or its request ends, whichever is later. For a request without an open
+reservation it starts with the request. With `--apply` the command asks, and then deletes
+them. `--apply --yes` does not ask.
+
+A record stays when the request ledger has usage of it inside this time, because a limit
+still counts that usage. If the command does not find the ledger of a record, it cannot
+check this, and the record stays for twice the time. The command deletes nothing while a
+proxy uses the same TokenPak home, on any port. It sees a proxy of 1.39 or earlier only by
+its PID file or on the configured port, so stop such a proxy first. An unfinished record has
+these effects while it stays:
 
 - With `accounting_basis: priced_usage` (the default), it does not count against a cap after
   it expires, and it does not stop later requests.

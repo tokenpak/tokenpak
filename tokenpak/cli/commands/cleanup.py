@@ -385,6 +385,11 @@ class _Unfinished(Target):
         )
         if not found.count:
             self.state, self.reason = RETAINED, f"none is older than {days} days"
+            if found.kept:
+                self.reason = (
+                    f"{_count(found.kept, 'record')} older than {days} days, but a limit can "
+                    "still need the usage"
+                )
         self.before = before
         self.days = days
         self.found = found
@@ -400,7 +405,8 @@ class _Unfinished(Target):
             f"{_count(self.count, 'unfinished spending record')} older than {self.days} days, "
             f"estimated ${self.found.amount_usd:,.2f} in total"
         )
-        return text + (f" ({without:,} without an amount)" if without else "")
+        text += f" ({without:,} without an amount)" if without else ""
+        return text + (f"; {self.found.kept:,} more must stay" if self.found.kept else "")
 
 
 def _check_explicit_guard_store(guard_store: str) -> Optional[str]:
@@ -643,11 +649,23 @@ def _look_at_guard_history(
     return found
 
 
+def _unfinished_days() -> int:
+    """After how many days unfinished records can go. ``ValueError``: a setting is wrong.
+
+    What a limit can still look back on stays, as with ``--older-than``.
+    """
+    from tokenpak.config.check import _guard_limits
+    from tokenpak.core import config_loader
+    from tokenpak.proxy.tokenpak_guard.reservation import _cleanup_days
+
+    config_loader._config = None  # The file can have changed while the question waited.
+    limits = _guard_limits()
+    return _cleanup_days(max(limits.session_window_seconds, limits.rolling_caps_window_seconds))
+
+
 def _look_at_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = None) -> list[Target]:
     """The unfinished spending records that only a confirmed cleanup deletes."""
-    from tokenpak.config.check import _guard_limits
     from tokenpak.proxy.tokenpak_guard import _historical
-    from tokenpak.proxy.tokenpak_guard.reservation import _cleanup_days
 
     targets: list[Target] = []
     days: Optional[int] = None
@@ -659,14 +677,13 @@ def _look_at_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = No
             problem = "it has no spending records"
         try:
             if problem is None and days is None:
-                # What a rolling limit can still look back on stays, as with --older-than.
-                days = _cleanup_days(_guard_limits().rolling_caps_window_seconds)
+                days = _unfinished_days()
                 before = time.time() - days * 86_400
         except (ValueError, OverflowError) as exc:
             problem = f"{exc}"
         if problem is None:
             try:
-                found = _historical.find_unfinished(path, before)
+                found = _historical.find_unfinished(path, before, days * 86_400)
                 targets.append(_Unfinished(path, before, days, found, proxy))
             except _historical.GuardStoreError as exc:
                 problem = exc.reason
@@ -1055,10 +1072,18 @@ def _delete_unfinished(target: _Unfinished) -> None:
     if busy:
         target.state, target.outcome, target.reason = BUSY, _plan.SKIPPED, busy
         return
+    try:
+        days = _unfinished_days()  # The settings can have changed since the look.
+        changed = f"a limit now looks back up to {days} days, not {target.days}; run it again"
+    except (ValueError, OverflowError) as exc:
+        days, changed = 0, f"{exc}"
+    if days != target.days:
+        target.outcome, target.reason = _plan.FAILED, f"nothing was deleted: {changed}"
+        return
     before = _store_size(target.path)
     try:
         result = _historical.delete_unfinished(
-            target.path, target.before, target.found.fingerprint, confirmed=True
+            target.path, target.before, target.found.fingerprint, days * 86_400, confirmed=True
         )
     except (_historical.GuardStoreError, _historical.SelectionChanged) as exc:
         target.outcome = _plan.FAILED
