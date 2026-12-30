@@ -15,13 +15,14 @@ import threading
 from argparse import Namespace
 from contextlib import contextmanager
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import pytest
 
+from tests._loopback_server import LoopbackHTTPServer
 from tokenpak.cli.commands import integrate, setup
 from tokenpak.companion import launcher as claude_launcher
 from tokenpak.companion.codex import launcher as codex_launcher
@@ -59,7 +60,7 @@ def _local_receiver():
         def log_message(self, *args):
             pass
 
-    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+    with LoopbackHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         try:

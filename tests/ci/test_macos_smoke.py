@@ -62,10 +62,18 @@ EXPECTED = {
     },
     "jobs": {
         "macos-smoke": {
-            "name": "Packaged command (macOS, Python ${{ matrix.python-version }})",
-            "runs-on": "macos-latest",
-            "timeout-minutes": "15",
-            "strategy": {"fail-fast": "false", "matrix": {"python-version": ["3.11", "3.13"]}},
+            "name": "Packaged command (${{ matrix.system || 'macOS' }}, Python ${{ matrix.python-version }})",
+            "runs-on": "${{ matrix.runner || 'macos-latest' }}",
+            "timeout-minutes": "25",
+            "strategy": {
+                "fail-fast": "false",
+                "matrix": {
+                    "python-version": ["3.11", "3.13"],
+                    "include": [
+                        {"python-version": "3.12", "system": "Linux", "runner": "ubuntu-latest"}
+                    ],
+                },
+            },
             "defaults": {"run": {"shell": "bash"}},
             "steps": [
                 {
@@ -95,7 +103,7 @@ EXPECTED = {
                 },
                 {
                     "name": "Rehearse the upgrade and the downgrade",
-                    "timeout-minutes": "6",
+                    "timeout-minutes": "12",
                     "run": "71c289a8e3c4cf8a0e57f2b5f752efcac3bdaa4f0aa51bf75f2225ed212d7049",
                 },
                 {
@@ -103,7 +111,7 @@ EXPECTED = {
                     "if": "${{ !cancelled() }}",
                     "uses": "actions/upload-artifact@<commit>",
                     "with": {
-                        "name": "upgrade-rehearsal-macos-py${{ matrix.python-version }}",
+                        "name": "upgrade-rehearsal-${{ runner.os }}-py${{ matrix.python-version }}",
                         "path": "upgrade-rehearsal.json",
                         "if-no-files-found": "ignore",
                     },
@@ -159,10 +167,10 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         (f"- name: {TESTS}\n", f"- name: {TESTS}\n        continue-on-error: true\n"),
         (f"- name: {SMOKE}\n", f"- name: {SMOKE}\n        if: false\n"),
         (f"- name: {SMOKE}\n", f"- name: {SMOKE}\n        shell: bash +e {{0}}\n"),
-        ("    timeout-minutes: 15\n", "    timeout-minutes: 15\n    continue-on-error: true\n"),
+        ("    timeout-minutes: 25\n", "    timeout-minutes: 25\n    continue-on-error: true\n"),
         ("!cancelled() &&", "false &&"),
         ("--output upgrade-rehearsal.json\n", "--output upgrade-rehearsal.json || true\n"),
-        ("        timeout-minutes: 6\n", "        continue-on-error: true\n"),
+        ("        timeout-minutes: 12\n", "        continue-on-error: true\n"),
         ("        shell: bash\n", "        shell: sh {0}\n"),
         ('"$tokenpak" doctor\n', '"$tokenpak" doctor || true\n'),
         ('"$tokenpak" doctor\n', "set +e\n"),
@@ -193,7 +201,8 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         (f"{STILL_RUNS}            exit 1\n", STILL_RUNS),
         (f"{STILL_ANSWERS}            exit 1\n", STILL_ANSWERS),
         ("['3.11', '3.13']", "['3.13']"),
-        ("runs-on: macos-latest", "runs-on: ubuntu-latest"),
+        ("|| 'macos-latest'", "|| 'ubuntu-latest'"),
+        ("runner: ubuntu-latest", "runner: macos-latest"),
         ("id: guard\n", "id: checked\n"),
         ("          ref: ${{ inputs.ref }}\n", "          ref: main\n"),
         ("permissions:\n", "env:\n  PYTEST_ADDOPTS: --co\npermissions:\n"),

@@ -36,13 +36,15 @@ concurrency:
 
 jobs:
   macos-smoke:
-    name: Packaged command (macOS, Python ${{ matrix.python-version }})
-    runs-on: macos-latest
-    timeout-minutes: 15
+    name: Packaged command (${{ matrix.system || 'macOS' }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.runner || 'macos-latest' }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         python-version: ['3.11', '3.13']
+        include:
+          - {python-version: '3.12', system: Linux, runner: ubuntu-latest}
     defaults:
       run:
         shell: bash
@@ -216,13 +218,13 @@ jobs:
           fi
       - name: Rehearse the upgrade and the downgrade
         # Its own environment and guard: only the download of the wheels uses the network.
-        timeout-minutes: 6
+        timeout-minutes: 12
         run: python scripts/release/upgrade_rehearsal.py --candidate dist/*.whl --output upgrade-rehearsal.json
       - name: Upload the result of the rehearsal
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: upgrade-rehearsal-macos-py${{ matrix.python-version }}
+          name: upgrade-rehearsal-${{ runner.os }}-py${{ matrix.python-version }}
           path: upgrade-rehearsal.json
           if-no-files-found: ignore
       - name: Run platform tests from the checkout

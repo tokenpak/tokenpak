@@ -9,9 +9,10 @@ each TokenPak process runs in a disposable home, with a provider on this compute
 of its own. A guard in the environment refuses every other computer, and port 8766.
 
 The result names each check as ``passed``, ``failed`` or ``not available`` (the previous
-release does not have the function). Exit code 0 needs every check to be ``passed``.
-This is a script and not a user session: it shows nothing about permission dialogs, the
-sleep of the computer, a login, or a real client.
+release does not have the function). Exit code 0 needs every check to be ``passed``. The
+result also has the time to a first hold. No check depends on this time.
+A plain HTTP client sends the requests. This is a script and not a user session: it shows
+nothing about permission dialogs, the sleep of the computer, a login, or a real client.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -40,6 +42,18 @@ from pathlib import Path
 
 MODEL = "claude-sonnet-4-5"
 WORDS = 52_500  # Of a held request: about 92% of the window of the model.
+KILOBYTES = (100, 500)  # Of the requests whose first hold is timed.
+TIMED = 10  # For each size, after the first request of the process.
+# The running proxy changes these files by itself.
+OWN_WORK = (".db", ".db-wal", ".db-shm", ".log", ".lock")
+NOT_SHOWN = [
+    "real client: a plain HTTP client sent the requests",
+    "real provider",
+    "real user session",
+    "permission dialogs",
+    "sleep",
+    "login",
+]
 WINDOWS = os.name == "nt"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 OLD_AIDER = r"(?m)^anthropic-api-base: "
@@ -146,6 +160,7 @@ class Rehearsal:
         self.known = len(Provider.bodies)
         self.patience = 20.0
         self.checks: list[dict] = []
+        self.times: list[dict] = []
         self.bin = work / "venv" / ("Scripts" if WINDOWS else "bin")
         with socket.create_server(("127.0.0.1", 0)) as free:
             self.port = free.getsockname()[1]
@@ -252,6 +267,45 @@ class Rehearsal:
         with closing(sqlite3.connect(path, uri=True)) as db:
             return dict(db.execute("SELECT session_id, status FROM pending_requests"))
 
+    def hold_records(self) -> dict[str, dict]:
+        """Each hold by its ID, with every column that the table has."""
+        path = (self.state / "spend_guard.db").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(path, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            rows = map(dict, db.execute("SELECT * FROM pending_requests"))
+            return {row["pending_id"]: row for row in rows}
+
+    def replace_database(self) -> str:
+        """Put an identical copy of the database of the guard in the place of the file."""
+        path, copy = self.state / "spend_guard.db", self.work / "copy.db"
+        with closing(sqlite3.connect(path)) as db:
+            busy, *_ = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        assert not busy, "a part of the database is still in its log"
+        shutil.copy2(path, copy)
+        data = copy.read_bytes()
+        old = path.stat()
+        try:
+            os.replace(copy, path)
+            new = path.stat()
+            assert (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino), "it is the same file"
+            how = "another file with the same bytes"
+        except PermissionError:
+            if not WINDOWS:  # Only Windows refuses it while the proxy has the file open.
+                raise
+            with path.open("r+b") as file:
+                file.write(data)
+            how = "the same bytes, written over the open file"
+        return f"{how}, SHA-256 {hashlib.sha256(data).hexdigest()[:16]}"
+
+    def files(self) -> dict[str, bytes]:
+        """Each file of the home that only a command of a person changes."""
+        paths = (path for path in self.home.rglob("*") if path.is_file())
+        return {
+            str(path.relative_to(self.home)): path.read_bytes()
+            for path in paths
+            if not path.name.endswith(OWN_WORK)
+        }
+
     def records(self) -> set[tuple]:
         """The identity of each request in the usage."""
         path = (self.state / "monitor.db").as_uri() + "?mode=ro"
@@ -312,17 +366,35 @@ class Rehearsal:
         os.kill(self.pid, signal.SIGTERM if WINDOWS else signal.SIGKILL)  # Both end it at once.
 
 
+def expired(hold: dict) -> dict:
+    """This open hold after its time is over: the proxy removes the held request and its route."""
+    kept = ("x-tokenpak-agent", "x-tokenpak-fleet", "thread-id")
+    headers = json.loads(hold["raw_request_headers"])
+    return {
+        **hold,
+        "status": "expired",
+        "raw_request_blob": b"",
+        "raw_request_headers": json.dumps({k: v for k, v in headers.items() if k.lower() in kept}),
+        "target_url": "",
+        "held_route": "",
+        "block_response": None,
+    }
+
+
 class Hold:
     """One request above the limit of the guard, and the answers to it."""
 
-    def __init__(self, rehearsal: Rehearsal, name: str):
+    def __init__(self, rehearsal: Rehearsal, name: str, *, task: bool = False):
         self.rehearsal, self.name = rehearsal, name
         self.session = f"rehearsal-{name}"
         # Unusual spaces and characters: a body that is written again would be different.
         text = f"hold {name} \u00e9  " + "one more word " * WORDS
         self.messages = [{"role": "user", "content": text}]
+        if task:  # Only a request with a task can move to another session.
+            self.messages = conversation(name, text)
         self.body = b""
-        self.approved = False
+        self.id = ""
+        self.answered = False
 
     def open(self, old: bool = False) -> str:
         status, answer, body = self.rehearsal.request(self.session, self.messages)
@@ -330,22 +402,25 @@ class Hold:
             raise NotAvailable("the previous release does not hold this request")
         assert status == 402 and b"tokenpak_spend_guard_blocked" in answer, (status, answer[:300])
         self.rehearsal.delivered(0)
-        self.body = body
+        self.body, self.id = body, json.loads(answer)["error"]["pending_id"]
         return self.waits()
 
-    def waits(self) -> str:
+    def waits(self, wanted: str = "pending") -> str:
         if not self.body:
             raise NotAvailable("this hold was not opened")
         rows = {s: status for s, status in self.rehearsal.rows().items() if self.session in s}
-        assert list(rows.values()) == ["pending"], f"the hold is {rows}"
+        assert list(rows.values()) == [wanted], f"the hold is {rows}"
         return "open"
 
-    def yes(self) -> int:
+    def reply(self, word: str) -> tuple[int, bytes]:
         reply = [
             {"role": "assistant", "content": "The request is held."},
-            {"role": "user", "content": "yes"},
+            {"role": "user", "content": word},
         ]
-        return self.rehearsal.request(self.session, self.messages + reply)[0]
+        return self.rehearsal.request(self.session, self.messages + reply)[:2]
+
+    def yes(self) -> int:
+        return self.reply("yes")[0]
 
     def approve(self) -> str:
         self.waits()
@@ -354,17 +429,67 @@ class Hold:
         self.rehearsal.delivered(1)
         assert status == 200, f"HTTP {status}"
         assert Provider.bodies[-1] == self.body, "the approval sent a changed request"
-        self.approved = True
+        self.answered = True
         return f"sent once, SHA-256 {hashlib.sha256(self.body).hexdigest()[:16]}"
 
     def once(self) -> str:
         if not self.body:
             raise NotAvailable("this hold was not opened")
-        assert self.approved, "this hold was not approved"
+        assert self.answered, "this hold was not answered"
         self.rehearsal.delivered(0)
         status = self.yes()
         self.rehearsal.delivered(0)
-        return f"the second answer got HTTP {status}"
+        return f"this answer got HTTP {status}"
+
+    def decline(self) -> str:
+        self.waits()
+        self.rehearsal.delivered(0)
+        status, answer = self.reply("no")
+        self.rehearsal.delivered(0)
+        assert status == 200, f"HTTP {status}: {answer[:300]!r}"
+        notice = json.loads(answer).get("spend_guard") or {}
+        found = notice.get("type"), notice.get("pending_id")
+        assert found == ("tokenpak_spend_guard_cancelled", self.id), f"the answer is {notice}"
+        self.waits("discarded")
+        self.answered = True
+        return "the answer confirms the end of this hold"
+
+    def _transfer(self, *more: str, code: int = 0) -> str:
+        command = ("tokenpak", "reroute", "transfer", "--hold-id", self.id, *more)
+        return self.rehearsal.run(*command, code=code)
+
+    def move(self) -> str:
+        """The two commands of the documented way: preview and confirm."""
+        self.waits()
+        there = ("--destination", "rehearsal-new")
+        preview = self._transfer(*there)
+        self.waits()  # A preview changes nothing.
+        digest = re.search(r"--confirmation-digest (\S+)", preview)
+        assert digest, f"the preview has no command to confirm: {preview[-300:]}"
+        confirm = (*there, "--confirmation-digest", digest[1], "--confirm")
+        assert self.task() in self._transfer(*confirm), "the handoff does not have the task"
+        self.waits("transferred")
+        self._transfer(*confirm, code=1)
+        self.waits("transferred")
+        self.answered = True
+        return "confirmed once, a second confirmation is refused"
+
+    def task(self) -> str:
+        return self.messages[-1]["content"]
+
+    def moved(self) -> str:
+        """After a transfer: a late yes sends nothing, and the handoff is still there."""
+        detail = self.once()
+        assert self.task() in self._transfer("--retrieve"), "the handoff is gone"
+        return detail
+
+
+def conversation(name: str, text: str) -> list[dict]:
+    return [
+        {"role": "user", "content": "Fix the login page."},
+        {"role": "assistant", "content": text},
+        {"role": "user", "content": f"Change billing/invoice.py so that it rounds totals {name}."},
+    ]
 
 
 def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
@@ -494,6 +619,121 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         r.run("tokenpak", "start")
         return r.started()
 
+    def replaced(running: bool):
+        def action():
+            if not running:
+                r.run("tokenpak", "stop")
+                r.ended(r.pid)
+            holds = r.rows()
+            assert "pending" in holds.values(), "no hold is open"
+            detail = r.replace_database()
+            assert r.rows() == holds, "the copy has other holds"
+            if not running:
+                r.run("tokenpak", "start")
+                r.started()
+            assert r.rows() == holds, "the start changed the holds"
+            return detail
+
+        return action
+
+    def only_report(*command: str, code: int | None = 0) -> str:
+        """What the command would do. It changes no file and no hold, and leaves the proxy alone."""
+        before, holds = r.files(), r.hold_records()
+        assert "pending" in {hold["status"] for hold in holds.values()}, "no hold is open"
+        text = r.run(*command, code=code)
+        after, left = r.files(), r.hold_records()
+        assert left.keys() == holds.keys(), "the command added or removed a hold"
+        for key, hold in holds.items():
+            if hold["status"] == "pending" and hold["expires_at"] <= time.time():
+                if left[key]["status"] == "expired":  # The proxy did this, not the command.
+                    hold = expired(hold)
+            fields = [name for name in hold | left[key] if hold.get(name) != left[key].get(name)]
+            assert not fields and hold.keys() == left[key].keys(), f"changed in a hold: {fields}"
+        changed = [name for name in before | after if before.get(name) != after.get(name)]
+        assert not changed, f"changed: {changed}"
+        assert r.health()["pid"] == r.pid, "this is another proxy"
+        return text
+
+    def repair_report():
+        # The exit code is 1 while a client needs a look by a person, as Claude Code always does.
+        report = json.loads(only_report("tokenpak-repair", code=None).splitlines()[-1])
+        open_items = [route for route in report["routes"] if route.get("unresolved")]
+        states = {route["client"]: route["status"] for route in report["routes"]}
+        assert states and not open_items, open_items
+        assert not {"partial", "unverified"} & set(states.values()), states
+        # Not checked by the command, so no proof: the report names them.
+        manual = ", ".join(report["manual_checks"]) or "none"
+        storage = ", ".join(
+            f"{place['location']} {place['status']} ({', '.join(place['uncertainties']) or 'known'})"
+            for place in report["storage"]
+        )
+        routes = ", ".join(f"{client} {state}" for client, state in states.items())
+        return f"routes: {routes}; for a person: {manual}; storage: {storage}"
+
+    def uninstall_reports():
+        for how in "--soft", "--hard":
+            text = only_report("tokenpak", "uninstall", how, "--dry-run")
+            assert f"tokenpak uninstall {how}  (dry-run" in text, f"another mode: {text[:300]}"
+            for step in "Un-route Claude Code", "Stop running proxy":
+                assert f"WOULD: {step}" in text, f"{how} has no step {step!r}"
+            deleted = {Path(line).name for line in re.findall(r"(?m)WOULD: Delete (.+?)\s*$", text)}
+            data = {"config.yaml", "monitor.db", "spend_guard.db"}
+            if how == "--hard":
+                assert data <= deleted, f"--hard keeps {data - deleted}"
+            else:
+                assert not deleted and "WOULD: Purge" not in text, f"--soft deletes {deleted}"
+
+    def first_holds(mode: str):
+        """The time from a request to its hold, each in a session of its own."""
+
+        def held(kilobytes: int, number: int) -> tuple[float, bool]:
+            name = f"timed-{mode}-{kilobytes}-{number}"
+            text = f"{name} " + "one more word " * (kilobytes * 1000 // 14)
+            start = time.perf_counter()
+            status, answer, _ = r.request(name, conversation(name, text))
+            milliseconds = 1000 * (time.perf_counter() - start)
+            assert status == 402, (status, answer[:300])
+            error = json.loads(answer)["error"]
+            assert error["type"] == "tokenpak_spend_guard_blocked", error["type"]
+            hold = r.hold_records().get(error["pending_id"])
+            assert hold and hold["status"] == "pending", "this answer has no open hold"
+            assert hold["session_id"] == name, "this is the hold of another session"
+            handoff = error.get("handoff") or {}
+            return milliseconds, bool(handoff.get("recommended"))
+
+        def action():
+            # As variables, so that the settings of the rehearsal stay as they are.
+            low = {
+                "TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT": "5",
+                "TOKENPAK_REROUTE_HANDOFF_MODE": mode,
+            }
+            r.env |= low
+            try:
+                r.run("tokenpak", "restart")
+                r.started()
+            finally:
+                for name in low:
+                    del r.env[name]
+            lines = [f"first request of the process {held(KILOBYTES[0], 0)[0]:.0f} ms"]
+            for size in KILOBYTES:
+                times, offers = zip(*(held(size, number) for number in range(1, TIMED + 1)))
+                entry = {
+                    "mode": mode,
+                    "kilobytes": size,
+                    "requests": TIMED,
+                    "median_ms": round(statistics.median(times)),
+                    "slowest_ms": round(max(times)),
+                    "with_recommendation": sum(offers),
+                }
+                r.times.append(entry)
+                lines.append(
+                    f"{size} KB: median {entry['median_ms']} ms, slowest {entry['slowest_ms']} ms, "
+                    f"recommendation in {sum(offers)} of {TIMED}"
+                )
+            return "; ".join(lines)
+
+        return action
+
     def as_before():
         changed = [p.name for p, data in mine.items() if p != settings and p.read_bytes() != data]
         assert not changed, f"changed: {changed}"
@@ -518,6 +758,7 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         assert not (r.state / "spend_guard.db").exists(), "the holds are still there"
 
     first, second, third, fourth = (Hold(r, name) for name in ("one", "two", "three", "four"))
+    fifth, sixth, seventh = Hold(r, "five"), Hold(r, "six", task=True), Hold(r, "seven")
     steps = [
         ("previous: install", install("previous", previous)),
         ("the guard refuses other computers and port 8766", guard),
@@ -527,17 +768,29 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         ("previous: a normal request is sent and counted", normal_request),
         ("previous: open hold one", lambda: first.open(old=True)),
         ("previous: open hold two", lambda: second.open(old=True)),
+        ("previous: open hold five", lambda: fifth.open(old=True)),
+        ("previous: open hold six", lambda: sixth.open(old=True)),
         ("upgrade: install the candidate", install("candidate", candidate)),
         ("upgrade: restart", restart),
         ("upgrade: earlier usage records stay", remembered),
         ("upgrade: hold one is still open", first.waits),
         ("upgrade: yes sends hold two once, unchanged", second.approve),
         ("upgrade: a second yes does not send hold two again", second.once),
+        ("upgrade: no ends hold five, nothing is sent", fifth.decline),
+        ("upgrade: a late yes does not send hold five", fifth.once),
+        ("upgrade: hold six moves to another session once, nothing is sent", sixth.move),
+        ("upgrade: a late yes does not send hold six", sixth.moved),
         ("upgrade: client settings stay, requests arrive", kept),
         ("upgrade: older Aider settings can be repaired", aider_repair),
         ("restart with an open hold", restart),
         ("restart: hold one is still open", first.waits),
+        ("candidate: open hold seven", seventh.open),
+        ("an identical copy replaces the database, the proxy runs", replaced(running=True)),
+        ("replaced database: yes sends hold seven once, unchanged", seventh.approve),
+        ("replaced database: a second yes does not send hold seven again", seventh.once),
         ("candidate: open hold three", third.open),
+        ("an identical copy replaces the database, the proxy is stopped", replaced(running=False)),
+        ("replaced database: a late yes does not send hold six", sixth.moved),
         ("hard end of the proxy and start", killed),
         ("hard end: hold three is still open", third.waits),
         ("hard end: yes sends hold one once, unchanged", first.approve),
@@ -551,13 +804,20 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         ("downgrade: a second yes does not send hold three again", third.once),
         ("downgrade: a late yes does not send hold one again", first.once),
         ("downgrade: a late yes does not send hold two again", second.once),
+        ("downgrade: a late yes does not send hold five", fifth.once),
+        ("downgrade: a late yes does not send hold six", sixth.moved),
         ("downgrade: client settings stay, requests arrive", kept),
         ("second upgrade: install the candidate", install("second_upgrade", candidate)),
         ("second upgrade: restart", restart),
         ("second upgrade: earlier usage records stay", remembered),
         ("second upgrade: a late yes does not send hold three again", third.once),
+        ("second upgrade: a late yes does not send hold six", sixth.moved),
         ("second upgrade: yes sends hold four once, unchanged", fourth.approve),
         ("second upgrade: client settings stay, requests arrive", kept),
+        ("time to the first hold, handoff preference confirm", first_holds("confirm")),
+        ("time to the first hold, handoff preference advise", first_holds("advise")),
+        ("tokenpak-repair: a report without open routes, no change", repair_report),
+        ("uninstall --dry-run: a plan for soft and hard, no change", uninstall_reports),
         ("soft uninstall: client settings are as before, data stays", uninstall),
         ("hard uninstall: only files of TokenPak are gone", purge),
     ]
@@ -631,12 +891,14 @@ def main(argv: list[str] | None = None) -> int:
                 for key, path in (("previous", old), ("candidate", new))
             },
             "summary": {key: results.count(key) for key in ("passed", "failed", "not available")},
-            "not_shown": ["real user session", "permission dialogs", "sleep", "login"],
+            "not_shown": NOT_SHOWN,
+            "first_hold": rehearsal.times,
             "checks": rehearsal.checks,
         }
         json.dump(report, output, indent=2)
         output.write("\n")
     server.shutdown()
+    print("Not shown: " + "; ".join(NOT_SHOWN) + ".")
     print(json.dumps({key: report[key] for key in ("system", "machine", "python", "summary")}))
     return 0 if set(results) == {"passed"} else 1
 
