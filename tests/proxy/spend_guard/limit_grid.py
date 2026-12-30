@@ -170,28 +170,35 @@ def _requests(cfg):
 
 
 #: The places of an earlier value. The damaged one is in ``tokenpak_guard``.
-PLACES = ("flat", "nested", "older section", "older section, nested", "older file")
-#: Two valid values of each limit, the stricter one first. The last fixed ones are above
-#: the built-in limits.
+PLACES = (
+    "flat",
+    "nested",
+    "older section",
+    "older section, nested",
+    "older file",
+    "only the older file",
+)
+#: Three valid values of each limit: a strict one, a weaker one and 0. The weaker fixed ones
+#: are above the built-in limits.
 LEVELS = {
-    "block_tokens": (300_000, 900_000),
-    "hard_block_tokens": (600_000, 1_200_000),
-    "block_cost_usd": (2.0, 7.0),
-    "hard_block_cost_usd": (2.0, 7.0),
-    "session_block_cost_usd": (2.0, 5.0),
-    "session_window_seconds": (86_400, 7_200),
-    "rolling_caps_window_seconds": (86_400, 7_200),
+    "block_tokens": (300_000, 900_000, 0),
+    "hard_block_tokens": (600_000, 1_200_000, 0),
+    "block_cost_usd": (2.0, 7.0, 0),
+    "hard_block_cost_usd": (2.0, 7.0, 0),
+    "session_block_cost_usd": (2.0, 5.0, 0),
+    "session_window_seconds": (86_400, 7_200, 0),
+    "rolling_caps_window_seconds": (86_400, 7_200, 0),
     **{
         f"rolling_caps_per_{who}_max_{what}": levels
         for who in ("agent", "fleet")
         for what, levels in (
-            ("cost_usd", (2.0, 5.0)),
-            ("tokens_total", (200, 500)),
-            ("cache_read_tokens", (200, 500)),
+            ("cost_usd", (2.0, 5.0, 0)),
+            ("tokens_total", (200, 500, 0)),
+            ("cache_read_tokens", (200, 500, 0)),
         )
     },
 }
-DAMAGED = {kind: KINDS[kind] for kind in ("text", "false", "-1", "inf")}
+DAMAGED = {kind: KINDS[kind] for kind in ("text", "false", "-1", "inf", "nan")}
 
 
 def live_cases():
@@ -199,9 +206,9 @@ def live_cases():
     for name, kind in product(LEVELS, DAMAGED):
         rolling = name.startswith("rolling_caps_")
         for place in (None, *PLACES):
-            if rolling or place in (None, "older section", "older file"):
-                for earlier in (0, 1) if place else (None,):
-                    for start in (None, 0, 1):  # None: the file is damaged at the start.
+            if rolling or place in (None, "older section", *PLACES[-2:]):
+                for earlier in (0, 1, 2) if place else (None,):
+                    for start in (None, 0, 1, 2):  # None: the file is damaged at the start.
                         yield name, kind, place, earlier, start
 
 
@@ -225,7 +232,7 @@ def _files(name, place, earlier, last):
     elif place in ("nested", "older section, nested"):
         section = "tip_spend_guard" if place == "nested" else "spend_guard"
         file[section] = _nested(name, earlier)
-    elif place == "older section":
+    elif place in ("older section", "only the older file"):
         file["spend_guard"][name] = earlier
     elif place:
         older = {"spend_guard": {name: earlier}}
@@ -234,7 +241,8 @@ def _files(name, place, earlier, last):
     elif name == "rolling_caps_window_seconds":
         file["spend_guard"]["rolling_caps_per_fleet_max_cost_usd"] = 8.0
         file["spend_guard"]["rolling_caps_per_fleet_max_tokens_total"] = 500
-    return file, older
+    # Without a config.yaml, the config.json is both the file and the older one.
+    return ({}, file) if place == "only the older file" else (file, older)
 
 
 def live_outcomes(case, home):
@@ -248,7 +256,9 @@ def live_outcomes(case, home):
 
     def write(last):
         for file, data in zip(("config.yaml", "config.json"), _files(name, place, before, last)):
-            (home / file).write_text(json.dumps(data), encoding="utf-8")
+            (home / file).unlink(missing_ok=True)
+            if data:
+                (home / file).write_text(json.dumps(data), encoding="utf-8")
 
     write(DAMAGED[kind] if start is None else LEVELS[name][start])
     with mock.patch.object(config_loader, "_config", None):

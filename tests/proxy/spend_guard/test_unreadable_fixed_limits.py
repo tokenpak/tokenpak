@@ -251,35 +251,50 @@ WANTED_HOLDS = {
 }
 
 
-def _only_the_larger(earlier, start):
-    """Whether each valid value before the damaged one is the larger one of the table."""
+def _only_the_weaker(earlier, start):
+    """Whether each valid value before the damaged one is the weaker one of the table."""
     return {earlier, start} - {None} == {1}
+
+
+def _no_strict_one(earlier, start):
+    """Whether there is a valid value, but only the weaker one or a 0, which is off."""
+    return {earlier, start} - {None} and 0 not in (earlier, start)
 
 
 _ABOVE = (
     "A valid earlier {} above the built-in one stays: the user set it. Before, the "
     "damaged value brought the built-in one back."
 )
+_ENDLESS = (
+    "The guard could not load an endless whole number from JSON, and refused each request.",
+    lambda name, kind, earlier, start: (
+        name in ("block_tokens", "hard_block_tokens", "session_window_seconds") and kind == "inf"
+    ),
+)
 #: The same for a damaged value in a file, at the start and in a running proxy.
 WANTED_LIVE = {
+    _ENDLESS[0]: _ENDLESS[1],
     "A hold of false or -1 tokens was 0 and held each request.": (
         lambda name, kind, earlier, start: name == "block_tokens" and kind in ("false", "-1")
     ),
     _ABOVE.format("block_tokens"): lambda name, kind, earlier, start: (
-        name == "block_tokens" and kind in ("text", "inf") and _only_the_larger(earlier, start)
+        name == "block_tokens"
+        and kind in ("text", "inf", "nan")
+        and _only_the_weaker(earlier, start)
     ),
-    "The durable store refused each request with a later negative cap. Now the earlier "
-    "cap counts.": lambda name, kind, earlier, start: (
-        name.startswith("rolling_caps_per_") and kind == "-1" and _only_the_larger(earlier, start)
+    "The durable store refused each request with a later negative cap or window. Now "
+    "the earlier one counts.": lambda name, kind, earlier, start: (
+        name.startswith("rolling_caps_") and kind == "-1" and _no_strict_one(earlier, start)
     ),
 }
 WANTED_LIVE_HOLDS = {
+    _ENDLESS[0]: _ENDLESS[1],
     "A hard stop of false or -1 tokens became as low as the hold. Now the built-in one "
     "counts.": lambda name, kind, earlier, start: (
         name == "hard_block_tokens" and kind in ("false", "-1") and (earlier, start) == (None, None)
     ),
     _ABOVE.format("hard_block_tokens"): lambda name, kind, earlier, start: (
-        name == "hard_block_tokens" and _only_the_larger(earlier, start)
+        name == "hard_block_tokens" and _only_the_weaker(earlier, start)
     ),
 }
 
@@ -291,6 +306,7 @@ def tables():
     return before, {"start": limit_grid.grid(), "live": limit_grid.live_grid()}
 
 
+@pytest.mark.timeout(180)  # The first one computes both tables.
 @pytest.mark.parametrize(
     ("table", "before_was", "now_is", "wanted"),
     [
@@ -344,9 +360,17 @@ CAP, WINDOW = "rolling_caps_per_fleet_max_cost_usd", "rolling_caps_window_second
             {"hard_block_cost_usd": "$50"},
             5,
         ),
-        # A 0 switches a limit off, so it is the weakest one. As a hold in tokens it is not.
+        # A valid value counts before one that is negative or endless.
+        (CAP, ({CAP: 5}, {CAP: 50}), ({CAP: -1}, {CAP: "$50"}), 50),
+        # A 0 switches a limit off, so it is the weakest one, but not of the two in tokens.
         (CAP, ({CAP: 0}, {CAP: 50}), {CAP: "$50"}, 50),
         ("block_tokens", ({"block_tokens": 0}, {"block_tokens": 9}), {"block_tokens": "9k"}, 0),
+        (
+            "hard_block_tokens",
+            ({"hard_block_tokens": 0}, {"hard_block_tokens": 2_000_000}),
+            {"hard_block_tokens": "2,000,000"},
+            500_000,  # The hold.
+        ),
     ],
 )
 def test_the_strictest_value_counts_until_the_file_is_repaired(
@@ -425,13 +449,13 @@ def test_a_negative_cap_stays_when_no_value_is_valid(monkeypatch):
         raw = {"spend_guard": {name: pair[0]}, "tokenpak_guard": {name: pair[1]}}
         assert getattr(policy.load_config(raw), name) == -1
     window = "rolling_caps_window_seconds"
-    # A valid one that is not used does not replace it.
+    # A valid one counts before it, also from a block that is not used.
     raw = {
         "spend_guard": _window(7_200),
         "tip_spend_guard": _window(-1, False),
         "tokenpak_guard": _window("many"),
     }
-    assert policy.load_config(raw).rolling_caps_window_seconds == -1
+    assert policy.load_config(raw).rolling_caps_window_seconds == 7_200
     monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_WINDOW_SECONDS", "many")
     assert getattr(policy.load_config({"spend_guard": {window: -1}}), window) == -1
 

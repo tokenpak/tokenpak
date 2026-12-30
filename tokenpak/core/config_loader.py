@@ -159,6 +159,7 @@ def limit_number(name: str, value: object) -> int | float | None:
     return number if number is not None and number >= 0 else None
 
 
+FIXED_TOKENS = ("block_tokens", "hard_block_tokens")
 #: The built-in window of the session and of the rolling limits.
 WINDOW_SECONDS = 3600
 
@@ -171,24 +172,23 @@ def is_empty(value: object) -> bool:
 def strictest(name: str, values: Iterable[object]) -> object:
     """The one of the earlier *values* that counts instead of a damaged one, or ``None``.
 
-    A negative or endless rolling value refuses each request with durable reservations.
-    Then the longest window, which is not less than the built-in one, or the lowest
-    limit. A 0 switches a limit off, but as ``block_tokens`` it holds each request.
+    The longest window, which is not less than the built-in one, or the lowest limit. A 0
+    switches a limit off, but in ``FIXED_TOKENS`` it is the strictest one: a hold of 0
+    holds each request, and a hard stop of 0 counts as the hold. Without a valid value, a
+    rolling one with which durable reservations refuse each request.
     """
-    usable = []
-    kind: Callable[[Any], float] = float if name.endswith("_usd") else int
-    for value in values:
-        if (number := limit_number(name, value)) is not None:
-            usable.append(number)
-        elif name.startswith("rolling_caps_"):
-            with suppress(OverflowError, TypeError, ValueError):
-                if not 0 <= kind(value) < math.inf:
-                    return value
-    if not usable:
-        return None
-    if name.endswith("window_seconds"):
+    values = list(values)
+    usable = [number for one in values if (number := limit_number(name, one)) is not None]
+    if usable and name.endswith("window_seconds"):
         return max(*usable, WINDOW_SECONDS)
-    return min(usable) if name == "block_tokens" else min(filter(None, usable), default=0)
+    if usable:
+        return min(usable if name in FIXED_TOKENS else filter(None, usable), default=0)
+    kind: Callable[[Any], float] = float if name.endswith("_usd") else int
+    for value in values if name.startswith("rolling_caps_") else ():
+        with suppress(OverflowError, TypeError, ValueError):
+            if not 0 <= kind(value) < math.inf:
+                return value
+    return None
 
 
 REPORTED_LIMITS: set[tuple[str, str]] = set()

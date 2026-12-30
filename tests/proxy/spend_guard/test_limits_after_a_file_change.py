@@ -169,6 +169,26 @@ def test_a_damaged_window_forgets_no_spend(recording_proxy, home, tmp_path, spen
     assert (b"per_fleet_cost_usd" in answer.body) == (status == 402)
 
 
+@pytest.mark.parametrize("wrong", ["NaN", -1, ".inf"])
+@pytest.mark.parametrize("store", [True, False])
+def test_a_damaged_cap_in_an_older_file_alone_keeps_the_valid_one(
+    recording_proxy, home, store, wrong
+):
+    """Without a ``config.yaml`` the same file is the selected one and the older one."""
+    cap = "rolling_caps_per_fleet_max_cost_usd"
+    guard = {"reservations_enabled": store, "audit_db_path": str(home / "guard.db"), cap: 0.01}
+    (home / "config.json").write_text(
+        json.dumps({"spend_guard": guard, "tokenpak_guard": {cap: wrong}})
+    )
+    config_loader.load_config()
+    body = {**json.loads(BODY), "max_tokens": 4000}  # About 2 cents, and no agent header.
+    answer = recording_proxy.send(
+        "POST", "/v1/messages", json.dumps(body).encode(), {"x-api-key": "synthetic-only"}
+    )
+    assert (answer.status, b"per_fleet_cost_usd" in answer.body) == (402, True), answer.body
+    assert recording_proxy.received == []
+
+
 @pytest.mark.parametrize("switch", ["enabled", "rolling_caps_enabled"])
 def test_a_removed_switch_does_not_keep_the_guard_off(recording_proxy, home, switch):
     path = home / "config.yaml"
