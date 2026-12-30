@@ -148,7 +148,7 @@ switches this hard stop off. It refuses a request only if the
 input without encrypted reasoning and the allowance, plus the output, reaches it; else the request is held.
 For a model without a window, a `hard_block_tokens` of 0 gets the value of `block_tokens`. Any other
 hard stop that you wrote, in tokens or in dollars, counts as written, also when it is below the hold.
-Requests between the two are then refused, not held. `tokenpak config validate`, `tokenpak config set`
+Requests between the two are then refused, not held. `tokenpak config validate`, `tokenpak config set <name> <value>`
 and `tokenpak doctor` say so.
 A `block_tokens` of 0 holds each request that it applies to.
 
