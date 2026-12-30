@@ -567,7 +567,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     """
     import os
 
-    from tokenpak.core.config_loader import WINDOW_SECONDS, is_empty, limit_number, report_ignored
+    from tokenpak.core.config_loader import is_empty, limit_number, report_ignored, strictest
 
     cfg = TokenPakGuardConfig()
 
@@ -608,7 +608,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     # emit a single DeprecationWarning aggregating them at the end.
     legacy_dollar_set_via: dict[str, str] = {}
     unreadable: set[str] = set()
-    given: set[str] = set()
+    given: dict[str, list[object]] = {}
 
     def apply(name: str, value: Any, source: str, caster: Callable[[Any], Any]) -> None:
         """Use a configured number, or say in the log that the one before it stays."""
@@ -634,13 +634,12 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 effect = "With durable reservations, the guard refuses each request."
             if report_ignored(name, value, effect, _REPORTED_CAPS) and name in _FIXED_LIMITS:
                 unreadable.add(name)
+            if name in given and not is_empty(value):
+                number = strictest(name, given[name])
             if number is None:
-                if name in given and name.endswith("window_seconds") and not is_empty(value):
-                    # A longer window is the stricter one.
-                    setattr(cfg, name, max(getattr(cfg, name), WINDOW_SECONDS))
                 return
         else:
-            given.add(name)
+            given.setdefault(name, []).append(number)
         setattr(cfg, name, number)
         if name in _FIXED_LIMITS:
             setattr(cfg, f"user_{name}", number)

@@ -28,7 +28,7 @@ import re
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, TypeVar, cast, overload
@@ -168,13 +168,27 @@ def is_empty(value: object) -> bool:
     return value is None or not str(value).strip()
 
 
-def _refuses_all(name: str, value: object) -> bool:
-    """Whether the durable store refuses each request with this negative or endless value."""
-    try:
-        number = float(cast(Any, value))
-    except (OverflowError, TypeError, ValueError):
-        return False
-    return name.startswith("rolling_caps_") and not 0 <= number < math.inf
+def strictest(name: str, values: Iterable[object]) -> object:
+    """The one of the earlier *values* that counts instead of a damaged one, or ``None``.
+
+    A negative or endless rolling value refuses each request with durable reservations.
+    Then the longest window, which is not less than the built-in one, or the lowest
+    limit. A 0 switches a limit off, but as ``block_tokens`` it holds each request.
+    """
+    usable = []
+    kind: Callable[[Any], float] = float if name.endswith("_usd") else int
+    for value in values:
+        if (number := limit_number(name, value)) is not None:
+            usable.append(number)
+        elif name.startswith("rolling_caps_"):
+            with suppress(OverflowError, TypeError, ValueError):
+                if not 0 <= kind(value) < math.inf:
+                    return value
+    if not usable:
+        return None
+    if name.endswith("window_seconds"):
+        return max(*usable, WINDOW_SECONDS)
+    return min(usable) if name == "block_tokens" else min(filter(None, usable), default=0)
 
 
 REPORTED_LIMITS: set[tuple[str, str]] = set()
@@ -232,28 +246,28 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
 
     Each setting has its flat name here, so one spelling cannot hide a limit in
     another one. In one configuration the nested names win, as for the guard.
-    Only a number that ``limit_number`` accepts replaces an earlier limit. A name without
-    a value replaces nothing. A damaged value stays only where no valid one is, so that
+    A name without a value replaces nothing. Instead of a damaged limit the
+    ``strictest`` earlier one counts. Without one the damaged value stays, so that
     the guard can tell it from a limit that is not set.
     """
+    return _merge(sources)[0]
+
+
+def damaged_limits(*sources: Mapping[str, object]) -> set[str]:
+    """The limits whose last value in these configurations is not valid."""
+    return _merge(sources)[1]
+
+
+def _merge(sources: Iterable[Mapping[str, object]]) -> tuple[ConfigDict, set[str]]:
     merged: ConfigDict = {}
-    damaged: ConfigDict = {}
+    limits: dict[str, list[object]] = {}
     unused_windows: list[object] = []
 
     def add(name: str, value: object) -> None:
-        if not name.startswith(_LIMITS):
-            if name not in merged or value is not None:
-                merged[name] = value
-        elif limit_number(name, value) is not None:
+        if name.startswith(_LIMITS) and not is_empty(value):
+            limits.setdefault(name, []).append(value)
+        if name not in merged or value is not None:
             merged[name] = value
-            damaged.pop(name, None)
-        elif is_empty(value):
-            merged.setdefault(name, value)
-        else:
-            damaged[name] = value
-            earlier = merged.get(name)
-            if limit_number(name, earlier) is None and not _refuses_all(name, earlier):
-                merged[name] = value
 
     for source in sources:
         all_sections = [
@@ -280,19 +294,18 @@ def guard_settings(*sources: Mapping[str, object]) -> ConfigDict:
                             add(name, value)
                         elif name == "rolling_caps_window_seconds":
                             unused_windows.append(value)
-                            if limit_number(name, value) is None and not is_empty(value):
-                                damaged[name] = value
-    for name, value in damaged.items():
-        if name.endswith("window_seconds"):
-            # The longest one that is valid, and not less than the built-in one: a longer
-            # window is the stricter one.
-            found = [merged.get(name), *(unused_windows if name.startswith("rolling") else ())]
-            windows = [n for n in (limit_number(name, one) for one in found) if n is not None]
-            if windows:
-                merged[name] = max(*windows, WINDOW_SECONDS)
-        if limit_number(name, merged.get(name)) is not None:
-            report_ignored(name, value, "Another value counts.")
-    return merged
+    damaged = set()
+    for name, (*earlier, last) in limits.items():
+        merged[name] = last
+        if limit_number(name, last) is None:
+            damaged.add(name)
+            if name == "rolling_caps_window_seconds":
+                earlier += (one for one in unused_windows if limit_number(name, one) is not None)
+            found = strictest(name, earlier)
+            if found is not None:
+                merged[name] = found
+                report_ignored(name, last, "An earlier value counts.")
+    return merged, damaged
 
 
 def with_guard_settings(data: ConfigDict, *older: Mapping[str, object]) -> ConfigDict:
@@ -314,13 +327,18 @@ def read_current() -> ConfigDict:
     The limits of an older ``config.json`` stay in effect beside a
     ``config.yaml`` that does not set them.
     """
+    return with_guard_settings(*read_files())
+
+
+def read_files() -> tuple[ConfigDict, ConfigDict]:
+    """The settings of the selected file and of an older ``config.json``, read now."""
     from tokenpak.core.config import _config_json_path, _read
 
     try:
         data = read_file(config_read_path())
     except FileNotFoundError:
         data = {}
-    return with_guard_settings(data, _read(_config_json_path()))
+    return data, _read(_config_json_path())
 
 
 def config_read_path() -> Path:

@@ -263,6 +263,10 @@ def test_set_tells_when_another_limit_changes_the_value(home, monkeypatch, capsy
     _put(home / "config.yaml", "spend_guard: {hard_block_cost_usd: 5}\n")
     found = [str(problem) for problem in check_file(home / "config.yaml")]
     assert len([text for text in found if "counts as written" in text]) == 1
+    # Alone the hard stop is below the built-in hold, but not below the one of the older file.
+    _put(home / "config.json", '{"spend_guard": {"block_tokens": 200000}}')
+    _put(home / "config.yaml", "spend_guard: {hard_block_tokens: 300000}\n")
+    assert [str(problem) for problem in check_file(home / "config.yaml")] == []
 
 
 @pytest.mark.parametrize("command", [("debug", "on"), ("config", "init", "--force")])

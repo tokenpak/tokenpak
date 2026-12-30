@@ -686,11 +686,12 @@ def check_file(path: Path) -> list[Problem]:
     older = _config_json_path()
     path = path.resolve()
     if older.exists() and path != older.resolve() and path == config_read_path().resolve():
-        # The guard uses the settings of both files.
+        # The guard uses the settings of both files. So a hard stop can be below a hold of
+        # the other file, or not be below the one that counts.
+        problems = [old for old in problems if "counts as written" not in old.text]
         for problem in check_settings(with_guard_settings(data, _read(older))):
-            low = "hard_block_" in problem.name and "counts as written" in problem.text
-            if (problem.error or low) and _flat(problem.name) not in {
-                _flat(old.name) for old in problems if old.error or low
-            }:
+            if (problem.error or "counts as written" in problem.text) and _flat(
+                problem.name
+            ) not in {_flat(old.name) for old in problems if old.error}:
                 problems.insert(0, problem._replace(text=f"{problem.text} See also {older}."))
     return problems

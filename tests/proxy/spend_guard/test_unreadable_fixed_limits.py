@@ -251,18 +251,61 @@ WANTED_HOLDS = {
 }
 
 
-@pytest.mark.parametrize(
-    ("before_was", "now_is", "wanted"),
-    [("12", "0", WANTED), ("2", "1", WANTED_HOLDS)],
-    ids=["sent now", "only held now"],
+def _only_the_larger(earlier, start):
+    """Whether each valid value before the damaged one is the larger one of the table."""
+    return {earlier, start} - {None} == {1}
+
+
+_ABOVE = (
+    "A valid earlier {} above the built-in one stays: the user set it. Before, the "
+    "damaged value brought the built-in one back."
 )
-def test_no_other_request_is_treated_weaker(before_was, now_is, wanted):
-    """Each limit, source and kind of value, compared with commit 588bfb8e."""
-    assert (limit_grid.SENT, limit_grid.HELD, limit_grid.REFUSED) == ("0", "1", "2")
+#: The same for a damaged value in a file, at the start and in a running proxy.
+WANTED_LIVE = {
+    "A hold of false or -1 tokens was 0 and held each request.": (
+        lambda name, kind, earlier, start: name == "block_tokens" and kind in ("false", "-1")
+    ),
+    _ABOVE.format("block_tokens"): lambda name, kind, earlier, start: (
+        name == "block_tokens" and kind in ("text", "inf") and _only_the_larger(earlier, start)
+    ),
+    "The durable store refused each request with a later negative cap. Now the earlier "
+    "cap counts.": lambda name, kind, earlier, start: (
+        name.startswith("rolling_caps_per_") and kind == "-1" and _only_the_larger(earlier, start)
+    ),
+}
+WANTED_LIVE_HOLDS = {
+    "A hard stop of false or -1 tokens became as low as the hold. Now the built-in one "
+    "counts.": lambda name, kind, earlier, start: (
+        name == "hard_block_tokens" and kind in ("false", "-1") and (earlier, start) == (None, None)
+    ),
+    _ABOVE.format("hard_block_tokens"): lambda name, kind, earlier, start: (
+        name == "hard_block_tokens" and _only_the_larger(earlier, start)
+    ),
+}
+
+
+@pytest.fixture(scope="module")
+def tables():
     path = Path(__file__).parents[2] / "fixtures" / "guard_limits_588bfb8e.json"
     before = json.loads(path.read_text(encoding="utf-8"))
-    now = limit_grid.grid()
-    cases = list(limit_grid.cases())
+    return before, {"start": limit_grid.grid(), "live": limit_grid.live_grid()}
+
+
+@pytest.mark.parametrize(
+    ("table", "before_was", "now_is", "wanted"),
+    [
+        ("start", "12", "0", WANTED),
+        ("start", "2", "1", WANTED_HOLDS),
+        ("live", "12", "0", WANTED_LIVE),
+        ("live", "2", "1", WANTED_LIVE_HOLDS),
+    ],
+    ids=["sent now", "only held now", "live, sent now", "live, only held now"],
+)
+def test_no_other_request_is_treated_weaker(tables, table, before_was, now_is, wanted):
+    """Each limit, source and kind of value, compared with commit 588bfb8e."""
+    assert (limit_grid.SENT, limit_grid.HELD, limit_grid.REFUSED) == ("0", "1", "2")
+    before, now = (result[table] for result in tables)
+    cases = list(limit_grid.cases() if table == "start" else limit_grid.live_cases())
     assert len(cases) == len(before["cases"]) == len(now["cases"])
     used, wrong = set(), []
     for case, *found in zip(cases, before["cases"], now["cases"]):
@@ -270,13 +313,54 @@ def test_no_other_request_is_treated_weaker(before_was, now_is, wanted):
         size = max(len(old), len(new))  # One digit: the same for each request.
         old, new = (text * size if len(text) == 1 else text for text in (old, new))
         if any(a in before_was and b == now_is for a, b in zip(old, new)):
-            name, kind, _, earlier, _ = case
-            reasons = [why for why, applies in wanted.items() if applies(name, kind, earlier)]
+            name, kind, _, *rest = case
+            where = rest[:1] if table == "start" else rest
+            reasons = [why for why, applies in wanted.items() if applies(name, kind, *where)]
             used.update(reasons)
             if not reasons:
                 wrong.append(case)
     assert wrong == []
     assert used == set(wanted)
+
+
+def _nested_window(seconds):
+    return {"rolling_caps": {"window_seconds": seconds}}
+
+
+CAP, WINDOW = "rolling_caps_per_fleet_max_cost_usd", "rolling_caps_window_seconds"
+
+
+@pytest.mark.parametrize(
+    ("name", "start", "later", "expected"),
+    [
+        # The section with the earlier value, then the last one: at the start and later.
+        (WINDOW, (_nested_window(7_200), _nested_window(86_400)), _nested_window("1d"), 86_400),
+        (CAP, ({CAP: 5}, {CAP: 50}), {CAP: "$50"}, 5),
+        (WINDOW, ({WINDOW: 86_400}, {WINDOW: 7_200}), {WINDOW: "2h"}, 86_400),
+        (CAP, ({CAP: 50}, {CAP: 40}), ({CAP: 5}, {CAP: "$40"}), 5),
+        (
+            "hard_block_cost_usd",
+            ({"hard_block_cost_usd": 5}, {"hard_block_cost_usd": 50}),
+            {"hard_block_cost_usd": "$50"},
+            5,
+        ),
+        # A 0 switches a limit off, so it is the weakest one. As a hold in tokens it is not.
+        (CAP, ({CAP: 0}, {CAP: 50}), {CAP: "$50"}, 50),
+        ("block_tokens", ({"block_tokens": 0}, {"block_tokens": 9}), {"block_tokens": "9k"}, 0),
+    ],
+)
+def test_the_strictest_value_counts_until_the_file_is_repaired(
+    monkeypatch, tmp_path, name, start, later, expected
+):
+    path = tmp_path / "config.yaml"
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(path))
+    monkeypatch.setattr(config_loader, "_config", None)
+    names = ("spend_guard", "tokenpak_guard")
+    path.write_text(json.dumps(dict(zip(names, start))), encoding="utf-8")
+    config_loader.load_config()
+    later = later if isinstance(later, tuple) else (start[0], later)
+    path.write_text(json.dumps(dict(zip(names, later))), encoding="utf-8")
+    assert getattr(guard_snapshot_endpoint._effective_config(), name) == expected
 
 
 @pytest.mark.parametrize("empty", [None, ""])
@@ -306,7 +390,7 @@ def _window(seconds, nested=True):
 
 @pytest.mark.parametrize("nested", [True, False])
 @pytest.mark.parametrize("bad", ["1d", False, 0.5, -1, math.nan])
-def test_a_damaged_rolling_window_keeps_the_longest_valid_one(monkeypatch, bad, nested):
+def test_instead_of_a_damaged_rolling_window_the_longest_valid_one_counts(monkeypatch, bad, nested):
     def seconds(*sections, older=None):
         data = dict(zip(config_loader.GUARD_SECTIONS, sections))
         if older:
@@ -317,7 +401,6 @@ def test_a_damaged_rolling_window_keeps_the_longest_valid_one(monkeypatch, bad, 
     assert seconds(day, wrong) == seconds(day, {}, wrong) == seconds({}, day, wrong) == 86_400
     assert seconds(_window(86_400, False), {}, wrong) == 86_400
     assert seconds(day, _window(7_200), wrong) == seconds(_window(7_200), day, wrong) == 86_400
-    assert seconds(day, wrong, _window("none")) == 86_400
     assert seconds(wrong, older=day) == 86_400
     assert seconds(_window(60), {}, wrong) == 3_600
     # Alone, a negative one stays: the durable store refuses each request with it.
@@ -325,6 +408,11 @@ def test_a_damaged_rolling_window_keeps_the_longest_valid_one(monkeypatch, bad, 
     assert seconds(wrong, _window("none")) == alone
     # Valid ones count as before: the last block alone.
     assert seconds(day, _window(7_200)) == seconds(wrong, _window(7_200)) == 7_200
+    # A damaged one in a block that does not count changes nothing.
+    assert seconds(wrong, _window(600)) == 600
+    assert seconds(day, wrong, _window("none")) == (3_600 if nested else 86_400)
+    flat = {**_window(7_200, False), **_window(bad)}
+    assert seconds(flat, _window("none")) == 7_200
     monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_WINDOW_SECONDS", str(bad))
     assert seconds(day) == 86_400
     assert seconds(_window(60)) == 3_600
@@ -337,6 +425,13 @@ def test_a_negative_cap_stays_when_no_value_is_valid(monkeypatch):
         raw = {"spend_guard": {name: pair[0]}, "tokenpak_guard": {name: pair[1]}}
         assert getattr(policy.load_config(raw), name) == -1
     window = "rolling_caps_window_seconds"
+    # A valid one that is not used does not replace it.
+    raw = {
+        "spend_guard": _window(7_200),
+        "tip_spend_guard": _window(-1, False),
+        "tokenpak_guard": _window("many"),
+    }
+    assert policy.load_config(raw).rolling_caps_window_seconds == -1
     monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_WINDOW_SECONDS", "many")
     assert getattr(policy.load_config({"spend_guard": {window: -1}}), window) == -1
 
