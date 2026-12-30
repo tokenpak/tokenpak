@@ -31,15 +31,15 @@ Only entries that have exactly the form which these versions wrote are offered:
 
 | File | Entry | Address |
 |---|---|---|
-| `~/.aider.conf.yml` | the line `openai-api-base: ADDRESS/v1` | `http://localhost:8766`, or another local address if both lines name the same one |
+| `~/.aider.conf.yml` | the line `openai-api-base: ADDRESS/v1` | a local address, if both lines name the same one |
 | `~/.aider.conf.yml` | the line `anthropic-api-base: ADDRESS` | the same |
 | `~/.continue/config.json` | the model with title `"tokenpak-sonnet"`, provider `anthropic`, model `claude-sonnet-4-6` and `apiBase` ADDRESS | any local address |
 | `~/.continue/config.json` | the model with title `"tokenpak-opus"`, provider `anthropic`, model `claude-opus-4-7` and `apiBase` ADDRESS | any local address |
 | `~/.continue/config.json` | the model with title `"tokenpak-gpt4o"`, provider `openai`, model `gpt-4o` and `apiBase` ADDRESS/v1 | any local address |
 
-An entry with a comment, quotes, another field or another order is only reported. The same is true for a link, a read-only file and a file that cannot be edited without loss. TokenPak does not look at `~/.continue/config.yaml` or at environment variables here, because no version changed them for these clients. Check them yourself if you followed the printed instructions.
+An entry with a comment, quotes, another field or another order is only reported. The same is true for one of the two Aider lines without the other, also with the usual address, because these versions always wrote both. It is also true for a link, a read-only file, a file of another user and a file that cannot be edited without loss. TokenPak does not look at `~/.continue/config.yaml` or at environment variables here, because no version changed them for these clients. Check them yourself if you followed the printed instructions.
 
-If you answer Yes, TokenPak makes a backup beside the file (`.bak.` and a number), checks that the file is still the one that it showed, and removes only this entry. All other bytes stay. After that:
+If you answer Yes, TokenPak makes a backup beside the file (`.bak.` and a number), checks that the content, the owner and the permissions of the file are still the ones that it showed, and removes only this entry. All other bytes stay. After that:
 
 - Aider sends the requests directly to the provider, or to the address in `OPENAI_API_BASE` or `ANTHROPIC_API_BASE`. It needs your own provider key. With the line `anthropic-api-base` in its settings, Aider does not start at all (see below).
 - Continue loses the model. If no model stays, add one with your own provider key.
@@ -47,7 +47,7 @@ If you answer Yes, TokenPak makes a backup beside the file (`.bak.` and a number
 
 If you answer No, the route stays. After an uninstall, the client cannot connect through it. The report lists what to edit.
 
-Without a terminal, and with `--json`, `--dry-run` or `--yes`, nobody is asked and no route changes. The report then lists what to edit. `--yes` confirms the other steps of `tokenpak uninstall`, but never the removal of a route without a receipt. With `--hard --yes` the package is removed and the route stays.
+Without a terminal, with `--json`, `--dry-run`, `--yes` or `--no-tui`, and if `CI` or `TOKENPAK_NONINTERACTIVE` is set, nobody is asked and no route changes. The report then lists what to edit. `--yes` confirms the other steps of `tokenpak uninstall`, but never the removal of a route without a receipt. With `--hard --yes` the package is removed and the route stays.
 
 `tokenpak uninstall` does not remove a route that has a receipt. It names the command that does. Run that command before you remove the package.
 

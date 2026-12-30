@@ -204,10 +204,12 @@ def test_repair_reports_the_new_form_without_a_record(conf, capsys):
 
 def test_the_question_says_that_aider_does_not_start(conf, monkeypatch, capsys):
     conf.write_bytes(PRIOR + OLD)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("TERM", "xterm")
     for stream in ("stdin", "stdout"):
         monkeypatch.setattr(f"sys.{stream}.isatty", lambda: True, raising=False)
     monkeypatch.setattr("builtins.input", lambda *_: "")
     repair.main(["--client", "aider"])
     out = capsys.readouterr().out
-    assert "If you keep it, Aider does not start" in out
+    assert "If you keep it, Aider still does not start" in out
     assert "answer No and run `tokenpak integrate aider --apply`" in out

@@ -293,14 +293,15 @@ def local_routes(client: str, raw: bytes) -> list[LocalRoute]:
             for key, text in texts.items()
             if key != _SET_ENV
         }
-        # Other local programs use one of these settings too. Another address
-        # counts only if both lines name it, as the installer wrote them.
-        pair = _ANTHROPIC in bases and bases[_ANTHROPIC] == bases.get(_OPENAI)
+        # Other local programs use one of these settings too. The installer
+        # always wrote both lines, with one address.
+        base = bases.get(_ANTHROPIC)
+        pair = base is not None and base == bases.get(_OPENAI)
         return [
             LocalRoute(
                 key,
                 text,
-                bases.get(key) is not None and (pair or bases[key] == _DEFAULT_ADDRESS),
+                pair and key in bases,
                 keys[key],
             )
             for key, text in texts.items()
@@ -337,6 +338,12 @@ def local_routes(client: str, raw: bytes) -> list[LocalRoute]:
         start, _, end = spans[index]
         found.append((match[1], LocalRoute(title or "", text[start:end], written, index)))
     return [route for port, route in found if route.key in _MODELS or port in ports]
+
+
+def local_port(route: LocalRoute) -> str | None:
+    """The port of a Continue model."""
+    match = _LOOPBACK.match(json.loads(route.text)["apiBase"])
+    return match[1] if match else None
 
 
 def without_route(client: str, raw: bytes, route: LocalRoute) -> bytes:

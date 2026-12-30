@@ -62,7 +62,11 @@ _RESET = "\033[0m"
 
 
 def _use_color() -> bool:
-    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+    try:
+        terminal = sys.stdout is not None and sys.stdout.isatty()
+    except ValueError:  # The stream was closed after the start.
+        return False
+    return terminal and os.environ.get("NO_COLOR") is None
 
 
 def _c(text: str, code: str) -> str:
@@ -111,6 +115,8 @@ class Op:
     # Exact target path for hard-delete ops and tag for harness recovery ops.
     target_path: Optional[Path] = None
     harness_op: bool = False
+    # What to run if a problem with other files stops the steps: it only gives advice.
+    advise: Optional[Callable[[], "tuple[str, str]"]] = None
 
 
 class Companion(NamedTuple):
@@ -2873,6 +2879,11 @@ def _local_route_steps(found: "Sequence[Any]") -> list[str]:
     return steps
 
 
+_OTHER_FILES_FAILED = (
+    "Nobody was asked, because a problem with the settings of another client stopped the uninstall."
+)
+
+
 def _ask_local_routes(why_not: str, state: dict[str, Any]) -> "tuple[str, str]":
     """Ask a person about each route without a record. *why_not* says why nobody is asked."""
     from tokenpak import _offline_repair as repair
@@ -3280,6 +3291,7 @@ def _build_plan(
                 run=partial(_ask_local_routes, routes_unasked, harness_state),
                 phase="soft",
                 plan_detail="\n".join(["Without a confirmation, to do by hand:", *local_steps]),
+                advise=partial(_ask_local_routes, _OTHER_FILES_FAILED, harness_state),
             )
         )
 
@@ -3674,6 +3686,7 @@ def run_uninstall(
          --hard without --yes)
     """
     from ... import _paths
+    from ..._interactive import _has_terminal, _interactive_menu_allowed
 
     home = _paths.home()
 
@@ -3682,7 +3695,7 @@ def run_uninstall(
         _emit_error("specify only one of --soft / --hard", output_json)
         return 2
     if not soft and not hard:
-        interactive = sys.stdin.isatty() and sys.stdout.isatty() and not output_json
+        interactive = _has_terminal() and not output_json
         if not interactive:
             _emit_error(
                 "specify --soft (un-route; keeps everything) or --hard (also "
@@ -3706,7 +3719,7 @@ def run_uninstall(
     # Offer package removal only under --hard.
     package = _installation.removal_command() if hard else None
     if hard and not dry_run and not yes:
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if not _has_terminal():
             _emit_error(
                 "--hard requires --yes in non-interactive use (refusing to delete)",
                 output_json,
@@ -3722,8 +3735,11 @@ def run_uninstall(
     # --yes answers the question about stored files, never the one about a route.
     if yes:
         unasked = "--yes is no answer for these routes; run without it to be asked."
-    elif output_json or not (sys.stdin.isatty() and sys.stdout.isatty()):
-        unasked = "Nobody was asked, because this is no terminal or --json is used."
+    elif output_json or not _interactive_menu_allowed():
+        unasked = (
+            "Nobody was asked, because this is no terminal, or because of --json, --no-tui, "
+            "CI or TOKENPAK_NONINTERACTIVE."
+        )
     else:
         unasked = ""
     ops, retained_paths = _build_plan(
@@ -3753,6 +3769,7 @@ def run_uninstall(
                 harness_state["has_preserved"]
                 and op.phase == "soft"
                 and not op.harness_op
+                and op.advise is None
                 # A failed Claude recovery preflight stays visible in the preview.
                 and not (op.run is _unroute_settings and claude_plan_error)
             ):
@@ -3794,6 +3811,8 @@ def run_uninstall(
     for op in ops:
         if harness_state.get("stopped"):
             outcome, detail = _OUTCOME_SKIP, "skipped: you stopped the uninstall"
+        elif op.advise and (claude_recovery_failed or harness_state["has_preserved"]):
+            outcome, detail = op.advise()
         elif proxy_runs and op.phase in ("check", "hard"):
             outcome, detail = _OUTCOME_SKIP, proxy_skip_detail
             if op.phase == "check":

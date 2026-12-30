@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -56,6 +58,8 @@ def home(tmp_path, monkeypatch):
     for name in list(os.environ):
         if name.startswith("TOKENPAK_") or name.endswith(("_BASE_URL", "_API_BASE")):
             monkeypatch.delenv(name)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("TERM", "xterm")
     home = tmp_path / "home"
     (home / ".continue").mkdir(parents=True)
     monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
@@ -149,8 +153,16 @@ def test_other_aider_forms_are_only_reported(raw):
     assert found and not any(route.written for route in found)
 
 
-def test_one_line_with_the_default_address_is_offered():
-    assert written("aider", b"openai-api-base: http://localhost:8766/v1\n") == ["openai-api-base"]
+@pytest.mark.parametrize("line", AIDER.split(b"\r\n")[2:5:2])
+def test_one_line_is_only_reported_also_with_the_default_address(home, person, capsys, line):
+    """The installer always wrote both lines."""
+    path = write("aider", line + b"\n")
+    person()
+    assert repair.main(["--client", "aider"]) == 1
+    (row,) = report(capsys.readouterr().out)
+    assert row["status"] == "unverified" and "check line 1" in row["edit"][0]
+    assert uninstall.run_uninstall(soft=True) == 0
+    assert path.read_bytes() == line + b"\n" and not backups(path)
 
 
 def test_other_continue_forms_are_only_reported():
@@ -203,7 +215,8 @@ def test_yes_to_each_entry_removes_only_them(home, person, capsys, command, clie
         out = capsys.readouterr().out
         (row,) = report(out)
         assert (row["status"], row["changes"]) == ("removed", len(KEYS[client]))
-        assert "TokenPak stays installed. The removal ends its protection" in out
+        assert "it protects only requests that still go through it" in out
+        assert ("unless the variable OPENAI_API_BASE names" in out) == (client == "aider")
     else:
         assert uninstall.run_uninstall(soft=True) == 0
         out = capsys.readouterr().out
@@ -249,9 +262,109 @@ def test_the_effect_names_the_models_that_stay(home, person, capsys):
     person("y", "n")
     repair.main(["--client", "continue"])
     out = capsys.readouterr().out
-    assert "1 other model stays in this file, 1 with this kind of local address" in out
+    assert "1 other model stays in this file, 1 with the same local port" in out
     assert "Another setting in this file still names" in out
     assert "No model stays in this file" in out
+
+
+def test_the_effect_counts_only_models_with_the_same_port(home, person, capsys):
+    other = {**MINE, "apiBase": "http://localhost:11434"}
+    write("continue", continue_file(entries()[0], entries("http://localhost:9000")[1], other))
+    person("n", "n")
+    repair.main(["--client", "continue"])
+    out = capsys.readouterr().out
+    assert out.count("2 other models stay in this file, none with the same local port") == 2
+
+
+def test_the_anthropic_question_does_not_contradict_itself(home, person, capsys):
+    write("aider", AIDER)
+    person("n", "n")
+    repair.main(["--client", "aider"])
+    question = capsys.readouterr().out.split("local route 2 of 2")[1]
+    assert question.index("Aider does not start") < question.index("Aider can start again")
+    assert "If you keep it, Aider still does not start." in question
+
+
+@pytest.mark.parametrize("when", ["before the backup", "after the backup"])
+@pytest.mark.parametrize("what", ["owner", "mode", "link"])
+def test_owner_mode_and_link_are_checked_again(home, person, capsys, monkeypatch, what, when):
+    from tokenpak.cli.commands import integrate
+
+    path = write("aider", AIDER)
+    real_check = repair._checked
+
+    def check(target, **more):
+        info = real_check(target, **more)
+        if target != path or info is None:
+            return info
+        if what == "link":
+            raise ValueError("Indirect or non-regular record")
+        shown = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+        if what == "owner":
+            shown["st_uid"] += 1
+        else:
+            shown["st_mode"] ^= stat.S_IWUSR
+        return SimpleNamespace(**shown)
+
+    def change():
+        monkeypatch.setattr(repair, "_checked", check)
+        return "y"
+
+    if when == "after the backup":
+        real_backup = integrate._create_timestamped_backup
+
+        def backup(target):
+            made = real_backup(target)
+            change()
+            return made
+
+        monkeypatch.setattr(integrate, "_create_timestamped_backup", backup)
+        person("y")
+    else:
+        person(change)
+    assert repair.main(["--client", "aider"]) == 1
+    assert "was not removed" in capsys.readouterr().out
+    assert path.read_bytes() == AIDER
+    assert len(backups(path)) == (when == "after the backup")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX owners")
+def test_a_file_of_another_owner_is_only_reported(home, person, capsys, monkeypatch):
+    path = write("aider", AIDER)
+    owner = path.stat().st_uid
+    monkeypatch.setattr(os, "geteuid", lambda: owner + 1)
+    person()
+    assert repair.main(["--client", "aider"]) == 1
+    assert "belongs to another user" in report(capsys.readouterr().out)[0]["edit"][0]
+    assert path.read_bytes() == AIDER and not backups(path)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_a_real_mode_change_during_the_question_stops_the_removal(home, person, capsys):
+    path = write("aider", AIDER)
+
+    def lock():
+        path.chmod(0o444)
+        return "y"
+
+    person(lock)
+    assert repair.main(["--client", "aider"]) == 1
+    assert "permissions of the file changed" in capsys.readouterr().out
+    assert path.read_bytes() == AIDER and stat.S_IMODE(path.stat().st_mode) == 0o444
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX links")
+def test_a_real_link_during_the_question_stops_the_removal(home, person, capsys):
+    path = write("aider", AIDER)
+
+    def link():
+        path.symlink_to(path.rename(home / "real.yml"))
+        return "y"
+
+    person(link)
+    assert repair.main(["--client", "aider"]) == 1
+    assert "was not removed" in capsys.readouterr().out
+    assert path.is_symlink() and path.read_bytes() == AIDER
 
 
 @pytest.mark.parametrize("change", ["file", "record", "readonly_folder"])
@@ -378,6 +491,82 @@ def test_the_file_mode_stays(home, person):
     person("y", "y")
     repair.main(["--client", "aider"])
     assert stat.S_IMODE(path.stat().st_mode) == 0o644
+
+
+@pytest.mark.parametrize("name", ["CI", "TOKENPAK_NONINTERACTIVE"])
+def test_an_automated_run_is_not_asked(home, person, monkeypatch, capsys, name):
+    path = write("aider", AIDER)
+    monkeypatch.setenv(name, "1")
+    person()
+    assert repair.main(["--client", "aider"]) == 1
+    assert len(report(capsys.readouterr().out)[0]["edit"]) == 2
+    assert uninstall.run_uninstall(soft=True) == 0
+    assert "TOKENPAK_NONINTERACTIVE" in capsys.readouterr().out
+    assert path.read_bytes() == AIDER
+
+
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("stream", ["stdin", "stdout"])
+def test_a_missing_stream_is_no_terminal(home, monkeypatch, stream, closed):
+    path = write("aider", AIDER)
+    monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("asked"))
+    broken = None
+    if closed:
+        broken = open(os.devnull)
+        broken.close()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, stream, broken)
+        assert not repair._interactive_menu_allowed()
+        assert isinstance(uninstall._use_color(), bool)
+        if stream == "stdin" or not closed:  # Nothing can print to a closed file.
+            assert uninstall.run_uninstall() == 2
+            assert uninstall.run_uninstall(hard=True) == 2
+            assert uninstall.run_uninstall(soft=True, dry_run=True) == 0
+            assert uninstall.run_uninstall(soft=True) == 0
+            assert repair.main(["--client", "aider"]) == 1
+    assert path.read_bytes() == AIDER
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_a_home_behind_a_link_needs_a_file_for_a_step(home, monkeypatch, exists):
+    def refuse(*_args):
+        raise ValueError("Indirect location")
+
+    monkeypatch.setattr(repair, "_checked_ancestors", refuse)
+    if exists:
+        (home / ".aider.conf.yml").write_bytes(AIDER)
+    found = uninstall._find_local_routes()
+    assert [item.client for item in found] == ["aider"] * exists
+
+
+@pytest.mark.parametrize("output_json", [True, False])
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("fault", ["claude", "preserved"])
+def test_another_fault_keeps_the_instructions(
+    home, person, monkeypatch, capsys, fault, dry_run, output_json
+):
+    path = write("aider", AIDER)
+    write("continue", RAW["continue"])
+    if fault == "claude":
+        settings = home / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text("[]")
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(settings.parent))
+    else:
+        monkeypatch.setattr(
+            "tokenpak.core.harness.list_preserved_harness_entries",
+            lambda **_: [("codex", str(home / "kept"))],
+        )
+    person()
+    code = uninstall.run_uninstall(soft=True, dry_run=dry_run, output_json=output_json)
+    assert code == (0 if dry_run else 1)
+    out = capsys.readouterr().out
+    if output_json:
+        (line,) = [x for x in json.loads(out)["operations"] if "Aider" in x["op"]]
+        out = line["detail"]
+    assert "remove the line openai-api-base: http://localhost:8766/v1" in out
+    assert 'remove the entry "tokenpak-gpt4o"' in out
+    assert path.read_bytes() == AIDER
 
 
 # --- Uninstall ---------------------------------------------------------------------------

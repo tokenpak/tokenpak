@@ -9,14 +9,15 @@ import json
 import os
 import re
 import stat
-import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._interactive import _interactive_menu_allowed
 from ._repair_inventory import (
+    _assert_local_path,
     _checked,
     _checked_ancestors,
 )
@@ -32,6 +33,7 @@ from ._repair_routes import (
     _aider,
     has_managed_route,
     installed,
+    local_port,
     local_routes,
     managed_addresses,
     names_local_address,
@@ -723,6 +725,7 @@ class Unproven:
     routes: list[LocalRoute] = field(default_factory=list)
     recorded: bool = False  #: A record exists. The preview and confirmation handle it.
     problem: str = ""  #: Why the file cannot be changed here.
+    access: tuple[int, int] = (0, 0)  #: The owner and the mode of the file that was shown.
     removed: list[LocalRoute] = field(default_factory=list)
     failed: str = ""
     cancelled: bool = False
@@ -753,6 +756,20 @@ class Unproven:
         return steps
 
 
+def _access(info: os.stat_result) -> tuple[int, int]:
+    return info.st_uid, stat.S_IMODE(info.st_mode)
+
+
+def _exists(client: str) -> bool:
+    """Whether the file of a client exists in a home that TokenPak does not change."""
+    try:
+        target = Path.home() / _CLIENTS[client]
+        _assert_local_path(target)
+    except (OSError, ValueError):
+        return True  # On a network. TokenPak does not look there.
+    return os.path.lexists(target)
+
+
 def find_unproven(client: str) -> Unproven | None:
     """Read only. None means that no local route was found."""
     found = Unproven(client)
@@ -765,6 +782,8 @@ def find_unproven(client: str) -> Unproven | None:
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
+        if not _exists(client):
+            return None
         found.problem = (
             "TokenPak did not check this file, because it is a link, too large or not readable. "
             "Look for a local address such as http://localhost:8766 in it"
@@ -791,7 +810,10 @@ def find_unproven(client: str) -> Unproven | None:
         return found
     if not found.routes:
         return None
-    if not info.st_mode & stat.S_IWUSR:
+    found.access = _access(info)
+    if os.name != "nt" and info.st_uid != os.geteuid():
+        found.problem = "the file belongs to another user, so TokenPak does not change it"
+    elif not info.st_mode & stat.S_IWUSR:
         found.problem = "the file is read-only, so TokenPak does not change it"
     return found
 
@@ -803,25 +825,30 @@ def _remove_unproven(found: Unproven, route: LocalRoute) -> tuple[bytes, Path]:
     client = found.client
     target, receipt = _paths(client)
 
-    def same_proof() -> None:
+    def still_the_same() -> None:
         if (_read(receipt) if _plain(receipt) else None) != found.proof:
             raise ValueError("the record changed")
+        info = _checked(target)  # Refuses a link.
+        if info is None or _access(info) != found.access:
+            raise ValueError("the owner or the permissions of the file changed")
 
     with _lock(client):
         result = without_route(client, found.raw, route)
-        same_proof()
+        still_the_same()
         if _read(target) != found.raw:
             raise ValueError("the file changed")
-        mode = stat.S_IMODE(target.stat().st_mode)
         backup = _create_timestamped_backup(target)
         if backup is None or _read(backup) != found.raw:
             raise ValueError("the file changed")
-        _replace(target, result, found.raw, same_proof)
+        _replace(target, result, found.raw, still_the_same)
         if os.name != "nt":
             try:
-                os.chmod(target, mode)
+                os.chmod(target, found.access[1])
             except OSError:
                 pass  # The content is right. The new file stays private to its owner.
+        info = _checked(target)
+        if info is not None:
+            found.access = _access(info)  # For the next entry of this file.
     return result, backup
 
 
@@ -829,15 +856,21 @@ def _effect(found: Unproven, route: LocalRoute, *, uninstalling: bool) -> list[s
     """What the answer changes for this client and this entry."""
     name = _NAMES[found.client]
     if found.client == "aider":
-        provider = "OpenAI" if route.key == "openai-api-base" else "Anthropic"
+        openai = route.key == "openai-api-base"
+        provider = "OpenAI" if openai else "Anthropic"
+        # The environment of Aider can differ from the one of this command.
+        direct = (
+            f"{name} sends {provider} requests directly to the provider, without limits by "
+            f"TokenPak, unless the variable {provider.upper()}_API_BASE names another address."
+        )
         yes = [
-            f"If you remove it, {name} sends {provider} requests directly to the provider, "
-            "without limits by TokenPak.",
-            f"{name} then needs your own provider key. Your model setting stays. If the variable "
-            f"{provider.upper()}_API_BASE is set, that address is used instead.",
+            f"If you remove it, {direct}"
+            if openai
+            else f"{_BROKEN}. If you remove it, {name} can start again. {direct}",
+            f"{name} then needs your own provider key. Your model setting stays.",
         ]
-        if provider == "Anthropic":
-            no = f"If you keep it, {_BROKEN}."
+        if not openai:
+            no = f"If you keep it, {name} still does not start."
             if not uninstalling:
                 no += (
                     " To use Aider with TokenPak, answer No and run "
@@ -849,12 +882,14 @@ def _effect(found: Unproven, route: LocalRoute, *, uninstalling: bool) -> list[s
     else:
         data = json.loads(found.raw)
         left = len(data["models"]) - 1
-        local = len(local_routes(found.client, found.raw)) - 1
+        port = local_port(route)
+        same = [r for r in local_routes(found.client, found.raw) if local_port(r) == port]
+        local = len(same) - 1
         yes = [
             f'If you remove it, {name} loses the model "{route.key}". Requests to another model '
             "with its normal address go directly to the provider, without limits by TokenPak.",
             f"{left} other model{'s stay' if left != 1 else ' stays'} in this file, "
-            f"{local or 'none'} with this kind of local address."
+            f"{local or 'none'} with the same local port."
             if left
             else f"No model stays in this file. {name} cannot send requests with it until you "
             "add a model with your own provider key.",
@@ -864,10 +899,7 @@ def _effect(found: Unproven, route: LocalRoute, *, uninstalling: bool) -> list[s
     if uninstalling:
         no = f"If you keep it, {name} cannot connect through this address when TokenPak is stopped."
     else:
-        no = (
-            "TokenPak stays installed. The removal ends its protection for these requests of "
-            f"{name}."
-        )
+        no = "TokenPak stays installed, but it protects only requests that still go through it."
     return [*yes, no]
 
 
@@ -1055,7 +1087,7 @@ def main(argv=None) -> int:
         not args.client or not re.fullmatch("[a-f0-9]{64}", args.confirm)
     ):
         parser.error("Confirmation requires one client and its current preview ID")
-    ask = args.confirm is None and sys.stdin.isatty() and sys.stdout.isatty()
+    ask = args.confirm is None and _interactive_menu_allowed()
     reports = []
     if args.client:
         try:
