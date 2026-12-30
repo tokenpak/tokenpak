@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import tempfile
 import threading
+from pathlib import Path
 from typing import Any
 
 _TOKEN_CACHE_HITS = 0
@@ -14,6 +18,9 @@ _CACHE_LOCK = threading.Lock()
 _ENCODER_LOCK = threading.Lock()
 _ENC: Any = None
 _LOADED = False
+#: The name and the SHA-256 of the copy that tiktoken keeps of the vocabulary cl100k_base.
+_COPY = "9b5ad71b2ce5302211f9c61530b329a4922fc6a4"
+_COPY_SHA256 = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
 
 
 def _encoder() -> Any:
@@ -31,6 +38,22 @@ def _encoder() -> Any:
                     _ENC = None
                 _LOADED = True
     return _ENC
+
+
+def _copy_on_disk() -> bool:
+    """Whether tiktoken finds a good copy of the vocabulary, so that it downloads nothing."""
+    default = os.path.join(tempfile.gettempdir(), "data-gym-cache")
+    folder = os.environ.get("TIKTOKEN_CACHE_DIR", os.environ.get("DATA_GYM_CACHE_DIR", default))
+    try:
+        data = Path(folder, _COPY).read_bytes() if folder else b""
+    except (OSError, ValueError):
+        return False
+    return hashlib.sha256(data).hexdigest() == _COPY_SHA256
+
+
+def encoder_without_network() -> Any:
+    """The tokenizer of ``count_tokens`` if it needs no download, else ``None``."""
+    return _encoder() if _LOADED or _copy_on_disk() else None
 
 
 def counter_name() -> str:

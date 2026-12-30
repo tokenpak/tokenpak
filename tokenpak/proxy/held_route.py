@@ -14,7 +14,8 @@ import time
 from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import suppress
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from importlib import import_module
+from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlsplit
 
 from tokenpak.proxy.circuit_breaker import provider_from_url
@@ -28,11 +29,27 @@ from tokenpak.proxy.url_credentials import (
 )
 
 if TYPE_CHECKING:
+    from tokenpak.proxy._handoff_transfer import TransferPreview
     from tokenpak.proxy.reroute import RerouteConfig, RerouteDecision
 
+_Result = TypeVar("_Result")
+
 #: Above this size only the command for a preview is shown. The forecast and the check of a
-#: handoff read the whole request and cannot be stopped halfway.
+#: handoff read the whole request, and one step of them cannot be stopped halfway.
 _MAX_AUTOMATIC_PREVIEW_BYTES = 2 * 1024 * 1024
+#: The time for both. After it the answer has only the command for a preview, too.
+_RECOMMENDATION_SECONDS = 0.25
+#: The choice of the task reads the typed text many times and does not look at the time, so
+#: more characters than this get no recommendation. Tool results and client text do not count.
+_MAX_TYPED_CHARS = 100_000
+#: What the first one loads. That happens once in a process, so it takes no time from it.
+_RECOMMENDATION_MODULES = (
+    "tokenpak.models",
+    "tokenpak.proxy._handoff_seed",
+    "tokenpak.proxy.forecast_endpoint",
+    "tokenpak.security",
+    "tokenpak.tip.pak",
+)
 
 
 def describe(sent_url: str, target_url: str, headers: Mapping[str, str]) -> str:
@@ -234,9 +251,45 @@ def _transfer_places(cfg: RerouteConfig) -> tuple[str, str]:
     return str(_expand_guard_path(load_config().audit_db_path)), folder
 
 
+def _in_time(work: Callable[[], _Result]) -> tuple[_Result | None, bool]:
+    """The result of *work*, or ``None`` and ``True`` if it stopped at its time limit."""
+    from tokenpak.proxy.reroute import _TIME_LIMIT, _OutOfTime, _TimeLimit
+    from tokenpak.proxy.token_cache import encoder_without_network
+
+    for name in _RECOMMENDATION_MODULES:
+        import_module(name)
+    encoder = encoder_without_network()
+    limit = _TimeLimit(_RECOMMENDATION_SECONDS, encoder)
+    before = _TIME_LIMIT.set(limit)
+    try:
+        return work(), False
+    except Exception as exc:
+        # The preview can replace the signal of the limit with an error of its own.
+        if not (limit.reached or isinstance(exc, _OutOfTime)):
+            raise
+        return None, True
+    finally:
+        _TIME_LIMIT.reset(before)
+
+
+def _typed_chars(body: Any) -> int:
+    """How much text of the user the choice of the task has to read."""
+    from tokenpak.proxy._handoff_seed import _blocks, _text_of, _without_client_text
+    from tokenpak.proxy._request_text import request_messages
+
+    if not isinstance(body, dict):
+        return 0
+    return sum(
+        len(_without_client_text(_text_of(block, "text", "input_text")))
+        for message in request_messages(body)
+        if isinstance(message, dict) and message.get("role") == "user"
+        for block in _blocks(message.get("content"))
+    )
+
+
 def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> bool:
     from tokenpak.proxy._handoff_transfer import preview_held_transfer, transfer_command
-    from tokenpak.proxy.reroute import request_messages
+    from tokenpak.proxy.reroute import _check_time, _OutOfTime, request_messages
     from tokenpak.proxy.tokenpak_guard.orchestrator import _unnamed_reply
 
     # An answer that ``yes`` cannot release, such as a pause of Session Reroute, has neither.
@@ -261,11 +314,26 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
     skipped = json.loads(held.held_route or "[]")[3:] == ["reroute=skip"]
     small = len(held.raw_request_blob) <= _MAX_AUTOMATIC_PREVIEW_BYTES
     if cfg.handoff.effective == "confirm" and small and not skipped:
-        body = json.loads(held.raw_request_blob)
-        decision = _forecast(held, body, cfg)
-        if decision is not None and decision.action == "reroute":
+
+        def recommend() -> tuple[RerouteDecision, TransferPreview, int] | None:
+            body = json.loads(held.raw_request_blob)
+            if _typed_chars(body) > _MAX_TYPED_CHARS:
+                raise _OutOfTime
+            decision = _forecast(held, body, cfg)
+            if decision is None or decision.action != "reroute":
+                return None
+            _check_time()
             preview = preview_held_transfer(hold_id, destination="new-session", audit_db_path=store)
-            count, size = len(request_messages(body)), len(preview.seed_prompt)
+            count = len(request_messages(body))
+            _check_time()  # The last step can take longer than the time that was left.
+            return decision, preview, count
+
+        found_in_time, late = _in_time(recommend)
+        if late:
+            text += " (No recommendation: the forecast for this request takes too long.)"
+        if found_in_time is not None:
+            decision, preview, count = found_in_time
+            size = len(preview.seed_prompt)
             handoff |= {
                 "recommended": True,
                 "has_task": preview.has_task,
