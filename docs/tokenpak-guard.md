@@ -157,7 +157,7 @@ start of the proxy stays in effect. A shorter window than the built-in one does 
 makes its limit weaker. If `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
 built-in 500,000 and 1,000,000 also count for the GPT-6 and GPT-5.6 models, for each of the two
 that you did not set. A dollar limit without a valid value is off, as when it is not set. The log
-names a limit that is ignored, and `tokenpak config check` finds it.
+names a limit that is ignored, and `tokenpak config validate` finds it.
 
 For all other models with a known window, such as Claude and Gemini, the fixed
 limits do not apply, also when you set them.
