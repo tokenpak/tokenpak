@@ -33,8 +33,10 @@ TokenPak now needs Python 3.11 or newer. TokenPakGuard knows the context window 
 - **Codex**
   - `tokenpak integrate codex` no longer recommends `OPENAI_BASE_URL`, which Codex CLI 0.119.0 and later ignore. It recommends `tokenpak codex`, and shows the line `openai_base_url` for the Codex settings as the manual way. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
   - Text in a Codex sub-agent can no longer approve or cancel anything, also not a `yes` that the lead agent sends to it. Its `max` and `estimate` still count. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
+- **Claude Code**
+  - In a Claude Code sub-agent, a `max` in each text block of a message counts, and an `estimate` in the first or the last one. Before, only the first block counted. A sub-agent that repeats its `max` text and has grown above it is now refused, as in the main conversation. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
 - **Limits and costs**
-  - A limit or time window that is not valid, such as `false`, `0.5` tokens or `"1d"`, no longer replaces a valid one. Until you repair it, the strictest valid value from the earlier settings counts. The log names each value that is ignored. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
+  - A limit or time window that is not valid, such as `false`, `0.5` tokens, `.nan` or `"1d"`, no longer replaces a valid one. Until you repair it, the strictest valid value from the earlier settings counts. An earlier hard stop of 0 tokens counts as the built-in 1,000,000 there. The log names each value that is ignored. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
   - A finished answer counts in the cost reports and limits also when the client left before it arrived. This is for requests without streaming. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
   - The budget, its alerts and the reports no longer read a spend that is too large to add up as zero. The telemetry answers have `null` for such a total, not invalid JSON or an error 500. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
   - With durable reservations, a request that never left your computer is no longer recorded as waiting for its result. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
@@ -46,7 +48,7 @@ TokenPak now needs Python 3.11 or newer. TokenPakGuard knows the context window 
   - The exports of the dashboard have the stored times, tokens, costs and names. Before, the times were empty, the numbers were 0, and the export of a single trace had no names. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
   - On the engineering page, the CSV button and the sorting of the tables work. Refresh keeps a filter, and an empty filter no longer hides all traces. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
 - **Proxy**
-  - A request stays as the client sent it when TokenPak would write a number in it in another way. Before, the sorting of tools could round a long decimal number. This was only for API key clients with an old profile or without a settings file. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
+  - A request stays as the client sent it when TokenPak would write a number in it in another way, for example `0.70` or a long decimal number. Before, the sorting of tools and the setting of cache marks could change such a number. This was only for API key clients with an old profile or without a settings file. Such a request now gets no cache marks of TokenPak, so it can lose the cache discount. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
   - Two clients that take turns no longer cause a false warning that the prompt cache becomes invalid. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
 - **Recipes**
   - The Python recipes use the parser of Python. They leave text unchanged that does not compile or has a line over 10,000 characters. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
@@ -91,6 +93,8 @@ TokenPak now needs Python 3.11 or newer. TokenPakGuard knows the context window 
 - At about 1 MB, the answer to a held request often has no recommendation, only the command for a preview. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
 - If a backup puts back an older copy of the guard database, a request that was already sent or moved can be open again for up to 10 minutes. Check the conversation before you answer `yes`. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
 - A proxy of 1.39 or earlier on the same home still deletes old unfinished spending records by itself. `tokenpak cleanup` sees such a proxy only by its PID file or on the configured port. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
+- With `reroute.mode: enforce`, a sub-agent can be paused although nobody can answer there, and text of an agent can skip the pause. The limits of TokenPakGuard still count. `advise` is the better choice with sub-agents for now. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
+- The handoff of a held request can say "Not selected" although the answer said that it has a task. Name the task yourself in the new session. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
 - `tokenpak start` still says "already routed" when only `OPENAI_BASE_URL` is set for Codex. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
 - The filters for days and status do not change the trace table or its exports. ([#0000](https://github.com/tokenpak/tokenpak/pull/0000))
 - The [release log](docs/release-log/v1.40.0.md#known-issues) has the full list.
