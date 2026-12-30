@@ -291,6 +291,13 @@ def _busy_proxy() -> Optional[str]:
     return detail if outcome == uninstall._OUTCOME_FAIL else None
 
 
+def _busy_now() -> Optional[str]:
+    """The same just before a deletion, which needs a lock that this process can take."""
+    from tokenpak.cli.commands import uninstall
+
+    return _busy_proxy() or uninstall._proxy_without_pid_file(create=True)
+
+
 def _busy(path: Path, proxy: Optional[str], folders: list[Target]) -> Optional[str]:
     if path.name == _plan.JOURNAL and any(map(_plan.may_have_a_client, folders)):
         return "a client can still run and write to it"
@@ -375,10 +382,22 @@ class _GuardScrubTarget(Target):
         self.scrub_detail = ""
 
 
+_FOREIGN_STORE = (
+    "this store is not of the present TokenPak home, and its limits are unknown here; run this "
+    "command with TOKENPAK_HOME set to its home"
+)
+
+
 class _Unfinished(Target):
     # The old open spending records of one store, exactly as they were at the look.
     def __init__(
-        self, path: Path, before: float, days: int, found: Unfinished, proxy: Optional[str]
+        self,
+        path: Path,
+        before: float,
+        days: int,
+        found: Unfinished,
+        proxy: Optional[str],
+        foreign: bool = False,
     ):
         super().__init__(
             _UNFINISHED, path, BUSY if proxy else RECLAIMABLE, proxy or "", count=found.count
@@ -390,6 +409,9 @@ class _Unfinished(Target):
                     f"{_count(found.kept, 'record')} older than {days} days, but a limit can "
                     "still need the usage"
                 )
+        elif foreign:
+            self.state, self.reason = BUSY, _FOREIGN_STORE
+        self.foreign = foreign
         self.before = before
         self.days = days
         self.found = found
@@ -663,6 +685,16 @@ def _unfinished_days() -> int:
     return _cleanup_days(max(limits.session_window_seconds, limits.rolling_caps_window_seconds))
 
 
+def _is_foreign(store: Path) -> bool:
+    """Whether *store* is not in the present home and not the store of its settings."""
+    if any(_same_path(store, own) for own in _guard_history_db_paths()):
+        return False
+    try:
+        return not store.resolve().is_relative_to(_paths.write_home().resolve())
+    except (OSError, RuntimeError):
+        return True
+
+
 def _look_at_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = None) -> list[Target]:
     """The unfinished spending records that only a confirmed cleanup deletes."""
     from tokenpak.proxy.tokenpak_guard import _historical
@@ -684,7 +716,8 @@ def _look_at_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = No
         if problem is None:
             try:
                 found = _historical.find_unfinished(path, before, days * 86_400)
-                targets.append(_Unfinished(path, before, days, found, proxy))
+                foreign = guard_store is not None and _is_foreign(path)
+                targets.append(_Unfinished(path, before, days, found, proxy, foreign))
             except _historical.GuardStoreError as exc:
                 problem = exc.reason
         if problem is not None:
@@ -707,6 +740,9 @@ def _offer_unfinished(
                 offered.append(item)
         elif isinstance(item, _Unfinished) and item.count:
             item.state = RETAINED
+            if item.foreign:
+                offered.append(item)
+                continue
             item.reason = "select with --unfinished-spending"
             if guard_store is not None:
                 item.reason += f" --guard-store={_quote_cli(str(item.path))}"
@@ -950,7 +986,7 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
         elif isinstance(target, _Preview):
             from tokenpak.proxy import _recovery_upgrade
 
-            busy = _busy_proxy()
+            busy = _busy_now()
             if busy:
                 target.state, target.outcome, target.reason = BUSY, _plan.SKIPPED, busy
                 continue
@@ -980,7 +1016,7 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
     for db_path, records in guard_batches.items():
         if stop.is_set():
             return
-        busy = _busy_proxy()
+        busy = _busy_now()
         if busy:
             for item in records:
                 item.state, item.outcome, item.reason = BUSY, _plan.SKIPPED, busy
@@ -1017,7 +1053,7 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
     for scrub_target in guard_scrubs:
         if stop.is_set():
             return
-        busy = _busy_proxy()
+        busy = _busy_now()
         if busy:
             scrub_target.state, scrub_target.outcome, scrub_target.reason = (
                 BUSY,
@@ -1059,7 +1095,7 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
             if target.kind in (_plan.DATABASE, _plan.ROWS) and _plan._same_path(target.path, path)
         }
         # A proxy or a client can have started since the first look.
-        busy = _busy(path, _busy_proxy(), _plan.launch_folders(programs))
+        busy = _busy(path, _busy_now(), _plan.launch_folders(programs))
         if stop.is_set():
             return
         _tidy(path, busy, group[_plan.DATABASE], group.get(_plan.ROWS), first_day, stop)
@@ -1068,7 +1104,7 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
 def _delete_unfinished(target: _Unfinished) -> None:
     from tokenpak.proxy.tokenpak_guard import _historical
 
-    busy = _busy_proxy()  # A proxy can have started since the look.
+    busy = _busy_now()  # A proxy can have started since the look.
     if busy:
         target.state, target.outcome, target.reason = BUSY, _plan.SKIPPED, busy
         return

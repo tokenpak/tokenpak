@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """A cleanup sees every running proxy of its home, also one without a PID file."""
 
+import contextlib
 import http.client
 import os
 import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -14,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from tokenpak.cli.commands import cleanup, uninstall
+from tokenpak.core.runtime import _running_proxy
 from tokenpak.platform import process
 from tokenpak.proxy.tokenpak_guard.reservation import Projection, ReservationStore
 
@@ -181,6 +184,83 @@ def test_the_sign_ends_with_a_stop_and_with_a_failed_start(home):
     finally:
         proxy.stop()
     assert cleanup._busy_proxy() is None
+
+
+def _no_new_file(home, monkeypatch):
+    """The folder takes no new file, for the proxy and for the cleanup."""
+    if os.name != "nt" and os.geteuid():
+        (home / "run").mkdir()
+        (home / "run").chmod(0o500)
+        return
+    real = os.open
+
+    def refuse(file, flags, *args, **options):
+        if str(file).endswith("proxy.lock") and flags & os.O_CREAT:
+            raise PermissionError(13, "synthetic", str(file))
+        return real(file, flags, *args, **options)
+
+    monkeypatch.setattr(_running_proxy.os, "open", refuse)
+
+
+def test_without_a_lock_that_it_can_make_the_cleanup_deletes_nothing(
+    home, old_record, monkeypatch, capsys
+):
+    _no_new_file(home, monkeypatch)
+    closed = open(os.devnull, "w")
+    closed.close()
+    with contextlib.redirect_stderr(closed):
+        assert _running_proxy.hold() is None  # as in a proxy, which starts nevertheless
+    code, out = _clean(capsys)
+    assert code == 1 and "cannot tell whether a proxy" in out and "proxy.lock" in out
+    assert old_record() == 1
+
+
+def test_a_look_makes_no_file_and_a_deletion_does(home, old_record, capsys):
+    options = {"apply": False, "yes": False, "older_than": None, "output_json": False}
+    assert cleanup.run_cleanup(**options, unfinished_spending=True) == 0
+    assert not (home / "run").exists()
+    assert _clean(capsys)[0] == 0 and old_record() == 0
+    assert (home / "run" / "proxy.lock").exists() and cleanup._busy_proxy() is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such file modes")
+def test_a_lock_file_that_can_only_be_read_is_enough(home):
+    (home / "run").mkdir()
+    file = home / "run" / "proxy.lock"
+    file.touch(mode=0o400)
+    sign = _running_proxy.hold()
+    assert _running_proxy.runs(home)
+    sign.end()
+    assert not _running_proxy.runs(home, create=True)
+
+
+def test_two_starts_at_once_leave_no_sign_behind(home, monkeypatch):
+    from tokenpak.proxy.server import ProxyServer
+
+    real, taken = _running_proxy.hold, []
+
+    def slow():
+        time.sleep(0.2)
+        taken.append(real())
+        return taken[-1]
+
+    monkeypatch.setattr(_running_proxy, "hold", slow)
+    proxy, errors = ProxyServer(host="127.0.0.1", port=0), []
+
+    def start():
+        try:
+            proxy.start(blocking=False)
+        except RuntimeError as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=start) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert len(errors) == len(taken) == 1 and _running_proxy.runs(home)
+    proxy.stop()
+    assert not _running_proxy.runs(home)
 
 
 def test_a_sign_that_cannot_be_read_stops_the_cleanup(home):

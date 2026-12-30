@@ -661,17 +661,18 @@ class _Selection:
     ledger_keys: set[str] = field(default_factory=set)
 
 
-def _recorded_usage(since: float) -> tuple[set[str], set[tuple[str, str]]]:
-    """The keys of the request ledgers, and the reservations with usage since *since*.
+def _recorded_usage(since: float) -> tuple[set[str], dict[tuple[str, str], str]]:
+    """The keys of the request ledgers, and the times of usage for reservations.
+
+    Usage from before *since* can be missing: then it keeps no record.
 
     A proxy that dies between the ledger and the settlement leaves an open reservation
     with recorded usage. A limit counts that usage by its own time, and token accounting
     also reads the reservation and its coverage.
     """
-    # The ledger has local times, and a change of the clock can bring a request back.
-    first = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(since - _DAY))
+    first = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(since - 3 * _DAY))
     keys: set[str] = set()
-    recorded: set[tuple[str, str]] = set()
+    recorded: dict[tuple[str, str], str] = {}
     for candidate in _paths._monitor_db_candidates():
         try:
             path = candidate.expanduser().resolve()
@@ -686,14 +687,13 @@ def _recorded_usage(since: float) -> tuple[set[str], set[tuple[str, str]]]:
                     continue  # No reservation was ever settled from it.
                 for (name,) in db.execute("SELECT ledger_id FROM guard_accounting_domain"):
                     keys.add(hashlib.sha256(f"{path}:{name}".encode()).hexdigest())
-                recorded.update(
-                    (key, reservation)
-                    for key, reservation in db.execute(
-                        "SELECT guard_ledger_key, guard_reservation_id FROM requests "
-                        "WHERE timestamp >= ? AND guard_reservation_id != ''",
-                        (first,),
-                    )
-                )
+                for *key, used in db.execute(
+                    "SELECT guard_ledger_key, guard_reservation_id, MAX(timestamp) FROM requests "
+                    "WHERE timestamp >= ? AND guard_reservation_id != '' GROUP BY 1, 2",
+                    (first,),
+                ):
+                    name = (key[0], key[1])
+                    recorded[name] = max(used, recorded.get(name, used))
         except (OSError, sqlite3.Error) as exc:
             raise GuardStoreError(
                 f"the request ledger {candidate} cannot be read ({exc}), so it is unknown "
@@ -711,11 +711,11 @@ def _select_unfinished(
     requests without an end whose reservation is finished or missing. A time that is no
     number is not old. The fingerprint has every row that goes.
 
-    A record stays while a limit can need it: its request ended after *before*, or its
-    usage was recorded after that. Without the ledger of a record nobody can tell the
-    second, so the record then stays for one more *window*.
+    ``reservation._removable_from`` has the rule for the time.
     """
     from tokenpak.core._guard_schema import verify_companion_guard_tables
+
+    from .reservation import _removable_from
 
     if (
         not verify_companion_guard_tables(db)
@@ -732,23 +732,25 @@ def _select_unfinished(
     is_open = "COALESCE(r.status, '') NOT IN ('settled', 'released')"
     old = "typeof({0}) IN ('integer', 'real') AND {0} < ?"
     old_open = f"{is_open} AND {old.format('r.expires_at')}"
-    usage: tuple[set[str], set[tuple[str, str]]] | None = None
+    days = round(window / _DAY)
+    now = before + days * _DAY
+    usage: tuple[set[str], dict[tuple[str, str], str]] | None = None
 
-    def needed(row: sqlite3.Row, since: float) -> bool:
+    def needed(row: sqlite3.Row, ended: float) -> bool:
         nonlocal usage
         if not row["reservation_id"]:
             return False  # It was never sent with a reservation, so no usage names it.
         usage = usage or _recorded_usage(before)
         keys, recorded = usage
         key = row["ledger_key"]
+        used = recorded.get((key, row["reservation_id"]))
         # Records from before the ledger had a key belong to no ledger.
-        return (key, row["reservation_id"]) in recorded or (
-            key != "" and key not in keys and since >= before - window
-        )
+        known = key == "" or key in keys
+        return _removable_from(ended, days, used=used, known_ledger=known) >= now
 
     requests: list[sqlite3.Row] | sqlite3.Cursor = []
-    linked: dict[str, list[tuple[str, str]]] = {}
-    late: set[str] = set()
+    linked: dict[str, list[tuple[str, bytes]]] = {}
+    ends: dict[str, float] = {}
     if db.execute("PRAGMA table_info(budget_guard_coverage)").fetchone():
         for row in db.execute(
             "SELECT c.* FROM budget_reservations r JOIN budget_guard_coverage c "  # nosec B608
@@ -757,9 +759,11 @@ def _select_unfinished(
             (before,),
         ):
             name, end = row["reservation_id"], row["ended_at"]
-            linked.setdefault(name, []).append((row["coverage_id"], repr(tuple(row))))
-            if end is not None and not (type(end) in (int, float) and end < before):
-                late.add(name)
+            content = hashlib.sha256(repr(tuple(row)).encode()).digest()
+            linked.setdefault(name, []).append((row["coverage_id"], content))
+            if end is not None:
+                end = end if type(end) in (int, float) else math.inf
+                ends[name] = max(end, ends.get(name, end))
         requests = db.execute(
             "SELECT * FROM budget_guard_coverage c WHERE c.ended_at IS NULL "  # nosec B608
             f"AND {old.format('c.started_at')} AND NOT EXISTS (SELECT 1 FROM "
@@ -775,14 +779,12 @@ def _select_unfinished(
         (before,),
     ):
         name = row["reservation_id"]
-        if name in late:
-            continue
-        if needed(row, row["expires_at"]):
+        if needed(row, max(row["expires_at"], ends.get(name, row["expires_at"]))):
             kept += 1
             continue
         digest.update(repr(tuple(row)).encode())
         for coverage_id, content in linked.get(name, ()):
-            digest.update(content.encode())
+            digest.update(content)
             selection.coverage.append(coverage_id)
         selection.reservations.append(name)
         selection.ledger_keys.add(row["ledger_key"])

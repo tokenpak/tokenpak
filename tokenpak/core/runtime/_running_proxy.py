@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from tokenpak import _paths
@@ -44,9 +46,7 @@ def hold() -> Sign | None:
     A home that takes no lock does not stop the proxy. It gets ``None`` and a warning.
     """
     try:
-        file = path(_paths.write_home())
-        file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = _open(file, os.O_CREAT)
+        fd = _create(path(_paths.write_home()))
         try:
             # A cleanup that looks at this moment has the whole file for an instant.
             for attempt in range(40):
@@ -59,19 +59,27 @@ def hold() -> Sign | None:
             os.close(fd)
             raise
     except OSError as error:
-        print(
-            f"TokenPak: cannot mark this home as in use ({error}). Do not run `tokenpak "
-            "cleanup` or `tokenpak uninstall` while this proxy runs.",
-            file=sys.stderr,
-        )
+        with suppress(Exception):  # stderr can be closed
+            print(
+                f"TokenPak: cannot mark this home as in use ({error}). Do not run `tokenpak "
+                "cleanup` or `tokenpak uninstall` while this proxy runs.",
+                file=sys.stderr,
+            )
         return None
 
 
-def runs(home: Path) -> bool:
-    """Whether a proxy holds the lock of *home*. ``OSError``: it cannot be told."""
+def runs(home: Path, *, create: bool = False) -> bool:
+    """Whether a proxy holds the lock of *home*. ``OSError``: it cannot be told.
+
+    A missing file can also be one that the proxy could not make. With *create* it is
+    made here, so where that is not possible either, there is no answer.
+    """
+    file = path(home)
     try:
-        fd = _open(path(home), 0)
-    except (FileNotFoundError, NotADirectoryError):
+        fd = _create(file) if create else _open(file)
+    except FileNotFoundError:
+        if create:
+            raise
         return False
     try:
         # Another look has the lock for an instant only. A proxy keeps it.
@@ -85,8 +93,22 @@ def runs(home: Path) -> bool:
         os.close(fd)
 
 
-def _open(file: Path, flags: int) -> int:
-    return os.open(file, os.O_RDWR | flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+def _create(file: Path) -> int:
+    with suppress(FileNotFoundError):
+        return _open(file)
+    file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return _open(file, os.O_CREAT)
+
+
+def _open(file: Path, flags: int = 0) -> int:
+    # A lock needs no right to write. Reading is enough for a file of another user.
+    for name in ("O_NOFOLLOW", "O_NONBLOCK"):
+        flags |= getattr(os, name, 0)
+    fd = os.open(file, os.O_RDONLY | flags, 0o600)
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        return fd
+    os.close(fd)
+    raise OSError(errno.EINVAL, "it is not a regular file")
 
 
 def _lock_as_proxy(fd: int) -> bool:

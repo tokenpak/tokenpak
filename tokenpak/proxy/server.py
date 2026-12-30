@@ -8944,22 +8944,26 @@ class ProxyServer:
 
     #: Shows `tokenpak cleanup` that a proxy uses this home.
     _home_sign: _running_proxy.Sign | None = None
+    _home_sign_lock = threading.Lock()
 
     def _start(self, blocking: bool, on_listening: Callable[[], None] | None = None) -> None:
         """Start, and call *on_listening* when the port is ours, before the first request."""
-        if self._home_sign is None:
-            self._home_sign = _running_proxy.hold()
+        with self._home_sign_lock:
+            first = self._home_sign is None  # A second start must not end the sign of the first.
+            if first:
+                self._home_sign = _running_proxy.hold()
         try:
             self._start_listener(blocking, on_listening)
         finally:
-            self._end_home_sign()
+            if first:
+                self._end_home_sign()
 
     def _end_home_sign(self) -> None:
         """End the sign, unless the listener is still there."""
-        if self._server is None:  # A stop and the end of a start can both come here.
-            sign, self._home_sign = self._home_sign, None
-            if sign is not None:
-                sign.end()
+        with self._home_sign_lock:  # A stop and the end of a start can both come here.
+            if self._server is None and self._home_sign is not None:
+                self._home_sign.end()
+                self._home_sign = None
 
     def _start_listener(self, blocking: bool, on_listening: Callable[[], None] | None) -> None:
         previous_signal_handlers: dict[int, Any] = {}

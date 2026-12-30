@@ -60,6 +60,9 @@ class _ExplainedRefusal(ReservationUnavailable):
     actions: tuple[str, ...]
 
 
+_STOP = "stop the proxy: tokenpak stop, or Ctrl+C if it runs in a terminal"
+
+
 class _ReservationStoreFull(_ExplainedRefusal):
     """No finished record can go, and the store has its largest number of records."""
 
@@ -67,12 +70,12 @@ class _ReservationStoreFull(_ExplainedRefusal):
         "TokenPakGuard blocked this request before it was sent, because its store of spending "
         "records is full. No spend limit was exceeded. TokenPak never deletes unfinished "
         "spending records by itself. To see those that are older than 30 days and to remove "
-        "them after a question, stop the proxy with `tokenpak stop` and run "
-        "`tokenpak cleanup --unfinished-spending --apply`. If the store is still full, set a "
-        "higher spend_guard.reservation_max_records."
+        "them after a question, stop the proxy with `tokenpak stop`, or with Ctrl+C if it runs "
+        "in a terminal, and run `tokenpak cleanup --unfinished-spending --apply`. If the store "
+        "is still full, set a higher spend_guard.reservation_max_records."
     )
     actions = (
-        "stop the proxy: tokenpak stop",
+        _STOP,
         "remove unfinished spending records: tokenpak cleanup --unfinished-spending --apply",
         "or set a higher spend_guard.reservation_max_records",
         "start the proxy again",
@@ -82,11 +85,10 @@ class _ReservationStoreFull(_ExplainedRefusal):
 class _UnresolvedReservations(_ExplainedRefusal):
     """Holds passed their time limit without a result, so the tokens they used are unknown."""
 
-    def __init__(self, ended: list[float], now: float, window_seconds: int, last: list[float]):
-        """*ended* are the time limits. *last* has the end of the request where that is later."""
+    def __init__(self, ended: list[float], now: float, days: int, removable: list[float]):
+        """*ended* are the time limits. *removable* has the times of :func:`_removable_from`."""
         super().__init__("unresolved expired reservation")
-        days = _cleanup_days(max(window_seconds, _longest_window()))
-        old = sum(end < now - days * 86_400 for end in last)
+        old = sum(start < now for start in removable)
         count = len(ended)
         one = count == 1
         age = max(0.0, now - min(ended))
@@ -103,21 +105,21 @@ class _UnresolvedReservations(_ExplainedRefusal):
         if old:
             which = "it" if one else "all of them" if old == count else f"{old:,} of them"
             text += (
-                f" You can remove {which} now: stop the proxy with `tokenpak stop`, run "
-                f"`{command}` and start the proxy again."
+                f" You can remove {which} now: stop the proxy with `tokenpak stop`, or with "
+                f"Ctrl+C if it runs in a terminal, run `{command}` and start the proxy again."
             )
-            actions = ["stop the proxy: tokenpak stop", f"remove the old records: {command}"]
+            actions = [_STOP, f"remove the old records: {command}"]
             actions.append("start the proxy again")
         if old < count:
             which = "it" if one else "the last one"
-            text += f" `{command}` can remove {which} after {days} days"
+            text += f" `{command}` can remove {which} after at least {days} days"
             try:
                 # The next full minute, because the cleanup takes nothing before the exact time.
-                end = (max(last) + days * 86_400) // 60 * 60 + 60
+                end = max(removable) // 60 * 60 + 60
                 shown = time.strftime("%Y-%m-%d %H:%M", time.localtime(end))
             except (ValueError, OverflowError, OSError):  # a time that no calendar has
                 text += "."
-                actions.append(f"after {days} days, with the proxy stopped: {command}")
+                actions.append(f"after at least {days} days, with the proxy stopped: {command}")
             else:
                 text += f", from {shown} on."
                 actions.append(f"from {shown} on, with the proxy stopped: {command}")
@@ -147,6 +149,24 @@ def _cleanup_days(window_seconds: int) -> int:
     What a rolling limit can still look back on stays.
     """
     return max(30, math.ceil(window_seconds / 86_400))
+
+
+def _removable_from(
+    ended: float, days: int, *, used: str | None = None, known_ledger: bool = True
+) -> float:
+    """The time after which a confirmed cleanup deletes an unfinished record.
+
+    *ended* is its latest time in the store. *used* is the local time at which the ledger
+    has its usage, if there is any. A limit counts the usage for as long. Without its
+    ledger nobody can tell this, and the record stays for twice the time.
+    """
+    if used:
+        try:
+            # One more day, because a change of the clock can bring a request back.
+            ended = max(ended, datetime.fromisoformat(used).timestamp() + 86_400)
+        except (ValueError, OverflowError, OSError):
+            return math.inf
+    return ended + days * 86_400 * (1 if known_ledger else 2)
 
 
 def _number(value: object, name: str, *, integer: bool = False) -> int | float:
@@ -665,24 +685,12 @@ class ReservationStore:
             for key, _, _ in _DIMENSIONS
             if self.accounting_basis == "priced_usage" or not key.endswith("usd")
         }
-        ends = {}
-        if not admission:
-            ends = dict(
-                conn.execute(
-                    "SELECT r.reservation_id, MAX(c.ended_at) FROM budget_reservations r "
-                    "JOIN budget_guard_coverage c ON c.reservation_id=r.reservation_id "
-                    "AND c.ledger_key=r.ledger_key WHERE r.ledger_key=? "
-                    "AND r.status IN ('active', 'expired') AND r.expires_at <= ? "
-                    "AND typeof(c.ended_at) IN ('integer', 'real') GROUP BY r.reservation_id",
-                    (self.ledger_key, now),
-                ).fetchall()
-            )
         rows = conn.execute(
             "SELECT * FROM budget_reservations WHERE ledger_key=? "
             "AND status IN ('active', 'expired') AND expires_at >= ?",
             (self.ledger_key, oldest),
         )
-        unresolved, last = [], []
+        unresolved = {}
         for row in rows:
             if row["reservation_id"] in committed:
                 if committed[row["reservation_id"]] != (row["session_id"], row["agent_id"]):
@@ -691,8 +699,7 @@ class ReservationStore:
             expiry = _number(row["expires_at"], "expires_at")
             if expiry <= now or row["status"] == "expired":
                 if not admission:
-                    unresolved.append(expiry)
-                    last.append(max(expiry, ends.get(row["reservation_id"], expiry)))
+                    unresolved[row["reservation_id"]] = expiry
                 continue
             projection = Projection(
                 row["reserved_cost_usd"],
@@ -707,8 +714,36 @@ class ReservationStore:
                     result[key] = _add_usd(result[key], add) if usd else result[key] + add
                     _number(result[key], key)
         if unresolved:
-            raise _UnresolvedReservations(unresolved, now, window_seconds, last)
+            days = _cleanup_days(max(window_seconds, _longest_window()))
+            raise _UnresolvedReservations(
+                list(unresolved.values()), now, days, self._removable(conn, unresolved, days)
+            )
         return result
+
+    def _removable(self, conn, unresolved: dict[str, float], days: int) -> list[float]:
+        """From when the cleanup deletes each of these holds. Only for a message."""
+        times = []
+        try:
+            with closing(
+                sqlite3.connect(self.monitor_path.as_uri() + "?mode=ro", uri=True)
+            ) as ledger:
+                for name, ended in unresolved.items():
+                    key = (self.ledger_key, name)
+                    (end,) = conn.execute(
+                        "SELECT MAX(ended_at) FROM budget_guard_coverage WHERE ledger_key=? "
+                        "AND reservation_id=? AND typeof(ended_at) IN ('integer', 'real')",
+                        key,
+                    ).fetchone()
+                    (used,) = ledger.execute(
+                        "SELECT MAX(timestamp) FROM requests WHERE guard_ledger_key=? "
+                        "AND guard_reservation_id=?",
+                        key,
+                    ).fetchone()
+                    last = ended if end is None else max(ended, end)
+                    times.append(_removable_from(last, days, used=used))
+        except sqlite3.Error:
+            return [math.inf] * len(unresolved)  # Then the message names no time.
+        return times
 
     def reserve(
         self,

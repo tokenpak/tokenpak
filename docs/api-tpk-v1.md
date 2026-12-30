@@ -127,12 +127,14 @@ reservation expires or its request ends, whichever is later. For a request witho
 reservation it starts with the request. With `--apply` the command asks, and then deletes
 them. `--apply --yes` does not ask.
 
-A record stays when the request ledger has usage of it inside this time, because a limit
-still counts that usage. If the command does not find the ledger of a record, it cannot
+A record stays when the request ledger has usage of it inside this time and one more day,
+because a limit still counts that usage. If the command does not find the ledger of a record, it cannot
 check this, and the record stays for twice the time. The command deletes nothing while a
-proxy uses the same TokenPak home, on any port. It sees a proxy of 1.39 or earlier only by
-its PID file or on the configured port, so stop such a proxy first. An unfinished record has
-these effects while it stays:
+proxy uses the same TokenPak home, on any port, or when it cannot take the lock that shows
+this (`run/proxy.lock` in the home). For a store of another home it only shows the records:
+run it with that home, because only its settings tell how long a limit looks back. It sees a
+proxy of 1.39 or earlier only by its PID file or on the configured port, so stop such a proxy
+first. An unfinished record has these effects while it stays:
 
 - With `accounting_basis: priced_usage` (the default), it does not count against a cap after
   it expires, and it does not stop later requests.

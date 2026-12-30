@@ -310,16 +310,31 @@ def test_recorded_usage_inside_the_window_keeps_its_records(store, capsys, statu
 def test_a_request_that_ended_inside_the_window_keeps_its_hold(store, capsys):
     kept = request(store, 40)
     sql(store, f"UPDATE {COVERAGE} SET ended_at=?", time.time() - 29 * DAY)
-    assert "none is older" in run(capsys, unfinished_spending=True, apply=True, yes=True)
+    assert "can still need" in run(capsys, unfinished_spending=True, apply=True, yes=True)
     assert left(store) == keys(kept)
 
 
 def test_without_their_ledger_they_stay_for_a_second_window(store, capsys, monkeypatch):
     """Nothing tells then whether usage was recorded after the time limit."""
-    kept, _ = request(store, 59), request(store, 61)
+    kept, _ = request(store, 59.99), request(store, 60.01)
     monkeypatch.setenv("TOKENPAK_DB", str(store.path.with_name("other.db")))
     assert "1 unfinished" in run(capsys, unfinished_spending=True, apply=True, yes=True)
     assert left(store) == keys(kept)
+
+
+def test_a_store_of_another_home_is_only_listed(store, capsys, monkeypatch, tmp_path):
+    """Its limits can look back for longer than those of the present home."""
+    old = request(store, 400)
+    select = {"unfinished_spending": True, "guard_store": str(store.path)}
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "other"))
+    for options in (select, {**select, "apply": True, "yes": True}):
+        out = run(capsys, 1 if options.get("apply") else 0, **options)
+        assert "1 unfinished" in out and "TOKENPAK_HOME set to its home" in out
+    assert "select with" not in run(capsys, guard_store=str(store.path)).split("nfinished")[1]
+    assert left(store) == keys(old)
+    monkeypatch.setenv("TOKENPAK_HOME", str(store.path.parent))
+    run(capsys, **select, apply=True, yes=True)
+    assert left(store) == (set(), set())
 
 
 def test_a_ledger_that_cannot_be_read_stops_the_cleanup(store, capsys):
@@ -401,6 +416,7 @@ def test_a_store_full_of_unfinished_records_names_the_cleanup(
         return recording_proxy.send("POST", "/v1/messages", body, {"x-api-key": "synthetic"})
 
     assert [send().status for _ in range(2)] == [200, 200]
+    assert recording_proxy.monitor.flush(timeout=5)
     with closing(sqlite3.connect(path)) as db, db:
         then = (time.time() - days * DAY,)
         db.execute(
@@ -419,6 +435,7 @@ def test_a_store_full_of_unfinished_records_names_the_cleanup(
     assert "internal error" not in error["message"]
     assert any("--unfinished-spending" in action for action in error["recovery_actions"])
     monkeypatch.setattr(cleanup, "_busy_proxy", lambda: None)
+    monkeypatch.setattr(cleanup, "_busy_now", lambda: None)  # The proxy is in this process.
     out = run(capsys, unfinished_spending=True, apply=True, yes=True)
     assert ("none is older" if days == 2 else "2 unfinished") in out
     with closing(sqlite3.connect(path)) as db:
