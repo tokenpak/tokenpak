@@ -72,6 +72,7 @@ def pytest_addoption(parser):
 #     per-test patches override this process-scoped value.
 # ---------------------------------------------------------------------------
 import atexit as _atexit
+import gc as _gc
 import os as _os
 import shutil as _shutil
 import socketserver as _socketserver
@@ -330,6 +331,11 @@ def _isolate_proxy_health():
             patch.setattr(degradation, "_tracker", degradation.DegradationTracker())
         if monitor := modules.get("tokenpak.proxy.monitor"):
             patch.setattr(monitor, "_DB_LAST_DROP", None)
+        # The health answer counts the open files of the process. Databases of earlier
+        # tests stay open until a garbage collection, which Python 3.13 can do late.
+        readiness = modules.get("tokenpak.proxy.readiness")
+        if readiness and readiness._open_files() > 0.5:
+            _gc.collect()
         yield
 
 
