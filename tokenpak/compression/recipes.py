@@ -6,6 +6,7 @@ Adapted from TokenPak recipe_engine.py. No external package references.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, cast
@@ -291,13 +292,21 @@ class CompressionRecipe:
             raise ValueError(f"CompressionRecipe in {source} has empty name")
         if not category:
             raise ValueError(f"CompressionRecipe in {source} has empty category")
-        return cls(
+        recipe = cls(
             name=name,
             category=category,
             description=str(data["description"]).strip(),
             pattern=dict(cast(Mapping[str, object], data["pattern"])),
             action=dict(cast(Mapping[str, object], data["action"])),
         )
+        try:
+            # The reports show it as a percentage.
+            usable = math.isfinite(recipe.compression_hint * 100)
+        except (TypeError, ValueError, OverflowError):
+            usable = False
+        if not usable or isinstance(recipe.action.get("compression_hint"), bool):
+            raise ValueError(f"CompressionRecipe in {source} compression_hint must be a number")
+        return recipe
 
     @property
     def compression_hint(self) -> float:

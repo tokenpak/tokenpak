@@ -1,13 +1,12 @@
 name: py-comment-density-reduction
 category: python
-description: Remove inline comments; keep only module/class/function-level block comments.
+description: 'Remove Python comments; a comment such as ''# noqa'' or ''# word:'' stays, but another comment that a tool reads can be lost. Text that does not compile stays unchanged.'
 pattern:
   match: extension
   extensions:
   - .py
 action:
   operations:
-  - type: regex_replace
-    pattern: (?m)(\s+)#(?!:)(?! type:)(?! noqa)(?! pragma).*$
-    replacement: ''
+  - type: strip_comments
+    language: python
   compression_hint: 0.1

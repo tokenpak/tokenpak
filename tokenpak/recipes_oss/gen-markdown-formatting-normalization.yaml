@@ -1,6 +1,6 @@
 name: gen-markdown-formatting-normalization
 category: general
-description: 'Normalize Markdown: collapse redundant bold/italic markers, standardize header spacing.'
+description: 'Reduce three or more asterisks to two and put spaces and blank lines at Markdown headings; bold italic text, horizontal rules and code blocks can change.'
 pattern:
   match: extension
   extensions:

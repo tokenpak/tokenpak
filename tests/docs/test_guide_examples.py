@@ -41,6 +41,18 @@ def test_commands_are_accepted(page):
     assert checked
 
 
+@pytest.mark.parametrize("page", ["compression.md", "guides/recipes.md", "guides/recipe-sdk.md"])
+def test_recipe_examples_are_valid(page, tmp_path):
+    from tokenpak.compression.recipe_sdk import RecipeSDK
+
+    examples = [body for body in _fences(page, "yaml") if re.search(r"^name:", body, re.M)]
+    assert examples
+    for number, body in enumerate(examples):
+        recipe = tmp_path / f"example_{number}.yaml"
+        recipe.write_text(body, encoding="utf-8")
+        assert RecipeSDK().validate(recipe) == []
+
+
 @pytest.mark.parametrize(
     "page",
     [

@@ -1,6 +1,6 @@
 name: js-console-log-removal
 category: javascript
-description: Remove console.log, console.debug, and console.info statements.
+description: 'Remove lines with console.log, console.debug, console.info or console.warn; a line that belongs to a longer statement or a string is removed too, which can break the code.'
 pattern:
   match: extension
   extensions:

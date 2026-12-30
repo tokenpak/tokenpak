@@ -1,6 +1,6 @@
 name: js-react-prop-types-compression
 category: javascript
-description: Compress verbose React PropTypes declarations to a single summary comment.
+description: 'Replace a large PropTypes block with a stub; the names and types of the props are lost.'
 pattern:
   match: extension
   extensions:

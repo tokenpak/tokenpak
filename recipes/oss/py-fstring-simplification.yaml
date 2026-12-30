@@ -1,6 +1,6 @@
 name: py-fstring-simplification
 category: python
-description: Collapse simple f-strings with only one variable to a format hint `{var}`.
+description: 'Replace an f-string that has one variable with a plain string and the comment ''# f-str''; the text gets longer and the code does not work the same.'
 pattern:
   match: extension
   extensions:

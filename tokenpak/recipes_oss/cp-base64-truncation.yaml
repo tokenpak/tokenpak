@@ -1,6 +1,6 @@
 name: cp-base64-truncation
 category: common_patterns
-description: Truncate base64-encoded content strings to first 64 chars + ellipsis.
+description: 'Replace a run of 64 or more base64 characters with the mark ''[:64]...''; the data is lost, and a long path or name can be cut too.'
 pattern:
   match: any
 action:

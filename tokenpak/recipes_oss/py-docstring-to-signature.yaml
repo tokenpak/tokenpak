@@ -1,6 +1,6 @@
 name: py-docstring-to-signature
 category: python
-description: 'Reduce docstrings to first summary line; configurable modes: keep_summary|trim|remove.'
+description: 'Reduce Python docstrings to the first line (mode keep_summary) or to nothing (mode remove); code that reads __doc__ and doctests lose the rest. Text that does not compile stays unchanged.'
 pattern:
   match: extension
   extensions:

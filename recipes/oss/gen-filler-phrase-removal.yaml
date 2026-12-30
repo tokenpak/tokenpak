@@ -1,6 +1,6 @@
 name: gen-filler-phrase-removal
 category: general
-description: Remove common filler phrases that add no semantic value.
+description: 'Remove common filler phrases such as ''clearly'' and ''of course''; quoted text, code and the meaning of a sentence can change.'
 pattern:
   match: any
 action:

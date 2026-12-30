@@ -1,6 +1,6 @@
 name: cp-html-to-text
 category: common_patterns
-description: Strip HTML tags and extract readable text content.
+description: 'Reduce HTML to its text; tags, attributes, comments, scripts and styles are lost, and a ''<'' or ''>'' inside an attribute or a script can leave or remove some text.'
 pattern:
   match: extension
   extensions:
@@ -10,23 +10,35 @@ pattern:
 action:
   operations:
   - type: regex_replace
-    pattern: <script[^>]*>[\s\S]*?</script>
-    replacement: ''
-    flags: ignorecase
-  - type: regex_replace
-    pattern: <style[^>]*>[\s\S]*?</style>
-    replacement: ''
-    flags: ignorecase
-  - type: regex_replace
-    pattern: <[^>]+>
+    # As in a browser, one without an end goes on to the end of the text.
+    pattern: '(?i)<!--[\s\S]*?(?:-->|\Z)|<(script|style)\b[^<>]*>[\s\S]*?(?:</\1\s*>|\Z)'
     replacement: ''
   - type: regex_replace
-    pattern: '&[a-zA-Z]+;'
+    # These tags separate words, so a space stays.
+    pattern: '(?i)</?(?:address|article|aside|blockquote|br|caption|dd|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|option|p|pre|section|table|tbody|td|tfoot|th|thead|title|tr|ul)\b[^<>]*>'
     replacement: ' '
   - type: regex_replace
-    pattern: \n{3,}
-    replacement: '
-
-
-      '
+    pattern: '</?[A-Za-z][^<>]*>|<[!?][^<>]*>'
+    replacement: ''
+  - type: regex_replace
+    pattern: '&nbsp;'
+    replacement: ' '
+  - type: regex_replace
+    pattern: '&lt;'
+    replacement: '<'
+  - type: regex_replace
+    pattern: '&gt;'
+    replacement: '>'
+  - type: regex_replace
+    pattern: '&quot;'
+    replacement: '"'
+  - type: regex_replace
+    pattern: '&apos;|&#39;'
+    replacement: ''''
+  - type: regex_replace
+    pattern: '&amp;'
+    replacement: '&'
+  - type: regex_replace
+    pattern: '\n{3,}'
+    replacement: "\n\n"
   compression_hint: 0.7

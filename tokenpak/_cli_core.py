@@ -10587,7 +10587,7 @@ def cmd_recipe_create(args: CommandArgs) -> None:
             category=args.category or "general",
             description=args.description or "",
             match_mode=args.match_mode or "extension",
-            ext=args.ext or "txt",
+            ext="txt" if args.ext is None else args.ext,
             domain_example=args.domain_example,
         )
     except RecipeValidationError as exc:

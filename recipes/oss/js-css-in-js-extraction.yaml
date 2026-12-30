@@ -1,6 +1,6 @@
 name: js-css-in-js-extraction
 category: javascript
-description: Replace large CSS-in-JS style objects (styled-components, emotion) with a stub.
+description: 'Replace large CSS-in-JS blocks with a stub; the styles and the code inside them are lost.'
 pattern:
   match: extension
   extensions:

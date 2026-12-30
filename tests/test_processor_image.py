@@ -17,7 +17,7 @@ except ImportError:
     _PIL_AVAILABLE = False
 
 requires_pillow = pytest.mark.skipif(
-    not _PIL_AVAILABLE, reason="Pillow not installed (pip install tokenpak[image])"
+    not _PIL_AVAILABLE, reason="Pillow not installed (pip install pillow)"
 )
 
 
@@ -116,7 +116,7 @@ class TestClassifyNoPillow:
         with mock.patch("tokenpak.compression.processors.image._PILLOW_AVAILABLE", False):
             from tokenpak.compression.processors.image import classify
 
-            with pytest.raises(ImportError, match="pip install tokenpak"):
+            with pytest.raises(ImportError, match="pip install pillow$"):
                 classify("any_path.png")
 
 
@@ -130,7 +130,7 @@ class TestCompressNoPillow:
         with mock.patch("tokenpak.compression.processors.image._PILLOW_AVAILABLE", False):
             from tokenpak.compression.processors.image import compress
 
-            with pytest.raises(ImportError, match="pip install tokenpak"):
+            with pytest.raises(ImportError, match="pip install pillow$"):
                 compress("any_path.png")
 
 
@@ -161,6 +161,31 @@ class TestImageProcessorNoPillow:
                 warnings.simplefilter("always")
                 ip.process(raw, path="fake.png")
             assert any(issubclass(w.category, ImportWarning) for w in caught)
+
+
+# ---------------------------------------------------------------------------
+# SVG files are text
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pillow", [True, False])
+@pytest.mark.parametrize("workers", [1, 2])
+def test_index_keeps_the_text_of_an_svg_file(tmp_path, monkeypatch, pillow, workers):
+    from argparse import Namespace
+
+    from tokenpak import _cli_core
+    from tokenpak.compression.processors import image
+
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(image, "_PILLOW_AVAILABLE", pillow)
+    svg = "<svg><title>Zebra</title></svg>"
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a.svg").write_text(svg, encoding="utf-8")
+    db = tmp_path / "registry.db"
+    _cli_core._do_index(Namespace(directory=str(docs), db=str(db), workers=workers))
+    with _cli_core.BlockRegistry(str(db)) as registry:
+        assert [b.compressed_content for b in registry.search("Zebra")] == [svg]
 
 
 # ---------------------------------------------------------------------------

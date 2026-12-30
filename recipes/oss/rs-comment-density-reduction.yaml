@@ -1,6 +1,6 @@
 name: rs-comment-density-reduction
 category: rust
-description: Remove regular line comments from Rust source; doc comments (/// and //!) are kept — they carry API signal.
+description: 'Remove line comments except /// and //! from Rust source; text after '' //'' inside a string is lost too.'
 pattern:
   match: extension
   extensions:

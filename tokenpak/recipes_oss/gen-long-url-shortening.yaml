@@ -1,11 +1,12 @@
 name: gen-long-url-shortening
 category: general
-description: Truncate long URLs to their origin + path (strip query strings and fragments).
+description: 'Remove the query and fragment of a URL of 120 or more characters, also in code; the short link can lead to another page.'
 pattern:
   match: any
 action:
   operations:
   - type: regex_replace
-    pattern: https?://[^\s\"'<>]{120,}
-    replacement: '[URL]'
+    # Group 2 is a URL that stays: a short one, or one whose end is not clear.
+    pattern: '(?=https?://[^\s"''<>|]{120})(https?://[^\s"''<>|?#\\`,;]+)[?#][\w.~%+&=/:@!$?#-]*(?<![.:!?])(?=[.,;:!?]*(?:[\s"''<>)\]|}*`]|\Z))|(https?://[^\s"''<>|]*)'
+    replacement: '\1\2'
   compression_hint: 0.03

@@ -1,6 +1,6 @@
 name: go-comment-density-reduction
 category: go
-description: Remove trailing line comments from Go source; full-line comments are kept — Go doc comments and directives (//go:build) live there.
+description: 'Remove comments at the end of Go lines; text after '' //'' inside a string is lost too.'
 pattern:
   match: extension
   extensions:

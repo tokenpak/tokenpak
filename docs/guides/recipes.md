@@ -6,7 +6,9 @@ Build custom compression recipes to squeeze more savings from your specific doma
 
 ## What Are Recipes?
 
-Recipes are declarative YAML files that tell TokenPak how to compress content. They're matched by file type, extension, or content pattern, then apply a sequence of operations to reduce token count while preserving semantics.
+Recipes are declarative YAML files that tell TokenPak how to compress content. They're matched by file type, extension, or content pattern, then apply a sequence of operations to reduce the token count. Most operations are simple text rules: they do not know where a string or a code block starts, so look at the result with `tokenpak recipe test` before you use it.
+
+The operations run only when you call `tokenpak recipe test`, `tokenpak recipe benchmark` or the SDK. TokenPak does not apply them to requests.
 
 TokenPak ships with built-in recipes for Python, JavaScript, Go, Rust, HTML, shell scripts, TOML, and more. Custom recipes let you target your own conventions.
 
@@ -36,7 +38,7 @@ tokenpak recipe list
 
 `create` never changes an existing file. If the file name is taken, it stops with an error; choose another name or pass `--output-dir`.
 
-`validate` exits with status 1 when a setting would make the recipe fail, for example `extensions: null` or an invalid path pattern. It prints a warning when a setting has no effect, for example an unknown regex flag.
+`validate` exits with status 1 when a setting would make the recipe fail, for example `extensions: null`, an invalid path pattern or a replacement `\1` without a group in the pattern. It prints a warning when a setting has no effect, for example an unknown regex flag.
 
 ---
 
@@ -101,18 +103,24 @@ pattern:
 
 | Operation | Params | Description |
 |-----------|--------|-------------|
-| `strip_comments` | — | Remove `#` single-line comments |
+| `strip_comments` | `language`: `python` \| `toml` (optional) | Remove lines that start with `#`; see below for `language` |
 | `collapse_whitespace` | — | Normalize spaces and newlines |
 | `remove_empty_lines` | `max_consecutive` (default: 1) | Collapse blank lines |
 | `deduplicate_lines` | — | Remove duplicate lines (preserves order) |
 | `truncate_lines` | `max_length` (default: 120) | Truncate long lines |
 | `remove_filler_phrases` | — | Remove hedging language ("Please note that...") |
 
+Without `language`, `strip_comments` also removes such lines inside strings. With `language: python`
+it reads the text with the Python parser and removes only real comments, also behind code. It keeps
+the shebang and encoding lines, `# noqa`, `# nosec`, `# pragma`, `#:` and comments of the form
+`# word:`. Text that does not compile stays unchanged. With `language: toml`, text that has triple
+quotes stays unchanged.
+
 ### Code Operations
 
 | Operation | Params | Description |
 |-----------|--------|-------------|
-| `python_docstring_compress` | `mode`: `keep_summary` \| `remove` | Shorten Python docstrings |
+| `python_docstring_compress` | `mode`: `keep_summary` \| `remove` | Shorten Python docstrings; text that does not compile stays unchanged |
 | `regex_replace` | `pattern`, `replacement`, `flags` | Arbitrary regex substitution |
 
 ### Structured Data Operations
@@ -229,19 +237,19 @@ action:
 
 ```bash
 tokenpak recipe test my-recipe.yaml --input-file sample.py
-# Shows: original tokens, compressed tokens, reduction %
+# Shows: characters before and after, reduction %
 ```
 
 ### Benchmark Multiple Runs
 
 ```bash
 tokenpak recipe benchmark my-recipe.yaml --runs 10
-# Reports: mean reduction, p95 latency, worst-case output
+# Reports: mean, lowest and highest reduction and time
 ```
 
 ### Compare Two Recipes Offline
 
-Run the same sample input through each candidate recipe and compare token counts and latency:
+Run the same sample input through each candidate recipe and compare the reduction and the time:
 
 ```bash
 tokenpak recipe benchmark my-recipe-v1.yaml --runs 10
