@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core._usage_facts import removed_sql
 
 # ---------------------------------------------------------------------------
@@ -96,12 +97,12 @@ def _query_live_fallback(conn: sqlite3.Connection, since_days: int) -> List[Dict
                 {host_expr}              AS host,
                 model,
                 COUNT(*)                 AS requests,
-                COALESCE(SUM(input_tokens),          0) AS input_tokens,
-                COALESCE(SUM(output_tokens),         0) AS output_tokens,
-                COALESCE(SUM(cache_read_tokens),     0) AS cache_read_tokens,
-                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-                COALESCE(SUM(estimated_cost),      0.0) AS estimated_cost,
-                COALESCE(SUM({saved_expr}),          0) AS would_have_saved
+                {sum_sql("input_tokens")} AS input_tokens,
+                {sum_sql("output_tokens")} AS output_tokens,
+                {sum_sql("cache_read_tokens")} AS cache_read_tokens,
+                {sum_sql("cache_creation_tokens")} AS cache_creation_tokens,
+                {sum_sql("estimated_cost", "0.0")} AS estimated_cost,
+                {sum_sql(saved_expr)} AS would_have_saved
             FROM requests
             WHERE timestamp >= COALESCE(date('now', 'localtime', ?), '')
               AND {answered_only(conn)}

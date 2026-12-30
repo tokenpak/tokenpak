@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional, Union, cast
 
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.telemetry.models import Cost, Segment, TelemetryEvent, Usage
 
 # Schema setup is rare and process-global serialization avoids first-opener
@@ -1150,9 +1151,9 @@ class TelemetryDB:
         sql = f"""
             SELECT
                 COUNT(DISTINCT e.trace_id) as total_requests,
-                COALESCE(SUM(u.input_billed + u.output_billed), 0) as total_tokens,
-                COALESCE(SUM(c.cost_total), 0) as total_cost,
-                COALESCE(SUM(c.savings_total), 0) as total_savings
+                {sum_sql("u.input_billed + u.output_billed")} as total_tokens,
+                {sum_sql("c.cost_total")} as total_cost,
+                {sum_sql("c.savings_total")} as total_savings
             FROM tp_events e
             LEFT JOIN tp_usage u ON e.trace_id = u.trace_id
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
@@ -1166,8 +1167,8 @@ class TelemetryDB:
         sql_provider = f"""
             SELECT e.provider,
                    COUNT(DISTINCT e.trace_id) as requests,
-                   COALESCE(SUM(c.cost_total), 0) as cost,
-                   COALESCE(SUM(c.savings_total), 0) as savings
+                   {sum_sql("c.cost_total")} as cost,
+                   {sum_sql("c.savings_total")} as savings
             FROM tp_events e
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
             {where}
@@ -1180,8 +1181,8 @@ class TelemetryDB:
         sql_model = f"""
             SELECT e.model,
                    COUNT(DISTINCT e.trace_id) as requests,
-                   COALESCE(SUM(c.cost_total), 0) as cost,
-                   COALESCE(SUM(c.savings_total), 0) as savings
+                   {sum_sql("c.cost_total")} as cost,
+                   {sum_sql("c.savings_total")} as savings
             FROM tp_events e
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
             {where}
@@ -1194,8 +1195,8 @@ class TelemetryDB:
         sql_agent = f"""
             SELECT e.agent_id,
                    COUNT(DISTINCT e.trace_id) as requests,
-                   COALESCE(SUM(c.cost_total), 0) as cost,
-                   COALESCE(SUM(c.savings_total), 0) as savings
+                   {sum_sql("c.cost_total")} as cost,
+                   {sum_sql("c.savings_total")} as savings
             FROM tp_events e
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
             {where}
@@ -1265,9 +1266,9 @@ class TelemetryDB:
 
         # Metric expression
         metric_map = {
-            "cost": "COALESCE(SUM(c.cost_total), 0)",
-            "tokens": "COALESCE(SUM(u.input_billed + u.output_billed), 0)",
-            "savings": "COALESCE(SUM(c.savings_total), 0)",
+            "cost": sum_sql("c.cost_total"),
+            "tokens": sum_sql("u.input_billed + u.output_billed"),
+            "savings": sum_sql("c.savings_total"),
             "requests": "COUNT(DISTINCT e.trace_id)",
         }
         metric_expr = metric_map.get(metric, metric_map["cost"])
@@ -1339,7 +1340,7 @@ class TelemetryDB:
 
         # Rollup by model
         cur.execute("DELETE FROM tp_rollup_daily_model")
-        cur.execute("""
+        cur.execute(f"""
             INSERT INTO tp_rollup_daily_model (date, model, total_requests, total_tokens, total_cost, total_savings, avg_raw_tokens, avg_final_tokens, avg_cost)
             WITH seg_agg AS (
                 SELECT trace_id,
@@ -1351,9 +1352,9 @@ class TelemetryDB:
                 strftime('%Y-%m-%d', datetime(e.ts, 'unixepoch')) as date,
                 e.model,
                 COUNT(DISTINCT e.trace_id) as total_requests,
-                COALESCE(SUM(u.input_billed + u.output_billed), 0) as total_tokens,
-                COALESCE(SUM(c.cost_total), 0) as total_cost,
-                COALESCE(SUM(c.savings_total), 0) as total_savings,
+                {sum_sql("u.input_billed + u.output_billed")} as total_tokens,
+                {sum_sql("c.cost_total")} as total_cost,
+                {sum_sql("c.savings_total")} as total_savings,
                 COALESCE(AVG(NULLIF(sa.avg_raw, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_raw_tokens,
                 COALESCE(AVG(NULLIF(sa.avg_tp, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_final_tokens,
                 COALESCE(AVG(c.cost_total), 0) as avg_cost
@@ -1367,7 +1368,7 @@ class TelemetryDB:
 
         # Rollup by provider
         cur.execute("DELETE FROM tp_rollup_daily_provider")
-        cur.execute("""
+        cur.execute(f"""
             INSERT INTO tp_rollup_daily_provider (date, provider, total_requests, total_tokens, total_cost, total_savings, avg_raw_tokens, avg_final_tokens, avg_cost)
             WITH seg_agg AS (
                 SELECT trace_id,
@@ -1379,9 +1380,9 @@ class TelemetryDB:
                 strftime('%Y-%m-%d', datetime(e.ts, 'unixepoch')) as date,
                 e.provider,
                 COUNT(DISTINCT e.trace_id) as total_requests,
-                COALESCE(SUM(u.input_billed + u.output_billed), 0) as total_tokens,
-                COALESCE(SUM(c.cost_total), 0) as total_cost,
-                COALESCE(SUM(c.savings_total), 0) as total_savings,
+                {sum_sql("u.input_billed + u.output_billed")} as total_tokens,
+                {sum_sql("c.cost_total")} as total_cost,
+                {sum_sql("c.savings_total")} as total_savings,
                 COALESCE(AVG(NULLIF(sa.avg_raw, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_raw_tokens,
                 COALESCE(AVG(NULLIF(sa.avg_tp, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_final_tokens,
                 COALESCE(AVG(c.cost_total), 0) as avg_cost
@@ -1395,7 +1396,7 @@ class TelemetryDB:
 
         # Rollup by agent
         cur.execute("DELETE FROM tp_rollup_daily_agent")
-        cur.execute("""
+        cur.execute(f"""
             INSERT INTO tp_rollup_daily_agent (date, agent_id, total_requests, total_tokens, total_cost, total_savings, avg_raw_tokens, avg_final_tokens, avg_cost)
             WITH seg_agg AS (
                 SELECT trace_id,
@@ -1407,9 +1408,9 @@ class TelemetryDB:
                 strftime('%Y-%m-%d', datetime(e.ts, 'unixepoch')) as date,
                 e.agent_id,
                 COUNT(DISTINCT e.trace_id) as total_requests,
-                COALESCE(SUM(u.input_billed + u.output_billed), 0) as total_tokens,
-                COALESCE(SUM(c.cost_total), 0) as total_cost,
-                COALESCE(SUM(c.savings_total), 0) as total_savings,
+                {sum_sql("u.input_billed + u.output_billed")} as total_tokens,
+                {sum_sql("c.cost_total")} as total_cost,
+                {sum_sql("c.savings_total")} as total_savings,
                 COALESCE(AVG(NULLIF(sa.avg_raw, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_raw_tokens,
                 COALESCE(AVG(NULLIF(sa.avg_tp, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_final_tokens,
                 COALESCE(AVG(c.cost_total), 0) as avg_cost
@@ -1524,11 +1525,11 @@ class TelemetryDB:
         cost_available, credited_to_tokenpak, request_count.
         """
         since = _now() - (days * 86400.0)
-        sql = """
+        sql = f"""
         SELECT
             source,
-            SUM(saved_tokens)          AS saved_tokens,
-            SUM(estimated_cost_saved)  AS estimated_cost_saved,
+            {sum_sql("saved_tokens", "NULL")} AS saved_tokens,
+            {sum_sql("estimated_cost_saved", "NULL")} AS estimated_cost_saved,
             MAX(cost_available)        AS cost_available,
             MAX(credited_to_tokenpak)  AS credited_to_tokenpak,
             COUNT(*)                   AS request_count

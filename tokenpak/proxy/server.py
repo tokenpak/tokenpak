@@ -109,6 +109,7 @@ from tokenpak.cache.telemetry import CacheMetrics
 from tokenpak.cache.telemetry import get_collector as _get_cache_collector
 from tokenpak.core import shared_json
 from tokenpak.core._dlp_mode import _INVALID_DLP_MODE
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core.config import debug_log, get_stats_footer_enabled
 from tokenpak.core.reasoning import REASONING_EFFORTS
 from tokenpak.core.route_plan import (
@@ -8039,14 +8040,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 conn.row_factory = _sqlite3.Row
                 # Top 20 sessions by request count, with aggregated token/cost columns.
                 # The condition for an answered request is ANSWERED in core/_ledger_rows.py.
-                rows = conn.execute("""
+                rows = conn.execute(f"""
                     SELECT
                         session_id,
-                        SUM(input_tokens)           AS input_tokens,
-                        SUM(output_tokens)          AS output_tokens,
-                        SUM(cache_read_tokens)      AS cache_read_input_tokens,
-                        SUM(cache_creation_tokens)  AS cache_creation_input_tokens,
-                        SUM(estimated_cost)         AS cost,
+                        {sum_sql("input_tokens", "NULL")} AS input_tokens,
+                        {sum_sql("output_tokens", "NULL")} AS output_tokens,
+                        {sum_sql("cache_read_tokens", "NULL")} AS cache_read_input_tokens,
+                        {sum_sql("cache_creation_tokens", "NULL")} AS cache_creation_input_tokens,
+                        {sum_sql("estimated_cost", "NULL")} AS cost,
                         COUNT(*)                    AS request_count,
                         MAX(attribution_source)     AS platform
                     FROM requests NOT INDEXED

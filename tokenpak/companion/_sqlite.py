@@ -52,6 +52,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 
+from tokenpak.core._ledger_sum import sum_sql
+
 #: Milliseconds a connection waits on a locked database before giving up.
 BUSY_TIMEOUT_MS = 5000
 
@@ -278,6 +280,8 @@ TRANSCRIPT_PROGRESS_DDL = """
     )
 """
 
+_IS_ACTUAL = "COALESCE(kind, CASE WHEN model = '' THEN 'estimate' ELSE 'actual' END) = 'actual'"
+
 #: Truthful daily-spend aggregation. Per (session, day): sum the ACTUAL
 #: rows when any exist (the recording planes report real usage), otherwise
 #: take the latest/largest ESTIMATE. This counts each message exactly once
@@ -285,15 +289,11 @@ TRANSCRIPT_PROGRESS_DDL = """
 #: series of cumulative transcript estimates. ``kind`` classifies new rows;
 #: legacy rows (kind IS NULL) are classified by ``model = ''``.
 #: Parameter: (date,).
-DAILY_SPEND_SQL = """
-    SELECT COALESCE(SUM(session_spend), 0.0) FROM (
+DAILY_SPEND_SQL = f"""
+    SELECT {sum_sql("session_spend", "0.0")} FROM (
         SELECT CASE
-            WHEN SUM(CASE WHEN COALESCE(kind,
-                          CASE WHEN model = '' THEN 'estimate' ELSE 'actual' END
-                      ) = 'actual' THEN 1 ELSE 0 END) > 0
-            THEN SUM(CASE WHEN COALESCE(kind,
-                          CASE WHEN model = '' THEN 'estimate' ELSE 'actual' END
-                      ) = 'actual' THEN estimated_cost ELSE 0.0 END)
+            WHEN SUM(CASE WHEN {_IS_ACTUAL} THEN 1 ELSE 0 END) > 0
+            THEN {sum_sql(f"CASE WHEN {_IS_ACTUAL} THEN estimated_cost ELSE 0.0 END")}
             ELSE MAX(estimated_cost)
         END AS session_spend
         FROM companion_costs
@@ -968,7 +968,8 @@ def daily_spend_with_pending(
             total += max(legacy, current[1] if current is not None else 0.0)
         elif current is not None:
             total += current[1]
-    return total
+    # A spend that cannot be counted is above each budget, never below it.
+    return total if total > -math.inf else math.inf
 
 
 def request_async_pre_send_flush(base_dir: Path | str) -> bool:

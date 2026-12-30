@@ -12,10 +12,13 @@ Provides:
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from dataclasses import dataclass
 from typing import Optional
+
+from tokenpak.core._ledger_sum import sum_sql
 
 # ---------------------------------------------------------------------------
 # Milestone definitions
@@ -130,7 +133,7 @@ def get_savings_summary(db_path: Optional[str] = None) -> SavingsSummary:
 
         def _savings_for_window(start_ts: float, end_ts: float) -> float:
             cur.execute(
-                """SELECT COALESCE(SUM(c.savings_total), 0) AS sv
+                f"""SELECT {sum_sql("c.savings_total")} AS sv
                    FROM tp_costs c
                    JOIN tp_events e ON c.trace_id = e.trace_id
                    WHERE e.ts >= ? AND e.ts <= ? AND e.event_type = 'request_end'""",
@@ -150,9 +153,9 @@ def get_savings_summary(db_path: Optional[str] = None) -> SavingsSummary:
 
         # Compression ratio
         cur.execute(
-            """SELECT
-                COALESCE(SUM(u.input_billed), 0) AS billed,
-                COALESCE(SUM(u.cache_read), 0) AS cr
+            f"""SELECT
+                {sum_sql("u.input_billed")} AS billed,
+                {sum_sql("u.cache_read")} AS cr
                FROM tp_usage u
                JOIN tp_events e ON u.trace_id = e.trace_id
                WHERE e.ts >= ? AND e.event_type = 'request_end'""",
@@ -205,8 +208,8 @@ def get_savings_history(db_path: Optional[str] = None, days: int = 90) -> list[S
         _ensure_milestones_table(conn)
         cur = conn.cursor()
         cur.execute(
-            """SELECT DATE(e.ts, 'unixepoch') AS dt,
-                      COALESCE(SUM(c.savings_total), 0) AS daily_sv
+            f"""SELECT DATE(e.ts, 'unixepoch') AS dt,
+                      {sum_sql("c.savings_total")} AS daily_sv
                FROM tp_costs c
                JOIN tp_events e ON c.trace_id = e.trace_id
                WHERE e.ts >= ? AND e.event_type = 'request_end'
@@ -310,7 +313,7 @@ def check_and_create_milestones(db_path: Optional[str] = None) -> list[Milestone
         # ── Current metric values ──────────────────────────────────────────
 
         # Lifetime savings
-        cur.execute("""SELECT COALESCE(SUM(c.savings_total), 0)
+        cur.execute(f"""SELECT {sum_sql("c.savings_total")}
                FROM tp_costs c
                JOIN tp_events e ON c.trace_id = e.trace_id
                WHERE e.event_type = 'request_end'""")
@@ -318,9 +321,9 @@ def check_and_create_milestones(db_path: Optional[str] = None) -> list[Milestone
 
         # 30-day compression %
         cur.execute(
-            """SELECT
-                COALESCE(SUM(u.input_billed), 0),
-                COALESCE(SUM(u.cache_read), 0)
+            f"""SELECT
+                {sum_sql("u.input_billed")},
+                {sum_sql("u.cache_read")}
                FROM tp_usage u
                JOIN tp_events e ON u.trace_id = e.trace_id
                WHERE e.ts >= ? AND e.event_type = 'request_end'""",
@@ -359,7 +362,7 @@ def check_and_create_milestones(db_path: Optional[str] = None) -> list[Milestone
 
             reached = False
             if m_type == "savings_usd":
-                reached = lifetime_savings >= threshold
+                reached = threshold <= lifetime_savings < math.inf
             elif m_type == "compression_pct":
                 reached = compression_pct >= threshold
             elif m_type == "retry_pct_below":

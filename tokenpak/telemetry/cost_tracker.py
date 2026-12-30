@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Optional, cast
 
 from tokenpak import _paths
+from tokenpak.core._ledger_sum import sum_sql
 
 
 def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
@@ -180,9 +181,9 @@ class CostTracker:
                 f"""
             SELECT
                 COUNT(*)                         AS total_requests,
-                COALESCE(SUM(prompt_tokens), 0)  AS prompt_tokens,
-                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
-                COALESCE(SUM(cost_usd), 0)       AS total_cost_usd
+                {sum_sql("prompt_tokens")}  AS prompt_tokens,
+                {sum_sql("completion_tokens")} AS completion_tokens,
+                {sum_sql("cost_usd")}       AS total_cost_usd
             FROM cost_requests
             WHERE {where}
             """,
@@ -213,9 +214,9 @@ class CostTracker:
             SELECT
                 model,
                 COUNT(*)                              AS requests,
-                COALESCE(SUM(prompt_tokens), 0)       AS prompt_tokens,
-                COALESCE(SUM(completion_tokens), 0)   AS completion_tokens,
-                COALESCE(SUM(cost_usd), 0)            AS cost_usd
+                {sum_sql("prompt_tokens")}       AS prompt_tokens,
+                {sum_sql("completion_tokens")}   AS completion_tokens,
+                {sum_sql("cost_usd")}            AS cost_usd
             FROM cost_requests
             WHERE {where}
             GROUP BY model

@@ -49,6 +49,7 @@ from tokenpak._update_cache import (
     _update_cache_lock,
     _update_nudge_opted_out,
 )
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core.contracts._plugin_protocol import (
     API_VERSION,
     PRO_COMMANDS,
@@ -311,14 +312,14 @@ def _monitor_db_savings(days: int = 30) -> MonitorSavingsData | None:
             # historical average-rate estimate, including stores without a model.
             cur = conn.cursor()
             cur.execute(
-                """SELECT
-                    COALESCE(SUM(estimated_cost), 0)      AS actual_cost,
-                    COALESCE(SUM(input_tokens), 0)         AS total_input,
-                    COALESCE(SUM(output_tokens), 0)        AS total_output,
-                    COALESCE(SUM(cache_read_tokens), 0)    AS cache_read,
+                f"""SELECT
+                    {sum_sql("estimated_cost")}      AS actual_cost,
+                    {sum_sql("input_tokens")}         AS total_input,
+                    {sum_sql("output_tokens")}        AS total_output,
+                    {sum_sql("cache_read_tokens")}    AS cache_read,
                     COALESCE(AVG(CASE WHEN typeof(cache_read_tokens) = 'integer'
                         AND cache_read_tokens >= 0 THEN cache_read_tokens > 0 END), 0) AS cache_hit_rate,
-                    COALESCE(SUM(compressed_tokens), 0)    AS compressed
+                    {sum_sql("compressed_tokens")}    AS compressed
                 FROM requests WHERE timestamp >= ? AND timestamp < ?
                 AND status_code BETWEEN 200 AND 299""",
                 window,
@@ -5508,6 +5509,7 @@ def _print_savings_verification(verification: dict[str, object] | None) -> None:
 def cmd_savings(args: CommandArgs) -> None:
     """Show compression savings summary."""
     import sqlite3
+    from math import isfinite
 
     from ._json_output import dumps
 
@@ -5585,7 +5587,8 @@ def cmd_savings(args: CommandArgs) -> None:
             print(dumps(payload))
             return
 
-        unknown = actual is None  # no request had an estimated price
+        # No request had an estimated price, or their total cannot be counted.
+        unknown = estimated_without is None or not isfinite(estimated_without)
         if fmt.minimal:
             cells = ["n/a", "n/a"] if unknown else [f"{savings_pct:.1f}%", f"${savings_amount:.2f}"]
             print(fmt.minimal_line([*cells, f"{days}d"]))

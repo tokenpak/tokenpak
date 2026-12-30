@@ -48,6 +48,7 @@ from urllib.error import HTTPError
 
 from tokenpak import _json_output, _paths
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core._ledger_time import requests_since
 
 if TYPE_CHECKING:
@@ -787,10 +788,10 @@ def _query_rollup_daily_tip_attribution(
         where = f"WHERE {date_col} >= COALESCE(date('now', ?, 'localtime'), '')"
         params = [f"-{total_hours} hours"]
 
-    select_parts = ["COALESCE(SUM(requests), 0)" if "requests" in cols else "0"]
+    select_parts = [f"{sum_sql('requests')}" if "requests" in cols else "0"]
     for tokens_col, usd_col in lane_cols.values():
-        select_parts.append(f"COALESCE(SUM({tokens_col}), 0)" if tokens_col in cols else "0")
-        select_parts.append(f"COALESCE(SUM({usd_col}), 0.0)" if usd_col in cols else "0.0")
+        select_parts.append(sum_sql(tokens_col) if tokens_col in cols else "0")
+        select_parts.append(sum_sql(usd_col, "0.0") if usd_col in cols else "0.0")
 
     row = conn.execute(
         f"SELECT {', '.join(select_parts)} FROM rollup_daily {where}",

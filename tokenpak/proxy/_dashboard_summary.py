@@ -7,6 +7,7 @@ request, and all its numbers are for the same window.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from contextlib import closing
@@ -14,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from tokenpak.core._ledger_rows import ANSWERED
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core._ledger_time import request_epoch, requests_since
 from tokenpak.core._usage_facts import origin_sql, removed_sql
 from tokenpak.proxy.monitor import _estimate_bucket_savings_usd
@@ -54,10 +56,12 @@ def window_totals(db_path: str, hours: int | None, started: float) -> dict[str, 
                     "COUNT(*)",
                     "TOTAL(estimated_cost)",
                     "SUM(status_code >= 400)",
-                    f"SUM(CASE WHEN {ANSWERED} THEN {removed_sql(columns)} END)",
-                    f"SUM(CASE WHEN {ANSWERED} AND {origin_sql(columns)} = 'proxy'"
-                    " THEN cache_read_tokens END)",
-                    f"SUM(CASE WHEN {ANSWERED} THEN cache_read_tokens END)",
+                    sum_sql(f"CASE WHEN {ANSWERED} THEN {removed_sql(columns)} END"),
+                    sum_sql(
+                        f"CASE WHEN {ANSWERED} AND {origin_sql(columns)} = 'proxy'"
+                        " THEN cache_read_tokens END"
+                    ),
+                    sum_sql(f"CASE WHEN {ANSWERED} THEN cache_read_tokens END"),
                 )
                 query = ("SELECT", ", ".join(counts), "FROM requests WHERE", where)
                 rows = conn.execute(" ".join((*query, "GROUP BY model")), params).fetchall()
@@ -79,6 +83,8 @@ def window_totals(db_path: str, hours: int | None, started: float) -> dict[str, 
             ):
                 total[0] += tokens
                 total[1] += _estimate_bucket_savings_usd(model, *parts)
+        if not all(map(math.isfinite, (spend, *compression, *own_cache, *other_cache))):
+            raise ValueError("a total cannot be counted")
     except (sqlite3.Error, TypeError, ValueError, OverflowError):
         available = False
     window: dict[str, object] = {
@@ -90,6 +96,7 @@ def window_totals(db_path: str, hours: int | None, started: float) -> dict[str, 
     }
     if not available:
         window = {name: None for name in window} | {"available": False}
+        return {"window_hours": hours, "window": window, "savings": None}
     savings = {
         name: {"tokens": int(total[0]), "usd": round(total[1], 4)}
         for name, total in (
@@ -98,4 +105,4 @@ def window_totals(db_path: str, hours: int | None, started: float) -> dict[str, 
             ("other_cache", other_cache),
         )
     }
-    return {"window_hours": hours, "window": window, "savings": savings if available else None}
+    return {"window_hours": hours, "window": window, "savings": savings}

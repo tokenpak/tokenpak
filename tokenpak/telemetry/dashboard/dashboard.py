@@ -42,6 +42,7 @@ from fastapi.templating import Jinja2Templates
 
 from tokenpak import _json_output
 from tokenpak.core._csv_cells import _csv_row
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core._local_http_guard import _file_name_part
 from tokenpak.security.retention_policy import _redact_export_row, _redact_export_text
 from tokenpak.telemetry._sqlite_uri import connect_readonly
@@ -152,7 +153,8 @@ def _detect_cost_spike(storage: object) -> list[Notification]:
 
         # Get today's total cost
         cursor = conn.execute(
-            "SELECT SUM(estimated_cost) as total FROM requests WHERE date(timestamp) = ?", (today,)
+            f"SELECT {sum_sql('estimated_cost')} as total FROM requests WHERE date(timestamp) = ?",
+            (today,),
         )
         row = cursor.fetchone()
         today_cost = row["total"] if row else None
@@ -162,7 +164,7 @@ def _detect_cost_spike(storage: object) -> list[Notification]:
         # Get last week's avg (excluding today)
         cursor = conn.execute(
             "SELECT AVG(daily_cost) as avg_cost FROM "
-            "(SELECT date(timestamp) as day, SUM(estimated_cost) as daily_cost "
+            f"(SELECT date(timestamp) as day, {sum_sql('estimated_cost', 'NULL')} as daily_cost "
             "FROM requests WHERE date(timestamp) BETWEEN ? AND ? AND date(timestamp) != ? "
             "GROUP BY day)",
             (week_ago, today, today),

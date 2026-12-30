@@ -18,6 +18,8 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Optional
 
+from tokenpak.core._ledger_sum import sum_sql
+
 if TYPE_CHECKING:
     from .storage import TelemetryDB
 
@@ -142,11 +144,11 @@ class PrometheusMetricsCollector:
                 e.provider                        AS provider,
                 e.status                          AS status,
                 COUNT(*)                          AS requests,
-                COALESCE(SUM(u.input_billed), 0)  AS input_tokens,
-                COALESCE(SUM(u.output_billed), 0) AS output_tokens,
-                COALESCE(SUM({_REMOVED}), 0)      AS tokens_saved,
-                COALESCE(SUM(c.cost_total), 0)    AS cost_total,
-                COALESCE(SUM(c.savings_total), 0) AS savings_total
+                {sum_sql("u.input_billed")}  AS input_tokens,
+                {sum_sql("u.output_billed")} AS output_tokens,
+                {sum_sql(_REMOVED)}      AS tokens_saved,
+                {sum_sql("c.cost_total")}    AS cost_total,
+                {sum_sql("c.savings_total")} AS savings_total
             FROM ({_TRACES}) e
             LEFT JOIN tp_usage u ON e.trace_id = u.trace_id AND e.turn = 1
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id AND e.turn = 1
@@ -212,8 +214,8 @@ class PrometheusMetricsCollector:
         sql = f"""
             SELECT
                 e.provider                                AS provider,
-                COALESCE(SUM({_REMOVED}), 0)              AS tokens_saved,
-                COALESCE(SUM({_BEFORE}), 0)               AS total_input
+                {sum_sql(_REMOVED)}              AS tokens_saved,
+                {sum_sql(_BEFORE)}               AS total_input
             FROM ({_TRACES}) e
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
             WHERE e.turn = 1 AND e.last >= ?

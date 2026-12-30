@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
+from tokenpak.core._ledger_sum import sum_sql
+
 # Severity tiers map onto display sections.
 SEVERITY_HIGH = "high"
 SEVERITY_MEDIUM = "medium"
@@ -237,7 +239,7 @@ def _rule_zero_cache_lookups(ctx: _RuleContext) -> list[Recommendation]:
     cur = ctx.conn.execute(
         f"""
         SELECT COUNT(DISTINCT e.trace_id) AS n_traces,
-               COALESCE(SUM(u.cache_read), 0) AS total_cache_read
+               {sum_sql("u.cache_read")} AS total_cache_read
         FROM tp_events e
         LEFT JOIN tp_usage u ON e.trace_id = u.trace_id
         WHERE {where}
@@ -281,9 +283,9 @@ def _rule_high_unattributed(ctx: _RuleContext) -> list[Recommendation]:
     """
     if ctx.has_table("tp_savings_attribution"):
         cur = ctx.conn.execute(
-            """
+            f"""
             SELECT COALESCE(source, 'unknown') AS source,
-                   COALESCE(SUM(saved_tokens), 0) AS saved
+                   {sum_sql("saved_tokens")} AS saved
             FROM tp_savings_attribution
             GROUP BY COALESCE(source, 'unknown')
             """

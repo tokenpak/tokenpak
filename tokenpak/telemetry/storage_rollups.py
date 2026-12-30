@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Optional
 
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.telemetry.storage_base import _row_to_dict
 
 
@@ -52,9 +53,9 @@ class RollupsMixin:
         sql = f"""
             SELECT
                 COUNT(DISTINCT e.trace_id) as total_requests,
-                COALESCE(SUM(u.input_billed + u.output_billed), 0) as total_tokens,
-                COALESCE(SUM(c.cost_total), 0) as total_cost,
-                COALESCE(SUM(c.savings_total), 0) as total_savings
+                {sum_sql("u.input_billed + u.output_billed")} as total_tokens,
+                {sum_sql("c.cost_total")} as total_cost,
+                {sum_sql("c.savings_total")} as total_savings
             FROM tp_events e
             LEFT JOIN tp_usage u ON e.trace_id = u.trace_id
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
@@ -68,8 +69,8 @@ class RollupsMixin:
         sql_provider = f"""
             SELECT e.provider,
                    COUNT(DISTINCT e.trace_id) as requests,
-                   COALESCE(SUM(c.cost_total), 0) as cost,
-                   COALESCE(SUM(c.savings_total), 0) as savings
+                   {sum_sql("c.cost_total")} as cost,
+                   {sum_sql("c.savings_total")} as savings
             FROM tp_events e
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
             {where}
@@ -82,8 +83,8 @@ class RollupsMixin:
         sql_model = f"""
             SELECT e.model,
                    COUNT(DISTINCT e.trace_id) as requests,
-                   COALESCE(SUM(c.cost_total), 0) as cost,
-                   COALESCE(SUM(c.savings_total), 0) as savings
+                   {sum_sql("c.cost_total")} as cost,
+                   {sum_sql("c.savings_total")} as savings
             FROM tp_events e
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
             {where}
@@ -96,8 +97,8 @@ class RollupsMixin:
         sql_agent = f"""
             SELECT e.agent_id,
                    COUNT(DISTINCT e.trace_id) as requests,
-                   COALESCE(SUM(c.cost_total), 0) as cost,
-                   COALESCE(SUM(c.savings_total), 0) as savings
+                   {sum_sql("c.cost_total")} as cost,
+                   {sum_sql("c.savings_total")} as savings
             FROM tp_events e
             LEFT JOIN tp_costs c ON e.trace_id = c.trace_id
             {where}
@@ -167,9 +168,9 @@ class RollupsMixin:
 
         # Metric expression
         metric_map = {
-            "cost": "COALESCE(SUM(c.cost_total), 0)",
-            "tokens": "COALESCE(SUM(u.input_billed + u.output_billed), 0)",
-            "savings": "COALESCE(SUM(c.savings_total), 0)",
+            "cost": sum_sql("c.cost_total"),
+            "tokens": sum_sql("u.input_billed + u.output_billed"),
+            "savings": sum_sql("c.savings_total"),
             "requests": "COUNT(DISTINCT e.trace_id)",
         }
         metric_expr = metric_map.get(metric, metric_map["cost"])
@@ -202,7 +203,7 @@ class RollupsMixin:
 
         # Rollup by model
         cur.execute("DELETE FROM tp_rollup_daily_model")
-        cur.execute("""
+        cur.execute(f"""
             INSERT INTO tp_rollup_daily_model (date, model, total_requests, total_tokens, total_cost, total_savings, avg_raw_tokens, avg_final_tokens, avg_cost)
             WITH seg_agg AS (
                 SELECT trace_id,
@@ -214,9 +215,9 @@ class RollupsMixin:
                 strftime('%Y-%m-%d', datetime(e.ts, 'unixepoch')) as date,
                 e.model,
                 COUNT(DISTINCT e.trace_id) as total_requests,
-                COALESCE(SUM(u.input_billed + u.output_billed), 0) as total_tokens,
-                COALESCE(SUM(c.cost_total), 0) as total_cost,
-                COALESCE(SUM(c.savings_total), 0) as total_savings,
+                {sum_sql("u.input_billed + u.output_billed")} as total_tokens,
+                {sum_sql("c.cost_total")} as total_cost,
+                {sum_sql("c.savings_total")} as total_savings,
                 COALESCE(AVG(NULLIF(sa.avg_raw, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_raw_tokens,
                 COALESCE(AVG(NULLIF(sa.avg_tp, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_final_tokens,
                 COALESCE(AVG(c.cost_total), 0) as avg_cost
@@ -230,7 +231,7 @@ class RollupsMixin:
 
         # Rollup by provider
         cur.execute("DELETE FROM tp_rollup_daily_provider")
-        cur.execute("""
+        cur.execute(f"""
             INSERT INTO tp_rollup_daily_provider (date, provider, total_requests, total_tokens, total_cost, total_savings, avg_raw_tokens, avg_final_tokens, avg_cost)
             WITH seg_agg AS (
                 SELECT trace_id,
@@ -242,9 +243,9 @@ class RollupsMixin:
                 strftime('%Y-%m-%d', datetime(e.ts, 'unixepoch')) as date,
                 e.provider,
                 COUNT(DISTINCT e.trace_id) as total_requests,
-                COALESCE(SUM(u.input_billed + u.output_billed), 0) as total_tokens,
-                COALESCE(SUM(c.cost_total), 0) as total_cost,
-                COALESCE(SUM(c.savings_total), 0) as total_savings,
+                {sum_sql("u.input_billed + u.output_billed")} as total_tokens,
+                {sum_sql("c.cost_total")} as total_cost,
+                {sum_sql("c.savings_total")} as total_savings,
                 COALESCE(AVG(NULLIF(sa.avg_raw, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_raw_tokens,
                 COALESCE(AVG(NULLIF(sa.avg_tp, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_final_tokens,
                 COALESCE(AVG(c.cost_total), 0) as avg_cost
@@ -258,7 +259,7 @@ class RollupsMixin:
 
         # Rollup by agent
         cur.execute("DELETE FROM tp_rollup_daily_agent")
-        cur.execute("""
+        cur.execute(f"""
             INSERT INTO tp_rollup_daily_agent (date, agent_id, total_requests, total_tokens, total_cost, total_savings, avg_raw_tokens, avg_final_tokens, avg_cost)
             WITH seg_agg AS (
                 SELECT trace_id,
@@ -270,9 +271,9 @@ class RollupsMixin:
                 strftime('%Y-%m-%d', datetime(e.ts, 'unixepoch')) as date,
                 e.agent_id,
                 COUNT(DISTINCT e.trace_id) as total_requests,
-                COALESCE(SUM(u.input_billed + u.output_billed), 0) as total_tokens,
-                COALESCE(SUM(c.cost_total), 0) as total_cost,
-                COALESCE(SUM(c.savings_total), 0) as total_savings,
+                {sum_sql("u.input_billed + u.output_billed")} as total_tokens,
+                {sum_sql("c.cost_total")} as total_cost,
+                {sum_sql("c.savings_total")} as total_savings,
                 COALESCE(AVG(NULLIF(sa.avg_raw, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_raw_tokens,
                 COALESCE(AVG(NULLIF(sa.avg_tp, 0)), AVG(u.input_billed + u.output_billed), 0) as avg_final_tokens,
                 COALESCE(AVG(c.cost_total), 0) as avg_cost

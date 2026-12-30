@@ -33,6 +33,7 @@ from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING, TypedDict
 
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._ledger_sum import sum_sql, total_sql
 from tokenpak.core._usage_facts import removed_sql
 from tokenpak.proxy.url_credentials import without_credentials
 
@@ -1268,12 +1269,12 @@ class Monitor:
             # (get_stats(hours=1) would behave like a whole-day window).
             row = conn.execute(
                 f"""
-                SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-                       COALESCE(SUM(estimated_cost),0), COALESCE(AVG(latency_ms),0),
-                       COALESCE(SUM(protected_tokens),0), COALESCE(SUM(compressed_tokens),0),
-                       COALESCE(SUM(injected_tokens),0),
-                       COALESCE(SUM(cache_read_tokens),0),
-                       COALESCE(SUM(cache_creation_tokens),0)
+                SELECT COUNT(*), {sum_sql("input_tokens")}, {sum_sql("output_tokens")},
+                       {sum_sql("estimated_cost")}, COALESCE(AVG(latency_ms),0),
+                       {sum_sql("protected_tokens")}, {sum_sql("compressed_tokens")},
+                       {sum_sql("injected_tokens")},
+                       {sum_sql("cache_read_tokens")},
+                       {sum_sql("cache_creation_tokens")}
                 FROM requests WHERE datetime(timestamp) >= datetime('now', 'localtime', ?)
                   AND {answered_only(conn)}
             """,
@@ -1298,10 +1299,12 @@ class Monitor:
         conn = self._read_connection()
         try:
             rows = conn.execute(f"""
-                SELECT model, COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(estimated_cost),
-                       SUM(cache_read_tokens), SUM(cache_creation_tokens), COALESCE(SUM(compressed_tokens),0)
+                SELECT model, COUNT(*), {sum_sql("input_tokens", "NULL")},
+                       {sum_sql("output_tokens", "NULL")}, {sum_sql("estimated_cost", "NULL")},
+                       {sum_sql("cache_read_tokens")}, {sum_sql("cache_creation_tokens")},
+                       {sum_sql("compressed_tokens")}
                 FROM requests WHERE {answered_only(conn)}
-                GROUP BY model ORDER BY SUM(estimated_cost) DESC
+                GROUP BY model ORDER BY 5 DESC
             """).fetchall()
         finally:
             conn.close()
@@ -1355,7 +1358,7 @@ class Monitor:
                 # would read today's spend as $0 for part of every local day.
                 spent = (
                     conn.execute(
-                        "SELECT COALESCE(SUM(estimated_cost), 0) FROM requests "
+                        f"SELECT {total_sql('estimated_cost')} FROM requests "
                         "WHERE date(timestamp) = date('now', 'localtime')"
                     ).fetchone()[0]
                     or 0.0
@@ -1409,7 +1412,7 @@ class Monitor:
             # _check_budget_alert).
             spent = (
                 conn.execute(
-                    "SELECT COALESCE(SUM(estimated_cost), 0) FROM requests "
+                    f"SELECT {total_sql('estimated_cost')} FROM requests "
                     "WHERE date(timestamp) = date('now', 'localtime')"
                 ).fetchone()[0]
                 or 0.0
@@ -1456,10 +1459,14 @@ class Monitor:
             columns = {str(row[1]).lower() for row in conn.execute("PRAGMA table_info(requests)")}
             select_sums = (
                 "COUNT(*), "
-                f"COALESCE(SUM({removed_sql(columns)}),0), "
-                f"COALESCE(SUM(CASE WHEN {_origin} = 'proxy' THEN cache_read_tokens ELSE 0 END),0), "
-                f"COALESCE(SUM(CASE WHEN {_origin} = 'client' THEN cache_read_tokens ELSE 0 END),0), "
-                f"COALESCE(SUM(CASE WHEN {_origin} NOT IN ('proxy', 'client') THEN cache_read_tokens ELSE 0 END),0)"
+                f"{sum_sql(removed_sql(columns))}, "
+                + sum_sql(f"CASE WHEN {_origin} = 'proxy' THEN cache_read_tokens ELSE 0 END")
+                + ", "
+                + sum_sql(f"CASE WHEN {_origin} = 'client' THEN cache_read_tokens ELSE 0 END")
+                + ", "
+                + sum_sql(
+                    f"CASE WHEN {_origin} NOT IN ('proxy', 'client') THEN cache_read_tokens ELSE 0 END"
+                )
             )
 
             # by model — also the basis for the totals, because pricing
