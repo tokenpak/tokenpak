@@ -212,7 +212,7 @@ def test_host_header_fits_terminal(columns):
     # Read the home directory from the passwd entry so the patched HOME does
     # not hide it.
     import pwd
-    import select
+    import selectors
     import signal
     import struct
     import termios
@@ -241,7 +241,10 @@ def test_host_header_fits_terminal(columns):
 
     buf, answered, deadline = bytearray(), set(), time.time() + 25
     while time.time() < deadline:
-        ready, _, _ = select.select([fd], [], [], 0.3)
+        # select.select() refuses a file number above 1023, which a long test run can reach.
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            ready = selector.select(0.3)
         if not ready:
             continue
         try:

@@ -72,7 +72,6 @@ def pytest_addoption(parser):
 #     per-test patches override this process-scoped value.
 # ---------------------------------------------------------------------------
 import atexit as _atexit
-import gc as _gc
 import os as _os
 import shutil as _shutil
 import socketserver as _socketserver
@@ -81,6 +80,18 @@ import tempfile as _tempfile
 from json import dumps as _dumps
 from json import loads as _loads
 from pathlib import Path as _Path
+
+try:
+    import resource as _resource
+except ImportError:  # Windows has no such limit.
+    pass
+else:
+    # Databases of earlier tests can stay open for the whole run. With the usual limit of
+    # 1,024 files the health answer of a later proxy is then "degraded", which is correct.
+    _soft, _hard = _resource.getrlimit(_resource.RLIMIT_NOFILE)
+    _files = 8192 if _hard == _resource.RLIM_INFINITY else min(_hard, 8192)
+    if _soft != _resource.RLIM_INFINITY and _soft < _files:
+        _resource.setrlimit(_resource.RLIMIT_NOFILE, (_files, _hard))
 
 _REAL_HOME = _Path(_os.path.expanduser("~"))
 # Prefer tmpfs (/dev/shm) for the fake home when available: SQLite state
@@ -331,11 +342,6 @@ def _isolate_proxy_health():
             patch.setattr(degradation, "_tracker", degradation.DegradationTracker())
         if monitor := modules.get("tokenpak.proxy.monitor"):
             patch.setattr(monitor, "_DB_LAST_DROP", None)
-        # The health answer counts the open files of the process. Databases of earlier
-        # tests stay open until a garbage collection, which Python 3.13 can do late.
-        readiness = modules.get("tokenpak.proxy.readiness")
-        if readiness and readiness._open_files() > 0.5:
-            _gc.collect()
         yield
 
 
