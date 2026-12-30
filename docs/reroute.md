@@ -89,7 +89,7 @@ A value that is not a short plain word is not shown. `off` can stand with or wit
 | `auto` | Not available in this version. It works as `confirm` and says so. |
 
 - `reroute.mode: off` wins over each value: the `402` then adds nothing. `tokenpak reroute transfer` still works when you type it.
-- Each command that makes the first configuration file writes `confirm`: `tokenpak setup`, `init`, `config init`, `home init`, `config set` and `doctor --fix`. An existing file does not get it, also when one of these commands replaces the file. `setup` and `init` then keep the value that it has.
+- Each command that makes the first configuration file writes `confirm`: `tokenpak setup`, `init`, `config init`, `home init`, `config set` and `doctor --fix`. An existing file does not get it, also when one of these commands replaces the file. `setup` and `init` then keep the value that it has. Without a configuration file the `402` offers nothing: run `tokenpak config set reroute.handoff_mode confirm` if you want the offer.
 - A value that is not known is an error in `tokenpak config validate`. The proxy then uses `advise`.
 - `tokenpak reroute status` shows which preference applies and why.
 - The `402` offers nothing for a request without a thread name while a request of a named agent thread of the same session is held. The guard refuses a reply to it until the named one is answered.
