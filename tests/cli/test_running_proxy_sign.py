@@ -2,6 +2,7 @@
 """A cleanup sees every running proxy of its home, also one without a PID file."""
 
 import contextlib
+import errno
 import http.client
 import os
 import socket
@@ -232,6 +233,66 @@ def test_a_lock_file_that_can_only_be_read_is_enough(home):
     assert _running_proxy.runs(home)
     sign.end()
     assert not _running_proxy.runs(home, create=True)
+
+
+@pytest.fixture
+def nfs4(monkeypatch):
+    """A file system that gives the whole lock only to a file that is open for writing."""
+    real_open, real_lock, writable = os.open, _running_proxy._lock_whole, {}
+
+    def opened(file, flags, *args, **options):
+        fd = real_open(file, flags, *args, **options)
+        writable[fd] = bool(flags & (os.O_RDWR | os.O_WRONLY))
+        return fd
+
+    def refuse(fd):
+        if not writable[fd]:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+
+    monkeypatch.setattr(_running_proxy.os, "open", opened)
+    if os.name == "nt":  # no flock here, so the refusal is one step above it
+        monkeypatch.setattr(_running_proxy, "_lock_whole", lambda fd: refuse(fd) or real_lock(fd))
+        return
+    import fcntl
+
+    real_flock = fcntl.flock
+
+    def flock(fd, how):
+        if how & fcntl.LOCK_EX:
+            refuse(fd)
+        return real_flock(fd, how)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+
+
+def test_a_home_on_nfs4_can_be_cleaned(home, old_record, nfs4, capsys):
+    sign = _running_proxy.hold()
+    code, out = _clean(capsys)
+    assert code == 1 and "proxy of this home runs" in out and old_record() == 1
+    sign.end()
+    code, out = _clean(capsys)
+    assert code == 0 and old_record() == 0, out
+    assert uninstall._check_no_proxy()[0] != uninstall._OUTCOME_FAIL
+
+
+@pytest.mark.parametrize("reason", [errno.EACCES, errno.EPERM, errno.EROFS])
+def test_a_lock_file_without_the_right_to_write(home, monkeypatch, request, reason):
+    """It is read instead. Only NFSv4 then gives no answer."""
+    _running_proxy.hold().end()
+    real = os.open
+
+    def refuse(file, flags, *args, **options):
+        if str(file).endswith("proxy.lock") and flags & os.O_RDWR:
+            raise OSError(reason, "synthetic", str(file))
+        return real(file, flags, *args, **options)
+
+    monkeypatch.setattr(_running_proxy.os, "open", refuse)
+    assert cleanup._busy_proxy() is None
+    sign = _running_proxy.hold()
+    assert "proxy of this home runs" in cleanup._busy_proxy()
+    sign.end()
+    request.getfixturevalue("nfs4")
+    assert "cannot tell whether a proxy" in cleanup._busy_proxy()
 
 
 def test_two_starts_at_once_leave_no_sign_behind(home, monkeypatch):

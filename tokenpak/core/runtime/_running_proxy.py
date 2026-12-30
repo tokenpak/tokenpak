@@ -22,6 +22,7 @@ from tokenpak import _paths
 #: Windows has no shared lock here, so each proxy locks one byte of these.
 _PLACES = 64
 _BUSY = {errno.EACCES, errno.EAGAIN}
+_READ_ONLY = {errno.EACCES, errno.EPERM, errno.EROFS}
 
 
 def path(home: Path) -> Path:
@@ -101,10 +102,17 @@ def _create(file: Path) -> int:
 
 
 def _open(file: Path, flags: int = 0) -> int:
-    # A lock needs no right to write. Reading is enough for a file of another user.
     for name in ("O_NOFOLLOW", "O_NONBLOCK"):
         flags |= getattr(os, name, 0)
-    fd = os.open(file, os.O_RDONLY | flags, 0o600)
+    try:
+        # NFSv4 gives the whole lock (LOCK_EX) only to a file that is open for writing.
+        fd = os.open(file, os.O_RDWR | flags, 0o600)
+    except OSError as error:
+        if error.errno not in _READ_ONLY:
+            raise
+        # On other file systems reading is enough, as for a file of another user. On NFSv4
+        # the lock then fails with EBADF, and the caller cannot tell whether a proxy runs.
+        fd = os.open(file, os.O_RDONLY | flags, 0o600)
     if stat.S_ISREG(os.fstat(fd).st_mode):
         return fd
     os.close(fd)
