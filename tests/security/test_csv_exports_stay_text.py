@@ -22,17 +22,16 @@ from pathlib import Path
 
 import pytest
 
-from tokenpak import _cli_core
+from tokenpak import _cli_core, telemetry
 from tokenpak.cli.commands import cost as cost_command
 from tokenpak.cli.commands.telemetry import cmd_telemetry_export
 from tokenpak.dashboard.export_api import ExportAPI
-from tokenpak.telemetry import dashboard as dashboard_package
 from tokenpak.telemetry.budget import BudgetTracker
 from tokenpak.telemetry.models import Cost, TelemetryEvent, Usage
 from tokenpak.telemetry.request_audit import RequestAudit, RequestAuditor
 from tokenpak.telemetry.storage import TelemetryDB
 
-DASHBOARD = Path(dashboard_package.__file__).parent
+DASHBOARD = Path(telemetry.__file__).parent / "dashboard"  # The package itself needs fastapi.
 AWS = "AKIA" + "QZ7RTYLK3MNBV8WX"
 GUARDED = [
     '=HYPERLINK("http://evil.test","x")',
