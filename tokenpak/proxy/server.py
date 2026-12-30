@@ -9021,6 +9021,7 @@ class ProxyServer:
                         "previous proxy restart."
                     )
                 _erase_expired_holds()
+                _estimate_pairs.forget_old()
                 _warn_of_unknown_reroute_mode()
                 server = _ThreadedHTTPServer((self.host, self.port), _ProxyHandler)
             except Exception:

@@ -292,14 +292,15 @@ thread measures the request and writes one row to `estimate_pairs.db` in the Tok
 - the estimate that the guard used, the estimate of the request alone, and the last provider count plus
   the new part, with the version of the estimator
 - the input, cached input and output that the provider counted, or that no complete count came
-- the route, the context window, and the name of the model without a secret in it
+- the route, the context window, and the name of the model, or `other` if the model catalog does not have it
 - the estimated tokens of visible text, encrypted reasoning, tools, tool history, files, the allowance
   and the output
 - which part is the largest, and marks for a warm or expired cache, a changed history, a compaction, new
   encrypted reasoning and a changed model
 
 A row has no text, session, path or file name. A new row removes rows older than 90 days and
-all but the newest 20,000. To delete all of them, switch the setting off, stop the proxy and delete the file.
+all but the newest 20,000. Each start of the proxy removes rows older than 90 days too, also when the setting
+is off. To delete all of them, switch the setting off, stop the proxy and delete the file.
 
 From a source checkout, this prints the errors by route and shape and how often an estimate and the real
 count are on different sides of your present token limits:
@@ -310,11 +311,12 @@ python scripts/eval/guard_pairs.py
 
 Read the marks with care:
 
-- Only requests to Anthropic, OpenAI, ChatGPT and Google count. A held request that was never sent has no
-  provider count, so the report cannot show it.
+- Only requests to the official addresses of Anthropic, OpenAI, ChatGPT and Google are evidence. Requests to a
+  server on this computer and to other addresses are in sections of their own.
+- A held request that was never sent has no provider count, so the report cannot show it.
 - TokenPak keeps no text to compare. A history that continues no earlier request is `unmatched`: the
   client rewrote it, or it is another conversation of the session, such as a subagent. A `likely`
   compaction is such a history of at most half the size. `marked` means that the request has a compaction item.
 - A cache is `expired` if the provider read nothing from it for a continued request after 5 minutes or more,
   and `missed` before that.
-- A group under 20 rows shows no numbers. The result is the sample of one user, not a general error rate.
+- A group under 20 rows shows only `too few`. The result is the sample of one user, not a general error rate.

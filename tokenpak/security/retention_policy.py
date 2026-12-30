@@ -497,8 +497,8 @@ def managed_stores(
             active_home / "estimate_pairs.db",
             ("estimate_pairs.db",),
             "no",
-            "Kept for 90 days, at most 20,000 rows; a new row removes the older ones.",
-            "Has no text, session, path or file name. A secret in the name of a model is redacted.",
+            "At most 20,000 rows. A new row and each start of TokenPak remove rows over 90 days old.",
+            "Has no text, session, path or file name. A model outside the catalog is `other`.",
             "Switch the setting off, stop TokenPak and delete `estimate_pairs.db`.",
         ),
         _entry(

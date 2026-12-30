@@ -37,13 +37,13 @@ LIVE_SWITCHES = (
     "debug",
     "metrics.enabled",
     "session_forecast_injection.enabled",
-    "estimate_pairs.enabled",
 )
 
 #: Settings that are neither in the default file nor in ``default_settings``.
 _MORE: dict[str, object] = {
     "budget_total_tokens": 100_000,
     "capsule_builder.enabled": False,
+    "estimate_pairs.enabled": False,
     "failover.chain": [],
     "failover.enabled": False,
     "features.capsule_hot_window": 12,

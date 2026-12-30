@@ -24,6 +24,8 @@ from tests.proxy.test_upstream_attempt_records import (
     loopback_only,  # noqa: F401
     proxy,  # noqa: F401
 )
+from tokenpak.cli.commands.config import run_set
+from tokenpak.config.check import check_settings
 from tokenpak.core import config_loader
 from tokenpak.proxy import _estimate_pairs as pairs
 from tokenpak.proxy.tokenpak_guard import estimator, orchestrator, usage_anchor
@@ -132,9 +134,9 @@ def test_a_row_for_each_case_of_the_comparison(ask, monkeypatch, stream):
     assert none["estimate"] > 0
     for row in rows(ask.folder):
         assert row["estimator"] == estimator.ESTIMATOR_VERSION
-        assert (row["route"], row["loopback"], row["sent_as_measured"]) == (
+        assert (row["route"], row["target"], row["sent_as_measured"]) == (
             "openai_responses",
-            True,
+            "loopback",
             True,
         )
         names = ("visible", "opaque", "tools", "tool_history", "files", "allowance")
@@ -242,6 +244,27 @@ def test_one_setting_switches_the_record_on(tmp_path, monkeypatch, setting, vari
     assert (pairs.before({}, None) is not None) is expected
 
 
+def test_the_saved_setting_names_the_restart(tmp_path, monkeypatch, capsys):
+    """The proxy reads the file once, so only a new start uses the setting."""
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(tmp_path / "config.yaml"))
+    monkeypatch.setattr(config_loader, "_config", None)
+    assert run_set("estimate_pairs.enabled", "true") == 0
+    assert "Restart the proxy" in capsys.readouterr().out
+    monkeypatch.setattr(config_loader, "_config", None)
+    assert pairs.is_enabled()
+
+
+def test_the_check_reports_a_name_that_the_proxy_does_not_read(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text("estimate_pairs.enabled: true\n")
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(path))
+    monkeypatch.setattr(config_loader, "_config", None)
+    assert not pairs.is_enabled()
+    (problem,) = check_settings({"estimate_pairs.enabled": True})
+    assert "no effect as one name" in str(problem)
+    assert check_settings({"estimate_pairs": {"enabled": True}}) == []
+
+
 def test_a_thread_that_does_not_start_is_no_error(monkeypatch):
     monkeypatch.setattr(pairs, "_worker", None)
     monkeypatch.setattr(pairs.threading, "Thread", fail)
@@ -265,9 +288,10 @@ def answer(body, model, by="openai", usage=None, **observed):
     }
 
 
-def measure(body, model, by="openai", usage=None, **observed):
+def measure(body, model, by="openai", usage=None, url=None, **observed):
     before = pairs._Before(SESSION, usage_anchor.counts_of(SESSION), None)
-    return pairs._pair(pairs._Job(before, **answer(body, model, by, usage, **observed)))
+    given = answer(body, model, by, usage, **observed)
+    return pairs._pair(pairs._Job(before, **{**given, "target_url": url or given["target_url"]}))
 
 
 @pytest.mark.parametrize(
@@ -306,7 +330,7 @@ def measure(body, model, by="openai", usage=None, **observed):
 )
 def test_each_route_has_its_name_and_its_whole_count(route, provider_name, body, usage, total):
     row = measure(json.dumps(body).encode(), "model-x", provider_name, usage)
-    assert (row["route"], row["provider_input"], row["loopback"]) == (route, total, False)
+    assert (row["route"], row["provider_input"], row["target"]) == (route, total, "other")
 
 
 def test_a_body_that_is_no_conversation_has_no_row():
@@ -324,10 +348,51 @@ def test_the_shape_names_the_largest_part():
     assert pairs._shape_class(text=0, tools=0) == "mixed"
 
 
-def test_a_model_name_has_no_secret_and_no_control_character():
-    secret = "AKIA" + "QZ7RTYLK3MNBV8WX"
-    row = measure(b'{"input": "hello"}', f"gpt-x\x1b {secret}")
-    assert secret not in row["model"] and "\x1b" not in row["model"]
+@pytest.mark.parametrize(
+    ("model", "stored"),
+    [
+        ("C:/work/billing_ledger.py", "other"),
+        ("gpt-4o billing_ledger", "other"),
+        ("gpt-4o/billing_ledger.py", "other"),
+        ("gpt-4o\x1b", "other"),
+        ("\ud800", "other"),
+        ("", "other"),
+        ("gpt-4o", "gpt-4o"),
+        ("gpt-4o-2024-08-06", "gpt-4o"),
+        ("models/gemini-2.5-pro", "gemini-2.5-pro"),
+    ],
+)
+def test_only_the_name_of_a_known_model_is_stored(model, stored):
+    row = measure(b'{"input": "hello"}', model)
+    assert row["model"] == stored
+    assert "billing" not in json.dumps(row)
+
+
+@pytest.mark.parametrize(
+    ("by", "url", "target"),
+    [
+        ("openai", "https://api.openai.com/v1/responses", "provider"),
+        ("openai", "https://EU.api.openai.com.:443/v1/responses", "provider"),
+        ("openai-codex", "https://chatgpt.com/backend-api/codex/responses", "provider"),
+        ("anthropic", "https://api.anthropic.com/v1/messages", "provider"),
+        ("google", "https://generativelanguage.googleapis.com/v1beta/x", "provider"),
+        ("openai", "http://127.0.0.1:9/v1", "loopback"),
+        ("openai", "http://127.0.0.2:9/v1", "loopback"),
+        ("openai", "http://localhost:9/v1", "loopback"),
+        ("openai", "http://LOCALHOST.:9/v1", "loopback"),
+        ("openai", "http://[::1]:9/v1", "loopback"),
+        ("openai", "http://[::ffff:127.0.0.3]:9/v1", "loopback"),
+        ("openai", "https://gateway.example/api.openai.com/v1", "other"),
+        ("openai", "https://api.openai.com.example/v1", "other"),
+        ("openai", "https://notopenai.com/v1", "other"),
+        ("openai", "http://192.168.1.5:9/v1", "other"),
+        ("openai", "https://generativelanguage.googleapis.com/v1beta/openai", "other"),
+        ("openai", "http://[broken/v1", "other"),
+    ],
+)
+def test_only_the_official_address_of_the_provider_counts_as_it(by, url, target):
+    body = b'{"messages": [{"role": "user", "content": "hello"}]}'
+    assert measure(body, MODEL, by, url=url)["target"] == target
 
 
 @pytest.mark.parametrize("observation", guard_cases.CODEX_OBSERVATIONS)
@@ -370,6 +435,29 @@ def test_old_rows_go(monkeypatch, tmp_path):
     assert [row["age"] for row in rows(tmp_path)] == [50, 40, 30]
 
 
+@pytest.mark.needs_proxy
+def test_a_start_with_the_setting_off_removes_old_rows(tmp_path, request):
+    home = tmp_path / "home"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TOKENPAK_HOME", str(home))
+        for name in ("old", "new"):
+            pairs._write({"estimator": 1, "name": name}, time.time())
+        with closing(sqlite3.connect(home / pairs.FILE)) as conn, conn:
+            too_old = time.time() - pairs._KEEP_SECONDS - 5
+            conn.execute("UPDATE estimate_pairs SET ts = ? WHERE id = 1", (too_old,))
+    request.getfixturevalue("proxy")
+    assert not pairs.is_enabled()
+    assert [row["name"] for row in rows(home)] == ["new"]
+
+
+def test_a_start_makes_no_file_and_survives_a_damaged_one(monkeypatch, tmp_path):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    pairs.forget_old()
+    assert not (tmp_path / pairs.FILE).exists()
+    (tmp_path / pairs.FILE).write_bytes(b"no database" * 200)
+    pairs.forget_old()
+
+
 def test_a_changed_estimate_needs_a_new_version():
     """If this fails, raise ``ESTIMATOR_VERSION`` and write the new numbers here."""
     tools = [{"type": "function", "name": "check", "parameters": {"type": "object"}}]
@@ -403,7 +491,7 @@ def row(real=100_000, estimate=110_000, **more):
         "route": "codex_responses",
         "model": MODEL,
         "window": None,
-        "loopback": False,
+        "target": "provider",
         "sent_as_measured": True,
         "provider_input": real,
         "missing_usage": real is None,
@@ -431,10 +519,13 @@ def text(*found):
 
 def test_a_small_group_has_no_numbers():
     shown = text(*[row()] * 19)
-    assert "| codex_responses | opaque | too few (19) |" in shown and "+10" not in shown
+    assert "| codex_responses | opaque | too few | — |" in shown and "+10" not in shown
+    assert f"| codex_responses | {MODEL} | too few |" in shown
+    assert "19" not in shown.split("### Live observations")[0]
     shown = text(*[row()] * 20)
     assert "+10 / +10 / +10; mean 10; too low 0 of 20 " in shown
-    assert "too few (0) |" in shown  # No earlier count in any row.
+    assert f"| codex_responses | {MODEL} | 20 |" in shown
+    assert "| too few |" in shown  # No earlier count in any row.
 
 
 def test_the_report_counts_the_crossings_of_the_present_limits():
@@ -458,15 +549,20 @@ def test_each_table_says_whose_sample_it_is_and_what_is_missing():
     assert shown.count("PARTIAL") == shown.count("### ") + 1
 
 
+MIXED = [row(target="loopback")] * 20 + [row(target="other")] * 20
+
+
 def test_versions_and_test_data_stay_apart():
-    shown = text(*[row()] * 20, *[row(estimator=2)] * 5, *[row(loopback=True)] * 20)
+    shown = text(*[row()] * 20, *[row(estimator=2)] * 5, *MIXED)
     heads = [line for line in shown.splitlines() if line.startswith("## ")]
     assert heads == [
         "## Requests to a provider, estimator version 1",
         "## Requests to a provider, estimator version 2",
         "## Test data (loopback), estimator version 1",
+        "## Other targets, not evidence, estimator version 1",
     ]
-    assert "not evidence about real use" in shown.split(heads[2])[1]
+    assert "not evidence about real use" in shown.split(heads[2])[1].split(heads[3])[0]
+    assert "gave these counts, not evidence" in shown.split(heads[3])[1]
     assert "not evidence" not in shown.split(heads[2])[0]
 
 
@@ -485,7 +581,7 @@ def test_the_script_only_reads(tmp_path, monkeypatch, capsys):
     assert not (tmp_path / pairs.FILE).exists()
     pairs._write(row(), time.time())
     assert guard_pairs.main() == 0
-    assert "too few (1)" in capsys.readouterr().out
+    assert "| too few |" in capsys.readouterr().out
     with closing(sqlite3.connect(tmp_path / pairs.FILE)) as conn, conn:
         conn.execute("DROP TABLE estimate_pairs")
     assert guard_pairs.main() == 1

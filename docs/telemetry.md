@@ -211,7 +211,8 @@ databases, and marks old handoffs as expired.
 
 If you switch on `estimate_pairs.enabled`, `estimate_pairs.db` keeps
 [numbers about token estimates](spend-guard-estimates.md#compare-estimates-with-provider-counts)
-for 90 days, at most 20,000 rows.
+in at most 20,000 rows. A new row and each start of the proxy remove the rows that are older than
+90 days, the start also when the setting is off.
 
 ---
 

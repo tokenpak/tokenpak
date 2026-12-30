@@ -2,7 +2,7 @@
 """Pairs of a TokenPakGuard estimate and the input that the provider counted.
 
 Off by default (``estimate_pairs.enabled``). A row has numbers and fixed words, and the
-name of the model as a display shows it: no text, session, path or file name. A thread
+name of a model of the catalog: no text, session, path or file name. A thread
 measures the request after its answer was sent. Nothing here decides about a request or
 changes one, and no error leaves this module. ``scripts/eval/guard_pairs.py`` reads the rows.
 """
@@ -21,7 +21,6 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
 
 from tokenpak import _paths
 from tokenpak.core import config_loader
@@ -42,6 +41,12 @@ _MOST_WAITING = 8
 _MOST_BYTES = 32 * 1024 * 1024
 # The shortest time after which a provider lets a cached prompt go.
 _CACHE_SECONDS = 300
+_OFFICIAL = {
+    "anthropic": ("anthropic.com",),
+    "openai": ("openai.com", "chatgpt.com"),
+    "openai-codex": ("openai.com", "chatgpt.com"),
+    "google": ("googleapis.com",),
+}
 _COMPACTED = ("compaction", "compaction_summary", "context_compaction")
 
 
@@ -111,7 +116,7 @@ def after(before: _Before, **answer: Any) -> None:
     try:
         job = _Job(before, **answer)
         # Only the providers themselves count every file, as for the usage anchor.
-        if job.provider not in ("anthropic", "openai", "openai-codex", "google"):
+        if job.provider not in _OFFICIAL:
             return
         with _lock:
             if _waiting_bytes + len(job.body) > _MOST_BYTES or _jobs.full():
@@ -181,10 +186,24 @@ def _write(row: dict[str, Any], ts: float) -> None:
             "INSERT INTO estimate_pairs (ts, estimator, data) VALUES (?, ?, ?)",
             (ts, row.pop("estimator"), json.dumps(row, allow_nan=False)),
         )
-        conn.execute(
-            "DELETE FROM estimate_pairs WHERE ts < ? OR id <= ?",
-            (time.time() - _KEEP_SECONDS, (added.lastrowid or 0) - _KEEP_ROWS),
-        )
+        _forget(conn, (added.lastrowid or 0) - _KEEP_ROWS)
+
+
+def _forget(conn: sqlite3.Connection, last_id: int = 0) -> None:
+    conn.execute(
+        "DELETE FROM estimate_pairs WHERE ts < ? OR id <= ?", (time.time() - _KEEP_SECONDS, last_id)
+    )
+
+
+def forget_old() -> None:
+    """At the start of the proxy, also when the setting is off: remove the rows of old requests."""
+    try:
+        path = _paths.write_home() / FILE
+        if path.is_file():
+            with closing(sqlite3.connect(path, timeout=1.0)) as conn, conn:
+                _forget(conn)
+    except Exception as exc:
+        _log.debug("estimate pairs: old rows stay: %s", type(exc).__name__)
 
 
 def _pair(job: _Job) -> dict[str, Any] | None:
@@ -223,7 +242,7 @@ def _pair(job: _Job) -> dict[str, Any] | None:
         "route": _route(job.provider, field, body),
         "model": _shown(model),
         "window": get_model_max_context(model),
-        "loopback": urlsplit(job.target_url).hostname in ("127.0.0.1", "localhost", "::1"),
+        "target": _target(job.provider, job.target_url),
         "sent_as_measured": job.sent == body,
         "provider_input": counted or None,
         "provider_cached": read,
@@ -337,6 +356,20 @@ def _route(provider: str, field: str, body: bytes) -> str:
 
 
 def _shown(model: str) -> str:
-    from tokenpak.security.retention_policy import _redact_export_text
+    """The name in the catalog. Another one is text of the client, such as a path."""
+    from tokenpak.models import get_registry
 
-    return "".join(c if c.isprintable() else "?" for c in _redact_export_text(model))[:120]
+    return get_registry()._catalog_name(model) or "other"
+
+
+def _target(provider: str, url: str) -> str:
+    """Whose count it is: of the ``provider`` itself, of a ``loopback`` server or of an ``other``."""
+    from tokenpak.core._local_http_guard import _is_loopback
+
+    from .circuit_breaker import _host_matches_domain, _url_hostname
+
+    host = _url_hostname(url)
+    if _host_matches_domain(host, "localhost") or _is_loopback(host):
+        return "loopback"
+    official = any(_host_matches_domain(host, domain) for domain in _OFFICIAL[provider])
+    return "provider" if official else "other"

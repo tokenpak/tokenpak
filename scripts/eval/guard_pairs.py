@@ -29,6 +29,18 @@ from tokenpak.proxy.tokenpak_guard.policy import RiskEstimate, decide, load_conf
 from tokenpak.telemetry._sqlite_uri import connect_readonly
 
 FEWEST = 20
+FEW = "too few"
+TARGETS = {
+    "provider": ("Requests to a provider", ""),
+    "loopback": (
+        "Test data (loopback)",
+        "TEST DATA from a server on this computer, not evidence about real use. ",
+    ),
+    "other": (
+        "Other targets, not evidence",
+        "Another server than the provider's own gave these counts, not evidence. ",
+    ),
+}
 METHODS = {
     "estimate": "used by the guard",
     "standalone": "the request alone",
@@ -81,7 +93,7 @@ def spread(rows: list[Row], method: str) -> str:
         if row[method] is not None
     )
     if len(errors) < FEWEST:
-        return f"too few ({len(errors)})"
+        return FEW
 
     def at(share: float) -> str:
         return f"{errors[math.ceil(len(errors) * share) - 1]:+.0f}"
@@ -110,7 +122,7 @@ def errors(
         note,
         ["Route", "Group", "Pairs", *(f"{name} ({what})" for name, what in METHODS.items())],
         (
-            [route, name, *([f"too few ({len(group)})"] + ["—"] * 3)]
+            [route, name, FEW, "—", "—", "—"]
             if len(group) < FEWEST
             else [route, name, len(group), *(spread(group, method) for method in METHODS)]
             for (route, name), group in sorted(groups.items())
@@ -127,7 +139,7 @@ def crossings(rows: list[Row], note: str, config: Any) -> list[str]:
         for method in METHODS:
             found = [row for row in group if row[method] is not None]
             if len(found) < FEWEST:
-                yield f"too few ({len(found)})"
+                yield FEW
                 continue
             count = Counter(
                 (
@@ -144,7 +156,7 @@ def crossings(rows: list[Row], note: str, config: Any) -> list[str]:
         note,
         ["Route", "Shape", "Pairs", *METHODS],
         (
-            [route, shape, f"too few ({len(group)})", "—", "—", "—"]
+            [route, shape, FEW, "—", "—", "—"]
             if len(group) < FEWEST
             else [route, shape, len(group), *cells(group)]
             for (route, shape), group in sorted(groups.items())
@@ -160,9 +172,9 @@ def section(rows: list[Row], config: Any) -> list[str]:
     note = "One user's sample."
     if missing or skipped:
         note += f" PARTIAL: {missing} without a complete provider count, {skipped} not measured."
-    if rows[0]["loopback"]:
-        note = "TEST DATA from a server on this computer, not evidence about real use. " + note
-    out = [f"Pairs: {len(pairs)}. Sent other than measured: {changed}. {note}", ""]
+    note = TARGETS[rows[0]["target"]][1] + note
+    total = f"{len(pairs)}. Sent other than measured: {changed}" if len(pairs) >= FEWEST else FEW
+    out = [f"Pairs: {total}. {note}", ""]
     out += errors("Error by route and shape", pairs, note, lambda row: [row["shape"]])
     out += errors("Error by route and size", pairs, note, lambda row: [size(row)])
     out += errors("Error by route and condition", pairs, note, conditions)
@@ -172,7 +184,10 @@ def section(rows: list[Row], config: Any) -> list[str]:
         "Rows by model",
         note,
         ["Route", "Model", "Rows"],
-        ([route, model, number] for (route, model), number in sorted(counts.items())),
+        (
+            [route, model, number if number >= FEWEST else FEW]
+            for (route, model), number in sorted(counts.items())
+        ),
     )
 
 
@@ -212,14 +227,15 @@ def report(rows: list[Row], config: Any) -> str:
         "and nobody approved has no provider count, so the largest estimates can be missing.",
         "",
     ]
-    groups: dict[tuple[bool, int], list[Row]] = defaultdict(list)
+    groups: dict[tuple[str, int], list[Row]] = defaultdict(list)
     for row in rows:
-        groups[row["loopback"], row["estimator"]].append(row)
+        groups[row["target"], row["estimator"]].append(row)
     if not rows:
         out += ["No rows.", ""]
-    for (loopback, version), group in sorted(groups.items()):
-        kind = "Test data (loopback)" if loopback else "Requests to a provider"
-        out += [f"## {kind}, estimator version {version}", "", *section(group, config)]
+    for target, (kind, _) in TARGETS.items():
+        for version in sorted(version for of, version in groups if of == target):
+            out += [f"## {kind}, estimator version {version}", ""]
+            out += section(groups[target, version], config)
     return "\n".join([*out, *observations()])
 
 
