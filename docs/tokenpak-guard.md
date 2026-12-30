@@ -413,6 +413,9 @@ Before you go back to version 1.38.0 or earlier, answer or cancel the open holds
 
 The `conversation` field of a Responses request is a second, separate check. A reply in the right thread also gets HTTP 402 and changes nothing if it names another `conversation` than the held request.
 
+**"A backup put back my TokenPak folder. Are my held requests still right?"**
+Not always. If a backup or sync program puts back an older copy of the guard database (`spend_guard.db`), TokenPakGuard cannot know what happened after that copy. A request that was already sent or transferred can be open again until its 10 minutes end, and a newer hold can be gone. After such a restore, check the conversation and any handoff before you answer `yes`. Do not put the TokenPak folder (`.tpk` in your home folder, in older installations `.tokenpak`) into a sync folder.
+
 **"My request is blocked because of session-cumulative — but my session has been quiet."**
 The session window reads the proxy's wire-side cost log (every completed request). To find the monitor database it reads, use Python from the TokenPak installation with the same environment and working directory as the proxy:
 
