@@ -126,6 +126,8 @@ class _World(script.Rehearsal):
         text = " ".join(command)
         if self.broken(self.fault) and self.fault[:3] == "no " and self.fault[3:] in text:
             return ""
+        if self.broken("a report that writes") and ("dry-run" in text or "repair" in text):
+            (self.home / "notes.txt").write_text("changed")
         if "pip install" in text:
             self._install(command)
         elif "sysconfig" in text:
@@ -140,7 +142,16 @@ class _World(script.Rehearsal):
         elif "integrate" in text:
             self._integrate(command)
         elif command == ("tokenpak-repair",):
-            return "run `tokenpak integrate aider --apply`" if self._new() else ""
+            routes = [{"client": "aider", "status": "preview", "unresolved": 0}]
+            if self.broken("open item"):
+                routes[0]["unresolved"] = 1
+            if self.broken("not verified"):
+                routes[0]["status"] = "partial"
+            return "run `tokenpak integrate aider --apply`\n" + json.dumps({"routes": routes})
+        elif "transfer" in text:
+            return self._transfer(command, code)
+        elif "--dry-run" in text:
+            return "WOULD: Un-route Claude Code"
         elif "usage" in text:
             return json.dumps({"request_count": len(self.requests)})
         elif "uninstall" in text:
@@ -152,11 +163,32 @@ class _World(script.Rehearsal):
             self.state.mkdir()
             config = f"proxy:\n  port: {port}\n  host: localhost\nprofile: {profile}\n"
             (self.state / "config.yaml").write_text(config)
+        elif command[1] == "stop":
+            self.live.clear()
         elif command[1] in ("start", "restart"):
             if command[1] == "restart" and not self.broken("old process stays"):
                 self.live.clear()
             if not self.live or self.broken("old process stays"):
                 self._start()
+        return ""
+
+    def _transfer(self, command, code):
+        (session,) = (s for s, (_, body) in self.holds.items() if command[4] == str(hash(body)))
+        status, body = self.holds[session]
+        task = json.loads(body)["messages"][-1]["content"]
+        if "--retrieve" in command:
+            return task
+        if "--confirm" not in command:
+            return "transfer --confirmation-digest abc --confirm"
+        done = status == "pending" or self.broken("double transfer")
+        assert code == (0 if done else 1)
+        if not self.broken("not transferred"):
+            self.holds[session] = ("transferred", body)
+        return "" if self.broken("empty handoff") else task
+
+    def replace_database(self):
+        if self.broken("another copy"):
+            self.holds.popitem()
         return ""
 
     def _new(self):
@@ -243,7 +275,8 @@ class _World(script.Rehearsal):
         if "one more word" not in str(content):
             self._deliver(body, session)
             return 200, b"loopback answer", body
-        if len(content["messages"]) == 1:
+        word = content["messages"][-1]["content"]
+        if word not in ("yes", "no"):
             if self.broken("early delivery"):
                 self._deliver(json.dumps(content, indent=1).encode())
             if self.broken("no hold"):
@@ -251,9 +284,14 @@ class _World(script.Rehearsal):
                 return 200, b"loopback answer", body
             if not self.broken("not kept"):
                 self.holds[session] = ("pending", body)
+        elif word == "no":
+            if not self.broken("not declined"):
+                self.holds[session] = ("discarded", self.holds[session][1])
+            return 200, b"", body
         else:
             status, held = self.holds[session]
-            self.holds[session] = ("consumed", held)
+            if status == "pending":
+                self.holds[session] = ("consumed", held)
             if self.broken("changed delivery"):
                 held = held.replace(b"  ", b" ")
             if status == "pending" or self.broken("double delivery"):
@@ -261,11 +299,14 @@ class _World(script.Rehearsal):
                 if self.broken("double delivery"):
                     self._deliver(held)
                 return 200, b"", body
-        return 402, b"tokenpak_spend_guard_blocked", body
+        error = {"type": "tokenpak_spend_guard_blocked", "pending_id": str(hash(body))}
+        return 402, json.dumps({"error": error}).encode(), body
 
 
 def _rehearse(tmp_path, monkeypatch, step="", fault="", numbers=("1", "2"), old="old"):
     monkeypatch.setattr(script, "WORDS", 2)
+    monkeypatch.setattr(script, "KILOBYTES", (1, 2))
+    monkeypatch.setattr(script, "TIMED", 2)
     wheels = []
     for name, number in zip((old, "new"), numbers):
         wheel = tmp_path / name / f"tokenpak-{number}-py3-none-any.whl"
@@ -314,8 +355,17 @@ FAULTS = [
             "no delivery",
         ),
         ("previous: a normal request is sent and counted",): ("no delivery", "not recorded"),
-        ("previous: open hold one", "previous: open hold two"): ("early delivery", "not kept"),
-        ("candidate: open hold three", "candidate: open hold four"): (
+        (
+            "previous: open hold one",
+            "previous: open hold two",
+            "previous: open hold five",
+            "previous: open hold six",
+        ): ("early delivery", "not kept"),
+        (
+            "candidate: open hold three",
+            "candidate: open hold four",
+            "candidate: open hold seven",
+        ): (
             "early delivery",
             "not kept",
             "no hold",
@@ -331,6 +381,7 @@ FAULTS = [
         ): ("lost",),
         (
             "upgrade: yes sends hold two once, unchanged",
+            "replaced database: yes sends hold seven once, unchanged",
             "hard end: yes sends hold one once, unchanged",
             "downgrade: yes sends hold three once, unchanged",
             "second upgrade: yes sends hold four once, unchanged",
@@ -342,7 +393,45 @@ FAULTS = [
             "downgrade: a late yes does not send hold one again",
             "downgrade: a late yes does not send hold two again",
             "second upgrade: a late yes does not send hold three again",
+            "upgrade: a late yes does not send hold five",
+            "replaced database: a second yes does not send hold seven again",
+            "downgrade: a late yes does not send hold five",
         ): ("double delivery",),
+        ("upgrade: no ends hold five, nothing is sent",): ("lost", "not declined"),
+        ("upgrade: hold six moves to another session once, nothing is sent",): (
+            "lost",
+            "no transfer",
+            "not transferred",
+            "double transfer",
+            "empty handoff",
+        ),
+        (
+            "upgrade: a late yes does not send hold six",
+            "replaced database: a late yes does not send hold six",
+            "downgrade: a late yes does not send hold six",
+            "second upgrade: a late yes does not send hold six",
+        ): ("double delivery", "no --retrieve"),
+        ("an identical copy replaces the database, the proxy runs",): ("lost", "another copy"),
+        ("an identical copy replaces the database, the proxy is stopped",): (
+            "lost",
+            "another copy",
+            "no stop",
+            "no start",
+        ),
+        (
+            "time to the first hold, handoff preference confirm",
+            "time to the first hold, handoff preference advise",
+        ): ("no restart", "no hold", "early delivery"),
+        ("tokenpak-repair: a report without open items, no change",): (
+            "no tokenpak-repair",
+            "open item",
+            "not verified",
+            "a report that writes",
+        ),
+        ("uninstall --dry-run: a plan for soft and hard, no change",): (
+            "no uninstall",
+            "a report that writes",
+        ),
         (
             "upgrade: earlier usage records stay",
             "downgrade: earlier usage records stay",
@@ -380,7 +469,59 @@ def test_one_broken_step_fails_its_check(tmp_path, monkeypatch, step, fault):
     assert checks[step]["result"] == expected
 
 
-@pytest.mark.parametrize("name", ["one", "two"])
+def test_the_time_to_a_hold_is_reported_and_fails_nothing(tmp_path, monkeypatch):
+    clock = iter(range(0, 10**6, 60))  # A minute between two looks.
+    monkeypatch.setattr(script.time, "perf_counter", lambda: next(clock))
+    checks = _rehearse(tmp_path, monkeypatch)
+    lines = {name: e for name, e in checks.items() if name.startswith("time to")}
+    assert [e["result"] for e in lines.values()] == ["passed"] * 2
+    for entry in lines.values():
+        assert (
+            "2 KB: median 60000 ms, slowest 60000 ms, recommendation in 0 of 2" in entry["detail"]
+        )
+
+
+def test_the_result_says_that_no_real_client_was_used(run, capsys):
+    _, output = run(lambda: "")
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["first_hold"] == []
+    assert "plain HTTP client" in report["not_shown"][0]
+    assert "plain HTTP client" in capsys.readouterr().out
+
+
+def _database(tmp_path):
+    world = script.Rehearsal(tmp_path, 1)
+    world.state.mkdir()
+    path = world.state / "spend_guard.db"
+    with script.closing(script.sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE pending_requests (session_id, status)")
+        db.execute("INSERT INTO pending_requests VALUES ('one', 'pending')")
+    return world, path
+
+
+def test_the_database_gets_another_file_with_the_same_holds(tmp_path):
+    world, path = _database(tmp_path)
+    before = path.stat().st_ino
+    assert world.replace_database().startswith("another file")
+    assert path.stat().st_ino != before
+    assert world.rows() == {"one": "pending"}
+
+
+def test_an_open_database_is_written_over_if_the_system_refuses_another_file(tmp_path, monkeypatch):
+    world, path = _database(tmp_path)
+
+    def refuse(*_):
+        raise PermissionError
+
+    monkeypatch.setattr(script.os, "replace", refuse)
+    before = path.stat().st_ino
+    assert world.replace_database().startswith("the same bytes, written over")
+    assert path.stat().st_ino == before
+    assert world.rows() == {"one": "pending"}
+
+
+@pytest.mark.parametrize("name", ["one", "two", "five", "six"])
 def test_a_previous_release_without_holds_is_no_pass(tmp_path, monkeypatch, name):
     checks = _rehearse(tmp_path, monkeypatch, f"previous: open hold {name}", "no hold")
     results = {check: e["result"] for check, e in checks.items() if f"hold {name}" in check}
