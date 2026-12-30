@@ -32,11 +32,15 @@ from tokenpak.core._guard_path import (
     resolve_configured_guard_db_path as resolve_configured_guard_db_path,
 )
 from tokenpak.security.dlp import (
+    _RULES,
+    _START,
     DEFAULT_DLP_MODE,
     HIGH_CONFIDENCE_SEVERITIES,
     VALID_DLP_MODES,
     DLPScanner,
     InvalidDLPModeError,
+    _is_fixed_key,
+    _span,
     high_confidence_rule_ids,
     resolve_dlp_mode,
 )
@@ -846,21 +850,100 @@ def _redact_lists(scanner: DLPScanner, text: str, name: str = "") -> str:
     return "".join([*parts, text[done:]])
 
 
+#: What joins a key to the words of a name. The scanner takes it as a part of a word: in a
+#: request, a long random text can have the start of a key after it by chance.
+_JOINTS = ("_", "-")
+#: Keys of one length. Such a key ends there, also when a joint follows.
+_KEY_LENGTHS = {"aws-access-key": 20, "google-api-key": 39}
+#: A pattern sees no more than this of a joined key. The rest goes as well.
+_LONGEST_JOINED = 1024
+_WORD_END = re.compile(r"[A-Za-z0-9_\-]*")
+_JOINED_REST = re.compile(r"[A-Za-z0-9_\-.+/=]*")
+
+
+#: Each fixed start of a key, with its rule and the length of the key or 0.
+_KEY_STARTS = [
+    (needle.decode("ascii"), rule, _KEY_LENGTHS.get(rule.rule_id, 0))
+    for rule in _RULES
+    if rule.pattern.pattern.startswith(_START) and rule.severity in HIGH_CONFIDENCE_SEVERITIES
+    for needle in rule.needles
+]
+
+
+def _joined_keys(text: str) -> list[tuple[int, int, str]]:
+    """The keys with a fixed start that are joined to a name: ``model_<key>``, ``<key>_x``.
+
+    Each as its start, its end and its rule. The scan of a request does not find them.
+    """
+    found: list[tuple[int, int, str]] = []
+    for word, rule, length in _KEY_STARTS:
+        if word not in text:
+            continue
+        at, done = text.find(word), 0
+        while at >= 0:
+            match, offset = None, 0
+            ends = length and text.startswith(_JOINTS, at + length)
+            if at < done:
+                pass
+            elif at and text.startswith(_JOINTS, at - 1):
+                # Nothing stands before the key in its own text.
+                part = text[at : at + (length if ends else _LONGEST_JOINED)]
+                match, offset = rule.pattern.match(part), at
+                if match is None and word == "eyJ":
+                    # Each later start in the same word fails too, unless the word is so
+                    # long that its end was not seen.
+                    end = _WORD_END.match(text, at).end()  # type: ignore[union-attr]
+                    done = end if end < at + _LONGEST_JOINED else end - _LONGEST_JOINED
+            elif ends:
+                match = rule.pattern.match(text, at, at + length)
+            if match is not None and (rule.accept is None or rule.accept(match)):
+                first, last = (offset + place for place in _span(rule, match))
+                if last >= at + _LONGEST_JOINED - 2:  # A pattern can leave out a last dot.
+                    last = _JOINED_REST.match(text, last).end()  # type: ignore[union-attr]
+                found.append((first, last, rule.rule_id))
+                done = last
+            at = text.find(word, at + 1)
+    return found
+
+
+def _redact_joined(scanner: DLPScanner, text: str) -> str:
+    keys = _joined_keys(text)
+    if not keys:
+        return text
+    whole = sorted((found.start, found.end) for found in scanner.scan(text))
+    parts, done, place, covered = [], 0, 0, 0
+    for first, last, rule_id in sorted(keys):
+        while place < len(whole) and whole[place][0] < first:
+            covered = max(covered, whole[place][1])
+            place += 1
+        if last <= covered:
+            continue  # A part of a longer secret, which the scanner hides as a whole.
+        if first >= done:
+            parts += [text[done:first], f"[REDACTED:{rule_id}]"]
+        done = max(done, last)
+    return "".join([*parts, text[done:]])
+
+
 def _redact_text(scanner: DLPScanner, text: str, name: str = "") -> str:
     """*text* without a secret. Only the places found change; JSON is not written again.
 
     With *name*, a value that is a secret only because of its name counts too:
     ``api_key``, ``Authorization``.
     """
-    text = scanner.redact(text)
+    # First the joined keys: after "-" the scanner finds only a part of some of them.
+    text = scanner.redact(_redact_joined(scanner, text))
     if name:
         text = _redact_named(scanner, name, text)
     if "[" in text or "\\" in text:
         text = _redact_lists(scanner, text, name if "[" in text else "")
     if "\\" in text:
-        for found in scanner.scan(_without_escapes(text)):
+        plain = _without_escapes(text)
+        for found in scanner.scan(plain):
             if found._is_key:  # Its place in *text* is not known.
                 return f"[REDACTED:{found.rule_id}]"
+        for first, last, rule_id in _joined_keys(plain):
+            if _is_fixed_key(rule_id, plain[first:last]):
+                return f"[REDACTED:{rule_id}]"
     return text
 
 
