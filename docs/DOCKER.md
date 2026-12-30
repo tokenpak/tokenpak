@@ -235,7 +235,7 @@ The answer has more fields than this example shows. `...` marks the fields that 
 ```text
 {
   "status": "ok",
-  "version": "1.39.2",
+  "version": "1.40.0",
   "uptime_seconds": 3600,
   "requests_total": 42,
   "requests_errors": 0,

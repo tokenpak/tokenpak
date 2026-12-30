@@ -53,7 +53,7 @@ Without a terminal, with `--json`, `--dry-run`, `--yes` or `--no-tui`, and if `C
 
 ## Aider does not start: unrecognized arguments --anthropic-api-base
 
-Versions 1.5.1 to 1.39.1 wrote the line `anthropic-api-base: ADDRESS` to `~/.aider.conf.yml`. Aider has no such setting, and stops with this message. This was tested with Aider 0.82.3, 0.86.1 and 0.86.2. TokenPak now writes these two settings, which these Aider versions use for OpenAI and for Anthropic models:
+Versions 1.5.1 to 1.39.2 wrote the line `anthropic-api-base: ADDRESS` to `~/.aider.conf.yml`. Aider has no such setting, and stops with this message. This was tested with Aider 0.82.3, 0.86.1 and 0.86.2. TokenPak now writes these two settings, which these Aider versions use for OpenAI and for Anthropic models:
 
 ```yaml
 openai-api-base: http://localhost:8766/v1
@@ -75,7 +75,7 @@ An `.aider.conf.yml` in a project replaces the settings of your home folder. If 
 Continue calls `~/.continue/config.json` deprecated, and reads it only if `~/.continue/config.yaml` does not exist. This was read in the source of Continue 1.2.24 to 2.1.0 for VS Code.
 
 - Without a `config.yaml`, `tokenpak integrate continue --apply` writes its models to `config.json`. If `config.yaml` is created later, these models have no effect.
-- Up to version 1.39.1 the address of the two Anthropic models had no `/v1` at the end. These models do not work: TokenPak answers with error 404. If a receipt proves the models and the file is unchanged, `tokenpak integrate continue --apply` corrects them. Otherwise add `/v1` to their `apiBase` yourself.
+- Up to version 1.39.2 the address of the two Anthropic models had no `/v1` at the end. These models do not work: TokenPak answers with error 404. If a receipt proves the models and the file is unchanged, `tokenpak integrate continue --apply` corrects them. Otherwise add `/v1` to their `apiBase` yourself.
 - With a `config.yaml`, the command changes nothing and ends with exit status 1. It prints the text that you can add to `config.yaml`. TokenPak does not edit that file, because your comments could be lost.
 
 This is the text for the usual address. If the file already has a `models:` list, add only the entries. Each entry also needs your own provider key as `apiKey`:
