@@ -634,8 +634,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
                 effect = "With durable reservations, the guard refuses each request."
             if report_ignored(name, value, effect, _REPORTED_CAPS) and name in _FIXED_LIMITS:
                 unreadable.add(name)
-            if name in given and not is_empty(value):
-                # The one that counts without this variable, but no short window.
+            if name in given and name.endswith("window_seconds") and not is_empty(value):
+                # The window that counts without this variable, but no short one.
                 number = strictest(name, [getattr(cfg, name)])
             if number is None:
                 return

@@ -201,15 +201,26 @@ LEVELS = {
 DAMAGED = {kind: KINDS[kind] for kind in ("text", "false", "-1", "inf", "nan")}
 
 
+#: Valid values of the other token limit, because a hard stop of 0 gets the value of the hold.
+OTHER_TOKENS = {
+    "block_tokens": ("hard_block_tokens", (None, 600_000, 2_000_000)),
+    "hard_block_tokens": ("block_tokens", (None, 0, 900_000)),
+}
+
+
 def live_cases():
-    """The limit, the damage, the place and value before it, the value from the start."""
+    """The limit, the damage, the place and value before it, the value from the start.
+
+    Then the value of the other token limit.
+    """
     for name, kind in product(LEVELS, DAMAGED):
         rolling = name.startswith("rolling_caps_")
         for place in (None, *PLACES):
             if rolling or place in (None, "older section", *PLACES[-2:]):
                 for earlier in (0, 1, 2) if place else (None,):
                     for start in (None, 0, 1, 2):  # None: the file is damaged at the start.
-                        yield name, kind, place, earlier, start
+                        for other in OTHER_TOKENS.get(name, ("", (None,)))[1]:
+                            yield name, kind, place, earlier, start, other
 
 
 def _nested(name, value):
@@ -221,7 +232,7 @@ def _nested(name, value):
     return {"rolling_caps": {rest: value}}
 
 
-def _files(name, place, earlier, last):
+def _files(name, place, earlier, last, other=None):
     """The content of ``config.yaml`` and of the older ``config.json``."""
     # The last value is the nested one, if that is the way to have it after the earlier one.
     nested = place in ("flat", "nested", "older section, nested")
@@ -236,6 +247,8 @@ def _files(name, place, earlier, last):
         file["spend_guard"][name] = earlier
     elif place:
         older = {"spend_guard": {name: earlier}}
+    if other is not None:
+        file["spend_guard"][OTHER_TOKENS[name][0]] = other
     if name == "session_window_seconds":
         file["spend_guard"]["session_block_cost_usd"] = 8.0
     elif name == "rolling_caps_window_seconds":
@@ -251,11 +264,12 @@ def live_outcomes(case, home):
     from tokenpak.proxy.guard_snapshot_endpoint import _effective_config
     from tokenpak.proxy.tokenpak_guard.policy import load_config
 
-    name, kind, place, earlier, start = case
+    name, kind, place, earlier, start, other = case
     before = None if place is None else LEVELS[name][earlier]
 
     def write(last):
-        for file, data in zip(("config.yaml", "config.json"), _files(name, place, before, last)):
+        files = _files(name, place, before, last, other)
+        for file, data in zip(("config.yaml", "config.json"), files):
             (home / file).unlink(missing_ok=True)
             if data:
                 (home / file).write_text(json.dumps(data), encoding="utf-8")

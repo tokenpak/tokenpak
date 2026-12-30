@@ -289,9 +289,9 @@ WANTED_LIVE = {
 }
 WANTED_LIVE_HOLDS = {
     _ENDLESS[0]: _ENDLESS[1],
-    "A hard stop of false or -1 tokens became as low as the hold. Now the built-in one "
-    "counts.": lambda name, kind, earlier, start: (
-        name == "hard_block_tokens" and kind in ("false", "-1") and (earlier, start) == (None, None)
+    "A hard stop of false or -1 tokens became as low as the hold. Now the earlier one "
+    "counts, or else the built-in one.": lambda name, kind, earlier, start: (
+        name == "hard_block_tokens" and kind in ("false", "-1") and 0 not in (earlier, start)
     ),
     _ABOVE.format("hard_block_tokens"): lambda name, kind, earlier, start: (
         name == "hard_block_tokens" and _only_the_weaker(earlier, start)
@@ -330,7 +330,7 @@ def test_no_other_request_is_treated_weaker(tables, table, before_was, now_is, w
         old, new = (text * size if len(text) == 1 else text for text in (old, new))
         if any(a in before_was and b == now_is for a, b in zip(old, new)):
             name, kind, _, *rest = case
-            where = rest[:1] if table == "start" else rest
+            where = rest[:1] if table == "start" else rest[:2]
             reasons = [why for why, applies in wanted.items() if applies(name, kind, *where)]
             used.update(reasons)
             if not reasons:
@@ -362,14 +362,26 @@ CAP, WINDOW = "rolling_caps_per_fleet_max_cost_usd", "rolling_caps_window_second
         ),
         # A valid value counts before one that is negative or endless.
         (CAP, ({CAP: 5}, {CAP: 50}), ({CAP: -1}, {CAP: "$50"}), 50),
-        # A 0 switches a limit off, so it is the weakest one, but not of the two in tokens.
+        # A 0 switches a limit off, so it is the weakest one, but not as a hold in tokens.
         (CAP, ({CAP: 0}, {CAP: 50}), {CAP: "$50"}, 50),
         ("block_tokens", ({"block_tokens": 0}, {"block_tokens": 9}), {"block_tokens": "9k"}, 0),
         (
             "hard_block_tokens",
             ({"hard_block_tokens": 0}, {"hard_block_tokens": 2_000_000}),
             {"hard_block_tokens": "2,000,000"},
-            500_000,  # The hold.
+            1_000_000,  # A 0 counts as the built-in one.
+        ),
+        (
+            "hard_block_tokens",
+            ({"hard_block_tokens": 0}, {"hard_block_tokens": 600_000}),
+            {"hard_block_tokens": "600,000"},
+            600_000,
+        ),
+        (
+            "hard_block_tokens",
+            ({"warn_tokens": 5}, {"hard_block_tokens": 2_000_000}),
+            {"hard_block_tokens": "2,000,000"},
+            2_000_000,
         ),
     ],
 )
@@ -385,6 +397,33 @@ def test_the_strictest_value_counts_until_the_file_is_repaired(
     later = later if isinstance(later, tuple) else (start[0], later)
     path.write_text(json.dumps(dict(zip(names, later))), encoding="utf-8")
     assert getattr(guard_snapshot_endpoint._effective_config(), name) == expected
+
+
+@pytest.mark.parametrize("start", [1_000_000, 600_000, 0])
+def test_an_earlier_hard_stop_of_0_does_not_switch_a_damaged_one_off(monkeypatch, tmp_path, start):
+    """With a hold of 0, a hard stop of 0 is off: each request can be approved."""
+    path = tmp_path / "config.yaml"
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(path))
+    monkeypatch.setattr(config_loader, "_config", None)
+    raw = {"spend_guard": {"block_tokens": 0, "hard_block_tokens": 0}}
+    path.write_text(json.dumps({**raw, "tokenpak_guard": {"hard_block_tokens": start}}))
+    config_loader.load_config()
+    path.write_text(json.dumps({**raw, "tokenpak_guard": {"hard_block_tokens": "1,000,000"}}))
+    cfg = guard_snapshot_endpoint._effective_config()
+    assert (cfg.block_tokens, cfg.hard_block_tokens) == (0, start or 1_000_000)
+    assert verdict(cfg, 1_100_000, "unknown-model") == "hard_block"
+    assert verdict(cfg, 10, "unknown-model") == "block"
+
+
+def test_a_damaged_variable_leaves_the_value_of_the_file(monkeypatch):
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_TOKENS", "many")
+    for value, expected in ((0, 500_000), (2_000_000, 2_000_000)):  # A 0 gets the hold.
+        cfg = policy.load_config({"spend_guard": {"hard_block_tokens": value}})
+        assert cfg.hard_block_tokens == expected
+
+
+def test_the_built_in_hard_stop_has_one_value():
+    assert policy.TokenPakGuardConfig().hard_block_tokens == config_loader.HARD_BLOCK_TOKENS
 
 
 @pytest.mark.parametrize("empty", [None, ""])

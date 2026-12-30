@@ -159,7 +159,8 @@ def limit_number(name: str, value: object) -> int | float | None:
     return number if number is not None and number >= 0 else None
 
 
-FIXED_TOKENS = ("block_tokens", "hard_block_tokens")
+#: The built-in hard stop in tokens.
+HARD_BLOCK_TOKENS = 1_000_000
 #: The built-in window of the session and of the rolling limits.
 WINDOW_SECONDS = 3600
 
@@ -173,16 +174,18 @@ def strictest(name: str, values: Iterable[object]) -> object:
     """The one of the earlier *values* that counts instead of a damaged one, or ``None``.
 
     The longest window, which is not less than the built-in one, or the lowest limit. A 0
-    switches a limit off, but in ``FIXED_TOKENS`` it is the strictest one: a hold of 0
-    holds each request, and a hard stop of 0 counts as the hold. Without a valid value, a
-    rolling one with which durable reservations refuse each request.
+    switches a limit off, but a hold of 0 tokens holds each request, and a hard stop of 0
+    tokens counts as the built-in one here. Without a valid value, a rolling one with
+    which durable reservations refuse each request.
     """
     values = list(values)
     usable = [number for one in values if (number := limit_number(name, one)) is not None]
     if usable and name.endswith("window_seconds"):
         return max(*usable, WINDOW_SECONDS)
+    if name == "hard_block_tokens":
+        usable = [number or HARD_BLOCK_TOKENS for number in usable]
     if usable:
-        return min(usable if name in FIXED_TOKENS else filter(None, usable), default=0)
+        return min(usable if name == "block_tokens" else filter(None, usable), default=0)
     kind: Callable[[Any], float] = float if name.endswith("_usd") else int
     for value in values if name.startswith("rolling_caps_") else ():
         with suppress(OverflowError, TypeError, ValueError):

@@ -122,7 +122,7 @@ switches this hard stop off. It refuses a request only if the
 input without encrypted reasoning and the allowance, plus the output, reaches it; else the request is held.
 For a model without a window, a `hard_block_tokens` of 0 gets the value of `block_tokens`. Any other
 hard stop that you wrote, in tokens or in dollars, counts as written, also when it is below the hold.
-Requests between the two are then refused, not held. `tokenpak config check`, `tokenpak config set`
+Requests between the two are then refused, not held. `tokenpak config validate`, `tokenpak config set`
 and `tokenpak doctor` say so.
 A `block_tokens` of 0 holds each request that it applies to.
 
@@ -130,14 +130,20 @@ A limit is a number of 0 or more, and a whole number for tokens and seconds. Any
 `"600,000"`, `false`, `0.5` tokens or `.inf`, never replaces a valid one. Until you
 repair it, the strictest valid value counts from the earlier sections, the config file, an older
 config file and, with durable reservations, the start of the proxy: the lowest limit that is not
-off, or the longest window, but not less than the built-in 3,600 seconds. A 0 counts as the lowest
-`block_tokens` or `hard_block_tokens`, because it holds each request or, for a model without a
-window, gets the value of the hold; for the GPT-6 and GPT-5.6 models such a hard stop stays off.
-A damaged environment variable leaves the value that counts without it, but a window of less than
-3,600 seconds becomes 3,600. If `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
+off, or the longest window, but not less than the built-in 3,600 seconds. A `block_tokens` of 0
+counts as the lowest one. A `hard_block_tokens` of 0 never switches a damaged hard stop off: it
+counts as the built-in 1,000,000 there.
+
+If a token or dollar limit of a request or a session, or `session_window_seconds`, has text that is
+no number, such as `"600,000"` or `"$5"`, and no other valid value, `tokenpak start` names the
+setting and does not start the proxy. A limit of `.inf` tokens stops the start too. The same text in the environment variable of such a setting
+always stops the start, also with a valid value in the file. Any other damaged variable leaves the
+value that counts without it, but a window of less than 3,600 seconds becomes 3,600.
+
+If the proxy runs and `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
 built-in 500,000 and 1,000,000 also count for the GPT-6 and GPT-5.6 models, for each of the two
 that you did not set. A dollar limit without a valid value is off, as when it is not set. The log
-names a limit that is ignored, and `tokenpak config check` finds it.
+names a limit that is ignored, and `tokenpak config validate` finds it.
 
 For all other models with a known window, such as Claude and Gemini, the fixed
 limits do not apply, also when you set them.
