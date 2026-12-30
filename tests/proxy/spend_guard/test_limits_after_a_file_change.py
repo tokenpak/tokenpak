@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from tests.proxy.spend_guard.conftest import insert_request
 from tokenpak.core import config_loader
 from tokenpak.proxy.guard_snapshot_endpoint import _effective_config
 
@@ -141,6 +142,51 @@ def test_a_wrong_window_hides_no_longer_one(home, wrong):
     path.write_text(f"spend_guard: {{rolling_caps_window_seconds: {wrong}}}")
     (home / "config.json").write_text('{"spend_guard": {"rolling_caps_window_seconds": 86400}}')
     assert _effective_config().rolling_caps_window_seconds == 86400
+
+
+@pytest.mark.parametrize(("spent", "status"), [(4.99, 402), (4.9, 200)])
+def test_a_damaged_window_forgets_no_spend(recording_proxy, home, tmp_path, spent, status):
+    """The window was a day at the start. Another section still has one of two hours."""
+
+    def write(window):
+        guard = {
+            "reservations_enabled": True,
+            "audit_db_path": str(home / "guard.db"),
+            "rolling_caps": {"window_seconds": 7200, "per_fleet": {"max_cost_usd": 5}},
+        }
+        new = {"rolling_caps": {"window_seconds": window}}
+        (home / "config.yaml").write_text(json.dumps({"spend_guard": guard, "tokenpak_guard": new}))
+
+    write(86400)
+    config_loader.load_config()
+    write("1d")
+    insert_request(str(tmp_path / "monitor.db"), "earlier", spent, seconds_ago=3 * 3600)
+    body = {**json.loads(BODY), "max_tokens": 4000}  # Reserves about 2 cents.
+    answer = recording_proxy.send(
+        "POST", "/v1/messages", json.dumps(body).encode(), {"x-api-key": "synthetic-only"}
+    )
+    assert answer.status == status, answer.body
+    assert (b"per_fleet_cost_usd" in answer.body) == (status == 402)
+
+
+@pytest.mark.parametrize("wrong", ["NaN", -1, ".inf"])
+@pytest.mark.parametrize("store", [True, False])
+def test_a_damaged_cap_in_an_older_file_alone_keeps_the_valid_one(
+    recording_proxy, home, store, wrong
+):
+    """Without a ``config.yaml`` the same file is the selected one and the older one."""
+    cap = "rolling_caps_per_fleet_max_cost_usd"
+    guard = {"reservations_enabled": store, "audit_db_path": str(home / "guard.db"), cap: 0.01}
+    (home / "config.json").write_text(
+        json.dumps({"spend_guard": guard, "tokenpak_guard": {cap: wrong}})
+    )
+    config_loader.load_config()
+    body = {**json.loads(BODY), "max_tokens": 4000}  # About 2 cents, and no agent header.
+    answer = recording_proxy.send(
+        "POST", "/v1/messages", json.dumps(body).encode(), {"x-api-key": "synthetic-only"}
+    )
+    assert (answer.status, b"per_fleet_cost_usd" in answer.body) == (402, True), answer.body
+    assert recording_proxy.received == []
 
 
 @pytest.mark.parametrize("switch", ["enabled", "rolling_caps_enabled"])

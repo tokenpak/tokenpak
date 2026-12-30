@@ -61,23 +61,18 @@ def _raw_config() -> dict[str, Any]:
 
     A rolling limit from the start of the proxy stays until the file sets
     another value: an empty file or a removed line switches no limit off.
+    A fixed limit from the start counts only where the file has a damaged one.
     """
     from tokenpak.core import config_loader
 
     path = config_loader.config_read_path()
     if os.environ.get("TOKENPAK_CONFIG", "").strip() and not path.exists():
         raise FileNotFoundError(f"TOKENPAK_CONFIG names a missing file: {path}")
-    start = {"spend_guard": dict(_limits_from_start())}
-    current = config_loader.read_current()
-    # A fixed limit that the file has now replaces the one from the start, but not when it
-    # is no valid number.
-    now = config_loader.guard_settings(current)
+    data, older = config_loader.read_files()
     before = config_loader.guard_settings(config_loader.load_config())
-    for name in config_loader.FIXED_LIMITS:
-        damaged = now.get(name) is not None and config_loader.limit_number(name, now[name]) is None
-        if damaged and config_loader.limit_number(name, before.get(name)) is not None:
-            start["spend_guard"][name] = before[name]
-    return config_loader.with_guard_settings(current, start)
+    damaged = config_loader.damaged_limits(older, data).intersection(config_loader.FIXED_LIMITS)
+    start = {**{name: before.get(name) for name in damaged}, **dict(_limits_from_start())}
+    return config_loader.with_guard_settings(data, {"spend_guard": start}, older)
 
 
 def _effective_config() -> SpendGuardConfig:
