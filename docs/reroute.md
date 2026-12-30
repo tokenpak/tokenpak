@@ -93,18 +93,18 @@ A value that is not a short plain word is not shown. `off` can stand with or wit
 
 The `402` never repeats text of your request. For a held request above 2 MiB it has only the preview command, because TokenPak then makes no forecast. The limit covers the forecast only: the hold and the preview still read the whole request. The forecast and its handoff also have a time budget of 0.25 seconds. It is no guarantee: TokenPak looks at the time between the steps, and a step that has begun ends first. So the answer can come a little later than that. The credential check is the longest step. It starts only in the first half of the budget, so a recommendation can also be missing when less than 0.25 seconds have passed. When the budget is used up, the `402` has only the preview command and says `No recommendation: the forecast for this request takes too long`. The same goes for a request with more than 100,000 characters that you typed or pasted yourself. The hold, its price and each answer to it stay the same, and the preview command has no time limit. The first forecast of a process can also load the vocabulary of the token counter from the disk, outside the budget. TokenPak downloads none for it: without a copy on the disk it counts four characters as one token. When `reroute.mode: enforce` pauses a request, the answer keeps its own two choices and offers no transfer. If the forecast fails, or if the credential check refuses the handoff, the answer stays as it is without a preference. If your request had `[TPK: reroute=skip]`, TokenPak does not recommend a new session for it.
 
-Measured on Windows 11 with a 13th-generation Intel desktop processor, Python 3.12.11 and tiktoken 0.14.0, with 30 first holds of a Codex conversation for each size:
+Measured on Windows 11 with a 13th-generation Intel desktop processor, Python 3.12.11 and tiktoken 0.14.0, with 40 first holds of a Codex conversation for each size, while other programs ran:
 
-| Size of the request | Time to the `402` with `advise`, median | With `confirm`, median (95%) | With a recommendation |
+| Size of the request | Time to the `402` with `advise`, median (95%) | With `confirm`, median (95%) | With a recommendation |
 |---|---|---|---|
-| 100 KB | 45 ms | 71 ms (87 ms) | 30 of 30 |
-| 250 KB | 71 ms | 130 ms (155 ms) | 30 of 30 |
-| 500 KB | 130 ms | 240 ms (269 ms) | 30 of 30 |
-| 750 KB | 180 ms | 323 ms (351 ms) | 30 of 30 |
-| 1 MB | 226 ms | 393 ms (439 ms) | 11 of 30 |
-| 1.9 MB | 394 ms | 659 ms (727 ms) | none |
+| 100 KB | 38 ms (57 ms) | 58 ms (81 ms) | 40 of 40 |
+| 250 KB | 63 ms (82 ms) | 108 ms (125 ms) | 40 of 40 |
+| 500 KB | 103 ms (126 ms) | 201 ms (221 ms) | 40 of 40 |
+| 750 KB | 142 ms (165 ms) | 285 ms (308 ms) | 40 of 40 |
+| 1 MB | 201 ms (253 ms) | 379 ms (510 ms) | 36 of 40, in two other runs 11 and 8 of 30 |
+| 1.9 MB | 369 ms (438 ms) | 549 ms (642 ms) | none |
 
-The aim of at most 100 ms for the forecast is not met from about 500 KB. On a slower computer, only smaller requests get a recommendation.
+The aim of at most 100 ms for the forecast is not met above about 500 KB. On a slower computer, only smaller requests get a recommendation.
 
 ---
 
