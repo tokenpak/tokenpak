@@ -25,7 +25,12 @@ from pydantic import model_validator as _model_validator
 
 from tokenpak import _json_output
 from tokenpak.core._local_http_guard import _file_name_part, _LocalHttpGuard
-from tokenpak.security.retention_policy import _EXPORT_ID_FIELDS, _redact_export_value
+from tokenpak.security.retention_policy import (
+    _EXPORT_ID_FIELDS,
+    _redact_export_row,
+    _redact_export_text,
+    _redact_export_value,
+)
 
 
 def _require_utf8(value: str) -> str:
@@ -50,6 +55,7 @@ class CapsuleBody(BaseModel):
     retrieval_chunks: list[_Utf8String] = Field(default_factory=list)
 
 
+from ._slash_redirect import _NoSecretInSlashRedirect
 from .cache import (
     TTL_FILTER_OPTIONS,
     TTL_SUMMARY,
@@ -122,6 +128,21 @@ def parse_filter(filter_str: Optional[str]) -> dict[str, str]:
                         key = "agent_id"
                     result[key] = value
     return result
+
+
+def _without_secrets(record: Any) -> Any:
+    """A stored record without a secret in its texts. Its IDs stay as they are."""
+    # The events of a trace show their request_id as event_id.
+    return _redact_export_value(record, keep=_EXPORT_ID_FIELDS | {"event_id"})
+
+
+def _trace_without_secrets(stored: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "event": _without_secrets(stored.get("event")),
+        "usage": _without_secrets(stored.get("usage")),
+        "cost": _without_secrets(stored.get("cost")),
+        "segments": [_without_secrets(row) for row in stored.get("segments", [])],
+    }
 
 
 def _validate_event_field(path: str, value: Any) -> None:
@@ -213,6 +234,8 @@ def create_app(
         rollups: Optional pre-constructed RollupEngine instance (for testing).
     """
     app = FastAPI(title="TokenPak Telemetry", version="1.1.0")
+    # Behind the guard: the one that is added last is the first to see a request.
+    app.add_middleware(_NoSecretInSlashRedirect)
     app.add_middleware(_LocalHttpGuard)
     if not db_path:
         from tokenpak.core.paths import get_db_path
@@ -442,9 +465,9 @@ def create_app(
             totals["period_days"] = days
             payload = {
                 "totals": totals,
-                "by_provider": result.get("by_provider", []),
-                "by_model": result.get("by_model", []),
-                "by_agent": result.get("by_agent", []),
+                "by_provider": [_redact_export_row(row) for row in result.get("by_provider", [])],
+                "by_model": [_redact_export_row(row) for row in result.get("by_model", [])],
+                "by_agent": [_redact_export_row(row) for row in result.get("by_agent", [])],
                 "period_days": days,
             }
             body = _json_s.dumps({"status": "ok", "summary": payload})
@@ -520,7 +543,7 @@ def create_app(
                 "count": tc,
                 "has_more": nxt is not None,
                 "next_offset": nxt,
-                "traces": result,
+                "traces": [_redact_export_row(row) for row in result],
             }
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
@@ -532,7 +555,9 @@ def create_app(
             from tokenpak.cache.cache_report import format_cache_report
 
             loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(_executor, lambda: _storage.get_trace(trace_id))
+            result = await loop.run_in_executor(
+                _executor, lambda: _trace_without_secrets(_storage.get_trace(trace_id))
+            )
             if not result.get("event"):
                 raise HTTPException(status_code=404, detail=f"Trace not found: {trace_id}")
             # Attach deterministic cache report per reporting contract
@@ -555,7 +580,10 @@ def create_app(
         """Return segment breakdown for a trace."""
         try:
             loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(_executor, lambda: _storage.get_segments(trace_id))
+            result = await loop.run_in_executor(
+                _executor,
+                lambda: [_without_secrets(row) for row in _storage.get_segments(trace_id)],
+            )
             return {"status": "ok", "trace_id": trace_id, "count": len(result), "segments": result}
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
@@ -570,7 +598,8 @@ def create_app(
             if not trace.get("event"):
                 raise HTTPException(status_code=404, detail=f"Trace {trace_id} not found")
             events = await loop.run_in_executor(
-                _executor, lambda: _storage.get_trace_events(trace_id)
+                _executor,
+                lambda: [_without_secrets(row) for row in _storage.get_trace_events(trace_id)],
             )
             return {"trace_id": trace_id, "events": events}
         except HTTPException:
@@ -584,7 +613,11 @@ def create_app(
         try:
             loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(_executor, _storage.get_unique_models)
-            return {"status": "ok", "count": len(result), "models": result}
+            return {
+                "status": "ok",
+                "count": len(result),
+                "models": [_redact_export_text(name) for name in result],
+            }
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
@@ -594,7 +627,11 @@ def create_app(
         try:
             loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(_executor, _storage.get_unique_providers)
-            return {"status": "ok", "count": len(result), "providers": result}
+            return {
+                "status": "ok",
+                "count": len(result),
+                "providers": [_redact_export_text(name) for name in result],
+            }
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
@@ -604,7 +641,11 @@ def create_app(
         try:
             loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(_executor, _storage.get_unique_agents)
-            return {"status": "ok", "count": len(result), "agents": result}
+            return {
+                "status": "ok",
+                "count": len(result),
+                "agents": [_redact_export_text(name) for name in result],
+            }
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 
@@ -624,22 +665,11 @@ def create_app(
     @app.get("/v1/exports/trace/{trace_id}")
     async def export_trace(trace_id: str) -> Response:
         """Export full trace as downloadable JSON bundle, without a secret in its texts."""
-
-        def without_secrets(record: Any) -> Any:
-            return _redact_export_value(record, keep=_EXPORT_ID_FIELDS)
-
-        def load() -> dict[str, Any]:
-            stored = _storage.get_trace(trace_id)
-            return {
-                "event": without_secrets(stored.get("event")),
-                "usage": without_secrets(stored.get("usage")),
-                "cost": without_secrets(stored.get("cost")),
-                "segments": [without_secrets(row) for row in stored.get("segments", [])],
-            }
-
         try:
             loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(_executor, load)
+            result = await loop.run_in_executor(
+                _executor, lambda: _trace_without_secrets(_storage.get_trace(trace_id))
+            )
             if not result.get("event"):
                 raise HTTPException(status_code=404, detail=f"Trace not found: {trace_id}")
             import time as _time
@@ -1011,7 +1041,7 @@ def create_app(
         def _run() -> list[dict[str, object]]:
             if "engine" not in _cost_engine:
                 _cost_engine["engine"] = CostEngine(db_path=db_path)
-            return _cost_engine["engine"].list_pricing(version)
+            return [_without_secrets(row) for row in _cost_engine["engine"].list_pricing(version)]
 
         rows = await loop.run_in_executor(_executor, _run)
         return {
@@ -1047,13 +1077,13 @@ def create_app(
                 cur.execute(
                     "SELECT DISTINCT provider FROM tp_events WHERE provider != '' ORDER BY provider"
                 )
-                providers = [str(r[0]) for r in cur.fetchall()]
+                providers = [_redact_export_text(str(r[0])) for r in cur.fetchall()]
                 cur.execute("SELECT DISTINCT model FROM tp_events WHERE model != '' ORDER BY model")
-                models = [str(r[0]) for r in cur.fetchall()]
+                models = [_redact_export_text(str(r[0])) for r in cur.fetchall()]
                 cur.execute(
                     "SELECT DISTINCT agent_id FROM tp_events WHERE agent_id != '' ORDER BY agent_id"
                 )
-                agents = [str(r[0]) for r in cur.fetchall()]
+                agents = [_redact_export_text(str(r[0])) for r in cur.fetchall()]
                 conn.close()
                 return providers, models, agents
             except Exception:
@@ -1107,7 +1137,7 @@ def create_app(
             rows: list[dict[str, object]] = []
             for insight in insights:
                 row: dict[str, object] = {}
-                row.update(insight.to_dict())
+                row.update(_without_secrets(insight.to_dict()))
                 rows.append(row)
             return rows
 

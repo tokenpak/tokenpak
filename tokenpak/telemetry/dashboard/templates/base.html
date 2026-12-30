@@ -170,7 +170,7 @@
     <div class="content" id="main-content" data-affected-by-filter
          data-base-path="/dashboard/{% block htmx_target %}finops{% endblock %}"
          data-filter-section="/dashboard/{% block htmx_target2 %}finops{% endblock %}"
-         hx-get="/dashboard/{% block htmx_target3 %}finops{% endblock %}?days={{ days|default(7) }}&provider={{ filter_provider|default('')|urlencode }}&model={{ filter_model|default('')|urlencode }}&agent={{ filter_agent|default('')|urlencode }}&status={{ filter_status|default('all')|urlencode }}&compression={{ filter_compression|default('all')|urlencode }}&partial=1"
+         hx-get="/dashboard/{% block htmx_target3 %}finops{% endblock %}?days={{ days|default(7) }}&provider={{ filter_provider|default('')|urlencode }}&model={{ filter_model|default('')|urlencode }}&agent={{ filter_agent|default('')|urlencode }}&status={{ filter_status|default('all')|urlencode }}&compression={{ filter_compression|default('all')|urlencode }}{% for key, ref in (filter_refs|default({})).items() %}&{{ key }}_ref={{ ref|urlencode }}{% endfor %}&partial=1"
          hx-trigger="filter-changed from:body"
          hx-swap="innerHTML"
          hx-indicator="#global-spinner">

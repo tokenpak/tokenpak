@@ -26,7 +26,8 @@
     const url = new URL(window.location.href);
     const filters = [];
     for (const type of FILTER_TYPES) {
-      const val = url.searchParams.get(type);
+      // With "_ref", the filter is a name that the server hides.
+      const val = url.searchParams.get(type) || (url.searchParams.get(type + '_ref') && 'hidden name');
       if (val && val !== 'all' && val !== '') {
         filters.push({
           type,
@@ -57,11 +58,16 @@
 
   // ─── URL helpers ──────────────────────────────────────────────────────────
 
+  function dropFilter(url, type) {
+    url.searchParams.delete(type);
+    url.searchParams.delete(type + '_ref');
+  }
+
   function buildFilterURL(keepTypes) {
     const url = new URL(window.location.href);
     // Remove all filters not in keepTypes
     for (const type of FILTER_TYPES) {
-      if (!keepTypes.includes(type)) url.searchParams.delete(type);
+      if (!keepTypes.includes(type)) dropFilter(url, type);
     }
     url.searchParams.set('page', '1');
     return url.toString();
@@ -69,14 +75,14 @@
 
   function removeFilter(type) {
     const url = new URL(window.location.href);
-    url.searchParams.delete(type);
+    dropFilter(url, type);
     url.searchParams.set('page', '1');
     window.location.href = url.toString();
   }
 
   function resetToHome() {
     const url = new URL(window.location.href);
-    for (const type of FILTER_TYPES) url.searchParams.delete(type);
+    for (const type of FILTER_TYPES) dropFilter(url, type);
     url.searchParams.delete('page');
     url.searchParams.delete('search');
     window.location.href = url.toString();

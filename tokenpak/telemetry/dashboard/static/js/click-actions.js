@@ -33,7 +33,9 @@
     copy:            el => window.copyText(el.dataset.value, el),
     trace:           el => window.TokenPakDrawer.loadTrace(el.dataset.traceId),
     audit: el => {
-      const query = { provider: el.dataset.provider, search: el.dataset.traceId };
+      const query = { search: el.dataset.traceId };
+      // Without one, its name is hidden: a filter with the shown name finds nothing.
+      if (el.dataset.provider !== undefined) query.provider = el.dataset.provider;
       window.location.href = '/dashboard/audit?' + new URLSearchParams(query);
     },
     milestone: el => window.TokenPakMilestones.dismissMilestone(Number(el.dataset.value), el),

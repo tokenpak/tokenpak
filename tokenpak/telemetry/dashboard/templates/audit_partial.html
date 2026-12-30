@@ -1,3 +1,4 @@
+{% include "_filter_state.html" %}
 <!-- Audit Partial — refreshed by HTMX every 30s -->
 
 <!-- ── Stat Cards ──────────────────────────────────────────────────────── -->
@@ -61,12 +62,12 @@
   <!-- Context: active filters + row count -->
   <div class="table-context">
     <span class="table-count">{{ "{:,}".format(trace_count) }} traces</span>
-    {% if filter_provider %}<span class="filter-chip">Provider: {{ filter_provider }} <a href="#" data-click="clear-filter" data-key="provider">×</a></span>{% endif %}
-    {% if filter_model %}<span class="filter-chip">Model: {{ filter_model }} <a href="#" data-click="clear-filter" data-key="model">×</a></span>{% endif %}
-    {% if filter_agent %}<span class="filter-chip">Agent: {{ filter_agent }} <a href="#" data-click="clear-filter" data-key="agent">×</a></span>{% endif %}
-    {% if filter_status and filter_status != 'all' %}<span class="filter-chip">Status: {{ filter_status }} <a href="#" data-click="clear-filter" data-key="status">×</a></span>{% endif %}
+    {% if filter_names.provider %}<span class="filter-chip">Provider: {{ filter_names.provider }} <a href="#" data-click="clear-filter" data-key="provider">×</a></span>{% endif %}
+    {% if filter_names.model %}<span class="filter-chip">Model: {{ filter_names.model }} <a href="#" data-click="clear-filter" data-key="model">×</a></span>{% endif %}
+    {% if filter_names.agent %}<span class="filter-chip">Agent: {{ filter_names.agent }} <a href="#" data-click="clear-filter" data-key="agent">×</a></span>{% endif %}
+    {% if filter_names.status != 'all' %}<span class="filter-chip">Status: {{ filter_names.status }} <a href="#" data-click="clear-filter" data-key="status">×</a></span>{% endif %}
     {% if search %}<span class="filter-chip">ID: {{ search }}… <a href="#" data-click="clear-filter" data-key="search">×</a></span>{% endif %}
-    {% if filter_provider or filter_model or filter_agent or search %}
+    {% if filter_names.provider or filter_names.model or filter_names.agent or search %}
     <a class="clear-all-link" href="#" data-click="clear-filters">Clear all</a>
     {% endif %}
   </div>
@@ -156,15 +157,15 @@
           <!-- Provider (clickable filter) -->
           <td class="td-provider">
             {% if t.provider %}
-            <span class="clickable-filter" data-click="filter" data-key="provider" data-value="{{ t.provider }}"
-                  title="Filter by {{ t.provider }}">{{ t.provider }}</span>
+            <span class="{% if t.provider is not redacted %}clickable-filter{% endif %}" {% if t.provider is not redacted %}data-click="filter" data-key="provider" data-value="{{ t.provider }}"{% endif %}
+                  title="{% if t.provider is not redacted %}Filter by {% endif %}{{ t.provider }}">{{ t.provider }}</span>
             {% else %}—{% endif %}
           </td>
 
           <!-- Model (clickable filter) -->
           <td class="td-model">
             {% if t.model %}
-            <span class="clickable-filter model-name" data-click="filter" data-key="model" data-value="{{ t.model }}"
+            <span class="{% if t.model is not redacted %}clickable-filter{% endif %} model-name" {% if t.model is not redacted %}data-click="filter" data-key="model" data-value="{{ t.model }}"{% endif %}
                   title="{{ t.model }}">{{ t.model|truncate(24, True, '…') }}</span>
             {% else %}—{% endif %}
           </td>
@@ -172,7 +173,7 @@
           <!-- Agent -->
           <td class="td-agent">
             {% if t.agent_id %}
-            <span class="clickable-filter agent-name" data-click="filter" data-key="agent" data-value="{{ t.agent_id }}"
+            <span class="{% if t.agent_id is not redacted %}clickable-filter{% endif %} agent-name" {% if t.agent_id is not redacted %}data-click="filter" data-key="agent" data-value="{{ t.agent_id }}"{% endif %}
                   title="{{ t.agent_id }}">{{ t.agent_id|truncate(18, True, '…') }}</span>
             {% else %}<span class="text-muted">—</span>{% endif %}
           </td>
@@ -271,6 +272,7 @@
   function clearFilter(key) {
     const url = new URL(window.location.href);
     url.searchParams.delete(key);
+    url.searchParams.delete(key + '_ref');  // The filter with a hidden name.
     url.searchParams.set('page', '1');
     window.location.href = url.toString();
   }
@@ -278,7 +280,10 @@
 
   function clearAllFilters() {
     const url = new URL(window.location.href);
-    ['provider', 'model', 'agent', 'status', 'search', 'page'].forEach(k => url.searchParams.delete(k));
+    ['provider', 'model', 'agent', 'status', 'search', 'page'].forEach(k => {
+      url.searchParams.delete(k);
+      url.searchParams.delete(k + '_ref');
+    });
     window.location.href = url.toString();
   }
   window.clearAllFilters = clearAllFilters;

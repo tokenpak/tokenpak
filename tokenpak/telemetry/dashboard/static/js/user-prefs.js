@@ -15,7 +15,7 @@
  *  tp_session       — session-like (last page, last filters, timestamp)
  *  tp_recent_filters — recent filter history (array, max 3)
  *
- * Schema version: 1
+ * Schema version: 1 (the kept filters: 2)
  */
 
 'use strict';
@@ -28,6 +28,8 @@
   var SESSION_KEY        = 'tp_session';
   var RECENT_FILTERS_KEY = 'tp_recent_filters';
   var SCHEMA_VERSION     = 1;
+  // Of the kept filters. Version 1 could have a secret in one, so it is thrown away.
+  var FILTERS_VERSION    = 2;
   var STALE_MS           = 7 * 24 * 60 * 60 * 1000; // 7 days
   var MAX_RECENT_FILTERS = 3;
 
@@ -95,13 +97,13 @@
 
   function getSession() {
     var s = safeGet(SESSION_KEY);
-    if (!s || s.v !== SCHEMA_VERSION) return null;
+    if (!s || s.v !== FILTERS_VERSION) return null;
     return s;
   }
 
   function saveSession(page, filters) {
     safeSet(SESSION_KEY, {
-      v: SCHEMA_VERSION,
+      v: FILTERS_VERSION,
       page: page,
       filters: filters || {},
       ts: now(),
@@ -111,12 +113,24 @@
   // ─── Recent filters ──────────────────────────────────────────────────────
 
   function getRecentFilters() {
-    var rf = safeGet(RECENT_FILTERS_KEY);
-    if (!Array.isArray(rf)) return [];
+    var kept = safeGet(RECENT_FILTERS_KEY);
+    if (!kept || kept.v !== FILTERS_VERSION || !Array.isArray(kept.items)) return [];
+    var rf = kept.items;
     // Prune stale entries
     var fresh = rf.filter(function(f) { return !isStale(f.ts); });
-    if (fresh.length !== rf.length) safeSet(RECENT_FILTERS_KEY, fresh);
+    if (fresh.length !== rf.length) setRecentFilters(fresh);
     return fresh;
+  }
+
+  function setRecentFilters(items) {
+    safeSet(RECENT_FILTERS_KEY, { v: FILTERS_VERSION, items: items });
+  }
+
+  function dropOldFilters() {
+    [SESSION_KEY, RECENT_FILTERS_KEY].forEach(function(key) {
+      var kept = safeGet(key);
+      if (!kept || kept.v !== FILTERS_VERSION) safeDel(key);
+    });
   }
 
   function saveRecentFilter(filters) {
@@ -127,19 +141,28 @@
     rf = rf.filter(function(f) { return JSON.stringify(f.filters) !== sig; });
     rf.unshift({ filters: filters, ts: now() });
     if (rf.length > MAX_RECENT_FILTERS) rf = rf.slice(0, MAX_RECENT_FILTERS);
-    safeSet(RECENT_FILTERS_KEY, rf);
+    setRecentFilters(rf);
   }
 
   // ─── Filter extraction ───────────────────────────────────────────────────
 
+  // The filters of the address that the browser may keep: without those that hide a secret.
+  // Null if the server did not confirm the address, such as before the new data is there.
   function getFiltersFromUrl() {
+    var el = document.getElementById('filter-state');
+    var state = null;
+    try { state = JSON.parse(el.dataset.filterState); } catch (e) {}
+    if (!state) return null;
     var params = new URLSearchParams(location.search);
     var filters = {};
+    var confirmed = true;
     ['days', 'provider', 'model', 'agent', 'status', 'compression'].forEach(function(k) {
-      var v = params.get(k);
-      if (v) filters[k] = v;
+      var v = params.getAll(k).pop(); // The server uses the last one too.
+      if (!v) return;
+      if (state.filters[k] !== v) confirmed = false;
+      else if (state.hidden.indexOf(k) < 0) filters[k] = v;
     });
-    return filters;
+    return confirmed ? filters : null;
   }
 
   function applyFiltersToUrl(filters) {
@@ -333,6 +356,7 @@
       var p = currentPage();
       if (!p) return;
       var filters = getFiltersFromUrl();
+      if (!filters) return;
       saveSession(p, filters);
       if (Object.keys(filters).length > 0) {
         saveRecentFilter(filters);
@@ -360,6 +384,8 @@
   }
 
   // ─── Boot ────────────────────────────────────────────────────────────────
+
+  dropOldFilters();
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);

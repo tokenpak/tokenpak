@@ -418,6 +418,54 @@ function csvCell(value) {
   return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
 }
 
+// The sortable heads of a table, on each page.
+window.sortTable = function(tableId, colIdx) {
+  const tbl = document.getElementById(tableId);
+  if (!tbl) return;
+  const tbody = tbl.querySelector('tbody');
+  const rows = Array.from(tbody.querySelectorAll('tr'));
+  const th = tbl.querySelectorAll('thead th')[colIdx];
+  const isStr = th.classList.contains('col-str');
+  const curDir = tbl.dataset.sortDir === 'asc' && parseInt(tbl.dataset.sortCol) === colIdx ? 'desc' : 'asc';
+  tbl.dataset.sortDir = curDir; tbl.dataset.sortCol = colIdx;
+
+  // Update all sort icons
+  tbl.querySelectorAll('.sort-icon').forEach(s => { s.className = 'sort-icon'; s.textContent = ''; });
+  const icon = th.querySelector('.sort-icon');
+  if (icon) { icon.className = 'sort-icon ' + (curDir === 'asc' ? 'sort-asc' : 'sort-desc'); icon.textContent = curDir === 'asc' ? '▲' : '▼'; }
+  th.setAttribute('aria-sort', curDir === 'asc' ? 'ascending' : 'descending');
+
+  rows.sort((a, b) => {
+    const aCell = a.cells[colIdx]; const bCell = b.cells[colIdx];
+    if (!aCell || !bCell) return 0;
+    let aVal = aCell.dataset.val !== undefined ? parseFloat(aCell.dataset.val) : NaN;
+    let bVal = bCell.dataset.val !== undefined ? parseFloat(bCell.dataset.val) : NaN;
+    if (isStr || isNaN(aVal)) {
+      aVal = aCell.textContent.trim().toLowerCase();
+      bVal = bCell.textContent.trim().toLowerCase();
+      return curDir === 'asc' ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
+    }
+    return curDir === 'asc' ? aVal - bVal : bVal - aVal;
+  });
+  rows.forEach(r => tbody.appendChild(r));
+};
+
+// The CSV button of a table, on each page.
+window.exportTableCSV = function(tableId, filename) {
+  const tbl = document.getElementById(tableId);
+  if (!tbl) return;
+  const rows = [];
+  tbl.querySelectorAll('thead tr, tbody tr, tfoot tr').forEach(tr => {
+    const cells = Array.from(tr.querySelectorAll('th, td')).map(c =>
+      csvCell(c.textContent.trim().replace(/[▲▼]/g,'').trim()));
+    rows.push(cells.join(','));
+  });
+  const blob = new Blob([rows.join('\n')], {type:'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = filename; a.click();
+  URL.revokeObjectURL(a.href);
+};
+
 document.addEventListener('click', function(e) {
   const btn = e.target.closest('.chart-action[data-action]');
   if (!btn) return;
