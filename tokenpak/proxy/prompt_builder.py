@@ -80,6 +80,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
+from tokenpak.proxy.tool_schema_registry import _exact_float, _exact_int, _not_json
+
 logger = logging.getLogger(__name__)
 
 
@@ -268,11 +270,18 @@ def apply_deterministic_cache_breakpoints(
 
     Conflict-safe rule: if the caller's request already
     contains any ``cache_control`` marker anywhere in the payload (or has
-    ambiguous duplicate JSON object keys), return *body_bytes* unchanged without
-    injecting or mutating markers.
+    ambiguous duplicate JSON object keys, or a number that JSON output would
+    write in another way), return *body_bytes* unchanged without injecting or
+    mutating markers.
     """
     try:
-        data = json.loads(body_bytes, object_pairs_hook=_reject_duplicate_json_keys)
+        data = json.loads(
+            body_bytes,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_float=_exact_float,
+            parse_int=_exact_int,
+            parse_constant=_not_json,
+        )
     except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
         return body_bytes
 

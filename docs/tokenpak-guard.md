@@ -328,7 +328,9 @@ After receiving a block response, send a request whose last user-message content
 
 Match is **strict whole-string** (case-insensitive, trims trailing punctuation). `"I'll go ahead and write..."` is **AMBIGUOUS** — it will not auto-approve. Ambiguous replies trigger a re-prompt; the held request stays.
 
-Once the checks pass, the proxy replays the **original** held request body byte for byte.
+Once the checks pass, the proxy sends the **held** request, not your answer. The held request is your request as the
+proxy prepared it for the provider, with the same changes as each other request. For example, with an older
+configuration the proxy can sort the tools. After your approval, the proxy changes nothing more in it.
 
 ### Programmatic (`[TPK: ...]` directive)
 
