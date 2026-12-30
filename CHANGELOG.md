@@ -20,7 +20,7 @@ TokenPak now needs Python 3.11 or newer. TokenPakGuard knows the context window 
 ### Added
 
 - **TokenPakGuard**
-  - `tokenpak cleanup --unfinished-spending` shows the spending records that never got a result and are older than 30 days, or than the longest window of your limits. It deletes them only with `--apply` and your yes. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
+  - `tokenpak cleanup --unfinished-spending` shows the spending records that never got a result and are older than 30 days or the longest window of your limits, whichever is longer. It deletes them only with `--apply` and your yes. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
   - `tokenpak doctor`, the TokenPakGuard tab of the dashboard and `GET /v1/guard/summary` show which token limits apply to the models that you used last. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
   - The audit log of the guard has the cause of each hold: a question, a tool result, a retry or unknown. The row of an approval names the request that it released. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
   - An optional setting, `estimate_pairs.enabled`, records how far the estimates of the guard were from the token counts of the provider. It is off by default, stores no text, and changes no decision. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
@@ -39,7 +39,7 @@ TokenPak now needs Python 3.11 or newer. TokenPakGuard knows the context window 
   - A limit or time window that is not valid, such as `false`, `0.5` tokens, `.nan` or `"1d"`, no longer replaces a valid one. Until you repair it, the strictest valid value from the earlier settings counts. An earlier hard stop of 0 tokens counts as the built-in 1,000,000 there. The log names each value that is ignored. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
   - A finished answer counts in the cost reports and limits also when the client left before it arrived. This is for requests without streaming. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
   - The budget, its alerts and the reports no longer read a spend that is too large to add up as zero. The telemetry answers have `null` for such a total, not invalid JSON or an error 500. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
-  - With durable reservations, a request that never left your computer is no longer recorded as waiting for its result. This is for the accounting basis `priced_usage`; with `provider_tokens` it still waits. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
+  - With durable reservations, a request is now recorded as not sent when every attempt to connect fails before the request is sent. This is for the accounting basis `priced_usage`. With `provider_tokens` such a request keeps its reservation open, as before. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
 - **Held requests**
   - With `reroute.handoff_mode: confirm`, the first answer to a large held request no longer waits for a long forecast. The forecast has a time budget of 0.25 seconds. When it is used up, the answer has only the command for a preview. ([#977](https://github.com/tokenpak/tokenpak/pull/977))
 - **Cleanup and uninstall**
