@@ -196,19 +196,35 @@ def block(
     return _json_output.dumps(payload).encode()
 
 
+#: The limits that can stop a subagent, in the words of the guide.
+_LIMITS = {
+    "projected_exceeds_context_window_percent": "the limit of {}% of the context window",
+    "projected_tokens_exceeded": "the limit of {} tokens",
+    "projected_cost_exceeded": "the limit of ${} for each request",
+}
+
+
 def block_subagent(
-    decision: PreflightDecision, grant_helps: bool, *, prior_count: int | None = None
+    decision: PreflightDecision,
+    grant_helps: bool,
+    *,
+    above_grant: bool = False,
+    prior_count: int | None = None,
 ) -> bytes:
     """Describe a block of a subagent, in which nobody can answer.
 
     The main conversation gets the text as the result of the subagent. ``grant_helps``
-    says that a grant for the context limit lets the subagent send the same request.
+    says that a grant for the context limit lets the subagent send the same request, and
+    ``above_grant`` that there is one with a ``max`` that is too low for it.
     """
     risk = decision.risk
     message = (
         "TokenPakGuard blocked this request of a subagent before provider send. "
         "An answer in the subagent cannot approve it. "
     )
+    if limit := _LIMITS.get(decision.reason):
+        value = (decision.threshold_hit or "").partition(" ")[0].partition(">=")[2]
+        message += f"It is above {limit.format(value)}. "
     if decision.reason == "projected_exceeds_tip_ceiling":
         message += "It is above the 'max' limit of the directive in its prompt."
     elif decision.reason == "tip_dollar_limit_unavailable":
@@ -217,10 +233,17 @@ def block_subagent(
             " tokens (accounting_basis: provider_tokens). Use max=Nk_tokens."
         )
     elif grant_helps:
+        if above_grant:
+            message += (
+                "The main conversation has an approval, but the request is also above the 'max'"
+                " limit of that approval. "
+            )
         message += (
-            "Raise the limit in the TokenPakGuard settings, or write '[TPK: allow=15m]' in front"
-            " of a message in the main conversation. Then let the subagent try again. The"
-            " directive counts for subagents on the model of that conversation."
+            "Raise the limit in the TokenPakGuard settings, give the subagent a smaller task, or"
+            " write '[TPK: allow=15m]' in front of a message in the main conversation. Then let"
+            " the subagent try again. The directive counts for subagents on the model of that"
+            " conversation"
+            + (", and it replaces the approval with the 'max' limit." if above_grant else ".")
         )
     else:
         message += (

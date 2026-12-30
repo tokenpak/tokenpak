@@ -452,7 +452,9 @@ def _inbound_hold(
     subagent = _subagent(headers)
     key = scope_key(session_id, model, headers)
     hold = None if subagent else store.latest_hold(session_id, model=model, headers=headers)
-    turn = Turn() if subagent else read_turn(body)
+    # Limits and estimates in the text of a subagent count. A subagent of Claude Code
+    # keeps its own rule: only a directive in front of its text counts.
+    turn = Turn() if subagent and _claude_agent(headers) is not None else read_turn(body)
     parts = turn.parts
     question_key = ""
     if session_id and (turn.keys or turn.conversation):
@@ -462,7 +464,7 @@ def _inbound_hold(
             question_key += f":{turn.conversation}"
     asked_by: dict[str, bool] = {}
     count, readable = 0, True
-    if session_id and (len(parts) > 1 or hold is not None):
+    if session_id and not subagent and (len(parts) > 1 or hold is not None):
         try:
             count, asked_by = approvals.last_question(
                 scope_key(session_id, "", headers), key, turn, session_id, body, headers
@@ -560,6 +562,13 @@ def _inbound_hold(
                 limits = with_limits(limits, limits_of(part.tip, estimate=number == last))
         tip = with_limits(tip, limits)
         stripped = strip_turn(body, turn)
+    elif subagent and turn.newest:
+        # It has no question that tells an old text from a new one, so each limit counts.
+        for number, part in enumerate(parts):
+            limits = with_limits(limits, limits_of(part.tip, estimate=number == last))
+        if limits is not None:
+            tip = with_limits(tip, limits)
+            stripped = strip_turn(body, turn)
     elif (limits := limits_of(said, estimate=True)) is not None:
         # The newest text always limits the request, whichever text the directive is from
         # and also when that directive is used.
@@ -1971,7 +1980,7 @@ def _admit_final(
                 audit_event="estimate",
             )
 
-        grant_helps = False
+        grant_helps = above_grant = False
         if earlier_hold_expired and (
             decision.decision in ("allow", "warn") or decision.requires_approval
         ):
@@ -2001,6 +2010,8 @@ def _admit_final(
                     decision_str="allow",
                     projected_tokens=est.projected_input_tokens,
                 )
+            elif grant_helps:
+                above_grant = approvals.active(approval_key)
 
         # ── Allow / warn → forward
         if decision.decision in ("allow", "warn"):
@@ -2189,7 +2200,9 @@ def _admit_final(
             )
             return GuardOutcome(
                 kind="block",
-                response_body=build_block_subagent(decision, grant_helps, prior_count=prior_count)
+                response_body=build_block_subagent(
+                    decision, grant_helps, above_grant=above_grant, prior_count=prior_count
+                )
                 if subagent
                 else build_block_session_identity_unavailable(decision, prior_count=prior_count),
                 http_status=402,
@@ -2396,18 +2409,26 @@ def _question(pending: PendingRequest, body: bytes) -> str:
 _CODEX_SUBAGENTS = frozenset({"collab_spawn", "review"})
 
 
+def _claude_agent(headers: Optional[dict[str, str]]) -> Optional[str]:
+    """The agent id of Claude Code, or None without that header."""
+    for name, value in (headers or {}).items():
+        if str(name).lower() == "x-claude-code-agent-id":
+            return str(value).strip()
+    return None
+
+
 def _subagent(headers: Optional[dict[str, str]]) -> str:
     """The subagent in the user's session that Claude Code or Codex sends this request for, or "".
 
     The marker only takes rights away: such a request is never held and approves nothing.
     So it also counts without a usable thread, or with the thread of the main conversation.
     """
+    claude = _claude_agent(headers)
+    if claude is not None:
+        return claude
     codex = ""
     for name, value in (headers or {}).items():
-        lower = str(name).lower()
-        if lower == "x-claude-code-agent-id":
-            return str(value).strip()
-        if lower == "x-openai-subagent":
+        if str(name).lower() == "x-openai-subagent":
             kinds = {kind.strip().lower() for kind in str(value).split(",")}
             codex = codex or min(kinds & _CODEX_SUBAGENTS, default="")
     return codex and (thread_of(headers or {}) or codex)

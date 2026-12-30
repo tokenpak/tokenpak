@@ -210,4 +210,119 @@ def test_no_grant_helps_against_the_token_limit(client, monkeypatch):  # noqa: F
     assert ask(LEAD, "[TPK: allow=15m] go").status_code == 200
     error = _refused(ask(A, "Q", A))
     assert error["reason"] == "projected_tokens_exceeded" and "TPK:" not in error["message"]
+    assert "above the limit of 5000 tokens." in error["message"]
     assert "smaller task" in error["message"]
+
+
+@pytest.mark.parametrize("kind", ["codex_responses", "claude"])
+def test_the_text_names_the_limit_and_the_max_of_a_grant(client, kind):  # noqa: F811
+    post = _pair(client, kind)
+    first = _refused(post(A, "Q", A))["message"]
+    assert "above the limit of 5% of the context window." in first and "smaller task" in first
+    assert "'max'" not in first
+    assert post(LEAD, "[TPK: allow=session max=2k_tokens] go").status_code == 200
+    second = _refused(post(A, "Q", A))["message"]
+    assert "'max' limit of that approval" in second and "smaller task" in second
+    # What the text says helps: the new approval replaces the one with the limit.
+    assert post(LEAD, "[TPK: allow=15m] go on").status_code == 200
+    assert post(A, "Q", A).status_code == 200
+
+
+#: About 2,000 tokens. That is below the context limit and above ``max=1k_tokens``.
+LONG = "word " * 2_000
+LOW, HIGH, ASK = "[TPK: max=1k_tokens] go", "[TPK: max=900k_tokens] go", "[TPK: estimate=on] Hello."
+#: The user turn, one text for each block. Most are from the tests of a reply behind a directive.
+TURNS = [
+    *([first, last] for first in ("Hello.", LONG, "yes", "no") for last in (LOW, HIGH, ASK)),
+    *(
+        [first, last]
+        for first in (ALLOW, "[TPK: bypass] go", "[TPK: cancel]", "[TPK: cancel] go")
+        for last in (LOW, "[TPK: allow=once max=1k_tokens] go", ASK, "[TPK: estimate=on] yes")
+    ),
+    ["[TPK: estimate=on max=1k_tokens] go", "Hello."],
+    [LOW, "Hello."],
+    [LOW, HIGH],
+    [HIGH, LOW],
+    ["Hello.", LOW, "go on"],
+    ["Hello.", ASK, "go on"],
+    ["Hello.", "[TPK: max=$0.0001] go"],
+    ["Hello.", "[TPK: allow=15m max=1k_tokens] go"],
+    ["Hello.", "[TPK: estimate=on]"],
+    ["Hello.", "[TPK: max=1k_tokens]"],
+    ["Hello.", "[TPK: allow=15m]"],
+]
+
+
+def _turn(c: _Client, texts: list[str], split: bool, large: str = "", tool: bool = False) -> Any:
+    """A request with these texts in one message or in several, and maybe a tool result behind."""
+    body = c.body("", large)
+    responses = c.kind == "codex_responses"
+    items = body["input" if responses else "messages"]
+    items.pop()
+    blocks = [{"type": "input_text" if responses else "text", "text": text} for text in texts]
+    for group in [[block] for block in blocks] if split else [blocks]:
+        items.append(
+            {"role": "user", "content": group, **({"type": "message"} if responses else {})}
+        )
+    if tool:
+        items.append({"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"})
+        items.append({"type": "function_call_output", "call_id": "c1", "output": "done"})
+    return body
+
+
+@pytest.mark.parametrize("kind", CODEX)
+def test_an_estimate_and_a_limit_behind_the_first_text_count(client, kind):  # noqa: F811
+    c = client(kind)
+    asked = c.post(_turn(c, ["Hello.", ASK], False), _headers(c, A))
+    assert (asked.status_code, asked.headers.get("X-TokenPak-Guard")) == (200, "estimate")
+    error = _error(c.post(_turn(c, [LONG, LOW], False), _headers(c, A)))
+    assert error["reason"] == "projected_exceeds_tip_ceiling" and error["pending_id"] is None
+    assert (c.sent, c.status()) == ([], {})
+
+
+@pytest.mark.parametrize("kind", CODEX)
+@pytest.mark.parametrize("split", [False, True], ids=["merged", "separate"])
+@pytest.mark.parametrize("asked", [False, True], ids=["first", "after_a_question"])
+def test_no_limit_is_less_strict_than_without_the_marker(client, kind, split, asked):  # noqa: F811
+    """The same requests, in sessions of their own, from a thread with and without the marker.
+
+    After a question, a grant of the lead releases the context limit. Then only the limits
+    in the text can stop the request, also those between the question and the newest text.
+    """
+    c = client(kind)
+
+    def results(name: str, marker: list[tuple[str, str]], texts: list[str], **more: Any) -> Any:
+        headers = [("session-id", name), ("thread-id", name + "-agent"), *marker]
+        if asked:
+            more["large"] = name
+            _error(c.post(_turn(c, ["Question."], split, large=name), headers))
+            lead = [("session-id", name), ("thread-id", name)]
+            assert c.post(c.body("[TPK: allow=15m] go"), lead).status_code == 200
+        first = ["Question."] if asked else []
+        before = len(c.sent)
+        response = c.post(_turn(c, [*first, *texts], split, **more), headers)
+        guard = response.headers.get("X-TokenPak-Guard")
+        return response.status_code, guard == "estimate", c.sent[before:]
+
+    refused = estimates = 0
+    for number, texts in enumerate(TURNS):
+        for size, more in {
+            "small": {},
+            "long": {"tool": kind == "codex_responses" and number % 2 == 1},
+            "large": {"large": "other"},
+        }.items():
+            if asked and size != "small":
+                continue  # The question itself is large.
+            turn = [LONG, *texts] if size == "long" else texts
+            plain = results(f"p{number}{size}", [], turn, **more)
+            marked = results(f"m{number}{size}", [(MARK, "collab_spawn")], turn, **more)
+            # A hold also refuses a request that it cannot connect with its question.
+            low = any("max=1k" in text or "max=$" in text for text in texts)
+            limited = plain[0] == 402 and (low or not asked)
+            if limited or plain[1]:
+                assert marked[:2] == plain[:2], (size, texts)
+                assert marked[2] == [], (size, texts)
+            refused += limited
+            estimates += plain[1]
+    assert refused >= 10 and estimates > 10
+    assert not any(name.startswith("m") for name in c.rig.rows("pending_requests", "session_id"))
