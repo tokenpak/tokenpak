@@ -440,8 +440,6 @@ def create_app(
         days: int = Query(30, ge=1, description="Number of days to include"),
     ) -> Response:
         """Return aggregate summary statistics. Cached 5 min per filter combo."""
-        import json as _json_s
-
         try:
             filters = parse_filter(filter)
             ck = cache_key("summary", days, filters, prefix="kpi")
@@ -470,7 +468,7 @@ def create_app(
                 "by_agent": [_redact_export_row(row) for row in result.get("by_agent", [])],
                 "period_days": days,
             }
-            body = _json_s.dumps({"status": "ok", "summary": payload})
+            body = _json_output.dumps({"status": "ok", "summary": payload})
             _cache.set(ck, body, ttl=TTL_SUMMARY)
             return Response(
                 content=body,
@@ -506,7 +504,12 @@ def create_app(
                     since_ts=since,
                 ),
             )
-            return {"status": "ok", "metric": metric, "interval": interval, "data": result}
+            return {
+                "status": "ok",
+                "metric": metric,
+                "interval": interval,
+                "data": _json_output.finite_or_none(result),
+            }
         except HTTPException:
             raise
         except Exception as e:
@@ -1143,7 +1146,7 @@ def create_app(
 
         insight_list = await loop.run_in_executor(_executor, _run)
         return {
-            "insights": insight_list,
+            "insights": _json_output.finite_or_none(insight_list),
             "days": days,
             "count": len(insight_list),
             "generated_at": __import__("datetime")
@@ -1191,7 +1194,7 @@ def create_app(
             _re.ensure_tables()
             loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(_executor, lambda: _re.check_consistency(days=days))
-            return result
+            return {key: _json_output.finite_or_none(value) for key, value in result.items()}
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e))
 

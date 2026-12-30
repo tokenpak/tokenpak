@@ -13,6 +13,7 @@ except ImportError:
     APIRouter = None  # type: ignore[misc, assignment]  # reassigns the imported FastAPI class name to None as the optional-dependency fallback
     Query = None  # type: ignore[assignment]  # reassigns the imported FastAPI symbol to None as the optional-dependency fallback
 
+from tokenpak import _json_output
 from tokenpak.telemetry.query_dsl import (
     get_cost_summary,
     get_daily_trend,
@@ -33,8 +34,11 @@ def _get_db_path():
 
 def _to_json(obj):
     if isinstance(obj, list):
-        return [asdict(i) if hasattr(i, "__dataclass_fields__") else i for i in obj]
-    return asdict(obj) if hasattr(obj, "__dataclass_fields__") else obj
+        obj = [asdict(i) if hasattr(i, "__dataclass_fields__") else i for i in obj]
+    elif hasattr(obj, "__dataclass_fields__"):
+        obj = asdict(obj)
+    # A total that is too large is infinity. JSON has no such number.
+    return _json_output.finite_or_none(obj)
 
 
 if FASTAPI_AVAILABLE:
@@ -108,29 +112,33 @@ if FASTAPI_AVAILABLE:
         from tokenpak.telemetry.milestones import get_savings_summary
 
         s = get_savings_summary(db_path=_get_db_path())
-        return {
-            "lifetime_savings": s.lifetime_savings,
-            "savings_30d": s.savings_30d,
-            "savings_7d": s.savings_7d,
-            "trend_pct": s.trend_pct,
-            "efficiency_score": s.efficiency_score,
-            "compression_pct": s.compression_pct,
-            "total_requests": s.total_requests,
-        }
+        return _to_json(
+            {
+                "lifetime_savings": s.lifetime_savings,
+                "savings_30d": s.savings_30d,
+                "savings_7d": s.savings_7d,
+                "trend_pct": s.trend_pct,
+                "efficiency_score": s.efficiency_score,
+                "compression_pct": s.compression_pct,
+                "total_requests": s.total_requests,
+            }
+        )
 
     @router.get("/savings/history")
     def api_savings_history(days: int = Query(default=90, ge=1, le=365)):
         """Daily savings + cumulative sum for chart rendering."""
         from tokenpak.telemetry.milestones import get_savings_history
 
-        return [
-            {
-                "date": p.date,
-                "daily_savings": p.daily_savings,
-                "cumulative_savings": p.cumulative_savings,
-            }
-            for p in get_savings_history(db_path=_get_db_path(), days=days)
-        ]
+        return _to_json(
+            [
+                {
+                    "date": p.date,
+                    "daily_savings": p.daily_savings,
+                    "cumulative_savings": p.cumulative_savings,
+                }
+                for p in get_savings_history(db_path=_get_db_path(), days=days)
+            ]
+        )
 
     @router.get("/milestones")
     def api_milestones(all: bool = Query(default=False)):

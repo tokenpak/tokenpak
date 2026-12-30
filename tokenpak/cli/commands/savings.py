@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import sys
 
+from tokenpak.core._ledger_sum import sum_sql
+
 _DEPRECATION_NOTICE = """\
 ⚠️  `tokenpak savings` is deprecated.
     All savings data is now shown in `tokenpak status` (default view).
@@ -93,6 +95,10 @@ def _period_to_days(period: str) -> int:
     return 1
 
 
+#: The tokens of a request after compression.
+_SENT = "CASE WHEN compressed_tokens > 0 THEN compressed_tokens ELSE input_tokens END"
+
+
 def _query_savings(period: str = "24h", model: str | None = None) -> dict:
     """Return aggregate savings summary from the monitor database."""
     path = _MONITOR_DB
@@ -117,10 +123,8 @@ def _query_savings(period: str = "24h", model: str | None = None) -> dict:
                 COALESCE(AVG(CASE WHEN compressed_tokens > 0
                                   THEN compressed_tokens
                                   ELSE input_tokens END), 0) AS avg_compressed_tokens,
-                COALESCE(SUM(input_tokens), 0) AS total_raw,
-                COALESCE(SUM(CASE WHEN compressed_tokens > 0
-                                  THEN compressed_tokens
-                                  ELSE input_tokens END), 0) AS total_compressed
+                {sum_sql("input_tokens")} AS total_raw,
+                {sum_sql(_SENT)} AS total_compressed
             FROM requests {where}
         """
         row = con.execute(sql, params).fetchone()
@@ -159,21 +163,16 @@ def _query_by_model(period: str = "24h", db_path: str = "") -> list:
 
         con = connect_readonly(path)
         con.row_factory = _sqlite3.Row
-        sql = """
+        raw, sent = sum_sql("input_tokens", "NULL"), sum_sql(_SENT, "NULL")
+        sql = f"""
             SELECT model,
                    COUNT(*) AS requests,
                    AVG(input_tokens) AS avg_raw_tokens,
                    AVG(CASE WHEN compressed_tokens > 0
                              THEN compressed_tokens
                              ELSE input_tokens END) AS avg_compressed_tokens,
-                   SUM(input_tokens) - SUM(CASE WHEN compressed_tokens > 0
-                                                THEN compressed_tokens
-                                                ELSE input_tokens END) AS tokens_saved_total,
-                   CASE WHEN SUM(input_tokens) > 0
-                        THEN (SUM(input_tokens) - SUM(CASE WHEN compressed_tokens > 0
-                                                           THEN compressed_tokens
-                                                           ELSE input_tokens END))
-                             * 100.0 / SUM(input_tokens)
+                   {raw} - {sent} AS tokens_saved_total,
+                   CASE WHEN {raw} > 0 THEN ({raw} - {sent}) * 100.0 / {raw}
                         ELSE 0.0 END AS reduction_pct
             FROM requests
             WHERE date(timestamp) >= date('now', 'localtime', ?)

@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core._usage_facts import ORIGINS, origin_sql
 from tokenpak.telemetry._sqlite_uri import connect_readonly
 
@@ -72,7 +73,7 @@ def _get_cache_stats_by_window(hours: int = 24, db_path: Optional[str] = None) -
             # A row of an old database, without an origin, counts as 'unknown'.
             columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
             by_origin = ", ".join(
-                f"COALESCE(SUM(CASE WHEN origin = '{origin}' THEN cache_read_tokens ELSE 0 END), 0)"
+                sum_sql(f"CASE WHEN origin = '{origin}' THEN cache_read_tokens ELSE 0 END")
                 for origin in ORIGINS
             )
             # Every cache read is observed. Only a marker of the proxy makes it a hit
@@ -83,8 +84,8 @@ def _get_cache_stats_by_window(hours: int = 24, db_path: Optional[str] = None) -
                     COUNT(*),
                     COALESCE(SUM(cache_read_tokens > 0), 0),
                     COALESCE(SUM(origin = 'proxy' AND cache_read_tokens > 0), 0),
-                    COALESCE(SUM(cache_read_tokens), 0),
-                    COALESCE(SUM(cache_creation_tokens), 0),
+                    {sum_sql("cache_read_tokens")},
+                    {sum_sql("cache_creation_tokens")},
                     {by_origin}
                 FROM (
                     SELECT cache_read_tokens, cache_creation_tokens,

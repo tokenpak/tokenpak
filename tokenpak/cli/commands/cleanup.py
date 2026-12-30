@@ -534,7 +534,7 @@ def _may_contain_pending_requests(db_path: Path) -> tuple[bool, Optional[str]]:
         return False, "it has a -wal file without its -shm file"
 
     try:
-        uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
+        uri = _paths.sqlite_uri(db_path, "mode=ro&immutable=1")
         with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
             row = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_requests'"

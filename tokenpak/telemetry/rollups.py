@@ -33,6 +33,7 @@ from datetime import date as Date
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.telemetry.storage import TelemetryDB
 
 # ---------------------------------------------------------------------------
@@ -236,11 +237,11 @@ class RollupEngine:
 
         # Choose aggregation based on metric
         if metric == "cost":
-            agg = "COALESCE(SUM(c.cost_total), 0)"
+            agg = sum_sql("c.cost_total")
         elif metric == "savings":
-            agg = "COALESCE(SUM(c.savings_total), 0)"
+            agg = sum_sql("c.savings_total")
         elif metric == "tokens":
-            agg = "COALESCE(SUM(u.input_billed + u.output_billed), 0)"
+            agg = sum_sql("u.input_billed + u.output_billed")
         else:  # requests
             agg = "COUNT(DISTINCT e.trace_id)"
 
@@ -302,7 +303,7 @@ class RollupEngine:
         where = " AND ".join(conditions)
 
         sql = f"""
-        SELECT date as bucket, SUM({col}) as value
+        SELECT date as bucket, {sum_sql(col, "NULL")} as value
         FROM {table}
         WHERE {where}
         GROUP BY date
@@ -330,12 +331,12 @@ class RollupEngine:
 
         # Total across all dimensions
         cur.execute(
-            """
+            f"""
             SELECT
                 SUM(total_requests) as total_requests,
-                SUM(total_tokens) as total_tokens,
-                SUM(total_cost) as total_cost,
-                SUM(total_savings) as total_savings,
+                {sum_sql("total_tokens")} as total_tokens,
+                {sum_sql("total_cost")} as total_cost,
+                {sum_sql("total_savings")} as total_savings,
                 CASE WHEN SUM(total_requests) > 0
                     THEN SUM(avg_raw_tokens * total_requests) / SUM(total_requests)
                     ELSE 0 END as avg_raw_tokens,
@@ -363,9 +364,10 @@ class RollupEngine:
 
         # By provider
         cur.execute(
-            """
+            f"""
             SELECT provider, SUM(total_requests) as requests,
-                   SUM(total_cost) as cost, SUM(total_savings) as savings,
+                   {sum_sql("total_cost", "NULL")} as cost,
+                   {sum_sql("total_savings", "NULL")} as savings,
                    CASE WHEN SUM(total_requests) > 0
                        THEN SUM(avg_raw_tokens * total_requests) / SUM(total_requests)
                        ELSE 0 END as avg_raw_tokens,
@@ -386,9 +388,10 @@ class RollupEngine:
 
         # By model
         cur.execute(
-            """
+            f"""
             SELECT model, SUM(total_requests) as requests,
-                   SUM(total_cost) as cost, SUM(total_savings) as savings,
+                   {sum_sql("total_cost", "NULL")} as cost,
+                   {sum_sql("total_savings", "NULL")} as savings,
                    CASE WHEN SUM(total_requests) > 0
                        THEN SUM(avg_raw_tokens * total_requests) / SUM(total_requests)
                        ELSE 0 END as avg_raw_tokens,
@@ -410,9 +413,10 @@ class RollupEngine:
 
         # By agent
         cur.execute(
-            """
+            f"""
             SELECT agent_id, SUM(total_requests) as requests,
-                   SUM(total_cost) as cost, SUM(total_savings) as savings,
+                   {sum_sql("total_cost", "NULL")} as cost,
+                   {sum_sql("total_savings", "NULL")} as savings,
                    CASE WHEN SUM(total_requests) > 0
                        THEN SUM(avg_raw_tokens * total_requests) / SUM(total_requests)
                        ELSE 0 END as avg_raw_tokens,
@@ -469,10 +473,10 @@ class RollupEngine:
         cutoff = _now() - days * 86400
         cur = self._conn.cursor()
         cur.execute(
-            """
-            SELECT COALESCE(SUM(c.cost_input),0), COALESCE(SUM(c.cost_output),0),
-                   COALESCE(SUM(c.cost_cache_read),0), COALESCE(SUM(c.cost_cache_write),0),
-                   COALESCE(SUM(c.cost_total),0)
+            f"""
+            SELECT {sum_sql("c.cost_input")}, {sum_sql("c.cost_output")},
+                   {sum_sql("c.cost_cache_read")}, {sum_sql("c.cost_cache_write")},
+                   {sum_sql("c.cost_total")}
             FROM tp_costs c JOIN tp_events e ON c.trace_id=e.trace_id
             WHERE e.ts >= ? AND e.event_type='request'
         """,
@@ -492,8 +496,8 @@ class RollupEngine:
         cutoff = _now() - days * 86400
         cur = self._conn.cursor()
         cur.execute(
-            """
-            SELECT COALESCE(SUM(u.cache_read),0), COALESCE(SUM(u.input_billed),0)
+            f"""
+            SELECT {sum_sql("u.cache_read")}, {sum_sql("u.input_billed")}
             FROM tp_usage u JOIN tp_events e ON u.trace_id=e.trace_id
             WHERE e.ts >= ? AND e.event_type='request'
         """,
@@ -531,9 +535,9 @@ class RollupEngine:
                     strftime('%Y-%m-%d', datetime(e.ts, 'unixepoch')) as date,
                     e.{group_field},
                     COUNT(DISTINCT e.trace_id),
-                    COALESCE(SUM(u.input_billed + u.output_billed), 0),
-                    COALESCE(SUM(c.cost_total), 0),
-                    COALESCE(SUM(c.savings_total), 0),
+                    {sum_sql("u.input_billed + u.output_billed")},
+                    {sum_sql("c.cost_total")},
+                    {sum_sql("c.savings_total")},
                     COALESCE(AVG(s.tokens_raw), 0),
                     COALESCE(AVG(s.tokens_after_tp), 0),
                     COALESCE(AVG(c.cost_total), 0)
@@ -557,7 +561,7 @@ class RollupEngine:
         cur = self._conn.cursor()
         cur.execute("DELETE FROM tp_rollup_daily_model WHERE date LIKE ?", (f"{date_str}T%",))
         cur.execute(
-            """
+            f"""
             INSERT INTO tp_rollup_daily_model
                 (date, model, total_requests, total_tokens,
                  total_cost, total_savings, avg_raw_tokens, avg_final_tokens, avg_cost)
@@ -565,9 +569,9 @@ class RollupEngine:
                 strftime('%Y-%m-%dT%H:00:00', datetime(e.ts, 'unixepoch')) as date,
                 e.model,
                 COUNT(DISTINCT e.trace_id),
-                COALESCE(SUM(u.input_billed + u.output_billed), 0),
-                COALESCE(SUM(c.cost_total), 0),
-                COALESCE(SUM(c.savings_total), 0),
+                {sum_sql("u.input_billed + u.output_billed")},
+                {sum_sql("c.cost_total")},
+                {sum_sql("c.savings_total")},
                 COALESCE(AVG(s.tokens_raw), 0),
                 COALESCE(AVG(s.tokens_after_tp), 0),
                 COALESCE(AVG(c.cost_total), 0)
@@ -606,14 +610,14 @@ class RollupEngine:
         cutoff_date = (_dt.now(tz=_tz.utc) - _td(days=days)).strftime("%Y-%m-%d")
         cur = self._conn.cursor()
         cur.execute(
-            "SELECT COUNT(DISTINCT e.trace_id), COALESCE(SUM(c.cost_total),0) "
+            f"SELECT COUNT(DISTINCT e.trace_id), {sum_sql('c.cost_total')} "
             "FROM tp_events e LEFT JOIN tp_costs c ON e.trace_id = c.trace_id "
             "WHERE strftime('%Y-%m-%d', datetime(e.ts,'unixepoch')) >= ?",
             (cutoff_date,),
         )
         raw_req, raw_cost = cur.fetchone()
         cur.execute(
-            "SELECT COALESCE(SUM(total_requests),0), COALESCE(SUM(total_cost),0) "
+            f"SELECT {sum_sql('total_requests')}, {sum_sql('total_cost')} "
             "FROM tp_rollup_daily_provider WHERE date >= ?",
             (cutoff_date,),
         )

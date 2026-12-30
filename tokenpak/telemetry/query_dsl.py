@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tokenpak.core._ledger_rows import ANSWERED
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core._usage_facts import removed_sql
 from tokenpak.models import detect_provider
 from tokenpak.telemetry.pricing_rates import get_rates
@@ -265,13 +266,13 @@ def get_cost_summary(db_path: str | Path | None = None, days: int = 30) -> CostS
         cur = conn.cursor()
         try:
             cur.execute(
-                "SELECT COALESCE(SUM(estimated_cost),0) FROM requests "
+                f"SELECT {sum_sql('estimated_cost')} FROM requests "
                 f"WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED}",
                 window,
             )
             total = cur.fetchone()[0] or 0.0
             cur.execute(
-                "SELECT model, COALESCE(SUM(estimated_cost),0) as cost FROM requests "
+                f"SELECT model, {sum_sql('estimated_cost')} as cost FROM requests "
                 f"WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} GROUP BY model",
                 window,
             )
@@ -281,7 +282,7 @@ def get_cost_summary(db_path: str | Path | None = None, days: int = 30) -> CostS
                 provider = detect_provider(model)
                 by_provider[provider] = by_provider.get(provider, 0.0) + cost
             cur.execute(
-                "SELECT DATE(timestamp) as d, COALESCE(SUM(estimated_cost),0) as cost "
+                f"SELECT DATE(timestamp) as d, {sum_sql('estimated_cost')} as cost "
                 f"FROM requests WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} "
                 "GROUP BY d ORDER BY d",
                 window,
@@ -325,8 +326,8 @@ def get_model_usage(
             latency = "AVG(latency_ms)" if "latency_ms" in columns else "NULL"
             cur.execute(
                 "SELECT model, COUNT(*) as cnt, "
-                "COALESCE(SUM(input_tokens),0) as inp, "
-                "COALESCE(SUM(output_tokens),0) as outp, "
+                f"{sum_sql('input_tokens')} as inp, "
+                f"{sum_sql('output_tokens')} as outp, "
                 f"{latency} as avg_latency "
                 f"FROM requests WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} "
                 "GROUP BY model ORDER BY cnt DESC, model",
@@ -421,7 +422,7 @@ def _savings_totals(conn: sqlite3.Connection, window: tuple[str, str]) -> _Savin
     output = "output_tokens" if "output_tokens" in columns else "NULL"
     sql = f"""SELECT model, COUNT(*) AS observations,
                     COUNT(CASE WHEN priced THEN 1 END) AS priced_observations,
-                    COALESCE(SUM(CASE WHEN priced THEN estimated_cost END), 0) AS actual_cost,
+                    {sum_sql("CASE WHEN priced THEN estimated_cost END")} AS actual_cost,
                     SUM(CASE WHEN typeof(input_tokens) = 'integer' AND input_tokens > 0
                           THEN input_tokens ELSE 0 END) AS total_input,
                     SUM(CASE WHEN typeof(output_tokens) = 'integer' AND output_tokens > 0
@@ -608,7 +609,7 @@ def get_model_compression_breakdown(
                 "SELECT model, COUNT(*) as req_count, "
                 "COALESCE(AVG(input_tokens + compressed_tokens),0) as avg_raw, "
                 "COALESCE(AVG(input_tokens),0) as avg_final, "
-                f"COALESCE(SUM({removed_sql(columns)}),0) as tokens_saved "
+                f"{sum_sql(removed_sql(columns))} as tokens_saved "
                 f"FROM requests WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} "
                 "AND model IS NOT NULL AND model != '' "
                 "GROUP BY model ORDER BY tokens_saved DESC",
@@ -656,9 +657,9 @@ def get_daily_trend(db_path: str | Path | None = None, days: int = 30) -> list[D
         try:
             cur.execute(
                 "SELECT DATE(timestamp) as d, "
-                "COALESCE(SUM(estimated_cost),0) as cost, "
-                "COALESCE(SUM(input_tokens),0) as inp, "
-                "COALESCE(SUM(output_tokens),0) as outp, "
+                f"{sum_sql('estimated_cost')} as cost, "
+                f"{sum_sql('input_tokens')} as inp, "
+                f"{sum_sql('output_tokens')} as outp, "
                 "COUNT(*) as cnt "
                 f"FROM requests WHERE timestamp >= ? AND timestamp < ? AND {ANSWERED} "
                 "GROUP BY d ORDER BY d",

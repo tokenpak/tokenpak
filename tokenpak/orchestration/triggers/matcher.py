@@ -36,7 +36,7 @@ def match_event(pattern: str, event: str) -> bool:
     m = re.match(r"cost:daily>(\d+(?:\.\d+)?)", pattern)
     if m:
         threshold = float(m.group(1))
-        em = re.match(r"cost:daily>(\d+(?:\.\d+)?)", event)
+        em = re.match(r"cost:daily>(\d+(?:\.\d+)?|inf)", event)
         if em:
             return float(em.group(1)) >= threshold
 

@@ -32,6 +32,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
+from tokenpak.core._ledger_sum import sum_sql, total_sql
 from tokenpak.telemetry._budget_settings import (
     decimal_total,
     read_settings,
@@ -345,7 +346,7 @@ class BudgetTracker:
 
     def total_spent(self, period: str = "daily") -> float:
         """Sum today, the last seven calendar days, month to date, or all time."""
-        query = "SELECT COALESCE(SUM(cost_usd), 0) FROM tp_spend"
+        query = f"SELECT {total_sql('cost_usd')} FROM tp_spend"
         condition, params = self._period_filter(period)
         if condition:
             query += " WHERE " + condition
@@ -363,7 +364,7 @@ class BudgetTracker:
         total = 0.0
         amounts: list[object] = []
         for row in self._conn().execute(
-            f"SELECT 1, COALESCE(SUM(cost_usd), 0) FROM tp_spend{where} "
+            f"SELECT 1, {total_sql('cost_usd')} FROM tp_spend{where} "
             f"UNION ALL SELECT 0, CAST(cost_usd AS REAL) FROM tp_spend{where}",
             params * 2,
         ):
@@ -466,9 +467,9 @@ class BudgetTracker:
                 f"""
             SELECT model,
                    COUNT(*) AS requests,
-                   SUM(tokens_input) AS tokens_input,
-                   SUM(tokens_output) AS tokens_output,
-                   SUM(cost_usd) AS cost_usd
+                   {sum_sql("tokens_input", "NULL")} AS tokens_input,
+                   {sum_sql("tokens_output", "NULL")} AS tokens_output,
+                   {sum_sql("cost_usd", "NULL")} AS cost_usd
             FROM tp_spend {where}
             GROUP BY model
             ORDER BY cost_usd DESC

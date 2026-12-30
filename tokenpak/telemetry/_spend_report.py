@@ -242,7 +242,7 @@ def spend_view(
         for source, path in stores:
             if path is None or not path.is_file():
                 continue
-            conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)
+            conn = sqlite3.connect(_paths.sqlite_uri(path, "mode=ro"), uri=True, timeout=1)
             stack.callback(conn.close)
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN")

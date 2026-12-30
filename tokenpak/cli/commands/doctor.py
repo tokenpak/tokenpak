@@ -36,8 +36,10 @@ from os import PathLike
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
+from tokenpak._paths import sqlite_uri
 from tokenpak.cli.cli_doctor import _vault_index_block_count
 from tokenpak.core._ledger_rows import answered_only
+from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core._usage_facts import removed_sql
 from tokenpak.core.runtime._proxy_port import SavedPortError, checked_port, saved_port
 
@@ -1278,7 +1280,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) FROM requests")
             row_count = cur.fetchone()[0]
@@ -1310,7 +1312,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"
@@ -1360,7 +1362,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='budget_alerts'"
@@ -1579,7 +1581,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT COUNT(*) FROM (  SELECT id FROM requests ORDER BY id DESC LIMIT 100)"
@@ -1644,16 +1646,16 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             columns = {str(r[1]).lower() for r in cur.execute("PRAGMA table_info(requests)")}
             cur.execute(
                 "SELECT "
                 "  COUNT(*) as total, "
-                "  SUM(input_tokens) as total_input, "
-                "  SUM(input_tokens - removed) as total_sent, "
-                "  SUM(removed) as tokens_saved, "
-                "  SUM(estimated_cost) as total_cost "
+                f"  {sum_sql('input_tokens', 'NULL')} as total_input, "
+                f"  {sum_sql('input_tokens - removed', 'NULL')} as total_sent, "
+                f"  {sum_sql('removed', 'NULL')} as tokens_saved, "
+                f"  {sum_sql('estimated_cost', 'NULL')} as total_cost "
                 "FROM ("
                 f"  SELECT input_tokens, {removed_sql(columns)} AS removed, estimated_cost "
                 "  FROM requests "
@@ -1666,6 +1668,8 @@ def run_doctor(
             conn.close()
             if row and row[0] and row[0] > 0:
                 total, total_input, total_sent, tokens_saved, total_cost = row
+                if math.inf in row:
+                    raise ValueError("a total is too large")
                 tokens_saved = tokens_saved or 0
                 total_input = total_input or 0
                 pct_saved = (tokens_saved / total_input * 100) if total_input > 0 else 0

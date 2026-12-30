@@ -266,7 +266,7 @@ def _worth_a_rewrite(total: int, free: int) -> bool:
 
 
 def _open_to_read(path: Path, options: str = "") -> sqlite3.Connection:
-    where = f"{path.absolute().as_uri()}?mode=ro{options}"
+    where = _paths.sqlite_uri(path, f"mode=ro{options}")
     return sqlite3.connect(where, uri=True, timeout=_LOCK_WAIT_S)
 
 
@@ -480,7 +480,7 @@ def _maintenance_lock(path: Path) -> Iterator[sqlite3.Connection]:
     Raise :class:`InUse` if another program has it open. A program that comes later
     waits for its own time limit and then gets "locked".
     """
-    where = f"{path.absolute().as_uri()}?mode=rw"
+    where = _paths.sqlite_uri(path, "mode=rw")
     connection = sqlite3.connect(where, uri=True, timeout=_LOCK_WAIT_S, isolation_level=None)
     with closing(connection):
         connection.execute("PRAGMA locking_mode=EXCLUSIVE")

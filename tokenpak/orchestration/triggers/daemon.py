@@ -11,6 +11,8 @@ import threading
 import time
 from typing import Dict, List, Optional
 
+from tokenpak.core._ledger_sum import total_sql
+
 from .matcher import match_event
 from .store import Trigger, TriggerStore
 
@@ -175,7 +177,7 @@ class TriggerDaemon:
         try:
             conn = sqlite3.connect(str(db_path))
             cur = conn.execute(
-                "SELECT COALESCE(SUM(cost_saved),0) FROM tp_requests WHERE date(timestamp)=date('now')"
+                f"SELECT {total_sql('cost_saved')} FROM tp_requests WHERE date(timestamp)=date('now')"
             )
             daily_cost = float(cur.fetchone()[0] or 0)
             conn.close()

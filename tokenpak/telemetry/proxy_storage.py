@@ -7,6 +7,8 @@ import threading
 from datetime import datetime
 from typing import Any, Optional, cast
 
+from tokenpak.core._ledger_sum import sum_sql
+
 from .proxy_collector import RequestStats, SessionStats
 
 _DDL = """
@@ -116,13 +118,13 @@ class TelemetryStorage:
     def lifetime_totals(self) -> dict[str, Any]:
         """Return all-time aggregates across persisted sessions."""
         conn = self._conn()
-        row = conn.execute("""
+        row = conn.execute(f"""
             SELECT
                 COUNT(*) AS sessions,
-                COALESCE(SUM(requests), 0) AS total_requests,
-                COALESCE(SUM(tokens_raw), 0) AS total_tokens_raw,
-                COALESCE(SUM(tokens_saved), 0) AS total_tokens_saved,
-                COALESCE(SUM(cost_saved), 0.0) AS total_cost_saved
+                {sum_sql("requests")} AS total_requests,
+                {sum_sql("tokens_raw")} AS total_tokens_raw,
+                {sum_sql("tokens_saved")} AS total_tokens_saved,
+                {sum_sql("cost_saved", "0.0")} AS total_cost_saved
             FROM tp_sessions
             """).fetchone()
         return dict(row) if row else {}

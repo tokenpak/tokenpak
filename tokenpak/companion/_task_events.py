@@ -203,7 +203,7 @@ def _transaction(
         if not resolved.is_file():
             raise MailboxUnavailableError("Established mailbox store unavailable")
         try:
-            uri = f"{resolved.as_uri()}?mode=rw"
+            uri = _paths.sqlite_uri(resolved, "mode=rw")
             conn = _sqlite.connect(uri, wait_ms=1000, uri=True, wal=wal)
         except sqlite3.DatabaseError as error:
             if _is_busy_or_locked(error):
