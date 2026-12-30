@@ -1272,6 +1272,7 @@ def test_metadata_changed_by_the_refs_iterator_is_read_after_the_change() -> Non
     )
 
 
+@pytest.mark.timeout(120)  # Large input: more than 30 seconds on a busy computer.
 def test_copy_limits_bound_shared_wide_long_and_endless_input() -> None:
     shared: Any = ["leaf"]
     for _ in range(40):

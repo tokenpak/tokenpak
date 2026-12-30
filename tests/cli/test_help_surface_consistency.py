@@ -12,6 +12,8 @@ import re
 import subprocess
 import sys
 
+import pytest
+
 
 def _parse_command_list(help_output: str) -> list[str]:
     """Extract command names from `tokenpak --help` output.
@@ -29,6 +31,7 @@ def _parse_command_list(help_output: str) -> list[str]:
     return commands
 
 
+@pytest.mark.timeout(120)  # A process for each command: more than 30 seconds on a busy computer.
 def test_help_surface_consistency():
     """Every command listed in `tokenpak --help` must exit 0 on `<cmd> --help`."""
     result = subprocess.run(

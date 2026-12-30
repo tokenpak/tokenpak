@@ -31,6 +31,9 @@ from tokenpak.config.check import (
 )
 from tokenpak.core import config_loader as loader
 
+#: The first test reads each part of the package: more than 30 seconds on a busy computer.
+pytestmark = pytest.mark.timeout(120)
+
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):

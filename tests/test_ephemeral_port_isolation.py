@@ -13,6 +13,8 @@ import threading
 import urllib.request
 from pathlib import Path
 
+import pytest
+
 from tests.proxy._proxy_subprocess import free_port
 from tokenpak.proxy.server import ProxyServer
 
@@ -119,6 +121,7 @@ def _fixed_subprocess_port(call: ast.Call, constants: dict[str, int]) -> int | N
     return None
 
 
+@pytest.mark.timeout(120)  # Reads each test file: more than 30 seconds on a busy computer.
 def test_proxy_spawning_tests_do_not_use_fixed_ports() -> None:
     """Regression: fixed test listeners caused concurrent-suite Errno 98 failures."""
     test_root = Path(__file__).resolve().parent

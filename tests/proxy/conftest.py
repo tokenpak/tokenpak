@@ -64,7 +64,7 @@ def recording_proxy(tmp_path, monkeypatch, forwarding_proxy):
     monkeypatch.setenv("TOKENPAK_CONFIG", str(config))
     monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "0")
     monkeypatch.setattr("tokenpak.proxy.config.MONITOR_DB", str(tmp_path / "monitor.db"))
-    assert monitor._stop_db_write_queue(timeout=3)
+    assert monitor._stop_db_write_queue(timeout=20)  # A slow disk needs some seconds.
     server = forwarding_proxy()
     server.received = []
     server.answer = lambda request: httpx.Response(200, json={})

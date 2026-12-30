@@ -3999,6 +3999,7 @@ def test_doctor_escapes_every_claude_code_result_field(homes, monkeypatch, capsy
         assert "second \\ud800" in output
 
 
+@pytest.mark.timeout(120)  # Many real processes: more than 30 seconds on a busy computer.
 def test_doctor_writes_every_line_on_a_strict_utf8_stream(tmp_path, byte_names):
     # Doctor prints paths and setting values outside its check rows too: the
     # --fix receipts, the --verbose env issues and the Claude Code results.

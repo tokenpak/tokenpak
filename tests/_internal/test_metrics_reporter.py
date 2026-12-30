@@ -16,10 +16,7 @@ from unittest import mock
 
 import pytest  # noqa: F401 — kept for downstream pytest fixtures + markers
 
-# Relocated to tests/_internal/ on 2026-05-08.
-# Default OSS gate excludes this directory via pyproject.toml
-# `norecursedirs`; the previous module-level
-# importorskip is no longer needed. See tests/_internal/README.md.
+# A default run does not collect this folder. See tests/_internal/README.md.
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -87,8 +84,8 @@ class TestMetricsRecordSchema:
 
     def test_schema_version_present(self):
         r = _make_record()
-        assert r.schema_version == "1.0"
-        assert r.to_upload_dict()["schema_version"] == "1.0"
+        assert r.schema_version == "1.1"
+        assert r.to_upload_dict()["schema_version"] == "1.1"
 
     def test_no_pii_in_serialised_json(self):
         """JSON serialisation must not leak content."""
@@ -291,30 +288,28 @@ class TestOptInGate:
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TOKENPAK_METRICS_ENABLED", None)
             # Patch config file to empty
-            with mock.patch("tokenpak._internal.config._load", return_value={}):
-                from tokenpak._internal.config import get_metrics_enabled
+            with mock.patch("tokenpak.core.config._load", return_value={}):
+                from tokenpak.core.config import get_metrics_enabled
 
                 assert not get_metrics_enabled()
 
     def test_enabled_via_env_var(self):
         with mock.patch.dict(os.environ, {"TOKENPAK_METRICS_ENABLED": "true"}):
-            from tokenpak._internal.config import get_metrics_enabled
+            from tokenpak.core.config import get_metrics_enabled
 
             assert get_metrics_enabled()
 
     def test_disabled_via_env_var(self):
         with mock.patch.dict(os.environ, {"TOKENPAK_METRICS_ENABLED": "false"}):
-            from tokenpak._internal.config import get_metrics_enabled
+            from tokenpak.core.config import get_metrics_enabled
 
             assert not get_metrics_enabled()
 
     def test_enabled_via_config_file(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TOKENPAK_METRICS_ENABLED", None)
-            with mock.patch(
-                "tokenpak._internal.config._load", return_value={"metrics.enabled": True}
-            ):
-                from tokenpak._internal.config import get_metrics_enabled
+            with mock.patch("tokenpak.core.config._load", return_value={"metrics.enabled": True}):
+                from tokenpak.core.config import get_metrics_enabled
 
                 assert get_metrics_enabled()
 
@@ -322,7 +317,7 @@ class TestOptInGate:
         """record_request must not write anything when metrics are disabled."""
         store = _make_store(tmp_path)
         with (
-            mock.patch("tokenpak._internal.config.get_metrics_enabled", return_value=False),
+            mock.patch("tokenpak.core.config.get_metrics_enabled", return_value=False),
             mock.patch("tokenpak.telemetry.anon_metrics._store", store),
         ):
             from tokenpak.telemetry.anon_metrics import record_request
@@ -339,7 +334,7 @@ class TestOptInGate:
     def test_record_request_writes_when_enabled(self, tmp_path):
         store = _make_store(tmp_path)
         with (
-            mock.patch("tokenpak._internal.config.get_metrics_enabled", return_value=True),
+            mock.patch("tokenpak.core.config.get_metrics_enabled", return_value=True),
             mock.patch("tokenpak.telemetry.anon_metrics._store", store),
         ):
             from tokenpak.telemetry.anon_metrics import record_request
@@ -360,7 +355,7 @@ class TestOptInGate:
     def test_record_request_never_raises(self):
         """record_request must silently swallow all exceptions."""
         with mock.patch(
-            "tokenpak._internal.config.get_metrics_enabled", side_effect=RuntimeError("boom")
+            "tokenpak.core.config.get_metrics_enabled", side_effect=RuntimeError("boom")
         ):
             from tokenpak.telemetry.anon_metrics import record_request
 

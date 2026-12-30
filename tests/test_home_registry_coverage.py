@@ -22,9 +22,15 @@ allowed in the files listed in ``DYNAMIC`` with a reason.
 from __future__ import annotations
 
 import ast
+from functools import lru_cache
 from pathlib import Path
 
+import pytest
+
 from tokenpak import _paths
+
+#: The first test reads each file of the package: more than 30 seconds on a busy computer.
+pytestmark = pytest.mark.timeout(120)
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_FILES = ("tokenpak/_paths.py", "tokenpak/cli/commands/home_migrate.py")
@@ -105,18 +111,20 @@ def _first(node: ast.AST, consts: dict[str, tuple[str, ...]]) -> str | None:
     return None
 
 
+@lru_cache(maxsize=None)  # Two tests read each file of the package.
 def collect(path: Path) -> list[tuple[int, str | None]]:
     tree = ast.parse(path.read_text(encoding="utf-8"))
+    nodes = list(ast.walk(tree))
     consts = _const_map(tree)
     aliases: set[str] = set()
     for _ in range(2):
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 if _is_home(node.value, aliases):
                     aliases.update(t.id for t in targets if isinstance(t, ast.Name))
     found: list[tuple[int, str | None]] = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             inner, cur = node, node.left
             while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):

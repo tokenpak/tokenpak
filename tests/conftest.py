@@ -286,6 +286,22 @@ def _nothing_changes_a_shared_body():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_tokenpak_variables():
+    """Undo each ``TOKENPAK_`` variable that the test, or a command that it ran, left behind.
+
+    ``tokenpak serve --profile`` writes ``TOKENPAK_PROFILE`` for its own process. In a test,
+    that is the process of all tests. ``monkeypatch.delenv`` does not undo it when the
+    variable was absent before.
+    """
+    before = {name: value for name, value in _os.environ.items() if name.startswith("TOKENPAK_")}
+    yield
+    for name in [name for name in _os.environ if name.startswith("TOKENPAK_")]:
+        if name not in before:
+            del _os.environ[name]
+    _os.environ.update(before)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_config_cache():
     """Start with an empty cache and undo even direct changes to the override."""
     config_loader = _sys.modules.get("tokenpak.core.config_loader")

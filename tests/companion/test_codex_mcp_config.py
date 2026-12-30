@@ -207,15 +207,15 @@ def test_nothing_else_of_the_environment_is_passed() -> None:
     ],
 )
 def test_an_address_that_can_hold_a_secret_is_not_passed(url) -> None:
-    found = _mcp_env.options(
-        [],
-        {"TOKENPAK_PROXY_URL": url},
-        session_dir=Path("x"),
-        journal_dir="x",
-        profile="",
-        budget=0,
-    )
-    assert found and not any("PROXY_URL" in option or "test" in option for option in found)
+    def values(environ):
+        return _mcp_env.options(
+            [], environ, session_dir=Path("x"), journal_dir="x", profile="", budget=0
+        )[1::2]
+
+    found = values({"TOKENPAK_PROXY_URL": url})
+    assert found and not any("PROXY_URL" in value for value in found)
+    # The rest is as without an address. A search for "test" also finds the folder of a checkout.
+    assert found == [value for value in values({}) if "PROXY_URL" not in value]
 
 
 @pytest.mark.parametrize(
