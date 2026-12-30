@@ -12,6 +12,7 @@ from contextlib import closing
 
 import pytest
 
+from tests.proxy.spend_guard.test_codex_subagents import ASK, HIGH, LONG, LOW, TURNS
 from tokenpak.proxy.spend_guard import orchestrator, usage_anchor
 from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
 
@@ -126,8 +127,10 @@ def test_the_same_directive_counts_once_for_each_subagent_and_the_user(ask, sess
     long = {"role": "assistant", "content": "x" * 12_000}  # Not part of the user's words.
     assert ask(words, subagent="a1", session=session).kind == "forward_modified"
     if session:  # Without one, only the same request is the same turn.
-        assert ask(long, words, subagent="a1").kind == "forward_modified"
-        assert ask(long, words, subagent="a2").decision.reason == "projected_exceeds_tip_ceiling"
+        # The limit in the newest text stays, also when its approval is used, as for the user.
+        for agent in ("a1", "a2"):
+            outcome = ask(long, words, subagent=agent)
+            assert outcome.decision.reason == "projected_exceeds_tip_ceiling"
     assert ask(words, session=session).decision.reason == "tip_bypass_within_ceiling"
 
 
@@ -166,3 +169,72 @@ def test_the_text_for_a_limit_in_the_prompt_of_the_subagent(ask, name):
     message = text(ask(f"[{name}: max=$5] question", subagent=True))
     assert "max=Nk_tokens." in message and "settings" not in message
     assert "'yes'" not in message
+
+
+def blocks(*texts, split=False):
+    """The user turn with these texts in one message, or in one for each text."""
+    items = [{"type": "text", "text": words} for words in texts]
+    groups = [[item] for item in items] if split else [items]
+    return [{"role": "user", "content": group} for group in groups]
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["merged", "separate"])
+def test_an_estimate_and_a_limit_behind_the_first_text_count(ask, split):
+    assert ask(*blocks("Hello.", ASK, split=split), subagent=True).kind == "estimate"
+    outcome = ask(*blocks(LONG, LOW, split=split), subagent=True)
+    assert (outcome.kind, outcome.pending_id) == ("block", None)
+    assert outcome.decision.reason == "projected_exceeds_tip_ceiling"
+    # The same after a refusal, when a grant of the user releases the context limit.
+    assert ask(LARGE, subagent=True).kind == "block"
+    assert ask("[TPK: allow=15m] go").kind == "forward_modified"
+    assert ask(LARGE, *blocks("[TPK: max=30k_tokens] go", split=split), subagent=True).body
+    outcome = ask(LARGE, *blocks(LOW, "go on", split=split), subagent=True)
+    assert outcome.decision.reason == "projected_exceeds_tip_ceiling"
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["merged", "separate"])
+@pytest.mark.parametrize("size", ["small", "long", "large"])
+def test_no_limit_is_less_strict_than_for_the_user(ask, size, split):
+    """The same requests, each in a session of its own, of a subagent and of the user."""
+    stopped = 0
+    before = [LARGE, ANSWER] if size == "large" else []
+    for number, turn in enumerate(TURNS):
+        messages = [*before, *blocks(*([LONG] if size == "long" else []), *turn, split=split)]
+        user = ask(*messages, session=f"u{number}")
+        agent = ask(*messages, session=f"a{number}", subagent=True)
+        if user.kind in ("block", "estimate"):
+            assert agent.kind == user.kind, turn
+            stopped += 1
+    assert stopped > 10
+    assert not rows(ask, "SELECT 1 FROM pending_requests WHERE session_id LIKE 'a%'")
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["merged", "separate"])
+@pytest.mark.parametrize("place", [0, 1, 2], ids=["first", "middle", "last"])
+def test_an_estimate_counts_in_the_first_and_the_last_text(ask, place, split):
+    """A text between the two can be quoted, so its estimate counts for neither of them.
+
+    Of separate messages, only the newest one counts.
+    """
+    counts = place == 2 or (place == 0 and not split)
+    texts = ["Review this change.", "Here is the source code."]
+    texts.insert(place, "[TPK: estimate=on] Estimate the following.")
+    for name, subagent in (("u", False), ("a", True)):
+        kind = ask(*blocks(*texts, split=split), session=name, subagent=subagent).kind
+        assert (kind == "estimate") == counts, name
+
+
+@pytest.mark.parametrize(
+    "words", ["yes", "[TPK: allow=once] go", "[TPK: bypass] go", "no", "[TPK: cancel]", HIGH]
+)
+def test_a_later_text_of_a_subagent_answers_nothing(ask, words):
+    """Neither the question of the user nor its own. A cancel only stops its own request."""
+    assert ask(LARGE).kind == "block"
+    for first in ("Hello.", "x" * 80_000):
+        outcome = ask(*blocks(first, words), subagent=True)
+        if words == "[TPK: cancel]":
+            assert outcome.kind == "cancel"
+        else:
+            assert (outcome.kind == "block") == (first != "Hello."), first[:9]
+    assert rows(ask, "SELECT status FROM pending_requests") == [("pending",)]
+    assert ask(LARGE, ANSWER, "yes").kind == "replay"

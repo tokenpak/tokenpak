@@ -51,7 +51,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from tokenpak import _json_output
 from tokenpak.proxy.safe_log import log_safely
 
-from ._transition import Turn, limits_of, newest_item, read_turn, strip_turn, with_limits
+from ._transition import limits_of, newest_item, read_turn, strip_turn, with_limits
 from .approvals import (
     THREAD_HEADER,
     ContextApprovals,
@@ -469,9 +469,8 @@ def _inbound_hold(
     subagent = _subagent(headers)
     key = scope_key(session_id, model, headers)
     hold = None if subagent else store.latest_hold(session_id, model=model, headers=headers)
-    # Limits and estimates in the text of a subagent count. A subagent of Claude Code
-    # keeps its own rule: only a directive in front of its text counts.
-    turn = Turn() if subagent and _claude_agent(headers) is not None else read_turn(body)
+    # The limits and estimates in the text of a subagent count too.
+    turn = read_turn(body)
     parts = turn.parts
     question_key = ""
     if session_id and (turn.keys or turn.conversation):
@@ -2497,26 +2496,18 @@ def _question(pending: PendingRequest, body: bytes) -> str:
 _CODEX_SUBAGENTS = frozenset({"collab_spawn", "review"})
 
 
-def _claude_agent(headers: Optional[dict[str, str]]) -> Optional[str]:
-    """The agent id of Claude Code, or None without that header."""
-    for name, value in (headers or {}).items():
-        if str(name).lower() == "x-claude-code-agent-id":
-            return str(value).strip()
-    return None
-
-
 def _subagent(headers: Optional[dict[str, str]]) -> str:
     """The subagent in the user's session that Claude Code or Codex sends this request for, or "".
 
     The marker only takes rights away: such a request is never held and approves nothing.
     So it also counts without a usable thread, or with the thread of the main conversation.
     """
-    claude = _claude_agent(headers)
-    if claude is not None:
-        return claude
     codex = ""
     for name, value in (headers or {}).items():
-        if str(name).lower() == "x-openai-subagent":
+        lower = str(name).lower()
+        if lower == "x-claude-code-agent-id":
+            return str(value).strip()
+        if lower == "x-openai-subagent":
             kinds = {kind.strip().lower() for kind in str(value).split(",")}
             codex = codex or min(kinds & _CODEX_SUBAGENTS, default="")
     return codex and (thread_of(headers or {}) or codex)
