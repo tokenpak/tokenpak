@@ -131,7 +131,7 @@ from tokenpak.telemetry.footer import render_footer_oneline
 from tokenpak.telemetry.monitoring.request_logger import log_request
 from tokenpak.telemetry.monitoring.request_logger import new_request_id as _new_request_id
 
-from . import _compliance_route, _model_gateway, _named_routes, _sdk_transforms
+from . import _compliance_route, _estimate_pairs, _model_gateway, _named_routes, _sdk_transforms
 from . import creds_injection as _creds_injection_mod
 from ._cache_attribution import cache_markers, cache_origin, price_request, whole_prompt
 from ._dashboard_access import is_from_web_page as _is_from_web_page
@@ -3806,6 +3806,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_durable_guard = False
         _sg_inbound_model = ""
         _sg_admit_model = ""
+        _pair_before: _estimate_pairs._Before | None = None
         _is_guard_replay = False
         _sg_anchor_body = body
         _sg_client_body = body
@@ -5426,6 +5427,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             _retry_policy.approved_once = True
                         _sg_anchor_body = body
                         _sg_admit_model = _sg_guard_model
+                        _pair_before = _estimate_pairs.before(self.headers, _sg_outcome_decision)
                         model = _logged_model
                     else:
                         if (
@@ -6712,6 +6714,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             )
                     except Exception:
                         logger.debug("TokenPakGuard usage anchor unavailable", exc_info=True)
+                    if _pair_before is not None:
+                        _estimate_pairs.after(
+                            _pair_before,
+                            body=_sg_anchor_body,
+                            sent=body,
+                            model=_sg_admit_model,
+                            provider=_usage_parser_provider,
+                            target_url=target_url,
+                            usage=provider_usage_object if _response_completed else None,
+                            observed=_provider_usage,
+                            started_at=t0,
+                        )
                 _effective_log_model = _logged_model
                 _cost_observed = _cost_observation(
                     provider=_usage_parser_provider,

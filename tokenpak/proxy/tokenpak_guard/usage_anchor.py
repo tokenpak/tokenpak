@@ -513,7 +513,23 @@ def record_completed(
             _ANCHORS.popitem(last=False)
 
 
-def project(body: bytes, model: str, session_id: str) -> Projection | None:
+def counts_of(session_id: str) -> dict[str, tuple[UsageAnchor, ...]]:
+    """The counts of a session at this moment, by model."""
+    with _LOCK:
+        return {
+            model: anchors
+            for (session, model), anchors in _ANCHORS.items()
+            if session == session_id
+        }
+
+
+def project(
+    body: bytes,
+    model: str,
+    session_id: str,
+    *,
+    known_counts: tuple[UsageAnchor, ...] | None = None,
+) -> Projection | None:
     """Expected input from the provider's own counts, or None without one.
 
     A matching prefix is established with a digest, not retained content.
@@ -534,12 +550,16 @@ def project(body: bytes, model: str, session_id: str) -> Projection | None:
     - The provider adds stored history (``previous_response_id``): the last
       count plus this request.
 
-    No sharing across sessions or models is permitted.
+    No sharing across sessions or models is permitted. ``known_counts`` are the counts
+    that this session and model had at an earlier moment, see :func:`counts_of`.
     """
     if not session_id or not model:
         return None
-    with _LOCK:
-        anchors = _ANCHORS.get((session_id, model), ())
+    if known_counts is not None:
+        anchors = known_counts
+    else:
+        with _LOCK:
+            anchors = _ANCHORS.get((session_id, model), ())
     if not anchors:
         return None
     parsed, field, history = _shape(body)

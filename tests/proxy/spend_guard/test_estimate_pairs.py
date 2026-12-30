@@ -1,0 +1,491 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pairs of an estimate and a provider count: what a row holds, and that nothing else changes.
+
+The requests go through a real proxy to a server on loopback. This tests the record. It says
+nothing about how good the estimates are for real use.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import sqlite3
+import time
+from contextlib import closing
+
+import pytest
+
+from scripts.eval import guard_cases, guard_pairs
+from tests.proxy.spend_guard import test_tool_loop_trace as trace
+from tests.proxy.spend_guard.test_reroute_limit_precedence import _isolated  # noqa: F401
+from tests.proxy.spend_guard.test_tool_loop_trace import provider  # noqa: F401
+from tests.proxy.test_upstream_attempt_records import (
+    ROUTES,
+    loopback_only,  # noqa: F401
+    proxy,  # noqa: F401
+)
+from tokenpak.core import config_loader
+from tokenpak.proxy import _estimate_pairs as pairs
+from tokenpak.proxy.tokenpak_guard import estimator, orchestrator, usage_anchor
+from tokenpak.proxy.tokenpak_guard.policy import TokenPakGuardConfig
+
+SESSION = "synthetic-session-name"
+MODEL, OTHER = "gpt-5.3-codex", "gpt-4o"
+WORDS = "Look at C:/work/billing_ledger.py please. " * 200
+
+
+@pytest.fixture(autouse=True)
+def clean(monkeypatch):
+    usage_anchor.reset_for_testing()
+    monkeypatch.delenv("TOKENPAK_ESTIMATE_PAIRS", raising=False)
+    monkeypatch.setattr(pairs, "_skipped", 0)
+    yield
+    assert pairs.flush()
+    usage_anchor.reset_for_testing()
+
+
+def say(text, role="user"):
+    kind = "output_text" if role == "assistant" else "input_text"
+    return {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}
+
+
+def secret_reasoning(chars):
+    return {"type": "reasoning", "summary": [], "encrypted_content": "E" * chars}
+
+
+def rows(folder):
+    path = folder / pairs.FILE
+    return guard_pairs.read(path) if path.exists() else []
+
+
+@pytest.fixture
+def ask(proxy, provider, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(proxy.router, "_detect_provider_from_host", lambda _host: "openai")
+
+    def send(history, *, counted=26_000, cached=0, model=MODEL, stream=False, mode="success"):
+        details = {"cached_tokens": cached}
+        usage = {"input_tokens": counted, "output_tokens": 5, "total_tokens": counted + 5}
+        monkeypatch.setattr(trace, "USAGE", {**usage, "input_tokens_details": details})
+        provider.mode = mode
+        body = {"model": model, "max_output_tokens": 128, "input": history, "stream": stream}
+        connection = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=20)
+        names = {"Content-Type": "application/json", "session-id": send.session}
+        with closing(connection):
+            raw = json.dumps(body).encode()
+            connection.request("POST", trace.PATH, raw, {**names, **ROUTES[trace.PATH]})
+            answer = connection.getresponse()
+            try:
+                got = answer.read()
+            except http.client.IncompleteRead as cut:
+                got = cut.partial
+        assert proxy.shutdown.wait_for_drain(timeout=10)
+        assert pairs.flush()
+        return answer.status, got
+
+    send.folder, send.session = tmp_path / "home", SESSION
+    return send
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_row_for_each_case_of_the_comparison(ask, monkeypatch, stream):
+    monkeypatch.setenv("TOKENPAK_ESTIMATE_PAIRS", "1")
+    start = [say(WORDS), say("Done. " * 50, "assistant")]
+    longer = [*start, say("And now?"), say("Fine. " * 20, "assistant")]
+    opaque = [*longer, secret_reasoning(4_000), say("Go on.")]
+    compacted = [{"type": "compaction", "encrypted_content": "C" * 40}, say("Short.")]
+
+    def step(history, **more):
+        assert ask(history, stream=stream, **more)[0] == 200
+        return rows(ask.folder)[-1]
+
+    first = step(start, counted=2_000)
+    assert (first["history"], first["cache"], first["anchored"]) == ("first", "cold", None)
+    warm = step(longer, counted=2_100, cached=1_900)
+    assert (warm["history"], warm["cache"], warm["provider_cached"]) == ("continued", "warm", 1_900)
+    assert (warm["counted_before"], warm["provider_input"]) == (2_000, 2_100)
+    assert warm["counted_before"] < warm["anchored"] < 2_100
+    new = step(opaque, counted=2_200, cached=2_000)
+    assert (new["opaque"], new["new_opaque"], new["shape"]) == (1_000, 1_000, "text")
+    old = step([*opaque, say("Yes.", "assistant"), say("More.")], counted=2_300, cached=2_100)
+    assert (old["opaque"], old["new_opaque"]) == (1_000, 0)
+    missed = step([*opaque, say("Yes.", "assistant"), say("More."), say("x")], counted=2_301)
+    assert missed["cache"] == "missed"
+    monkeypatch.setattr(pairs, "_CACHE_SECONDS", 0)
+    late = [*opaque, say("Yes.", "assistant"), say("More."), say("x"), say("y")]
+    assert step(late, counted=2_302)["cache"] == "expired"
+    edited = step([*start, say("Another question.")], counted=2_050)
+    assert (edited["history"], edited["rewritten_prefix"]) == ("branched", True)
+    assert edited["compaction"] == ""  # Not smaller by half.
+    small = step([say("Summary of the work.")], counted=30)
+    assert (small["history"], small["compaction"]) == ("unmatched", "likely")
+    marked = step(compacted, counted=40)
+    assert (marked["compaction"], marked["rewritten_prefix"]) == ("marked", True)
+    change = step([*late, say("z")], counted=2_400, model=OTHER)
+    assert (change["history"], change["model_change"], change["model"]) == (
+        "model_change",
+        True,
+        OTHER,
+    )
+    none = step(start, counted=2_000, mode="success, no usage")
+    assert (none["missing_usage"], none["provider_input"], none["cache"]) == (True, None, "unknown")
+    assert none["estimate"] > 0
+    for row in rows(ask.folder):
+        assert row["estimator"] == estimator.ESTIMATOR_VERSION
+        assert (row["route"], row["loopback"], row["sent_as_measured"]) == (
+            "openai_responses",
+            True,
+            True,
+        )
+        names = ("visible", "opaque", "tools", "tool_history", "files", "allowance")
+        assert sum(row[name] for name in names) == row["standalone"]
+        assert (row["output_allowance"], row["skipped_before"]) == (128, 0)
+    raw = (ask.folder / pairs.FILE).read_bytes()
+    for text in ("billing", "C:/work", "Summary", "Another", SESSION, "EEEE", "CCCC"):
+        assert text.encode() not in raw
+
+
+@pytest.mark.needs_proxy
+def test_the_estimate_is_the_one_that_the_guard_used(ask, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_ESTIMATE_PAIRS", "1")
+    used, decide = [], orchestrator.decide
+
+    def noted(risk, *args, **kwargs):
+        used.append(risk.projected_input_tokens)
+        return decide(risk, *args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "decide", noted)
+    ask([say(WORDS)], counted=9_000)
+    ask([say(WORDS), say("ok", "assistant"), say("next")], counted=9_100, cached=9_000)
+    assert [row["estimate"] for row in rows(ask.folder)] == [used[0], used[-1]]
+    second = rows(ask.folder)[1]
+    # Here the provider count decides: it is above the estimate of the request alone.
+    assert second["estimate"] == second["anchored"] > second["standalone"]
+
+
+@pytest.mark.needs_proxy
+def test_an_approved_hold_has_the_estimate_of_its_hold(ask, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_ESTIMATE_PAIRS", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_TOKENS", "3000")
+    status, raw = ask([say(WORDS * 2)])
+    assert (status, rows(ask.folder)) == (402, [])  # Not sent: no pair.
+    assert ask([say(WORDS * 2), say("yes")], counted=5_000)[0] == 200
+    (found,) = rows(ask.folder)
+    assert found["estimate"] == json.loads(raw)["error"]["projected_input_tokens"]
+
+
+@pytest.mark.needs_proxy
+def test_an_interrupted_answer_has_no_count(ask, monkeypatch):
+    monkeypatch.setenv("TOKENPAK_ESTIMATE_PAIRS", "1")
+    ask([say(WORDS)], stream=True, mode="interrupted")
+    assert all(row["missing_usage"] for row in rows(ask.folder))
+    ask([say(WORDS)], mode="provider error")
+    assert all(row["missing_usage"] for row in rows(ask.folder))
+
+
+def fail(*_args, **_kwargs):
+    raise RuntimeError("broken")
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("state", ["on", "no measure", "no write", "no counts"])
+def test_the_record_changes_no_decision_no_byte_and_no_answer(
+    ask,
+    provider,  # noqa: F811
+    monkeypatch,
+    state,
+    stream,
+):
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_TOKENS", "3000")
+    talk = [[say(WORDS[:4_000])], [say(WORDS[:4_000]), say("ok", "assistant"), say(WORDS * 2)]]
+
+    def run():
+        provider.got.clear()
+        got = [ask(history, stream=stream, counted=1_100) for history in talk]
+        answers = [(status, raw if status == 200 else None) for status, raw in got]
+        return answers, [body for _, body in provider.got]
+
+    off = run()
+    assert [status for status, _ in off[0]] == [200, 402]
+    assert not (ask.folder / pairs.FILE).exists()  # Off by default.
+    monkeypatch.setenv("TOKENPAK_ESTIMATE_PAIRS", "1")
+    if state == "no measure":
+        monkeypatch.setattr(pairs, "_pair", fail)
+    elif state == "no write":
+        monkeypatch.setattr(pairs, "_write", fail)
+    elif state == "no counts":
+        monkeypatch.setattr(usage_anchor, "counts_of", fail)
+    ask.session = "another-session"  # The first one has an open hold.
+    assert run() == off
+    assert len(rows(ask.folder)) == (1 if state == "on" else 0)
+
+
+@pytest.mark.parametrize(
+    ("setting", "variable", "expected"),
+    [
+        (None, None, False),
+        ("true", None, True),
+        ("false", None, False),
+        ("true", "0", False),
+        ("false", "1", True),
+    ],
+)
+def test_one_setting_switches_the_record_on(tmp_path, monkeypatch, setting, variable, expected):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"estimate_pairs: {{enabled: {setting}}}\n" if setting else "{}\n")
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(path))
+    monkeypatch.setattr(config_loader, "_config", None)
+    if variable:
+        monkeypatch.setenv("TOKENPAK_ESTIMATE_PAIRS", variable)
+    assert pairs.is_enabled() is expected
+    assert (pairs.before({}, None) is not None) is expected
+
+
+def test_a_thread_that_does_not_start_is_no_error(monkeypatch):
+    monkeypatch.setattr(pairs, "_worker", None)
+    monkeypatch.setattr(pairs.threading, "Thread", fail)
+    pairs.after(pairs._Before(SESSION, {}, None), **answer(b"{}", MODEL))
+    assert pairs._jobs.empty() and pairs._waiting_bytes == 0
+
+
+# -- One request, without a proxy --------------------------------------------------------
+
+
+def answer(body, model, by="openai", usage=None, **observed):
+    return {
+        "body": body,
+        "sent": body,
+        "model": model,
+        "provider": by,
+        "target_url": "https://provider.invalid/v1/x",
+        "usage": usage,
+        "observed": observed,
+        "started_at": time.time(),
+    }
+
+
+def measure(body, model, by="openai", usage=None, **observed):
+    before = pairs._Before(SESSION, usage_anchor.counts_of(SESSION), None)
+    return pairs._pair(pairs._Job(before, **answer(body, model, by, usage, **observed)))
+
+
+@pytest.mark.parametrize(
+    ("route", "provider_name", "body", "usage", "total"),
+    [
+        (
+            "anthropic_messages",
+            "anthropic",
+            {"messages": [{"role": "user", "content": "hello"}]},
+            {"input_tokens": 3, "cache_read_input_tokens": 4, "cache_creation_input_tokens": 5},
+            12,
+        ),
+        (
+            "openai_chat",
+            "openai",
+            {"messages": [{"role": "user", "content": "hello"}]},
+            {"prompt_tokens": 9},
+            9,
+        ),
+        ("codex_responses", "openai-codex", {"input": "hello"}, {"input_tokens": 9}, 9),
+        (
+            "google_generate",
+            "google",
+            {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]},
+            {"promptTokenCount": 9},
+            9,
+        ),
+        (
+            "google_chat",
+            "google",
+            {"messages": [{"role": "user", "content": "hello"}]},
+            {"prompt_tokens": 9},
+            9,
+        ),
+    ],
+)
+def test_each_route_has_its_name_and_its_whole_count(route, provider_name, body, usage, total):
+    row = measure(json.dumps(body).encode(), "model-x", provider_name, usage)
+    assert (row["route"], row["provider_input"], row["loopback"]) == (route, total, False)
+
+
+def test_a_body_that_is_no_conversation_has_no_row():
+    assert measure(b'{"requests": []}', MODEL) is None
+    assert measure(b"no json", MODEL) is None
+
+
+def test_the_shape_names_the_largest_part():
+    body = {
+        "input": [say("hello"), secret_reasoning(40_000)],
+        "tools": [{"type": "function", "name": "t"}],
+    }
+    assert measure(json.dumps(body).encode(), MODEL)["shape"] == "opaque"
+    assert pairs._shape_class(text=4, tools=3, files=3) == "mixed"
+    assert pairs._shape_class(text=0, tools=0) == "mixed"
+
+
+def test_a_model_name_has_no_secret_and_no_control_character():
+    secret = "AKIA" + "QZ7RTYLK3MNBV8WX"
+    row = measure(b'{"input": "hello"}', f"gpt-x\x1b {secret}")
+    assert secret not in row["model"] and "\x1b" not in row["model"]
+
+
+@pytest.mark.parametrize("observation", guard_cases.CODEX_OBSERVATIONS)
+@pytest.mark.parametrize("new", [0.0, 1.0])
+def test_the_live_observations_are_labelled_cases(observation, new):
+    """The new encrypted items stay apart, because their real size is not known."""
+    before, body = guard_cases.build_codex_observation_bodies(observation, new_opaque_fraction=new)
+    usage = {"input_tokens": observation.previous_request_input}
+    usage_anchor.record_completed(
+        before, MODEL, SESSION, usage, provider="openai-codex", started_at=1.0
+    )
+    row = measure(body, MODEL, "openai-codex")
+    assert row["standalone"] == observation.projected_input
+    assert row["counted_before"] == observation.previous_request_input
+    assert row["opaque"] == observation.opaque_chars // 4
+    assert row["new_opaque"] == (row["opaque"] if new else 0)
+    assert (row["estimate"] > 2 * row["counted_before"], row["history"]) == (True, "continued")
+
+
+def test_what_does_not_fit_is_counted_and_not_kept(monkeypatch, tmp_path):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    before = pairs._Before(SESSION, {}, (1, 1, 0, 0))
+    body = b'{"input": "hello"}'
+    monkeypatch.setattr(pairs, "_MOST_BYTES", len(body) - 1)
+    pairs.after(before, **answer(body, MODEL))
+    pairs.after(before, **answer(body, MODEL))
+    monkeypatch.setattr(pairs, "_MOST_BYTES", 1_000)
+    pairs.after(before, **answer(body, MODEL, by="custom"))  # No count to trust.
+    pairs.after(before, **answer(body, MODEL))
+    assert pairs.flush()
+    assert [row["skipped_before"] for row in rows(tmp_path)] == [2]
+
+
+def test_old_rows_go(monkeypatch, tmp_path):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    now = time.time()
+    monkeypatch.setattr(pairs, "_KEEP_ROWS", 3)
+    for age in (pairs._KEEP_SECONDS + 5, 60, 50, 40, 30):
+        pairs._write({"estimator": 1, "age": age}, now - age)
+    assert [row["age"] for row in rows(tmp_path)] == [50, 40, 30]
+
+
+def test_a_changed_estimate_needs_a_new_version():
+    """If this fails, raise ``ESTIMATOR_VERSION`` and write the new numbers here."""
+    tools = [{"type": "function", "name": "check", "parameters": {"type": "object"}}]
+    call = {"type": "function_call", "call_id": "c", "name": "check", "arguments": "{}"}
+    result = {"type": "function_call_output", "call_id": "c", "output": "r" * 400}
+    image = {"type": "input_image", "file_id": "file-1"}
+    first = [say("q" * 4_000), secret_reasoning(8_000)]
+    then = [*first, call, result, {"role": "user", "content": [image]}]
+    old, new = (json.dumps({"input": items, "tools": tools}).encode() for items in (first, then))
+    usage_anchor.record_completed(
+        old, MODEL, SESSION, {"input_tokens": 1_500}, provider="openai", started_at=1.0
+    )
+    row = measure(new, MODEL)
+    names = ("estimate", "standalone", "anchored", "allowance", "opaque")
+    assert (estimator.ESTIMATOR_VERSION, *(row[name] for name in names)) == (
+        1,
+        51_320,
+        51_320,
+        1_625,
+        48_169,
+        2_000,
+    )
+
+
+# -- The report --------------------------------------------------------------------------
+
+
+def row(real=100_000, estimate=110_000, **more):
+    return {
+        "estimator": 1,
+        "route": "codex_responses",
+        "model": MODEL,
+        "window": None,
+        "loopback": False,
+        "sent_as_measured": True,
+        "provider_input": real,
+        "missing_usage": real is None,
+        "estimate": estimate,
+        "standalone": estimate,
+        "anchored": None,
+        "output_allowance": 1_000,
+        "estimate_allowance": 0,
+        "estimate_encrypted": 0,
+        "shape": "opaque",
+        "history": "continued",
+        "rewritten_prefix": False,
+        "model_change": False,
+        "compaction": "",
+        "new_opaque": 0,
+        "cache": "warm",
+        "skipped_before": 0,
+        **more,
+    }
+
+
+def text(*found):
+    return guard_pairs.report(list(found), TokenPakGuardConfig())
+
+
+def test_a_small_group_has_no_numbers():
+    shown = text(*[row()] * 19)
+    assert "| codex_responses | opaque | too few (19) |" in shown and "+10" not in shown
+    shown = text(*[row()] * 20)
+    assert "+10 / +10 / +10; mean 10; too low 0 of 20 " in shown
+    assert "too few (0) |" in shown  # No earlier count in any row.
+
+
+def test_the_report_counts_the_crossings_of_the_present_limits():
+    """A hold is at 500,000 and a hard stop at 1,000,000, with the output."""
+    shown = text(
+        *[row()] * 20,
+        *[row(230_000, 500_000)] * 7,
+        *[row(600_000, 480_000)] * 2,
+        *[row(230_000, 1_100_000, estimate_encrypted=900_000)],
+    )
+    line = next(one for one in shown.split("Crossings")[-1].splitlines() if "| opaque |" in one)
+    assert "| 30 | hold → send: 2; send → hold: 8 |" in line
+
+
+def test_each_table_says_whose_sample_it_is_and_what_is_missing():
+    shown = text(*[row()] * 20)
+    assert shown.count("### ") == shown.count("One user's sample.") - 1  # And one in the header.
+    assert shown.count("PARTIAL") == 1  # The live observations.
+    shown = text(*[row()] * 20, row(None), row(skipped_before=3))
+    assert "PARTIAL: 1 without a complete provider count, 3 not measured." in shown
+    assert shown.count("PARTIAL") == shown.count("### ") + 1
+
+
+def test_versions_and_test_data_stay_apart():
+    shown = text(*[row()] * 20, *[row(estimator=2)] * 5, *[row(loopback=True)] * 20)
+    heads = [line for line in shown.splitlines() if line.startswith("## ")]
+    assert heads == [
+        "## Requests to a provider, estimator version 1",
+        "## Requests to a provider, estimator version 2",
+        "## Test data (loopback), estimator version 1",
+    ]
+    assert "not evidence about real use" in shown.split(heads[2])[1]
+    assert "not evidence" not in shown.split(heads[2])[0]
+
+
+def test_the_live_observations_are_in_no_error():
+    shown = text()
+    assert "No rows." in shown
+    assert "| obs_1 | 497,358 | 233,006 | 2.1 | 1,042,088 |" in shown
+    assert shown.count("| obs_") == 6
+
+
+def test_the_script_only_reads(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
+    monkeypatch.setattr("sys.argv", ["guard_pairs"])
+    assert guard_pairs.main() == 1
+    assert "estimate_pairs.enabled" in capsys.readouterr().err
+    assert not (tmp_path / pairs.FILE).exists()
+    pairs._write(row(), time.time())
+    assert guard_pairs.main() == 0
+    assert "too few (1)" in capsys.readouterr().out
+    with closing(sqlite3.connect(tmp_path / pairs.FILE)) as conn, conn:
+        conn.execute("DROP TABLE estimate_pairs")
+    assert guard_pairs.main() == 1

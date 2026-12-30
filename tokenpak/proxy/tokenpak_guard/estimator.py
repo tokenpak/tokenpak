@@ -28,6 +28,10 @@ __all__ = ["RiskEstimate", "estimate"]
 # Whether the request creates an Anthropic batch. Its path says so, and not its body.
 _CREATES_BATCH: ContextVar[bool] = ContextVar("tokenpak_guard_creates_batch", default=False)
 
+# Raise this with each change of a number that :func:`measure`, :func:`estimate` or
+# ``usage_anchor.project`` gives, so that stored estimates of two rules are never mixed.
+ESTIMATOR_VERSION = 1
+
 # char-per-token heuristic. Anthropic tokens are ~3.6 chars on average
 # for English; using 4 keeps us conservative-on-the-low-side.
 _CHARS_PER_TOKEN = 4

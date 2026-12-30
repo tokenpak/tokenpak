@@ -37,6 +37,7 @@ LIVE_SWITCHES = (
     "debug",
     "metrics.enabled",
     "session_forecast_injection.enabled",
+    "estimate_pairs.enabled",
 )
 
 #: Settings that are neither in the default file nor in ``default_settings``.
