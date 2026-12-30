@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import socket
@@ -38,7 +39,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MODEL = "claude-sonnet-4-5"
+WORDS = 52_500  # Of a held request: about 92% of the window of the model.
 WINDOWS = os.name == "nt"
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+OLD_AIDER = r"(?m)^anthropic-api-base: "
 # Python loads this file in each process of the environment, also in the proxy. pip only
 # reads the files that are already here (--no-index).
 GUARD = """
@@ -65,15 +69,26 @@ def guard(event, args):
 
 sys.addaudithook(guard)
 """
+# Each process also notes which package it starts with. The file list has the hash of each
+# file, so this shows the difference also between two wheels with the same version number.
+NOTE = """
+import hashlib
+import os
+from pathlib import Path
+
+for record in Path(__file__).parent.glob("tokenpak-*.dist-info/RECORD"):
+    note = Path(sys.prefix).parent / "started" / str(os.getpid())
+    note.write_text(hashlib.sha256(record.read_bytes()).hexdigest(), encoding="utf-8")
+"""
 
 
 class Provider(BaseHTTPRequestHandler):
-    """An Anthropic provider that notes each body."""
+    """A provider for Anthropic and OpenAI requests that notes each of them."""
 
     bodies: list[bytes] = []
 
     def do_POST(self):
-        body = self.rfile.read(int(self.headers["Content-Length"]))
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         self.bodies.append(body)
         answer = {
             "id": "msg_rehearsal",
@@ -84,12 +99,24 @@ class Provider(BaseHTTPRequestHandler):
             "usage": {"input_tokens": 9, "output_tokens": 1},
             "content": [{"type": "text", "text": "loopback answer"}],
         }
+        if self.path.endswith("/chat/completions"):
+            message = {"role": "assistant", "content": "loopback answer"}
+            answer = {
+                "id": "chatcmpl-rehearsal",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            }
         data = json.dumps(answer).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    do_GET = do_POST
 
     def log_message(self, *args):
         pass
@@ -113,6 +140,11 @@ class Rehearsal:
         self.home = work / "home"
         self.state = self.home / ".tpk"
         self.home.mkdir()
+        (work / "started").mkdir()
+        self.version = self.package = ""  # What is installed.
+        self.pid = 0  # The proxy that answered last.
+        self.known = len(Provider.bodies)
+        self.patience = 20.0
         self.checks: list[dict] = []
         self.bin = work / "venv" / ("Scripts" if WINDOWS else "bin")
         with socket.create_server(("127.0.0.1", 0)) as free:
@@ -161,20 +193,25 @@ class Rehearsal:
         entry = {"check": name, "result": "passed", "detail": ""}
         try:
             entry["detail"] = action() or ""
+            self.delivered(0)
         except NotAvailable as exc:
             entry.update(result="not available", detail=str(exc))
         except Exception as exc:  # Each failure belongs in the result.
             entry.update(result="failed", detail=f"{type(exc).__name__}: {exc}")
+        self.known = len(Provider.bodies)
         entry["seconds"] = round(time.monotonic() - start, 1)
         self.checks.append(entry)
         print(f"{entry['result']:>13}  {name}  {entry['detail']}", flush=True)
 
     def install(self, wheel: Path) -> str:
         """The documented command, and proof that the files of this wheel are installed."""
-        pip = ("python", "-m", "pip", "install", "-q", "--no-index", "--find-links")
-        self.run(*pip, str(self.work / "wheels"), "--upgrade", str(wheel))
-        # pip keeps an installed version with the same number. Only then this is necessary.
-        self.run(*pip, str(self.work / "wheels"), "--force-reinstall", "--no-deps", str(wheel))
+        version = wheel.name.split("-")[1]
+        command = ["python", "-m", "pip", "install", "-q", "--no-index", "--upgrade"]
+        for folder in (self.work / "wheels", wheel.parent):
+            command += ["--find-links", str(folder)]
+        if version == self.version:  # Only then pip would keep the installed files.
+            command += ["--force-reinstall", "--no-deps"]
+        self.run(*command, f"tokenpak=={version}")
         where = "import sysconfig; print(sysconfig.get_path('purelib'))"
         root = Path(self.run("python", "-c", where).strip())
         with zipfile.ZipFile(wheel) as archive:
@@ -182,23 +219,33 @@ class Rehearsal:
             assert names and all((root / n).read_bytes() == archive.read(n) for n in names), (
                 "the installed files are not those of the wheel"
             )
+        (record,) = root.glob("tokenpak-*.dist-info/RECORD")
+        self.version, self.package = version, hashlib.sha256(record.read_bytes()).hexdigest()
         return self.run("tokenpak", "--version").strip().splitlines()[-1]
 
-    def request(self, session: str, messages: list[dict]) -> tuple[int, bytes, bytes]:
-        body = json.dumps({"model": MODEL, "max_tokens": 16, "messages": messages}).encode()
+    def send(self, url: str, content: dict, session: str) -> tuple[int, bytes, bytes]:
+        body = json.dumps(content).encode()
         headers = {
             "Content-Type": "application/json",
             "anthropic-version": "2023-06-01",
             "x-api-key": "rehearsal",
             "X-Claude-Code-Session-Id": session,
         }
-        call = urllib.request.Request(self.proxy + "/v1/messages", body, headers)
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        call = urllib.request.Request(url, body, headers)
         try:
-            with opener.open(call, timeout=120) as response:
+            with OPENER.open(call, timeout=120) as response:
                 return response.status, response.read(), body
         except urllib.error.HTTPError as error:
             return error.code, error.read(), body
+
+    def request(self, session: str, messages: list[dict], base: str = "") -> tuple:
+        content = {"model": MODEL, "max_tokens": 16, "messages": messages}
+        return self.send((base or self.proxy) + "/v1/messages", content, session)
+
+    def delivered(self, number: int) -> None:
+        """Exactly this number of requests, of any kind, reached the provider since the last call."""
+        new, self.known = len(Provider.bodies) - self.known, len(Provider.bodies)
+        assert new == number, f"{new} requests reached the provider, expected {number}"
 
     def rows(self) -> dict[str, str]:
         """The status of each hold, by session."""
@@ -213,13 +260,51 @@ class Rehearsal:
         except OSError:
             return False
 
-    def kill(self) -> None:
-        pid = int((self.state / "proxy.pid").read_text(encoding="utf-8").strip())
-        os.kill(pid, signal.SIGTERM if WINDOWS else signal.SIGKILL)  # Both end it at once.
-        limit = time.monotonic() + 20
-        while self.answers():
-            assert time.monotonic() < limit, "the proxy still answers after a hard end"
+    def health(self) -> dict:
+        with OPENER.open(self.proxy + "/health", timeout=30) as response:
+            return json.load(response)
+
+    def alive(self, pid: int) -> bool:
+        if not WINDOWS:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            return True
+        import ctypes
+
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel.OpenProcess(0x00100000, False, pid))  # SYNCHRONIZE
+        if not handle:
+            return False
+        running = kernel.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT
+        kernel.CloseHandle(handle)
+        return running
+
+    def ended(self, pid: int) -> None:
+        limit = time.monotonic() + self.patience
+        while self.alive(pid):
+            assert time.monotonic() < limit, f"the old proxy (process {pid}) still runs"
             time.sleep(0.2)
+
+    def started(self) -> str:
+        """The old process has ended, and the new one loaded the installed package."""
+        old, health = self.pid, self.health()
+        self.pid = health["pid"]
+        assert self.pid != old, f"process {old} still answers, there was no restart"
+        if old:
+            self.ended(old)
+        # Written by the guard of this environment when the process started.
+        loaded = (self.work / "started" / str(self.pid)).read_text(encoding="utf-8")
+        assert loaded == self.package, "the proxy did not load the installed package"
+        assert health["version"] == self.version, f"the proxy names version {health['version']}"
+        return f"process {self.pid}, version {self.version}"
+
+    def kill(self) -> None:
+        # Only a process of this environment has this file.
+        assert self.pid and (self.work / "started" / str(self.pid)).is_file()
+        os.kill(self.pid, signal.SIGTERM if WINDOWS else signal.SIGKILL)  # Both end it at once.
 
 
 class Hold:
@@ -229,20 +314,18 @@ class Hold:
         self.rehearsal, self.name = rehearsal, name
         self.session = f"rehearsal-{name}"
         # Unusual spaces and characters: a body that is written again would be different.
-        text = f"hold {name} \u00e9  " + "one more word " * 52_500  # About 92% of the window
+        text = f"hold {name} \u00e9  " + "one more word " * WORDS
         self.messages = [{"role": "user", "content": text}]
         self.body = b""
-
-    def sent(self) -> int:
-        return Provider.bodies.count(self.body)
+        self.approved = False
 
     def open(self, old: bool = False) -> str:
-        status, answer, self.body = self.rehearsal.request(self.session, self.messages)
+        status, answer, body = self.rehearsal.request(self.session, self.messages)
         if old and status == 200:
-            self.body = b""  # The later checks of this hold are not available too.
             raise NotAvailable("the previous release does not hold this request")
         assert status == 402 and b"tokenpak_spend_guard_blocked" in answer, (status, answer[:300])
-        assert self.sent() == 0, "a held request went to the provider"
+        self.rehearsal.delivered(0)
+        self.body = body
         return self.waits()
 
     def waits(self) -> str:
@@ -261,21 +344,21 @@ class Hold:
 
     def approve(self) -> str:
         self.waits()
-        assert self.sent() == 0, "it was sent before the approval"
-        before = len(Provider.bodies)
+        self.rehearsal.delivered(0)
         status = self.yes()
-        assert (status, self.sent()) == (200, 1), f"HTTP {status}, sent {self.sent()} times"
-        assert len(Provider.bodies) == before + 1, "the approval sent another request too"
+        self.rehearsal.delivered(1)
+        assert status == 200, f"HTTP {status}"
+        assert Provider.bodies[-1] == self.body, "the approval sent a changed request"
+        self.approved = True
         return f"sent once, SHA-256 {hashlib.sha256(self.body).hexdigest()[:16]}"
 
     def once(self) -> str:
         if not self.body:
             raise NotAvailable("this hold was not opened")
-        assert self.sent() == 1, f"sent {self.sent()} times before the second answer"
-        before = len(Provider.bodies)
+        assert self.approved, "this hold was not approved"
+        self.rehearsal.delivered(0)
         status = self.yes()
-        # Any request counts, so that a changed copy of the held request is found too.
-        assert len(Provider.bodies) == before, "a second answer sent it again"
+        self.rehearsal.delivered(0)
         return f"the second answer got HTTP {status}"
 
 
@@ -289,9 +372,9 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
 
         return action
 
-    def running():
-        text = r.run("tokenpak", "restart")
-        assert r.answers(), text[-600:]
+    def restart():
+        r.run("tokenpak", "restart")
+        return r.started()
 
     def guard():
         for address in ("192.0.2.1", 443), ("127.0.0.1", 8766):
@@ -300,10 +383,11 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
             assert "the rehearsal refused" in text, text[-300:]
 
     settings = r.home / ".claude" / "settings.json"
+    aider = r.home / ".aider.conf.yml"
     mine = {
         settings: b'{\n  "model": "example",\n  "env": {"MINE": "keep"}\n}\n',
-        r.home / ".codex" / "config.toml": b'# mine\nmodel = "example"\n',
-        r.home / ".aider.conf.yml": b"# mine\r\nmodel: example\r\n",
+        r.home / ".codex" / "config.toml": b'# mine, not connected\nmodel = "example"\n',
+        aider: b"# mine\r\nmodel: example\r\n",
         r.home / "notes.txt": b"not of TokenPak\n",
     }
     routed: dict[Path, bytes] = {}
@@ -318,22 +402,69 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(data)
         r.run("tokenpak", "setup", "--profile", "balanced", "--port", str(r.port), "--yes")
-        for client in ("claude-code", "aider"):
-            r.run("tokenpak", "integrate", client, "--apply", "--proxy-url", r.proxy)
-        routed.update({path: path.read_bytes() for path in mine})
-        assert r.proxy.encode() in routed[settings], "no route in the Claude Code settings"
         r.run("tokenpak", "start")
+        return r.started()
+
+    def connect(client: str, route):
+        def action():
+            r.run("tokenpak", "integrate", client, "--apply", "--proxy-url", r.proxy)
+            detail = route()
+            routed.update({path: path.read_bytes() for path in mine})
+            return detail
+
+        return action
+
+    def through(address: str, wanted: str, path: str, content: dict) -> None:
+        """A request to the address in the settings reaches the provider."""
+        assert address == wanted, f"the settings name {address}"
+        content = {**content, "messages": [{"role": "user", "content": "hi"}]}
+        status, answer, _ = r.send(address + path, content, "rehearsal-route")
+        assert status == 200 and b"loopback answer" in answer, (status, answer[:300])
+        r.delivered(1)
+
+    def claude_route():
+        address = json.loads(settings.read_bytes())["env"].get("ANTHROPIC_BASE_URL")
+        through(address, r.proxy, "/v1/messages", {"model": MODEL, "max_tokens": 16})
+
+    def aider_route():
+        text = aider.read_text(encoding="utf-8")
+        chat = re.search(r"(?m)^openai-api-base: (\S+)$", text)
+        old = re.search(OLD_AIDER + r"(\S+)$", text)
+        new = re.search(r'(?m)^set-env: \["ANTHROPIC_API_BASE=([^"\s]+)"\]$', text)
+        assert chat and bool(old) != bool(new), "the Aider settings have no complete route"
+        through(chat[1], r.proxy + "/v1", "/chat/completions", {"model": "gpt-4o"})
+        messages = {"model": MODEL, "max_tokens": 16}
+        through((old or new)[1], r.proxy, "/v1/messages", messages)
+        if old:
+            return "with the line anthropic-api-base, which stops a real Aider"
+        return "with set-env"
+
+    def aider_repair():
+        """Up to 1.39.2, TokenPak wrote a line that Aider does not have."""
+        repair = "tokenpak integrate aider --apply"
+        old = re.search(OLD_AIDER, aider.read_text(encoding="utf-8"))
+        if old:
+            text = r.run("tokenpak-repair", code=None)
+            assert repair in text, "tokenpak-repair does not say how to repair the Aider settings"
+        r.run(*repair.split(), "--proxy-url", r.proxy)
+        detail = aider_route()
+        assert not re.search(OLD_AIDER, aider.read_text(encoding="utf-8")), detail
+        routed[aider] = aider.read_bytes()
+        return "repaired as tokenpak-repair says" if old else "nothing to repair"
 
     def normal_request():
-        status, answer, body = r.request("rehearsal-normal", [{"role": "user", "content": "hi"}])
-        assert status == 200 and b"loopback answer" in answer and body in Provider.bodies, status
-        limit = time.monotonic() + 20
+        status, answer, _ = r.request("rehearsal-normal", [{"role": "user", "content": "hi"}])
+        assert status == 200 and b"loopback answer" in answer, (status, answer[:300])
+        r.delivered(1)
+        limit = time.monotonic() + r.patience
         while not (count := requests_in_usage()):
             assert time.monotonic() < limit, "the request is not in the usage"
             time.sleep(0.5)
         usage.append(count)
 
     def kept():
+        claude_route()
+        aider_route()
         changed = [str(p.relative_to(r.home)) for p in mine if p.read_bytes() != routed[p]]
         assert not changed, f"changed: {changed}"
         count = requests_in_usage()
@@ -343,16 +474,21 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
 
     def killed():
         r.kill()
+        r.ended(r.pid)
         r.run("tokenpak", "start")
-        assert r.answers(), "the proxy did not start after a hard end"
+        return r.started()
+
+    def as_before():
+        changed = [p.name for p, data in mine.items() if p != settings and p.read_bytes() != data]
+        assert not changed, f"changed: {changed}"
+        assert json.loads(settings.read_bytes()) == json.loads(mine[settings]), "Claude settings"
 
     def uninstall():
         r.run("tokenpak", "integrate", "aider", "--revert")  # As docs/offline-repair.md says.
         r.run("tokenpak", "uninstall", "--soft")
-        assert not r.answers(), "the proxy still runs"
-        assert json.loads(settings.read_bytes()) == json.loads(mine[settings]), "Claude settings"
-        changed = [p.name for p, data in mine.items() if p != settings and p.read_bytes() != data]
-        assert not changed, f"changed: {changed}"
+        assert not r.answers(), "the proxy still answers"
+        r.ended(r.pid)
+        as_before()
         assert (r.state / "monitor.db").is_file(), "the usage is gone"
 
     def purge():
@@ -361,26 +497,28 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         # Windows cannot remove tokenpak.exe while it runs, so Python starts the command.
         r.run("python", "-m", "tokenpak", "uninstall", "--hard", "--yes")
         r.run("python", "-c", "import tokenpak", code=1)
-        left = [p.name for p, data in mine.items() if p != settings and p.read_bytes() != data]
-        assert not left and own.is_file(), f"changed: {left}, own file kept: {own.is_file()}"
-        assert json.loads(settings.read_bytes()) == json.loads(mine[settings]), "Claude settings"
+        as_before()
+        assert own.is_file(), "a file of the user is gone"
         assert not (r.state / "spend_guard.db").exists(), "the holds are still there"
 
     first, second, third, fourth = (Hold(r, name) for name in ("one", "two", "three", "four"))
     steps = [
         ("previous: install", install("previous", previous)),
         ("the guard refuses other computers and port 8766", guard),
-        ("previous: setup, client settings and start", set_up),
+        ("previous: setup and start", set_up),
+        ("previous: connect Claude Code, a request arrives", connect("claude-code", claude_route)),
+        ("previous: connect Aider, requests arrive", connect("aider", aider_route)),
         ("previous: a normal request is sent and counted", normal_request),
         ("previous: open hold one", lambda: first.open(old=True)),
         ("previous: open hold two", lambda: second.open(old=True)),
         ("upgrade: install the candidate", install("candidate", candidate)),
-        ("upgrade: restart", running),
+        ("upgrade: restart", restart),
         ("upgrade: hold one is still open", first.waits),
         ("upgrade: yes sends hold two once, unchanged", second.approve),
         ("upgrade: a second yes does not send hold two again", second.once),
         ("upgrade: usage and client settings stay", kept),
-        ("restart with an open hold", running),
+        ("upgrade: older Aider settings can be repaired", aider_repair),
+        ("restart with an open hold", restart),
         ("restart: hold one is still open", first.waits),
         ("candidate: open hold three", third.open),
         ("hard end of the proxy and start", killed),
@@ -389,7 +527,7 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         ("hard end: a second yes does not send hold one again", first.once),
         ("candidate: open hold four", fourth.open),
         ("downgrade: install the previous release", install("downgrade", previous)),
-        ("downgrade: restart", running),
+        ("downgrade: restart", restart),
         ("downgrade: hold three is still open", third.waits),
         ("downgrade: yes sends hold three once, unchanged", third.approve),
         ("downgrade: a second yes does not send hold three again", third.once),
@@ -397,7 +535,7 @@ def rehearse(r: Rehearsal, previous: Path, candidate: Path) -> dict:
         ("downgrade: a late yes does not send hold two again", second.once),
         ("downgrade: usage and client settings stay", kept),
         ("second upgrade: install the candidate", install("second_upgrade", candidate)),
-        ("second upgrade: restart", running),
+        ("second upgrade: restart", restart),
         ("second upgrade: a late yes does not send hold three again", third.once),
         ("second upgrade: yes sends hold four once, unchanged", fourth.approve),
         ("second upgrade: usage and client settings stay", kept),
@@ -433,7 +571,7 @@ def prepare(work: Path, candidate: Path, previous: str) -> tuple[Path, Path]:
     python = work / "venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
     where = "import sysconfig; print(sysconfig.get_path('purelib'))"
     packages = subprocess.check_output([str(python), "-I", "-c", where], text=True).strip()
-    (Path(packages) / "sitecustomize.py").write_text(GUARD, encoding="utf-8")
+    (Path(packages) / "sitecustomize.py").write_text(GUARD + NOTE, encoding="utf-8")
     return previous_wheel, candidate
 
 

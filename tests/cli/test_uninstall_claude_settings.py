@@ -45,6 +45,8 @@ def settings_path(tmp_path, monkeypatch):
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / ".tokenpak"))
     monkeypatch.setattr(uninstall, "_teardown_codex", lambda: ("noop", "test"))
     monkeypatch.setattr(uninstall, "_stop_proxy", lambda: ("noop", "test"))
+    # It would ask the default port of this computer, where a real proxy can run.
+    monkeypatch.setattr(uninstall, "_check_no_proxy", lambda: ("noop", "test"))
     path = install._settings_path()
     path.parent.mkdir()
     return path

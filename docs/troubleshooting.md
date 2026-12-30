@@ -56,7 +56,7 @@ curl -fsS http://127.0.0.1:8766/health
 tokenpak serve
 
 # Or start via Python module
-python -m tokenpak proxy --port 8766
+python -m tokenpak serve --port 8766
 ```
 
 ### Cause B: Wrong port

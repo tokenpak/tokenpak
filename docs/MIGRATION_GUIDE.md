@@ -42,21 +42,28 @@ tokenpak home migrate --apply
 ```
 
 `--apply` needs an idle TokenPak and does not change the old folder. If it names a conflict,
-keep the old folder until you have resolved it. TokenPak does not look for a history that an
-old release kept in another place.
+keep the old folder until you have resolved it. If neither folder has a history, TokenPak
+reads `~/tokenpak/monitor.db`, but `home migrate` does not move that file. TokenPak does not
+look in other places.
 
 ---
 
 ## Remove TokenPak
 
-Undo the client settings before you remove the package:
+Undo the client settings before you remove the package. `tokenpak uninstall` does not undo the
+settings of Aider, Continue and Cursor. Run the `--revert` line of each one that you connected
+with `tokenpak integrate`:
 
 ```bash
+tokenpak integrate aider --revert
+tokenpak integrate continue --revert
+tokenpak integrate cursor --revert
 tokenpak uninstall --soft --dry-run
 tokenpak uninstall --soft
 python -m pip uninstall tokenpak
 ```
 
+If a `--revert` line reports a problem, see [Offline repair](offline-repair.md) first.
 Releases before 1.9.0 do not have `tokenpak uninstall`. Upgrade first, then use these steps.
 For a system service, see [Uninstall](DEPLOYMENT.md#uninstall).
 
@@ -140,8 +147,8 @@ tokenpak replay run <id> --diff
 
 Earlier versions of this page named the settings `vault_path`, `cache_control`,
 `tool_schema_freeze` and `canon_enabled`. No part of the current release uses them. Set
-budgets with `tokenpak budget set`. These commands check your configuration file and list
-each setting with its source:
+budgets with `tokenpak budget set`. The first command checks your configuration file. The second
+one shows four main settings with their sources: data folder, port, profile and vault index:
 
 ```bash
 tokenpak home validate

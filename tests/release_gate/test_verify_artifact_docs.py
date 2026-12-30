@@ -428,6 +428,82 @@ def test_direct_examples_inline_examples_and_shell_syntax():
     assert errors == []
 
 
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "python -m tokenpak",
+        "python3 -m tokenpak",
+        "python3.12 -P -m tokenpak",
+        "py -m tokenpak",
+        "py -3.12 -m tokenpak",
+        ".venv/bin/python -m tokenpak",
+        "/usr/local/bin/tokenpak",
+        "NAME=value tokenpak",
+        "NAME='two words' OTHER= tokenpak",
+        "sudo env NAME=value python -m tokenpak",
+        "$ env NAME=value tokenpak",
+        "$env:NAME='two words'; tokenpak",
+        '$env:NAME = "value"; py -m tokenpak',
+    ],
+)
+def test_each_form_of_a_command_is_checked(lead, direct):
+    command = f"{lead} proxy --port 1"
+    unchecked = []
+    text = command if direct else f"- Use \x60{command}\x60 now."
+    assert gate._examples("guide", text, [], unchecked) == (
+        [("guide:1", ["proxy", "--port", "1"])],
+        [],
+    )
+    assert unchecked == []
+
+
+def test_a_service_file_a_heading_and_a_log_file_are_checked():
+    text = (
+        "ExecStart=/usr/local/bin/tokenpak serve\n"
+        "### \x60tokenpak recipe create <name>\x60\n"
+        "NAME=1 tokenpak serve > file.log 2>&1\n"
+    )
+    found, errors = gate._examples("guide", text, [])
+    assert [args for _, args in found] == [["serve"], ["recipe", "create", "<name>"], ["serve"]]
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "nohup tokenpak proxy",
+        "cd folder && tokenpak proxy",
+        "# tokenpak proxy",
+        "Run \x60tokenpak doctor\x60 or tokenpak proxy.",
+        "Run \x60tokenpak",
+        "docker run image tokenpak proxy",
+        "python -m tokenpak.proxy.server",
+        '"command": "tokenpak proxy"',
+    ],
+)
+def test_a_command_that_is_not_checked_is_reported(tmp_path, monkeypatch, capsys, line):
+    line += " protocol" * line.endswith("tokenpak")
+    argv, files, _ = _fixture(tmp_path, monkeypatch)
+    files["docs/errors.md"] = GUIDE + line + "\n"
+    assert gate.main(argv) == 0
+    number = len(files["docs/errors.md"].splitlines())
+    expected = f"docs/errors.md:{number} {line}"
+    assert expected in capsys.readouterr().err
+    report = json.loads(Path(argv[argv.index("--output") + 1]).read_text(encoding="utf-8"))
+    assert report["unchecked_examples"] == [expected]
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["from tokenpak import Block", "journalctl -u tokenpak -f", "pip install tokenpak"],
+)
+def test_other_uses_of_the_name_are_not_reported(line):
+    unchecked = []
+    gate._examples("guide", line, [], unchecked)
+    assert unchecked == []
+
+
 @pytest.mark.parametrize(
     ("words", "accepted"),
     [
