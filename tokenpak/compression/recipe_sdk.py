@@ -709,8 +709,14 @@ _KEPT_COMMENT = re.compile(r"(?i)#(?::|\s*(?:noqa|nosec|pragma|[\w-]+:))")
 _ENCODING_LINE = re.compile(r"#.*?coding[:=]")
 
 
+#: The parser needs seconds for one long line of quotation marks. No written code has such a line.
+_MAX_PYTHON_LINE = 10_000
+
+
 def _python_tree(source: str) -> ast.Module:
     """Parse *source*, which must also compile."""
+    if max(map(len, re.split(r"[\r\n]", source))) > _MAX_PYTHON_LINE:
+        raise ValueError("a line is too long")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         compile(source, "<recipe>", "exec", dont_inherit=True)

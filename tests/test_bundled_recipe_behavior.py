@@ -302,3 +302,12 @@ def test_time_grows_with_the_size_of_the_text(name):
     assert len(rows) == len(SLOW)
     # Quadratic growth is a factor of four; short times are only noise.
     assert not [row for row in rows if row[1][2] > 0.5 and row[1][2] > 3.2 * row[1][1]]
+
+
+@pytest.mark.parametrize("name", ["py-comment-density-reduction", "py-docstring-to-signature"])
+def test_python_with_a_very_long_line_stays_as_it_is(name):
+    """The parser needs seconds for one long line of quotation marks."""
+    code = 'def f():\n    """Do it.\n\n    More.\n    """\n    return 1  # one\n'
+    long = f"x = '{'a' * 10_000}'\n"
+    assert _run(name, code) != code
+    assert _run(name, code + long) == code + long

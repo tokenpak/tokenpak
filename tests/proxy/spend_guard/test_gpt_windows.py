@@ -317,6 +317,7 @@ def test_the_sessions_have_each_gpt_model_of_the_catalog_without_a_window():
     assert not any(get_model_max_context(name) for name in decision_grid.FIXED_MODELS)
 
 
+@pytest.mark.timeout(600)  # The fixture compares many thousand requests.
 @pytest.mark.parametrize("share", decision_grid.REASONING_SHARES)
 def test_a_session_on_fixed_limits_has_the_decisions_of_the_last_commit_before(sessions, share):
     before, now = sessions
@@ -325,6 +326,7 @@ def test_a_session_on_fixed_limits_has_the_decisions_of_the_last_commit_before(s
         assert "hard_block" not in {decision for _, decision, *_ in now[key]}
 
 
+@pytest.mark.timeout(600)  # The fixture compares many thousand requests.
 @pytest.mark.parametrize("share", decision_grid.REASONING_SHARES)
 def test_only_a_hard_stop_by_encrypted_reasoning_becomes_a_hold(sessions, share):
     """With a hold of the user at 200,000 and a hard stop at 300,000 tokens."""
@@ -342,6 +344,7 @@ def test_only_a_hard_stop_by_encrypted_reasoning_becomes_a_hold(sessions, share)
     assert changed == (openai if share >= 1.2 else set())
 
 
+@pytest.mark.timeout(600)
 @pytest.mark.parametrize(
     "share, before_at, now_at",
     [

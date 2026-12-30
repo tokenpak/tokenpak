@@ -48,7 +48,7 @@ _RECOMMENDATION_MODULES = (
     "tokenpak.proxy._handoff_seed",
     "tokenpak.proxy.forecast_endpoint",
     "tokenpak.security",
-    "tokenpak.tip.pak",
+    "tokenpak.protocol.pak",
 )
 
 

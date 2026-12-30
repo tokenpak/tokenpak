@@ -1009,8 +1009,7 @@ def _handoff_parts(
     savings_usd: float,
     max_summary_chars: int = 2400,
 ) -> tuple[dict[str, Any], str]:
-    from tokenpak.proxy._handoff_seed import _render_seed_with_stats, select_handoff_seed
-    from tokenpak.tip.pak import (
+    from tokenpak.protocol.pak import (
         Pak,
         PakAuthority,
         PakConfidence,
@@ -1024,6 +1023,7 @@ def _handoff_parts(
         PakStatus,
         PakSubtype,
     )
+    from tokenpak.proxy._handoff_seed import _render_seed_with_stats, select_handoff_seed
 
     seed = select_handoff_seed(body)
     if seed.reported_state:

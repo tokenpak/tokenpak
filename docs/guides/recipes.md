@@ -113,14 +113,14 @@ pattern:
 Without `language`, `strip_comments` also removes such lines inside strings. With `language: python`
 it reads the text with the Python parser and removes only real comments, also behind code. It keeps
 the shebang and encoding lines, `# noqa`, `# nosec`, `# pragma`, `#:` and comments of the form
-`# word:`. Text that does not compile stays unchanged. With `language: toml`, text that has triple
+`# word:`. Text that does not compile, or that has a line over 10,000 characters, stays unchanged. With `language: toml`, text that has triple
 quotes stays unchanged.
 
 ### Code Operations
 
 | Operation | Params | Description |
 |-----------|--------|-------------|
-| `python_docstring_compress` | `mode`: `keep_summary` \| `remove` | Shorten Python docstrings; text that does not compile stays unchanged |
+| `python_docstring_compress` | `mode`: `keep_summary` \| `remove` | Shorten Python docstrings; text that does not compile, or that has a line over 10,000 characters, stays unchanged |
 | `regex_replace` | `pattern`, `replacement`, `flags` | Arbitrary regex substitution |
 
 ### Structured Data Operations

@@ -73,6 +73,7 @@ _OTHER_FILES = {
     "proxy/proxy_watchdog.py:_load": 1,
     "proxy/proxy_watchdog.py:_save": 1,
     "proxy/proxy_watchdog.py:check_auth_profiles": 2,
+    "proxy/token_cache.py:_copy_on_disk": 1,
     "proxy/routes.py:_serve_dashboard": 1,
     "proxy/routes.py:_serve_openapi_yaml": 1,
     "proxy/server.py:_limit_exit_time": 1,  # The null device.

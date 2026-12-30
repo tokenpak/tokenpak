@@ -12,13 +12,12 @@ from __future__ import annotations
 import atexit
 import json
 import logging
-import os
 import queue
 import sqlite3
 import threading
 import time
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -195,7 +194,8 @@ def _write(row: dict[str, Any], ts: float) -> None:
     path = _paths.write_home() / FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+        with suppress(FileExistsError):  # Another proxy was faster.
+            _paths._create_private_file(path)
     with closing(sqlite3.connect(path, timeout=5.0)) as conn, conn:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS estimate_pairs "
