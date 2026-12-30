@@ -10,12 +10,12 @@ pattern:
 action:
   operations:
   - type: regex_replace
-    # As in a browser, one without an end goes on to the end of the text.
-    pattern: '(?i)<!--[\s\S]*?(?:-->|\Z)|<(script|style)\b[^<>]*>[\s\S]*?(?:</\1\s*>|\Z)'
+    # Of one without an end, only the start goes.
+    pattern: '(?i)<!--(?:(?!<!--)[\s\S])*?-->|<(script|style)(?=[\s/>])[^<>]*>(?:(?!<(?:script|style)[\s/>])[\s\S])*?</\1\s*>|<!--'
     replacement: ''
   - type: regex_replace
     # These tags separate words, so a space stays.
-    pattern: '(?i)</?(?:address|article|aside|blockquote|br|caption|dd|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|option|p|pre|section|table|tbody|td|tfoot|th|thead|title|tr|ul)\b[^<>]*>'
+    pattern: '(?i)</?(?:address|article|aside|blockquote|br|caption|dd|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|option|p|pre|section|table|tbody|td|tfoot|th|thead|title|tr|ul)(?=[\s/>])[^<>]*>'
     replacement: ' '
   - type: regex_replace
     pattern: '</?[A-Za-z][^<>]*>|<[!?][^<>]*>'

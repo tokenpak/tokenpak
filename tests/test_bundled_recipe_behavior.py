@@ -181,6 +181,30 @@ def test_python_recipes_keep_the_code(newline):
     assert _apply_operations(text, ops)[0] == expected
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r"])
+def test_python_recipes_keep_the_active_encoding(newline):
+    text = '# Copyright\n# License\n# coding: latin-1\nprint("é")\n'.replace("\n", newline)
+    assert _run("py-comment-density-reduction", text) == text
+    text = '#!/bin/python\n# coding: latin-1\n# b\nprint("é")\n'.replace("\n", newline)
+    expected = text.replace("# b" + newline, "")
+    assert _run("py-comment-density-reduction", text) == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("<style-switcher>Dark</style-switcher><p>Keep</p>", "Dark Keep "),
+        ("<script-a src='b'>Dark</script-a><pre-x>Keep</pre-x>", "DarkKeep"),
+        ("<script>a()<p>Keep</p>", "a() Keep "),
+        ("<style>a{}</style ><STYLE x>b{}<p>Keep</p>", "b{} Keep "),
+        ("<p>a</p><!-- b <i>c</i> d", " a  b c d"),
+        ("<script/x>a('<b>')</script>Keep<!-- <!-- a --> b", "Keep  b"),
+    ],
+)
+def test_html_keeps_the_text_of_the_page(text, expected):
+    assert _run("cp-html-to-text", text) == expected
+
+
 def test_docstring_summary_stays_a_string():
     ops = [{"type": "python_docstring_compress"}]
     for text, expected in (

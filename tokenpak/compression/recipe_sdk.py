@@ -276,27 +276,42 @@ def _regex_flag_names(op: dict[str, Any]) -> Any:
     return [flags] if flags in _REGEX_FLAG_NAMES else flags
 
 
+def _regex_flags(op: dict[str, Any]) -> int:
+    flags = 0
+    for name in _regex_flag_names(op):
+        flags |= getattr(re, name, 0)
+    return flags
+
+
+def _replacement_error(op: dict[str, Any]) -> Exception | None:
+    """Return why the replacement of a regex operation cannot work, for example a missing group."""
+    try:
+        pattern = re.compile(op.get("pattern", ""), _regex_flags(op))
+    except re.error:
+        return None  # The pattern itself is wrong.
+    try:
+        pattern.sub(op.get("replacement", ""), "")
+    except (re.error, IndexError) as exc:
+        return exc
+    return None
+
+
 def _check_operation(op: dict[str, Any]) -> list[str]:
     """Return warnings for a built-in operation; raise if it cannot run."""
     op_type = op["type"]
+    replacement_error = None
     try:
-        _, applied = _apply_operations("\n", [op])
+        if op_type == "regex_replace":
+            replacement_error = _replacement_error(op)
+        _, applied = _apply_operations("\n", [op]) if replacement_error is None else ("", [])
     except (TypeError, ValueError, LookupError, OverflowError, RecursionError) as exc:
         raise RecipeValidationError(f"'{op_type}' cannot run with these settings: {exc}") from exc
+    if replacement_error is not None:
+        raise RecipeValidationError(
+            f"the replacement does not fit the pattern: {replacement_error}"
+        ) from replacement_error
     if not applied and op_type == "regex_replace":
-        try:
-            pattern = re.compile(op.get("pattern", ""))
-        except re.error:
-            pattern = None
-        if pattern is not None:
-            try:
-                pattern.sub(op.get("replacement", ""), "")
-            except re.error as exc:
-                if "group" in exc.msg:
-                    raise RecipeValidationError(
-                        f"the replacement names a group that the pattern does not have: {exc}"
-                    ) from exc
-        return ["the pattern or replacement is not a valid regular expression; it is skipped."]
+        return ["the pattern is not a valid regular expression; it is skipped."]
     if not applied and op_type == "keyword_filter":
         return ["keep_keywords is empty, so this operation does nothing."]
     if op_type == "regex_replace":
@@ -702,6 +717,12 @@ def _python_tree(source: str) -> ast.Module:
         return ast.parse(source)
 
 
+def _active_encoding(source: str) -> str:
+    """Return the encoding that Python reads from the first two lines of *source*."""
+    data = re.sub(r"\r\n?", "\n", source).encode("utf-8")
+    return tokenize.detect_encoding(io.BytesIO(data).readline)[0]
+
+
 def _python_docstrings(tree: ast.Module) -> list[ast.Constant]:
     """Return the docstring nodes of *tree*."""
     found = []
@@ -753,6 +774,7 @@ def _strip_python_comments(text: str) -> str:
             spans.append((start, end, ""))
         result = _replace_spans(text, spans)
         same = ast.dump(_python_tree(result)) == ast.dump(tree)
+        same = same and _active_encoding(result) == _active_encoding(text)
     except Exception:  # Any problem of the parser or compiler: leave the text.
         return text
     return result if same else text
@@ -791,6 +813,7 @@ def _compress_docstrings(text: str, mode: object) -> str:
         for node in _python_docstrings(tree) + _python_docstrings(new_tree):
             node.value = ""
         same = ast.dump(new_tree) == ast.dump(tree)
+        same = same and _active_encoding(result) == _active_encoding(text)
     except Exception:  # Any problem of the parser or compiler: leave the text.
         return text
     return result if same else text
@@ -810,10 +833,7 @@ def _apply_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str,
         if op_type == "regex_replace":
             pattern = op.get("pattern", "")
             replacement = op.get("replacement", "")
-            flag_names = _regex_flag_names(op)
-            flags = 0
-            for fn in flag_names:
-                flags |= getattr(re, fn, 0)
+            flags = _regex_flags(op)
             try:
                 result = re.sub(pattern, replacement, result, flags=flags)
                 applied.append(op_type)

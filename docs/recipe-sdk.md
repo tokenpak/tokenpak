@@ -189,7 +189,7 @@ print(bench["compression"]["mean"]) # e.g. 0.33
 ## Tips
 
 - Start with `--domain-example` for legal/medical content — saves time.
-- Keep `compression_hint` honest: the lists sort by it and `recipe test` compares it
+- Keep `compression_hint` honest: `demo --file` sorts by it and `recipe test` compares it
  with the real result.
 - Use `content` match mode for domain recipes — file extensions are ambiguous
  for legal/medical text.

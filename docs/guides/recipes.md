@@ -38,7 +38,7 @@ tokenpak recipe list
 
 `create` never changes an existing file. If the file name is taken, it stops with an error; choose another name or pass `--output-dir`.
 
-`validate` exits with status 1 when a setting would make the recipe fail, for example `extensions: null`, an invalid path pattern or a replacement `\1` without a group in the pattern. It prints a warning when a setting has no effect, for example an unknown regex flag.
+`validate` exits with status 1 when a setting would make the recipe fail, for example `extensions: null`, an invalid path pattern or a replacement that does not fit the pattern, such as `\1` without a group. It prints a warning when a setting has no effect, for example an unknown regex flag.
 
 ---
 

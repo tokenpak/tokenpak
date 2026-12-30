@@ -204,6 +204,8 @@ def test_fields_that_cannot_be_used_are_errors(sdk, tmp_path, fields, message):
     [
         {"type": "regex_replace", "pattern": "a", "replacement": r"\g<missing>"},
         {"type": "regex_replace", "pattern": "a", "replacement": r"\2"},
+        {"type": "regex_replace", "pattern": "a", "replacement": r"\q"},
+        {"type": "regex_replace", "pattern": "a # (b)", "replacement": r"\1", "flags": "VERBOSE"},
         {"type": "regex_replace", "pattern": "a", "replacement": None},
         {"type": "regex_replace", "pattern": "a", "flags": None},
         {"type": "regex_replace", "pattern": "a", "flags": ["LOCALE"]},
@@ -221,7 +223,7 @@ def test_operation_settings_that_cannot_run_are_errors(sdk, tmp_path, op):
     "op",
     [
         {"type": "regex_replace", "pattern": "["},
-        {"type": "regex_replace", "pattern": "a", "replacement": r"\q"},
+        {"type": "regex_replace", "pattern": "(#a)", "replacement": r"\g<b>", "flags": ["VERBOSE"]},
         {"type": "regex_replace", "pattern": "a", "flags": ["ignorecase"]},
         {"type": "truncate_lines", "max_length": -2},
         {"type": "remove_empty_lines", "max_consecutive": -1},
