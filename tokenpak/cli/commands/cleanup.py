@@ -383,8 +383,8 @@ class _GuardScrubTarget(Target):
 
 
 _FOREIGN_STORE = (
-    "this store is not of the present TokenPak home, and its limits are unknown here; run this "
-    "command with TOKENPAK_HOME set to its home"
+    "the present settings do not use this store, and its limits are unknown here; run this "
+    "command with TOKENPAK_HOME set to the home that uses it"
 )
 
 
@@ -410,7 +410,7 @@ class _Unfinished(Target):
                     "still need the usage"
                 )
         elif foreign:
-            self.state, self.reason = BUSY, _FOREIGN_STORE
+            self.state, self.reason = RETAINED, _FOREIGN_STORE
         self.foreign = foreign
         self.before = before
         self.days = days
@@ -686,13 +686,10 @@ def _unfinished_days() -> int:
 
 
 def _is_foreign(store: Path) -> bool:
-    """Whether *store* is not in the present home and not the store of its settings."""
-    if any(_same_path(store, own) for own in _guard_history_db_paths()):
-        return False
-    try:
-        return not store.resolve().is_relative_to(_paths.write_home().resolve())
-    except (OSError, RuntimeError):
-        return True
+    """Whether a proxy with the present settings would use another store than *store*."""
+    from tokenpak.proxy._retention_policy import resolve_configured_guard_db_path
+
+    return not _same_path(store, resolve_configured_guard_db_path()[0])
 
 
 def _look_at_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = None) -> list[Target]:
@@ -716,8 +713,10 @@ def _look_at_unfinished(proxy: Optional[str], *, guard_store: Optional[str] = No
         if problem is None:
             try:
                 found = _historical.find_unfinished(path, before, days * 86_400)
-                foreign = guard_store is not None and _is_foreign(path)
-                targets.append(_Unfinished(path, before, days, found, proxy, foreign))
+                item = _Unfinished(path, before, days, found, proxy, _is_foreign(path))
+                if item.foreign and item.count and guard_store is not None:
+                    item.state = BUSY  # The user chose it, so the command did not do its work.
+                targets.append(item)
             except _historical.GuardStoreError as exc:
                 problem = exc.reason
         if problem is not None:
@@ -1113,6 +1112,8 @@ def _delete_unfinished(target: _Unfinished) -> None:
         changed = f"a limit now looks back up to {days} days, not {target.days}; run it again"
     except (ValueError, OverflowError) as exc:
         days, changed = 0, f"{exc}"
+    if _is_foreign(target.path):
+        days, changed = 0, _FOREIGN_STORE
     if days != target.days:
         target.outcome, target.reason = _plan.FAILED, f"nothing was deleted: {changed}"
         return

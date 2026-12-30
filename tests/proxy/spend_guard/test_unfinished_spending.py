@@ -329,12 +329,77 @@ def test_a_store_of_another_home_is_only_listed(store, capsys, monkeypatch, tmp_
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "other"))
     for options in (select, {**select, "apply": True, "yes": True}):
         out = run(capsys, 1 if options.get("apply") else 0, **options)
-        assert "1 unfinished" in out and "TOKENPAK_HOME set to its home" in out
+        assert "1 unfinished" in out and "TOKENPAK_HOME set to the home that uses it" in out
     assert "select with" not in run(capsys, guard_store=str(store.path)).split("nfinished")[1]
     assert left(store) == keys(old)
     monkeypatch.setenv("TOKENPAK_HOME", str(store.path.parent))
     run(capsys, **select, apply=True, yes=True)
     assert left(store) == (set(), set())
+
+
+def _old_home(tmp_path, monkeypatch):
+    """A user folder where ~/.tokenpak has an old record with usage, and a window of 45 days."""
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    for name in ("TOKENPAK_HOME", "TOKENPAK_DB", "TOKENPAK_MONITOR_DB"):
+        monkeypatch.delenv(name, raising=False)
+    old = _home(tmp_path / ".tokenpak", 45)
+    record = request(old, 35, ended=False)
+    commit(old, record[1], 34)
+    return old, record
+
+
+def _home(folder, days):
+    folder.mkdir()
+    limits = {"rolling_caps_window_seconds": days * DAY}
+    (folder / "config.yaml").write_text(json.dumps({"spend_guard": limits}))
+    return ReservationStore(folder / "spend_guard.db", ledger(folder / "monitor.db"))
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_only_the_store_that_the_settings_use_is_cleaned(
+    store, tmp_path, monkeypatch, capsys, named
+):
+    """~/.tokenpak beside ~/.tpk is found, but only its own settings know its limits."""
+    old, record = _old_home(tmp_path, monkeypatch)
+    present = _home(tmp_path / ".tpk", 1)
+    request(present, 35)
+    select = {"unfinished_spending": True, "apply": True, "yes": True}
+    if named:
+        select["guard_store"] = str(old.path)
+    out = run(capsys, int(named), **select)
+    assert "TOKENPAK_HOME set to" in out and left(old) == keys(record)
+    assert (left(present) == (set(), set())) == (not named)
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / ".tokenpak"))
+    assert "none is older than 45 days" in run(capsys, unfinished_spending=True)
+    # Old enough for its own window, the record goes with the settings of its home.
+    sql(old, f"UPDATE {RESERVATIONS} SET expires_at=1")
+    sql(old, f"UPDATE {COVERAGE} SET started_at=1")
+    with closing(sqlite3.connect(old.monitor_path)) as db, db:
+        db.execute("UPDATE requests SET timestamp='2001-01-01T00:00:00'")
+    run(capsys, **select)
+    assert left(old) == (set(), set())
+
+
+def test_a_user_with_the_old_folder_only_can_clean_it(store, tmp_path, monkeypatch, capsys):
+    old, record = _old_home(tmp_path, monkeypatch)
+    gone = request(old, 50)
+    run(capsys, unfinished_spending=True, apply=True, yes=True)
+    assert left(old) == keys(record) and gone[0] not in left(old)[0]
+    assert not (tmp_path / ".tpk").exists()
+
+
+def test_a_store_that_the_settings_no_longer_use_after_the_question_stays(
+    store, capsys, monkeypatch, tmp_path
+):
+    old = request(store, 31)
+    other = str(tmp_path / "other.db")
+    monkeypatch.setattr(
+        cleanup, "_ask", lambda *_: monkeypatch.setenv("TOKENPAK_GUARD_AUDIT_DB", other) or True
+    )
+    monkeypatch.setattr(_interactive, "_interactive_menu_allowed", lambda: True)
+    out = run(capsys, 1, unfinished_spending=True, apply=True)
+    assert "nothing was deleted" in out and left(store) == keys(old)
 
 
 def test_a_ledger_that_cannot_be_read_stops_the_cleanup(store, capsys):
