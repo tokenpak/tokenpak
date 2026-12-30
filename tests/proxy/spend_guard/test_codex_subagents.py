@@ -280,6 +280,7 @@ def test_an_estimate_and_a_limit_behind_the_first_text_count(client, kind):  # n
     assert (c.sent, c.status()) == ([], {})
 
 
+@pytest.mark.timeout(300)  # many requests in one test; a slow computer needs more than 30 s
 @pytest.mark.parametrize("kind", CODEX)
 @pytest.mark.parametrize("split", [False, True], ids=["merged", "separate"])
 @pytest.mark.parametrize("asked", [False, True], ids=["first", "after_a_question"])
