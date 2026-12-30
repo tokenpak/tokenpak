@@ -4,27 +4,13 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from urllib.parse import quote
+
+from tokenpak._paths import sqlite_uri
 
 
 def readonly_uri(path: str | os.PathLike[str]) -> str:
-    """Return a ``mode=ro`` SQLite URI for the file ``sqlite3.connect(path)`` opens.
-
-    ``Path.as_uri()`` turns Windows extended-length (``\\\\?\\C:\\...``) and UNC
-    (``\\\\server\\share\\...``) paths into URI authorities that SQLite rejects or
-    reads as a local path, and an unencoded ``file:`` string ends the path at
-    ``?`` or ``#``. Percent-encoding every byte of the absolute native path
-    leaves nothing for SQLite to parse: it decodes the bytes back to that path.
-
-    ``os.path.abspath()`` removes ``..`` from the text. That is how Windows reads a path.
-    Elsewhere the system follows a linked folder first, so ``link/..`` is another folder.
-    """
-    native = os.fsencode(path)
-    if os.name == "nt":
-        native = os.path.abspath(native)
-    elif not os.path.isabs(native):  # The current folder can be gone; a full path needs none.
-        native = os.path.join(os.getcwdb(), native)
-    return f"file:{quote(native, safe='')}?mode=ro"
+    """Return a ``mode=ro`` SQLite URI for the file ``sqlite3.connect(path)`` opens."""
+    return sqlite_uri(path, "mode=ro")
 
 
 def connect_readonly(path: str | os.PathLike[str], *, timeout: float = 5.0) -> sqlite3.Connection:

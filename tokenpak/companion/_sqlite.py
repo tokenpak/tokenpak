@@ -52,6 +52,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 
+from tokenpak._paths import sqlite_uri
 from tokenpak.core._ledger_sum import sum_sql
 
 #: Milliseconds a connection waits on a locked database before giving up.
@@ -894,7 +895,7 @@ def daily_spend_with_pending(
             continue
         newer = set(state)
         try:
-            uri = path.resolve().as_uri() + "?mode=ro"
+            uri = sqlite_uri(path.resolve(), "mode=ro")
             conn = sqlite3.connect(uri, uri=True, timeout=0.1)
             try:
                 conn.execute("PRAGMA query_only=ON")

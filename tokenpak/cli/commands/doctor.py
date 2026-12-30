@@ -36,6 +36,7 @@ from os import PathLike
 from pathlib import Path
 from typing import Any, Optional, TypedDict, cast
 
+from tokenpak._paths import sqlite_uri
 from tokenpak.cli.cli_doctor import _vault_index_block_count
 from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_sum import sum_sql
@@ -1279,7 +1280,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) FROM requests")
             row_count = cur.fetchone()[0]
@@ -1311,7 +1312,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'"
@@ -1361,7 +1362,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='budget_alerts'"
@@ -1580,7 +1581,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             cur.execute(
                 "SELECT COUNT(*) FROM (  SELECT id FROM requests ORDER BY id DESC LIMIT 100)"
@@ -1645,7 +1646,7 @@ def run_doctor(
     if db_path.exists():
         conn = None
         try:
-            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(db_path.resolve(), "mode=ro"), uri=True)
             cur = conn.cursor()
             columns = {str(r[1]).lower() for r in cur.execute("PRAGMA table_info(requests)")}
             cur.execute(
