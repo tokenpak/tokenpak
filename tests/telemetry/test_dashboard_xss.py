@@ -16,7 +16,7 @@ import subprocess
 import time
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlsplit
 
 import pytest
 
@@ -429,6 +429,7 @@ for (const [key, options] of Object.entries(lists)) parts['filter-' + key] = {
 const asked = [];
 const main = { dataset: { basePath: '/dashboard/audit' }, setAttribute: (_name, value) => asked.push(value) };
 parts['main-content'] = main;
+parts['filter-clear-btn'] = { addEventListener(_kind, found) { listen.clear = found; } };
 global.window = { location: { pathname: '/dashboard/audit', search }, addEventListener() {} };
 global.history = { replaceState: (_state, _title, url) => asked.push(url) };
 global.htmx = { process() {}, trigger() {} };
@@ -437,9 +438,12 @@ global.document = { readyState: 'complete', querySelectorAll: () => [], addEvent
   getElementById: id => parts[id] ?? null };
 eval(script);
 const first = parts['filter-model'].selectedIndex;
-if (pick !== null) parts['filter-model'].selectedIndex = pick;
-listen.model();
-console.log(JSON.stringify([first, ...asked.map(url => Object.fromEntries(new URLSearchParams(url.split('?').slice(1).join('?'))))]));
+if (pick === 'clear') listen.clear();
+else {
+  if (pick !== null) parts['filter-model'].selectedIndex = pick;
+  listen.model();
+}
+console.log(JSON.stringify([first, ...asked]));
 """
 
 
@@ -450,7 +454,9 @@ def test_the_filter_lists_keep_a_hidden_name_apart_from_a_name():
     lists = {"provider": [["", None]], "model": hidden, "agent": [["", None]]}
 
     def after(search, pick=None):
-        first, address, reload = run_node(FILTERS, script, search, lists, pick)
+        first, *asked = run_node(FILTERS, script, search, lists, pick)
+        address, reload = (dict(parse_qsl(urlsplit(url).query)) for url in asked)
+        assert {urlsplit(url).path for url in asked} == {"/dashboard/audit"}
         names = {key: value for key, value in reload.items() if key.startswith("model") and value}
         assert {key: value for key, value in address.items() if key.startswith("model")} == names
         return first, names
@@ -460,6 +466,10 @@ def test_the_filter_lists_keep_a_hidden_name_apart_from_a_name():
     assert after("?model=clean&model_ref=S") == (3, {"model": "clean"})
     # A name that is picked takes the place of the hidden one, also with the same text.
     assert after("?model_ref=S", 2) == (1, {"model": "S"})
+    # Without a filter, the address is the one of the page.
+    for search, pick in (("?model=clean", "clear"), ("?model_ref=S", "clear"), ("?model=clean", 0)):
+        _first, address, _reload = run_node(FILTERS, script, search, lists, pick)
+        assert address == "/dashboard/audit"
 
 
 SORT = r"""

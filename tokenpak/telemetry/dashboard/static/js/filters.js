@@ -64,7 +64,7 @@
     if (state.compression && state.compression !== DEFAULTS.compression) p.set('compression', state.compression);
     NAMES.forEach(key => { if (state[key + '_ref']) p.set(key + '_ref', state[key + '_ref']); });
     const qs = p.toString();
-    return qs ? '?' + qs : window.location.pathname;
+    return qs ? '?' + qs : '';
   }
 
   function pushUrl(state) {
