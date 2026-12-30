@@ -130,7 +130,8 @@ A limit is a number of 0 or more, and a whole number for tokens and seconds. Any
 `"600,000"`, `false`, `0.5` tokens or `.inf`, never replaces a valid one. Until you
 repair it, the strictest valid value counts from the earlier sections, the config file, an older
 config file and, with durable reservations, the start of the proxy: the lowest limit that is not
-off, or the longest window, but not less than the built-in 3,600 seconds. If `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
+off, or the longest window, but not less than the built-in 3,600 seconds. A damaged environment variable
+leaves the value that counts without it. If `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
 built-in 500,000 and 1,000,000 also count for the GPT-6 and GPT-5.6 models, for each of the two
 that you did not set. A dollar limit without a valid value is off, as when it is not set. The log
 names a limit that is ignored, and `tokenpak config check` finds it.

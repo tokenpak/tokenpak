@@ -608,7 +608,7 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
     # emit a single DeprecationWarning aggregating them at the end.
     legacy_dollar_set_via: dict[str, str] = {}
     unreadable: set[str] = set()
-    given: dict[str, list[object]] = {}
+    given: set[str] = set()
 
     def apply(name: str, value: Any, source: str, caster: Callable[[Any], Any]) -> None:
         """Use a configured number, or say in the log that the one before it stays."""
@@ -635,11 +635,12 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
             if report_ignored(name, value, effect, _REPORTED_CAPS) and name in _FIXED_LIMITS:
                 unreadable.add(name)
             if name in given and not is_empty(value):
-                number = strictest(name, given[name])
+                # The one that counts without this variable, but no short window.
+                number = strictest(name, [getattr(cfg, name)])
             if number is None:
                 return
         else:
-            given.setdefault(name, []).append(number)
+            given.add(name)
         setattr(cfg, name, number)
         if name in _FIXED_LIMITS:
             setattr(cfg, f"user_{name}", number)
