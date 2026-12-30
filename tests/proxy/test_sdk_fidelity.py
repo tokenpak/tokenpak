@@ -346,12 +346,15 @@ def test_existing_profile_preserves_legacy_executor_on_the_wire(recording_proxy,
 
     settings.parent.mkdir(exist_ok=True)
     settings.write_text("profile: balanced\n")
-    normalized, _ = ToolSchemaRegistry().normalize_request(ANTHROPIC_BODY)
+    # The registry leaves a body with a number that it cannot write back.
+    body = ANTHROPIC_BODY.replace(b"1.000000000000000000011", b"1.5").replace(b"1.00000", b"1.0")
+    normalized, _ = ToolSchemaRegistry().normalize_request(body)
+    assert normalized != body
     expected = apply_stable_cache_control(normalized)
     _proxy_roundtrip(
         recording_proxy,
         ANTHROPIC,
-        ANTHROPIC_BODY,
+        body,
         expected,
         (Transform.TOOL_SCHEMA_NORMALIZE, Transform.CACHE_MARKERS),
     )

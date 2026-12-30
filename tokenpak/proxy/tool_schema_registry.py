@@ -30,15 +30,43 @@ import json
 import logging
 import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 from tokenpak.core import shared_json
 
 logger = logging.getLogger(__name__)
 
+# Several clients use one registry, each with its own tool list. So many lists
+# are known by their hash; a client that takes its turn is not a new list.
+_KNOWN_LISTS = 64
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _exact_float(text: str) -> float:
+    """The number, or ValueError if JSON output would write it in another way.
+
+    ``json.dumps`` writes a float as its ``repr``. So this refuses lost digits,
+    a value that is too large (``1e400``) and another spelling (``1e0``, ``0.70``).
+    """
+    value = float(text)
+    if repr(value) != text:
+        raise ValueError("the number would change")
+    return value
+
+
+def _exact_int(text: str) -> int:
+    value = int(text)
+    if not value and text != "0":
+        raise ValueError("the number would change")  # -0
+    return value
+
+
+def _not_json(text: str) -> None:
+    raise ValueError(f"{text} is not JSON")
 
 
 def _normalize_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -101,7 +129,11 @@ class ToolSchemaRegistry:
         self._frozen_hash: str | None = None
         self._frozen_at: float = 0.0
 
-        # Stats
+        # Hashes of the last lists, the latest one at the end
+        self._known: OrderedDict[str, None] = OrderedDict()
+
+        # Stats. schema_changes counts the lists that were new after the first one:
+        # a changed list, or the first list of one more client.
         self.total_requests: int = 0
         self.schema_changes: int = 0
         self.bytes_saved: int = 0
@@ -114,8 +146,9 @@ class ToolSchemaRegistry:
         and return (new_body_bytes, changed) where ``changed`` is True if the
         tool schemas differ from the previously frozen version.
 
-        If no ``tools`` key is present, or if the JSON payload has ambiguous
-        duplicate object keys, returns the original body unchanged.
+        If no ``tools`` key is present, if the JSON payload has ambiguous
+        duplicate object keys, or if a number in it would be written in another
+        way, returns the original body unchanged.
         """
 
         def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -129,7 +162,13 @@ class ToolSchemaRegistry:
             shared = shared_json.read(body_bytes)
             if not isinstance(shared, dict) or not shared.get("tools"):
                 return body_bytes, False
-            data = json.loads(body_bytes, object_pairs_hook=_reject_dup_keys)
+            data = json.loads(
+                body_bytes,
+                object_pairs_hook=_reject_dup_keys,
+                parse_float=_exact_float,
+                parse_int=_exact_int,
+                parse_constant=_not_json,
+            )
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
             return body_bytes, False
 
@@ -163,17 +202,21 @@ class ToolSchemaRegistry:
                     new_hash[:12],
                 )
             elif new_hash != self._frozen_hash:
-                # Schemas actually changed — update frozen copy
-                old_hash = self._frozen_hash
+                # Another list than in the request before — update frozen copy
                 self._freeze(normalized, new_text, new_hash)
-                self.schema_changes += 1
                 changed = True
-                logger.warning(
-                    "[tool_schema_registry] Tool schemas changed (old=%s new=%s). "
-                    "Cache will be invalidated for this request.",
-                    old_hash[:12],
-                    new_hash[:12],
-                )
+                if new_hash not in self._known:
+                    self.schema_changes += 1
+                    logger.debug(
+                        "[tool_schema_registry] New tool list (%d tools, hash=%s)",
+                        len(normalized),
+                        new_hash[:12],
+                    )
+
+            self._known[new_hash] = None
+            self._known.move_to_end(new_hash)
+            if len(self._known) > _KNOWN_LISTS:
+                self._known.popitem(last=False)
 
             # Replace tools with frozen copy (byte-for-byte identical every request)
             len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))

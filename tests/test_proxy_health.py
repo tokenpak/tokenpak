@@ -248,8 +248,12 @@ def test_health_canonical_wire_contract_is_exact_and_uncached(proxy):
 
 def test_legacy_mixin_health_preserves_v113_schema_and_one_second_cache(monkeypatch):
     from tokenpak.proxy import config, fallback, request_pipeline, vault_bridge
+    from tokenpak.proxy import tool_schema_registry as tsr
     from tokenpak.proxy.bootstrap import SESSION
     from tokenpak.proxy.routes import ProxyRoutesMixin
+
+    registry = tsr.ToolSchemaRegistry()
+    monkeypatch.setattr(tsr, "_registry", registry)
 
     class LegacyHandler(ProxyRoutesMixin):
         def __init__(self):
@@ -293,6 +297,7 @@ def test_legacy_mixin_health_preserves_v113_schema_and_one_second_cache(monkeypa
         handler._route_health()
         first = handler.responses[-1][1]
         SESSION["requests"] = 8
+        registry.normalize_request(b'{"tools":[{"name":"private_tool"}]}')
 
         handler._route_health()
         cached = handler.responses[-1][1]
@@ -316,6 +321,12 @@ def test_legacy_mixin_health_preserves_v113_schema_and_one_second_cache(monkeypa
     assert cached["stats"]["requests"] == 7
     assert refreshed is not first
     assert refreshed["stats"]["requests"] == 8
+    # The registry exists before its first request, and only its counts are shown.
+    assert first["tool_schema_registry"]["enabled"] is True
+    assert first["tool_schema_registry"]["total_requests"] == 0
+    assert refreshed["tool_schema_registry"] == {"enabled": True, **registry.stats()}
+    assert refreshed["tool_schema_registry"]["frozen_tools"] == 1
+    assert "private_tool" not in json.dumps(refreshed)
 
 
 # ---------------------------------------------------------------------------

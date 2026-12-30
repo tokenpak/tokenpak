@@ -293,6 +293,7 @@ class ProxyRoutesMixin:
         )
         from tokenpak.proxy.request_pipeline import _router_health
         from tokenpak.proxy.stats import build_health_response
+        from tokenpak.proxy.tool_schema_registry import get_registry
         from tokenpak.proxy.vault_bridge import (
             get_capsule_builder,
             get_term_resolver,
@@ -318,14 +319,14 @@ class ProxyRoutesMixin:
             router_info=_router_health(),
             router_enabled=ROUTER_ENABLED,
             capsule_available=get_capsule_builder() is not None,
-            # The removed canon/tool-registry singletons have no current
-            # equivalent.  Report them unavailable instead of inventing state.
+            # The removed canon singleton has no current equivalent.  Report it
+            # unavailable instead of inventing state.
             canon_available=False,
             skeleton_enabled=skeleton_active(),
             shadow_enabled=SHADOW_ENABLED,
             budget_total_tokens=BUDGET_TOTAL_TOKENS,
-            tool_registry_stats={},
-            tool_registry_available=False,
+            tool_registry_stats=get_registry().stats(),
+            tool_registry_available=True,
             term_resolver_enabled=TERM_RESOLVER_ENABLED,
             term_resolver_available=get_term_resolver() is not None,
             term_resolver_top_k=TERM_RESOLVER_TOP_K,
