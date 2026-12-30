@@ -263,3 +263,5 @@ Reply `[TPK: allow=once reroute=skip] continue` to proceed once, or `no` to canc
 ### Inline Bypass in `enforce` Mode
 
 When `reroute.mode: enforce` pauses a request with HTTP `402`, either start a fresh session using the returned `seed_prompt`, or prepend `[TPK: reroute=skip]` (or `[TPK: allow=once]`) to the latest user message to continue the current session. This works the same for Messages, Chat Completions and Responses requests, including a Responses `input` string. TokenPak strips the `[TPK: ...]` prefix before forwarding upstream. Claude Code merges your next message into the one that was paused; the directive also works there, but the model then sees its text.
+
+With `reroute.mode: enforce`, a sub-agent can be paused too, and nobody can answer there. Text of an agent can skip this pause. If you work with sub-agents, `advise` is the better choice for now. The limits of TokenPakGuard count in both modes.
