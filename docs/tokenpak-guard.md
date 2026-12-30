@@ -148,7 +148,7 @@ switches this hard stop off. It refuses a request only if the
 input without encrypted reasoning and the allowance, plus the output, reaches it; else the request is held.
 For a model without a window, a `hard_block_tokens` of 0 gets the value of `block_tokens`. Any other
 hard stop that you wrote, in tokens or in dollars, counts as written, also when it is below the hold.
-Requests between the two are then refused, not held. `tokenpak config validate`, `tokenpak config set`
+Requests between the two are then refused, not held. `tokenpak config validate`, `tokenpak config set <name> <value>`
 and `tokenpak doctor` say so.
 A `block_tokens` of 0 holds each request that it applies to.
 
@@ -158,12 +158,16 @@ repair it, the strictest valid value counts from the earlier sections, the confi
 config file and, with durable reservations, the start of the proxy: the lowest limit that is not
 off, or the longest window, but not less than the built-in 3,600 seconds. A `block_tokens` of 0
 counts as the lowest one. A `hard_block_tokens` of 0 never switches a damaged hard stop off: it
-counts as the built-in 1,000,000 there.
+counts as the built-in 1,000,000 there, also when the hold is higher.
 
 If a token or dollar limit of a request or a session, or `session_window_seconds`, has text that is
 no number, such as `"600,000"` or `"$5"`, and no other valid value, `tokenpak start` names the
-setting and does not start the proxy. A limit of `.inf` tokens stops the start too. The same text in the environment variable of such a setting
-always stops the start, also with a valid value in the file. Any other damaged variable leaves the
+setting and does not start the proxy. A limit of `.inf` tokens stops the start too. In the earlier
+section `tip_spend_guard` such text does not stop the start: the built-in limit counts.
+
+An environment variable of such a setting stops the start when its value cannot be read as a number,
+for tokens and seconds as a whole number: `600,000`, `false`, `0.5` or `1e6` tokens. This is so also
+with a valid value in the file. A variable that can be read but is no limit, such as `-1`, leaves the
 value that counts without it, but a window of less than 3,600 seconds becomes 3,600.
 
 If the proxy runs and `block_tokens` or `hard_block_tokens` has no valid value anywhere, the
