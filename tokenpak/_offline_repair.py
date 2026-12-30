@@ -221,7 +221,7 @@ def _custom_record(client: str, raw: bytes | None) -> dict | None:
 
 def _custom_applied(client: str, record: dict, prior: bytes, current: bytes) -> bytes | None:
     """What the recorded installation wrote, or None if the settings do not name its address."""
-    for address in managed_addresses(client, current):
+    for address in managed_addresses(client, current, _form(client, record)):
         try:
             applied = installed(client, prior, address, _form(client, record))
         except ValueError:
@@ -963,7 +963,7 @@ def ask_unproven(found: Unproven, *, uninstalling: bool) -> None:
 
 def _has_broken_line(raw: bytes) -> bool:
     try:
-        return _ANTHROPIC in _aider(raw)[1]
+        return _ANTHROPIC in _aider(raw, env=False)[1]
     except ValueError:
         return False
 
@@ -1019,22 +1019,21 @@ def plan_replacement(
     return result, found
 
 
-def replace_older_aider(proxy_url: str, check: Callable[[bytes], None]) -> bool:
-    """Remove the routes of an older form, with a backup. The caller then writes new ones."""
+def replace_older_aider(proxy_url: str, check: Callable[[bytes], None]) -> bytes | None:
+    """Undo a recorded installation of an older form. The caller then writes the new one.
+
+    Older routes without a record stay in the file: it is returned, and the new
+    installation replaces them, so that its undo gives them back.
+    """
     plan = plan_replacement(proxy_url, check)
     if plan is None:
-        return False
+        return None
     result, found = plan
-    if found is None:
-        done = bool(_revert_owned("aider"))
-    else:
-        for route in found.routes:
-            if route.written:
-                found.raw, _ = _remove_unproven(found, route)
-        done = True
-    if not done or _read(_paths("aider")[0]) != result:
+    if found is not None:
+        return found.raw
+    if not _revert_owned("aider") or _read(_paths("aider")[0]) != result:
         raise ValueError("settings changed during the replacement; run tokenpak-repair")
-    return True
+    return b""
 
 
 def _report_unproven(client: str, report: dict, ask: bool) -> dict:

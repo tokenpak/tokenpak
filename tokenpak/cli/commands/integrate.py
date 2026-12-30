@@ -1128,12 +1128,16 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
         from tokenpak._repair_routes import installed
 
         try:
-            if replace_older_aider(
+            older = replace_older_aider(
                 proxy_url, lambda raw: _check_aider_gateway(raw, None, proxy_url)
-            ):
+            )
+            if older is not None:
                 changes.append("removed the older routes with anthropic-api-base (see the note)")
             original, receipt = _route_input("aider")
-            _check_aider_gateway(original, receipt, proxy_url)
+            if not older:
+                _check_aider_gateway(original, receipt, proxy_url)
+            elif original != older:
+                raise ValueError("The Aider settings changed. Run this command again.")
         except ValueError as exc:
             return ApplyResult(ok=False, summary=str(exc), changes=changes)
 
@@ -1160,7 +1164,13 @@ def _apply_aider(proxy_url: str) -> ApplyResult:
             "replaces these addresses there."
             + (
                 " Note: Aider has no setting anthropic-api-base and did not start with it."
-                if len(changes) > 2
+                if older is not None
+                else ""
+            )
+            + (
+                f" The file with the older routes is in the backup {bak}. "
+                "Undo gives you these routes back."
+                if older
                 else ""
             ),
             changes=changes,
@@ -1406,6 +1416,8 @@ def _preview_aider(proxy_url: str) -> str:
     lines = [f"  File:  {conf}" if conf.exists() else f"  Will create {conf}"]
     if replaced is not None:
         lines.append("  Will remove the older routes. Aider does not start with anthropic-api-base")
+        if replaced[1] is not None:
+            lines.append("  A backup is made first. Undo gives you the older routes back")
     lines.append(f"  Will set openai-api-base: {_shown(proxy_url.rstrip('/') + '/v1')}")
     lines.append(f"  Will set ANTHROPIC_API_BASE={_shown(proxy_url)} in set-env")
     return "\n".join(lines)

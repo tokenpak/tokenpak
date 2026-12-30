@@ -66,8 +66,11 @@ def _text(raw: bytes) -> str:
         raise ValueError("Invalid configuration encoding") from None
 
 
-def _aider(raw: bytes) -> tuple[list[str], dict[str, int]]:
-    """The lines, and where each address stands. Refuse an address that is not a plain line."""
+def _aider(raw: bytes, env: bool = True) -> tuple[list[str], dict[str, int]]:
+    """The lines, and where each address stands. Refuse an address that is not a plain line.
+
+    Without *env*, ``set-env`` is not looked at: the first form never wrote it.
+    """
     text = _text(raw)
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]|\r(?!\n)", text):
         raise ValueError("Unsupported Aider line break or control character")
@@ -107,7 +110,7 @@ def _aider(raw: bytes) -> tuple[list[str], dict[str, int]]:
     items = [
         item
         for name, node in settings
-        if name.value == _SET_ENV
+        if env and name.value == _SET_ENV
         for item in (node.value if isinstance(node, yaml.SequenceNode) else [node])
         if isinstance(item, yaml.ScalarNode) and item.value.lstrip().startswith(_ENV)
     ]
@@ -145,9 +148,77 @@ def _env_address(line: str) -> str | None:
         return None
 
 
+def _is_plain_env(raw: bytes) -> bool:
+    """Whether the value of ``set-env`` stands there itself, without anchor, alias or tag."""
+    text = _text(raw)
+    root = yaml.compose(text, Loader=yaml.SafeLoader)
+    return all(
+        node.start_mark.index > name.start_mark.index  # An alias names an earlier node.
+        and text[node.start_mark.index : node.start_mark.index + 1] not in ("&", "*", "!")
+        for name, node in (root.value if root else [])
+        if name.value == _SET_ENV
+    )
+
+
+def _same(one: yaml.Node, other: yaml.Node, seen: set[tuple[int, int]]) -> bool:
+    if (id(one), id(other)) in seen:
+        return True  # Compared before, or an alias to a node around it.
+    seen.add((id(one), id(other)))
+    if type(one) is not type(other) or one.tag != other.tag:
+        return False
+    if isinstance(one, yaml.ScalarNode):
+        return one.value == other.value
+    if len(one.value) != len(other.value):
+        return False
+    pairs = zip(one.value, other.value)
+    if isinstance(one, yaml.MappingNode):
+        return all(_same(a, c, seen) and _same(b, d, seen) for (a, b), (c, d) in pairs)
+    return all(_same(a, b, seen) for a, b in pairs)
+
+
+def _only_ours(before: bytes, after: bytes) -> bytes:
+    """Read the new Aider settings again. Refuse them if another setting differs.
+
+    A ``set-env`` that lost its last variable is no list any more, so it differs too.
+    """
+    kept = []
+    try:
+        for raw in (before, after):
+            root = yaml.compose(_text(raw), Loader=yaml.SafeLoader)
+            others: list[tuple[yaml.Node, yaml.Node]] = []
+            variables: list[yaml.Node] = []
+            for name, node in root.value if root else []:
+                if name.value == _SET_ENV and isinstance(node, yaml.SequenceNode):
+                    variables += [i for i in node.value if not str(i.value).startswith(_ENV)]
+                elif name.value not in (_OPENAI, _ANTHROPIC):
+                    others.append((name, node))
+            kept.append((others, variables))
+        (old, old_env), (new, new_env) = kept
+        seen: set[tuple[int, int]] = set()
+        same = (
+            len(old) == len(new)
+            and len(old_env) == len(new_env)
+            and all(_same(a, c, seen) and _same(b, d, seen) for (a, b), (c, d) in zip(old, new))
+            and all(_same(a, b, seen) for a, b in zip(old_env, new_env))
+        )
+    except (yaml.YAMLError, RecursionError):
+        same = False
+    if not same:
+        raise ValueError(
+            "The new Aider settings would change more than the TokenPak addresses. "
+            "Nothing was changed."
+        )
+    return after
+
+
 def _with_env(prior: bytes, lines: list[str], index: int | None, address: str) -> list[str]:
     """Set the Anthropic address in ``set-env`` and keep the other variables."""
     item = json.dumps(_ENV + address, ensure_ascii=False)
+    if not _is_plain_env(prior):
+        raise ValueError(
+            "set-env in Aider settings uses a YAML anchor, alias or tag. Nothing was changed. "
+            "Write it as a plain list with one item on each line and run this command again."
+        )
     if index is not None:
         match = _ENV_LINE.fullmatch(lines[index])
         if not match or _env_address(lines[index]) is None:
@@ -166,13 +237,6 @@ def _with_env(prior: bytes, lines: list[str], index: int | None, address: str) -
         )
     first = node.start_mark
     return [*lines[: first.line], " " * first.column + "- " + item, *lines[first.line :]]
-
-
-def _keeps_env_list(result: bytes) -> bytes:
-    """Refuse to leave a ``set-env`` without a value."""
-    if any(isinstance(n, yaml.ScalarNode) and not n.value for n in _env_nodes(result)):
-        raise ValueError("The list would be empty")
-    return result
 
 
 def _pairs(pairs: list[tuple[str, object]]) -> dict:
@@ -228,7 +292,7 @@ def _cursor(raw: bytes) -> dict:
 def has_managed_route(client: str, raw: bytes) -> bool:
     """Recognize possible routes without inferring who installed them."""
     if client == "aider":
-        return bool(_aider(raw)[1])
+        return bool(_aider(raw, env=False)[1] or _aider(raw)[1])
     if client == "cursor":
         return bool(set(_CURSOR_KEYS).intersection(_cursor(raw)))
     if client != "continue":
@@ -236,10 +300,10 @@ def has_managed_route(client: str, raw: bytes) -> bool:
     return bool(_MODELS.keys() & _continue(raw)[1].keys())
 
 
-def managed_addresses(client: str, raw: bytes) -> list[str]:
+def managed_addresses(client: str, raw: bytes, form: int | None = None) -> list[str]:
     """Each proxy address that an installation could have used to write this file."""
     if client == "aider":
-        lines, keys = _aider(raw)
+        lines, keys = _aider(raw, env=form != 1)
         values = [
             lines[keys[key]].rstrip("\r\n").removeprefix(key + ": ") if key in keys else None
             for key in (_ANTHROPIC, _OPENAI)
@@ -357,7 +421,7 @@ def without_route(client: str, raw: bytes, route: LocalRoute) -> bytes:
         result = "".join(lines[:index] + lines[index + 1 :]).encode()
         if _aider(result)[1].keys() != keys.keys() - {route.key}:
             raise ValueError("The entry cannot be removed without loss")
-        return result
+        return _only_ours(raw, result)
     if client != "continue":
         raise ValueError("Unknown route client")
     data, titles = _continue(raw)
@@ -391,10 +455,10 @@ def installed(client: str, prior: bytes, proxy_url: str, form: int | None = None
         raise ValueError("Invalid proxy URL") from None
     openai = proxy_url.rstrip("/") + "/v1"
     if client == "aider":
-        lines, keys = _aider(prior)
+        old = form == 1
+        lines, keys = _aider(prior, env=not old)
         original = [line.rstrip("\r\n") for line in lines]
         after = original.copy()
-        old = form == 1
         for key, value in ((_OPENAI, openai), (_ANTHROPIC, proxy_url))[: 2 if old else 1]:
             item = f"{key}: {value}"
             if key in keys:
@@ -403,10 +467,13 @@ def installed(client: str, prior: bytes, proxy_url: str, form: int | None = None
                 after.append(item)
         if not old:
             after = _with_env(prior, after, keys.get(_SET_ENV), proxy_url)
+            if _ANTHROPIC in keys:  # The caller has checked that it is a route of a release.
+                after.remove(original[keys[_ANTHROPIC]])
         if after == original:
             return prior
         newline = "\r\n" if b"\r\n" in prior else "\n"
-        return (newline.join(after) + newline).encode()
+        result = (newline.join(after) + newline).encode()
+        return result if old else _only_ours(prior, result)
     if client == "cursor":
         data = _cursor(prior)
         changed = False
@@ -441,16 +508,18 @@ def installed(client: str, prior: bytes, proxy_url: str, form: int | None = None
 
 
 def _restore_aider(prior: bytes, applied: bytes, current: bytes) -> tuple[bytes, int, int]:
-    before, original = _aider(prior)
-    wrote, managed = _aider(applied)
-    lines, present = _aider(current)
+    form = 1 if _ANTHROPIC in _aider(applied, env=False)[1] else 2
+    before, original = _aider(prior, env=form != 1)
+    wrote, managed = _aider(applied, env=form != 1)
+    lines, present = _aider(current, env=form != 1)
     if not any(
         installed("aider", prior, url, form) == applied
-        for form in FORMS["aider"]
-        if (_ANTHROPIC if form == 1 else _SET_ENV) in managed
-        for url in managed_addresses("aider", applied)
+        for url in managed_addresses("aider", applied, form)
     ):
         raise ValueError("Inconsistent Aider installation record")
+    # The older route that the variable replaced. It comes back when the variable goes.
+    older = before[original[_ANTHROPIC]] if form == 2 and _ANTHROPIC in original else None
+    again = False
     restored = unresolved = 0
     for key in managed:
         old = before[original[key]].rstrip("\r\n") if key in original else None
@@ -458,15 +527,24 @@ def _restore_aider(prior: bytes, applied: bytes, current: bytes) -> tuple[bytes,
         now = lines[present[key]].rstrip("\r\n") if key in present else None
         if old == new or now == old:
             continue
-        if now != new:
+        if now != new or (key == _SET_ENV and older and _ANTHROPIC in present):
             unresolved += 1
             continue
         index = present[key]
+        again = again or key == _SET_ENV
         lines[index] = old + lines[index][len(new) :] if old is not None else ""
         restored += 1
     if current == applied:
         return prior, restored, unresolved
-    return _keeps_env_list("".join(lines).encode()), restored, unresolved
+    if older and again:
+        newline = "\r\n" if b"\r\n" in current else "\n"
+        beside = present.get(_OPENAI, len(lines) - 1)
+        if _OPENAI in present and original[_ANTHROPIC] < original[_OPENAI]:
+            beside -= 1
+        if beside >= 0 and lines[beside]:
+            lines[beside] = lines[beside].rstrip("\r\n") + newline
+        lines.insert(beside + 1, older.rstrip("\r\n") + newline)
+    return _only_ours(current, "".join(lines).encode()), restored, unresolved
 
 
 def _spans(text: str, start: int) -> list[tuple[int, int, int]]:

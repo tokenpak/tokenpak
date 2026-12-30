@@ -148,11 +148,88 @@ def test_apply_replaces_a_recorded_old_line(conf, url, later):
 def test_apply_replaces_the_exact_old_form_without_a_record(conf, address, apply_url):
     old = PRIOR + OLD.replace(URL.encode(), address.encode())
     conf.write_bytes(old)
-    assert integrate._apply_aider(apply_url or address).ok
+    assert "Undo gives you the older routes back" in integrate._preview_aider(apply_url or address)
+    result = integrate._apply_aider(apply_url or address)
+    assert result.ok
     check_new(conf, apply_url or address)
-    assert old in [p.read_bytes() for p in conf.parent.glob(conf.name + ".bak.*")]
+    (backup,) = conf.parent.glob(conf.name + ".bak.*")
+    assert backup.read_bytes() == old
+    assert f"The file with the older routes is in the backup {backup}" in result.summary
     assert undo() == 0
-    assert conf.read_bytes() == PRIOR
+    assert conf.read_bytes() == old
+
+
+@pytest.mark.parametrize("later", [b"", b"later: 1\n"])
+@pytest.mark.parametrize(
+    "old",
+    [
+        OLD.replace(b"\r", b""),
+        b"anthropic-api-base: http://localhost:8766\nopenai-api-base: http://localhost:8766/v1\n",
+        b"set-env:\n- A=1\n" + OLD.replace(b"\r", b""),
+    ],
+)
+def test_undo_gives_the_older_routes_back_beside_later_changes(conf, old, later):
+    conf.write_bytes(old)
+    assert integrate._apply_aider(URL).ok
+    assert integrate._apply_aider("http://localhost:9000").ok  # The first backup stays the base.
+    check_new(conf, "http://localhost:9000")
+    conf.write_bytes(conf.read_bytes() + later)
+    assert undo() == 0
+    assert conf.read_bytes() == old + later
+
+
+def test_undo_does_not_write_an_older_route_that_the_user_wrote_again(conf):
+    conf.write_bytes(OLD)
+    assert integrate._apply_aider(URL).ok
+    conf.write_bytes(conf.read_bytes() + b"anthropic-api-base: https://mine.invalid\r\n")
+    assert undo() == 1
+    assert conf.read_bytes().count(b"anthropic-api-base") == 1
+
+
+@pytest.mark.parametrize("url", [URL, "https://gateway.invalid"])
+@pytest.mark.parametrize("later", [b"", b"dark-mode: true\n"])
+@pytest.mark.parametrize(
+    "own",
+    [
+        b"set-env:\n  - >-\n    ANTHROPIC_API_BASE=https://mine.invalid\n",
+        b"set-env:\n- ANTHROPIC_API_BASE=a\n- ANTHROPIC_API_BASE=b\n",
+        b"v: &v\n- A=1\nset-env: *v\n",
+    ],
+)
+def test_an_old_record_is_undone_whatever_set_env_has(conf, own, later, url):
+    old_install(conf, own, url)
+    conf.write_bytes(conf.read_bytes() + later)
+    assert undo() == 0
+    assert conf.read_bytes() == own + later
+
+
+@pytest.mark.parametrize(
+    "own",
+    [
+        b"set-env: &v\n  - A=1\nmodel: sonnet\n",
+        b"set-env: !!seq\n- A=1\n",
+        b"v: &v\n  - A=1\nset-env: *v\n",
+        b'v: &v\n  - "ANTHROPIC_API_BASE=http://localhost:8766"\nset-env: *v\n',
+    ],
+)
+def test_an_anchor_alias_or_tag_at_set_env_changes_nothing(conf, own):
+    conf.write_bytes(own)
+    result = integrate._apply_aider(URL)
+    assert not result.ok
+    assert "anchor, alias or tag" in result.summary or "selects an existing" in result.summary
+    assert conf.read_bytes() == own and list(conf.parent.iterdir()) == [conf]
+    with pytest.raises(ValueError, match="anchor, alias or tag"):
+        routes.installed("aider", own, URL)
+
+
+@pytest.mark.parametrize(
+    "after", [b"a: [\n", b"model: y\n", b"model: x\nz: 1\n", b"model: x\nset-env:\n"]
+)
+def test_new_settings_that_change_more_are_refused(after):
+    before = b"model: x\nset-env:\n  - ANTHROPIC_API_BASE=a\n"
+    with pytest.raises(ValueError, match="change more"):
+        routes._only_ours(before, after)
+    assert routes._only_ours(before, b"model: x\n") == b"model: x\n"
 
 
 @pytest.mark.parametrize(
