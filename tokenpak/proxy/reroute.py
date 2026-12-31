@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TIP Session Reroute — automatic continue-vs-cold-start forecasting and circuit breaker.
+"""TPK Session Reroute — automatic continue-vs-cold-start forecasting and circuit breaker.
 
 Evaluates whether continuing an active coding-agent session (with warm, expired, or
 cold prompt cache) is cheaper or more expensive than cold-starting a fresh session
-seeded with a compact TIP Handoff Pak.
+seeded with a compact TPK Handoff Pak.
 
 Core economics:
   - Continuing a warm cached session still pays ``cache_read_rate`` on the entire
@@ -12,16 +12,16 @@ Core economics:
     ``cache_write_rate`` (1.25x or more) rewrite penalty on the entire stale history.
   - Pivoting off-topic drags irrelevant history into every cached read while
     degrading answer quality; cold-starting drops stale history to ~0–250 tokens
-    (or a compact TIP Handoff Pak for on-topic continuation).
+    (or a compact TPK Handoff Pak for on-topic continuation).
 
 Modes (mirrors TokenPakGuard):
   - ``off``: disabled.
   - ``advise`` (default): evaluates every request with zero upstream calls,
-    emits ``X-TokenPak-Reroute*`` headers, and writes a ready-to-use TIP Handoff
+    emits ``X-TokenPak-Reroute*`` headers, and writes a ready-to-use TPK Handoff
     Pak whenever cold-starting wins — never blocks.
   - ``enforce``: pauses before upstream send with HTTP 402
     (``error.type = "tokenpak_reroute_recommended"``) carrying the exact cost
-    comparison, break-even turns, and ready-to-paste TIP Handoff Pak; callers
+    comparison, break-even turns, and ready-to-paste TPK Handoff Pak; callers
     can continue anyway with ``[TPK: reroute=skip]`` or ``[TPK: allow=once]``.
     Nobody can answer in a sub-agent, so text there skips no pause. With
     ``reroute.subagents: advise`` its requests go on and the advice is recorded.
@@ -589,10 +589,10 @@ def _turn_directives(body: Mapping[str, Any], *, start: int = 0) -> list[Any]:
 
 
 def has_reroute_skip_directive(body: Mapping[str, Any], *, start: int = 0) -> bool:
-    """Return True if the latest user turn starts with ``[TIP: reroute=skip]`` / ``allow=once``.
+    """Return True if the latest user turn starts with ``[TPK: reroute=skip]`` / ``allow=once``.
 
     Reads Messages and Chat ``messages`` and Responses ``input`` (a string or a list of
-    items), the same turns the TokenPakGuard TIP header parser strips the directive from.
+    items), the same turns the TokenPakGuard TPK header parser strips the directive from.
     When ``start > 0``, inspects only the raw reply slice starting at ``start``.
     """
     return any(
@@ -999,7 +999,7 @@ def _usd(tokens: float, rate_per_mtok: float) -> float:
 
 
 # ---------------------------------------------------------------------------
-# TIP-1.x Handoff Pak generation for cold starts
+# TPK-1.x Handoff Pak generation for cold starts
 # ---------------------------------------------------------------------------
 
 
@@ -1022,7 +1022,7 @@ def build_reroute_handoff_pak(
     request_text: Optional[str] = None,
     request_findings: Any = None,
 ) -> tuple[dict[str, Any], str]:
-    """Build a local-only TIP-1.x ``handoff`` Pak and concise seed prompt for cold-starting.
+    """Build a local-only TPK-1.x ``handoff`` Pak and concise seed prompt for cold-starting.
 
     Raises ``HandoffOmitted`` if the request or the finished handoff holds a credential.
     *request_text* is the JSON as it came in: it also has directives and repeated fields.
@@ -1074,7 +1074,7 @@ def _handoff_parts(
     pivot = topic_drift.label == "topic_pivot"
     if pivot:
         header = [
-            "# Fresh Session Seed (TIP Handoff — Topic Pivot)",
+            "# Fresh Session Seed (TPK Handoff — Topic Pivot)",
             f"Prior session history ({tokens_shed:,} stale tokens) was dropped on topic pivot.",
         ]
     else:
@@ -1082,7 +1082,7 @@ def _handoff_parts(
             "savings not estimated" if savings_usd is None else f"est. savings ${savings_usd:.4f}"
         )
         header = [
-            "# TIP Session Handoff Pak",
+            "# TPK Session Handoff Pak",
             f"Carried over from session `{session_id or 'local'}` (shed {tokens_shed:,} raw history tokens, {saving}).",
         ]
     listed = ""
@@ -1248,7 +1248,7 @@ def persist_handoff_pak(
     *,
     keep_live: bool = False,
 ) -> Optional[str]:
-    """Write a TIP Handoff Pak to ``<tokenpak_home>/paks/handoffs/checked/`` best-effort.
+    """Write a TPK Handoff Pak to ``<tokenpak_home>/paks/handoffs/checked/`` best-effort.
 
     On POSIX only the owner can read the file. On Windows the folder decides. If the
     check refuses the Pak, the call raises, and the file gets the record of an omission.
@@ -1355,7 +1355,7 @@ def evaluate_reroute(
         cur_tok = max(1, int(current_turn_tokens_override))
     total_in = sys_tok + hist_tok + cur_tok
 
-    # Check bypass directive ([TIP: reroute=skip] / [TIP: allow=once] / [TIP: bypass=on])
+    # Check bypass directive ([TPK: reroute=skip] / [TPK: allow=once] / [TPK: bypass=on])
     bypassed = has_reroute_skip_directive(body, start=reply_start)
 
     # Read monitor.db cache warmth & calibrated output estimate
@@ -1424,7 +1424,7 @@ def evaluate_reroute(
         # Responses input is read as turns; the provider-bound request is unchanged.
         drift = compute_topic_drift(request_messages(body), drift_threshold=cfg.drift_threshold)
 
-    # Effective compact TIP Handoff Pak size
+    # Effective compact TPK Handoff Pak size
     if hist_tok == 0:
         handoff_tok = 0
     elif drift.label == "topic_pivot":
@@ -1457,7 +1457,7 @@ def evaluate_reroute(
     curve: list[TurnCostPoint] = []
 
     for t in range(1, horizon + 1):
-        # Continue the session, or start a fresh one with the compact TIP Handoff Pak.
+        # Continue the session, or start a fresh one with the compact TPK Handoff Pak.
         if t == 1:
             if cache_state == "warm":
                 c_turn = price(sys_tok + hist_tok, cur_tok)

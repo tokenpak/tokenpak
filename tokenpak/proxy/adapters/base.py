@@ -17,7 +17,7 @@ class FormatAdapter(ABC):
     """Abstract format adapter for provider-specific payloads."""
 
     source_format: str = "unknown"
-    # TIP-1.0 capability labels this adapter publishes. Subclasses override
+    # TPK-1.0 capability labels this adapter publishes. Subclasses override
     # with a frozenset of ``tip.<group>.<feature>`` label strings.
     capabilities: FrozenSet[str] = frozenset()
 

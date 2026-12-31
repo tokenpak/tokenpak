@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://docs.tokenpak.ai/schemas/tip/tip-optimization-trace-v1.json",
-  "title": "TIP Optimization Trace",
+  "title": "TPK Optimization Trace",
   "description": "Per-request optimization trace record for telemetry and recommendations.",
   "type": "object",
   "required": ["request_id", "model", "adapter_format"],

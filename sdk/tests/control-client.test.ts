@@ -1,15 +1,26 @@
+import { readFileSync } from 'fs';
 import http from 'http';
 import { AddressInfo } from 'net';
+import { join } from 'path';
 import {
   DEFAULT_PROXY_URL,
   SessionRerouteError,
   SpendGuardBlockedError,
   TokenPakControlClient,
+  TokenPakError,
   parseControlPlaneError,
   parseRerouteHeaders,
   prependTipDirective,
+  prependTpkDirective,
   tipDirective,
+  tpkDirective,
 } from '../src';
+import type { TipDirectiveOptions, TpkDirectiveOptions } from '../src';
+import * as built from '../dist';
+
+const REASONS: Array<[string, string]> = JSON.parse(
+  readFileSync(join(__dirname, '../../tests/fixtures/directive_reasons.json'), 'utf8')
+);
 
 describe('TIP Control-Plane TypeScript SDK', () => {
   let server: http.Server;
@@ -346,5 +357,154 @@ describe('TIP Control-Plane TypeScript SDK', () => {
     expect(prependTipDirective('Run migrations', { bypass: true })).toBe(
       '[TIP: bypass=on] Run migrations'
     );
+  });
+});
+
+describe.each([
+  [
+    'src',
+    {
+      TokenPakControlClient,
+      TokenPakError,
+      prependTipDirective,
+      prependTpkDirective,
+      tipDirective,
+      tpkDirective,
+    },
+  ],
+  ['dist', built],
+])('the directive of a client (%s)', (_name, sdk) => {
+  const TIP = '[TIP: max=$5]';
+  const TPK = '[TPK: max=$5]';
+  const CLEAR = '{"version":"1.41.0"}';
+  let server: http.Server;
+  let answers: Array<[number, string] | null> = [];
+  const ON = '{"config":{"enabled":true}}';
+  let guard: [number, string] = [200, ON];
+  let asked = 0;
+  let client: InstanceType<typeof sdk.TokenPakControlClient>;
+
+  beforeAll((done) => {
+    server = http.createServer((req, res) => {
+      const ofGuard = req.url === '/v1/spend-guard/summary?hours=1';
+      asked += ofGuard ? 1 : 0;
+      const answer = ofGuard ? guard : req.url === '/health' ? answers.shift() : undefined;
+      if (!answer) {
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(answer[0], { 'Content-Type': 'application/json' });
+      res.end(answer[1]);
+    });
+    server.listen(0, '127.0.0.1', done);
+  });
+  afterAll((done) => {
+    server.close(done);
+  });
+  beforeEach(() => {
+    const { port } = server.address() as AddressInfo;
+    guard = [200, ON];
+    asked = 0;
+    client = new sdk.TokenPakControlClient({ baseUrl: `http://127.0.0.1:${port}` });
+  });
+
+  test.each([
+    ...['1.38.0', '1.38', '1.38.0.post1', '1.38.0+local.1', '1.38.1rc1'].map((v) => [v, TPK]),
+    ...['1.39.2', '1.41.0rc1', '1.41.0.dev3+g1a2b3c', '1.100.0', '2.0.0'].map((v) => [v, TPK]),
+    ...['1.38.0.dev1', '1.38.0a1', '1.38.0rc1', '1.37.1', '1.37.1.post1'].map((v) => [v, TIP]),
+    ...['1.36.0', '1.4.0', '1.5.38', '0.99.0', '', ' ', 'unknown', '1.x'].map((v) => [v, TIP]),
+    ...['1.41.0 or 1.37.1', '1.41.0\n1.37.1', '1.41.0\n', '1.41.0\ud800'].map((v) => [v, TIP]),
+    ...[null, true, 141, 1.41, ['1.41.0'], { version: '1.41.0' }].map((v) => [v, TIP]),
+  ])('has the form that a proxy of version %j reads', async (version, expected) => {
+    answers = [[200, JSON.stringify({ version })]];
+    expect(await client.tpkDirective({ maxCostUsd: 5 })).toBe(expected);
+    expect(answers).toEqual([]);
+  });
+
+  test.each<{ answer: [number, string] | null }>([
+    { answer: null },
+    ...['', '1.41.0', '"1.41.0"', 'null', '{"status":"ok"}', `[${CLEAR}]`].map((text) => ({
+      answer: [200, text] as [number, string],
+    })),
+    ...[307, 401, 402, 403, 404, 503].map((status) => ({ answer: [status, CLEAR] as [number, string] })),
+  ])('has the earlier form without a clear answer: %j', async ({ answer }) => {
+    answers = [answer, answer, [200, CLEAR]];
+    guard = [200, '{"config":{"enabled":false}}'];
+    await expect(client.tpkDirective({ maxCostUsd: 5 })).rejects.toThrow('guard of this proxy is off');
+    guard = [200, ON];
+    expect(await client.tpkDirective({ maxCostUsd: 5 })).toBe(TIP);
+    expect(await client.tpkDirective({ maxCostUsd: 5 })).toBe(TPK); // It asked again.
+  });
+
+  test('keeps the limit when an earlier proxy takes the place of a later one', async () => {
+    answers = ['1.41.0', '1.41.0', '1.37.1'].map((version) => [200, JSON.stringify({ version })]);
+    const written: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      written.push(await client.tpkDirective({ maxCostUsd: 5 }));
+    }
+    // The last one came without a question: the client remembers the earlier version.
+    expect(written).toEqual([TPK, TPK, TIP, TIP]);
+    expect(answers).toEqual([]);
+  });
+
+  test.each(['1.41.0', '1.37.1', 'unknown'])(
+    'is an error if the guard of a proxy of version %s is off',
+    async (version) => {
+      guard = [200, '{"config":{"enabled":false}}'];
+      const health: [number, string] = [200, JSON.stringify({ version })];
+      const off = [{ estimate: true }, { maxCostUsd: 5 }, { maxCostUsd: 5, reroute: 'skip' as const }];
+      for (const options of [...off, { reroute: 'skip' as const, reason: 'private' }]) {
+        answers = [health];
+        const refused = client.tpkDirective(options);
+        await expect(refused).rejects.toThrow('guard of this proxy is off');
+        await expect(refused).rejects.toBeInstanceOf(sdk.TokenPakError);
+      }
+      expect(asked).toBe(4); // It asks each time, also a proxy whose version it remembers.
+      // Session Reroute reads this one without the guard.
+      answers = [health];
+      expect((await client.tpkDirective({ reroute: 'skip' })).slice(4)).toBe(': reroute=skip]');
+      expect(asked).toBe(4);
+      guard = [200, ON];
+      answers = [health];
+      expect(await client.tpkDirective({ maxCostUsd: 5 })).toBe(version === '1.41.0' ? TPK : TIP);
+    }
+  );
+
+  test.each([
+    ...['', '[]', 'null', '{}', '{"config":[]}', '{"config":{}}'].map((text) => ({ answer: [200, text] })),
+    ...['true', 'null', '0', '"off"'].map((text) => ({ answer: [200, `{"config":{"enabled":${text}}}`] })),
+    ...[302, 401, 402, 404, 503].map((status) => ({ answer: [status, '{"config":{"enabled":false}}'] })),
+  ])('comes without an error if the proxy does not say that its guard is off: %j', async ({ answer }) => {
+    guard = answer as [number, string];
+    answers = [[200, CLEAR]];
+    expect(await client.tpkDirective({ maxCostUsd: 5 })).toBe(TPK);
+  });
+
+  test('differs from the one of the function only in its name', async () => {
+    const options: TpkDirectiveOptions = { allow: 'once', maxCostUsd: 0.004, reason: 'a [TIP: b' };
+    answers = [[200, CLEAR]];
+    const written = await client.tpkDirective(options);
+    expect(written).toBe('[TPK:' + sdk.tpkDirective(options).slice('[TIP:'.length));
+    answers = [[200, CLEAR]];
+    await expect(client.tpkDirective({})).rejects.toThrow('at least one');
+    await expect(client.tpkDirective({ maxCostUsd: NaN })).rejects.toThrow('finite');
+    expect(answers).toHaveLength(1); // Without a directive there is no question.
+  });
+
+  // The Python tests read the same table: a reason, and what the directive says.
+  test.each(REASONS)('no part of a reason leaves the directive: %j', async (reason, said) => {
+    const expected = `[TIP: max=$5 reason="${said}"]`;
+    const options = { maxCostUsd: 5, reason };
+    expect(sdk.tpkDirective(options)).toBe(expected);
+    expect(sdk.prependTpkDirective('hello', options)).toBe(`${expected} hello`);
+    answers = [[200, CLEAR]];
+    expect(await client.tpkDirective(options)).toBe(expected.replace('TIP', 'TPK'));
+  });
+
+  test('the earlier names are the same functions and the same type', () => {
+    expect(sdk.tipDirective).toBe(sdk.tpkDirective);
+    expect(sdk.prependTipDirective).toBe(sdk.prependTpkDirective);
+    const options: TipDirectiveOptions = { maxCostUsd: 5 } satisfies TpkDirectiveOptions;
+    expect(sdk.prependTpkDirective('hello', options)).toBe(`${TIP} hello`);
   });
 });

@@ -76,7 +76,7 @@ STREAM_TRUNCATED_CODE = "TPK_STREAM_TRUNCATED"
 #: User-facing remedy hint. No internal references.
 STREAM_TRUNCATED_REMEDY = "retry with smaller max_output_tokens or shorter prompt"
 
-#: TIP event name + classification for the emitted telemetry event.
+#: TPK event name + classification for the emitted telemetry event.
 EVENT_NAME = "provider.error"
 EVENT_KIND = "stream_truncated"
 EVENT_SEVERITY = "warn"

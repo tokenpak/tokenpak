@@ -41,14 +41,14 @@ EVENT_TYPES = frozenset(
         "limit_unmeasurable",  # a limit of the user could not be measured
         "reservation_block",  # durable cap, found before the admission
         "warn",  # advisory warn band
-        "allow",  # allow path with audit-worthy context (e.g. TIP bypass)
-        "tip_bypass",  # TIP-authorized allow
+        "allow",  # allow path with audit-worthy context (e.g. TPK bypass)
+        "tip_bypass",  # TPK-authorized allow
         "approve_yes",  # POSITIVE intent → replay
         "cancel_no",  # NEGATIVE intent
-        "cancel",  # [TIP: cancel] explicit
+        "cancel",  # [TPK: cancel] explicit
         "replay",  # request re-emitted to provider
         "reprompt",  # AMBIGUOUS intent
-        "estimate",  # [TIP: estimate=on]
+        "estimate",  # [TPK: estimate=on]
         "expire",  # TTL expired
         "anti_loop_hit",  # cached block returned without re-estimation
         "pending_waiting",  # subsequent request while pending exists
@@ -153,7 +153,7 @@ def write_audit(
 ) -> None:
     """Insert one audit row. Best-effort — never raises into caller.
 
-    Strict JSON normalization applies to the TIP and extra payloads only.
+    Strict JSON normalization applies to the TPK and extra payloads only.
     Projected SQL values retain their existing conversions and insert refusal;
     a failed insert is logged and does not write a substitute accounting row.
     ``ts`` defaults to now; a queued row passes the time it was queued.

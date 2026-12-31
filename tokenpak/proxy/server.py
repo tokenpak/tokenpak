@@ -4102,10 +4102,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     type(_sg_failure).__name__,
                 )
 
-        # ── TIP Session Reroute: continue-vs-cold-start advisor & circuit breaker ──
+        # ── TPK Session Reroute: continue-vs-cold-start advisor & circuit breaker ──
         # Evaluates whether continuing the active session (accounting for warm
         # cache reads, expired-cache TTL rewrite penalties, and topic
-        # drift) beats cold-starting with a compact TIP Handoff Pak.
+        # drift) beats cold-starting with a compact TPK Handoff Pak.
         # Default mode: "advise" (zero blocking; emits X-TokenPak-Reroute*
         # headers). Set reroute.mode=enforce (or TOKENPAK_REROUTE_MODE=enforce)
         # to pause before provider send with HTTP 402 + seed_prompt. The pause itself
@@ -4437,7 +4437,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-        # A replayed request, one without its TIP directive or a redacted one is another body.
+        # A replayed request, one without its TPK directive or a redacted one is another body.
         self._declare_length(body, _sg_client_body)
 
         # Run compression pipeline hook if registered

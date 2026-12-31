@@ -95,7 +95,7 @@ Check proxy health
 - `--full` — Expanded view with all details
 - `--by-source` — Breakdown by request source (Claude Code, Codex, API, etc.)
 - `--by-provider` — Breakdown by provider (Anthropic, OpenAI, Google, etc.)
-- `--tip-cache` — Show compact TPK cache attribution only
+- `--tpk-cache` — Show compact TPK cache attribution only
 - `--watch` — Live split-pane TPK Control-Plane HUD (refreshes every 2s)
 - `--interval` — Refresh interval in seconds for --watch (default: 2.0) (default: 2.0)
 - `--once` — ==SUPPRESS==

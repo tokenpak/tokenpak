@@ -36,7 +36,7 @@ class OptimizationStage(Protocol):
     """Protocol every optimization stage must satisfy.
 
     Subclasses set ``name`` (machine-readable identifier emitted in traces)
-    and ``required_capabilities`` (set of TIP capability label strings the
+    and ``required_capabilities`` (set of TPK capability label strings the
     contract must report present for this stage to be eligible).
     """
 

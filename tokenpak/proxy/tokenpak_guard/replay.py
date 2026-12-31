@@ -29,7 +29,7 @@ def resolve_pending(
     cfg: SpendGuardConfig,
     builders: dict[str, Callable[[PendingRequest], bytes]],
 ) -> GuardOutcome:
-    """Dispatch on the parsed intent (and optional TIP allow-once).
+    """Dispatch on the parsed intent (and optional TPK allow-once).
 
     Parameters
     ----------
@@ -40,7 +40,7 @@ def resolve_pending(
     intent : Intent
         Parsed user intent from the new request body.
     tip : TIPDirective | None
-        If the new request also carried a ``[TIP: ...]`` header, it can
+        If the new request also carried a ``[TPK: ...]`` header, it can
         force a positive outcome (allow=once / bypass=on) regardless of
         intent classification.
     cfg : SpendGuardConfig
@@ -50,7 +50,7 @@ def resolve_pending(
         module free of import cycles. Expects keys: ``cancelled``, ``reprompt``,
         ``pending_waiting``.
     """
-    # TIP-driven allow-once / bypass: take precedence over text intent. The
+    # TPK-driven allow-once / bypass: take precedence over text intent. The
     # caller is explicitly authorizing a replay.
     tip_authorizes = tip is not None and (tip.allow_scope is not None or tip.bypass)
     if tip_authorizes and intent != Intent.NEGATIVE:

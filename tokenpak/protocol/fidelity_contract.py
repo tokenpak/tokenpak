@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TIP optimization fidelity policy — content preservation requirements.
+"""TPK optimization fidelity policy — content preservation requirements.
 
 ``FidelityPolicy`` declares how aggressively the optimization layer may
 alter request or context content for a given stage/route combination.

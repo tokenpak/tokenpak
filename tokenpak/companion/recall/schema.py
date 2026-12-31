@@ -22,7 +22,7 @@ external-content-free for the same reason.
 References (architecture):
     - PakRecall Architecture specification, sections on the recall model,
       context delivery levels, phasing, and Decision #9.
-    - Pro Tier Architecture standard, section 1.1: TIP capabilities must
+    - Pro Tier Architecture standard, section 1.1: TPK capabilities must
       land in the open-source surface before the Pro-tier daemon can
       consume them.
 """
@@ -221,7 +221,7 @@ EXPECTED_TRIGGERS_V2: Final[frozenset[str]] = frozenset(
 # Catalogues live in the public ``tokenpak/registry`` repo:
 #     - schemas/tip/pak-reason-codes-v1.schema.json — reason codes.
 #     - schemas/tip/pak-risk-flags-v1.schema.json   — risk flags + severity.
-# Architectural invariant: TIP capabilities (incl. these join tables)
+# Architectural invariant: TPK capabilities (incl. these join tables)
 # must land in OSS before the Pro daemon can JOIN against them.
 
 SQL_CREATE_PAK_REASON_CODES: Final[str] = """

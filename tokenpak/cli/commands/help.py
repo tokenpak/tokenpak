@@ -181,7 +181,7 @@ def print_full_help(tier: Optional[str] = None) -> None:
         for cmd in cmds:
             name = cmd["command"]
             desc = cmd.get("description", "")
-            aliases = cmd.get("aliases", [])
+            aliases = _shown_aliases(cmd)
             alias_str = f"  (alias: {', '.join(aliases)})" if aliases else ""
             print(f"    {name:<16} {desc}{alias_str}")
         print()
@@ -201,6 +201,11 @@ def print_full_help(tier: Optional[str] = None) -> None:
         print()
 
     print("Run `tokenpak help <command>` for details.")
+
+
+def _shown_aliases(command: dict) -> list[str]:
+    """The other names of a command, without the earlier name of ``protocol``, which still works."""
+    return [name for name in command.get("aliases", []) if name != "tip"]
 
 
 def print_minimal_help(tier: Optional[str] = None) -> None:
@@ -243,7 +248,7 @@ def print_command_help(command_name: str) -> None:
         print(f"  {detail}")
         print()
 
-    aliases = target.get("aliases", [])
+    aliases = _shown_aliases(target)
     if aliases:
         print(f"  Aliases  : {', '.join(aliases)}")
 

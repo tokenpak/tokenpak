@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TIP cache contract — per-request cache policy and miss reason vocabulary.
+"""TPK cache contract — per-request cache policy and miss reason vocabulary.
 
 ``CachePolicy`` describes how the optimization pipeline should approach
 caching for a specific request. ``CacheMissReason`` provides a canonical

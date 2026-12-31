@@ -153,6 +153,10 @@
     },
     {
       "module": "tokenpak",
+      "name": "tpk_directive"
+    },
+    {
+      "module": "tokenpak",
       "name": "watchdog"
     },
     {
@@ -16241,11 +16245,19 @@
     },
     {
       "module": "tokenpak.sdk",
+      "name": "prepend_tpk_directive"
+    },
+    {
+      "module": "tokenpak.sdk",
       "name": "registry"
     },
     {
       "module": "tokenpak.sdk",
       "name": "tip_directive"
+    },
+    {
+      "module": "tokenpak.sdk",
+      "name": "tpk_directive"
     },
     {
       "module": "tokenpak.sdk",
@@ -16437,7 +16449,15 @@
     },
     {
       "module": "tokenpak.sdk.client",
+      "name": "prepend_tpk_directive"
+    },
+    {
+      "module": "tokenpak.sdk.client",
       "name": "tip_directive"
+    },
+    {
+      "module": "tokenpak.sdk.client",
+      "name": "tpk_directive"
     },
     {
       "module": "tokenpak.sdk.crewai",

@@ -201,6 +201,44 @@ def _as_int(value: object, default: int = 0) -> int:
     return default
 
 
+# The earlier name of ``protocol``. It works, but no list of the commands shows it.
+_EARLIER_NAMES = {"tip"}
+
+
+class _ShownCommands(dict[str, argparse.ArgumentParser]):
+    """The commands by name. argparse prints them by iteration, which leaves some out."""
+
+    def __iter__(self) -> Iterator[str]:
+        return (name for name in self.keys() if name not in _EARLIER_NAMES)
+
+
+def _hide_earlier_names(parser: argparse.ArgumentParser) -> None:
+    """Leave the earlier names out of the lists that argparse prints after a wrong option.
+
+    ``build_parser`` does not do it: the release checks read only a plain parser.
+    """
+    for action in getattr(parser, "_actions", ()):
+        if isinstance(action, argparse._SubParsersAction):
+            action.choices = action._name_parser_map = _ShownCommands(action.choices)
+
+
+def _current_words(words: list[str]) -> list[str]:
+    """``status --tip-cache``, also shortened, with the name of today, ``--tpk-cache``.
+
+    The parser does not have the earlier option: argparse shows also a hidden one in the
+    error after ``status --t``.
+    """
+    at = 0
+    while at < len(words) and words[at].startswith("-"):
+        at += 2 if words[at] in ("--db", "--d") else 1  # Only `--db` has a value.
+    if words[at : at + 1] != ["status"]:
+        return words
+    return words[:at] + [
+        "--tpk-cache" if len(word) > 3 and "--tip-cache".startswith(word) else word
+        for word in words[at:]
+    ]
+
+
 def _emit_bare_json(parser: argparse.ArgumentParser | None = None) -> None:
     """Emit deterministic, schema-versioned bare-invocation JSON (spec F3).
 
@@ -229,7 +267,7 @@ def _emit_bare_json(parser: argparse.ArgumentParser | None = None) -> None:
     except Exception:
         _ver = None
     try:
-        commands = sorted(_core_command_names(parser))
+        commands = sorted(_core_command_names(parser) - _EARLIER_NAMES)
     except Exception:
         commands = []
     payload = {
@@ -2984,7 +3022,7 @@ def cmd_dashboard(args: CommandArgs) -> int | None:
 def cmd_doctor(args: CommandArgs) -> None:
     """Run comprehensive diagnostics on TokenPak installation."""
     if getattr(args, "conformance", False):
-        # Fast path — TIP self-conformance only. Mirrors `tokenpak tip
+        # Fast path — TPK self-conformance only. Mirrors `tokenpak tip
         # conformance` so existing operators who learned the v1.3.7
         # ``doctor --conformance`` flag get the same surface back.
         from .cli.commands.tip import cmd_tip_conformance
@@ -5915,7 +5953,7 @@ def _build_status_parser(sub: Subparsers) -> None:
         help="Breakdown by provider (Anthropic, OpenAI, Google, etc.)",
     )
     p_status.add_argument(
-        "--tip-cache",
+        "--tpk-cache",
         dest="tip_cache",
         action="store_true",
         help="Show compact TPK cache attribution only",
@@ -7967,6 +8005,7 @@ def _main() -> None:
 
     # ── Intercept unknown commands for typo suggestions ───────────────────────
     parser = build_parser()
+    _hide_earlier_names(parser)
     raw_cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     # Authoritative built-in verb set (grouped + argparse/stub commands).
     known_cmds = _core_command_names(parser)
@@ -8058,6 +8097,7 @@ def _main() -> None:
             args = _gemini_namespace_from_tail(_wrapper_tail)
         args.db = _db
     else:
+        sys.argv = [sys.argv[0], *_current_words(sys.argv[1:])]
         args = parser.parse_args()
         if getattr(args, "help", False):
             # ``-h``/``--help`` before a command asks about that command; it

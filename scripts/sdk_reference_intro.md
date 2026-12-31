@@ -146,9 +146,25 @@ An explicit `auth_token` takes precedence over `TOKENPAK_PROXY_AUTH_TOKEN`.
 | Client methods | Use |
 | --- | --- |
 | `health()`, `status()`, `stats()`, `savings()` | Check readiness, counters and savings reports. |
+| `tpk_directive()` | Build a directive in the form that the proxy reads. |
 | `count_tokens()`, `forecast()` | Send input to the proxy for a local count or projection. |
 | `session_economics()`, `cache_audit()` | Inspect recorded usage. Pass `hours=None` for the full cache history. |
 | `reroute()`, `list_handoffs()` | Evaluate a session or list handoff files. Use `include_handoff=False` to skip creating a handoff. |
+
+A proxy before 1.38 does not read a directive that starts with `[TPK:`. It sends the text
+to the model and applies none of its limits. So the function `tpk_directive()` writes the
+earlier form of the prefix, which each version reads. The method `tpk_directive()` of a
+client takes the same options and asks the proxy for its version with `GET /health`. From
+1.38.0 on it writes `[TPK: ...]`. With an earlier version, an unclear one or no answer it
+writes the earlier form. The client remembers only an earlier version and otherwise asks
+each time, because another proxy can take the place of the first. Call the method just
+before you send the message, and send the message to the same proxy.
+
+A proxy with its guard switched off (`tokenpak_guard.enabled`) sends the directive to the
+model too. So the method also asks for the state of the guard with
+`GET /v1/spend-guard/summary` and raises `TokenPakConfigError` if it is off. Only
+`reroute="skip"` alone needs no guard. If the proxy does not say it, there is no error. The
+function `tpk_directive()` asks nothing and does not know whether the guard is on.
 
 Read `last_reroute` immediately after the call. It describes the latest answer to a
 client, also one that raises an error. It is `None` when that answer has no

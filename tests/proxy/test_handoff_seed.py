@@ -2928,7 +2928,7 @@ def test_r2_bd4_render_seed_budget_exhaustion_reports_unfitted_constraints():
     )
     rendered = render_seed(
         seed,
-        ["# TIP Session Handoff Pak"],
+        ["# TPK Session Handoff Pak"],
         established=False,
         limit=240,
         request_heading="Next request:",
@@ -3005,7 +3005,7 @@ def test_r4_b1_randomized_render_seed_budget_property():
 
     rng = random.Random(20261224)
     header = [
-        "# TIP Session Handoff Pak",
+        "# TPK Session Handoff Pak",
         "Carried over from session `prop-sess` (shed 42,000 raw history tokens, est. savings $0.4200).",
         "Referenced files: billing/ledger.py, api/routes.py",
     ]
@@ -3209,7 +3209,7 @@ def test_r5_m1_all_safety_flags_combined_fit_strictly_within_260_and_impossible_
     with pytest.raises(ValueError, match="too small"):
         render_seed(
             HandoffSeed(reason="single_request", candidates=("Do work",)),
-            ["# TIP Session Handoff Pak"],
+            ["# TPK Session Handoff Pak"],
             established=False,
             limit=40,
             request_heading="Next request:",
@@ -3228,12 +3228,12 @@ def test_r5_m1_randomized_all_flags_property():
         reason = rng.choice(["single_request", "instructions_changed"])
         header = (
             [
-                "# Fresh Session Seed (TIP Handoff — Topic Pivot)",
+                "# Fresh Session Seed (TPK Handoff — Topic Pivot)",
                 "Prior session history (42,000 stale tokens) was dropped on topic pivot.",
             ]
             if rng.choice([True, False])
             else [
-                "# TIP Session Handoff Pak",
+                "# TPK Session Handoff Pak",
                 "Carried over from session `prop` (shed 42,000 raw history tokens, est. savings $0.4200).",
                 "Referenced files: billing/ledger.py",
             ]

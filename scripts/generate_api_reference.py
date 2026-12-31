@@ -26,7 +26,7 @@ PACKAGES = ("tokenpak", "tokenpak.sdk")
 # These are navigation groups only. The packages decide which names exist.
 _GROUPS = {
     "Prompts and compilation": "pack_prompt count_tokens ContextPack PackBlock CompiledResult CompileReport Decision Action",
-    "Clients and decisions": "TokenPakClient AsyncTokenPakClient DEFAULT_PROXY_URL parse_control_plane_error parse_reroute_headers RerouteHeaderSummary SpendGuardBlockedError SessionRerouteError tip_directive prepend_tip_directive evaluate_reroute RerouteDecision",
+    "Clients and decisions": "TokenPakClient AsyncTokenPakClient DEFAULT_PROXY_URL parse_control_plane_error parse_reroute_headers RerouteHeaderSummary SpendGuardBlockedError SessionRerouteError tpk_directive prepend_tpk_directive evaluate_reroute RerouteDecision",
     "Provider adapters": "wrap_anthropic wrap_openai TokenPakAdapter AnthropicAdapter OpenAIAdapter LangChainAdapter LiteLLMAdapter TokenPakAdapterError TokenPakConfigError TokenPakAuthError TokenPakTimeoutError",
     "Handoffs and portable context": "TokenPak HandoffBlock HandoffWire Handoff HandoffManager HandoffStatus ContextRef Pak PakSubtype",
     "Storage and budgeting": "Block BlockRegistry CacheManager TelemetryCollector CompletionTracker Budgeter BudgetBlock",
@@ -53,7 +53,7 @@ _DESCRIPTIONS = {
     "wrap_anthropic": "Configure an existing Anthropic client in place for the TokenPak proxy.",
     "AnthropicAdapter": "Prepare and send Messages requests to a proxy using a provider key.",
     "OpenAIAdapter": "Prepare and send Chat Completions and Responses requests to a proxy using a provider key.",
-    "tip_directive": "Build a leading TokenPak directive. With a cost ceiling and a token ceiling, only the cost ceiling is sent.",
+    "tpk_directive": "Build a leading TokenPak directive. With a cost ceiling and a token ceiling, only the cost ceiling is sent. It is the same function under each name, and writes the earlier form of the prefix, which each proxy version reads. The clients have a `tpk_directive()` that asks the proxy.",
     "parse_reroute_headers": "Read a recommendation from response headers. Returns `None` when the action is absent.",
     "parse_control_plane_error": "Translate the HTTP 402 or 503 body of a refusal by TokenPak. Returns `None` for other responses.",
     "RerouteHeaderSummary": "Session routing advice and any measurements supplied by the proxy.",
@@ -66,6 +66,7 @@ _CLIENT_METHODS = {
     "status": "Read the current proxy status.",
     "stats": "Fetch live proxy counters.",
     "savings": "Read savings over the requested interval.",
+    "tpk_directive": "Build a directive from the options of the function `tpk_directive()`. It asks the proxy for its version and writes `[TPK: ...]` if the proxy reads that, else the earlier form.",
     "forecast": "Project input and output usage, cost and timing for a request.",
     "count_tokens": "Count input at the proxy without requesting a completion.",
     "reroute": "Evaluate session options. Disable `include_handoff` to skip handoff generation.",

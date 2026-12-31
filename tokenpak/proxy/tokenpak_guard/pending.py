@@ -4,7 +4,7 @@
 When the policy engine returns ``decision=block``, the original request body
 + headers + target URL are stored here keyed by ``session_id``. The caller
 gets a structured block response. The held request is replayed verbatim
-(byte-preserving) when the user approves via Yes intent, ``[TIP: allow=once]``,
+(byte-preserving) when the user approves via Yes intent, ``[TPK: allow=once]``,
 or expires after ``pending_ttl_seconds``.
 
 DB layout follows the ``monitor.db`` / ``budget.db`` convention:

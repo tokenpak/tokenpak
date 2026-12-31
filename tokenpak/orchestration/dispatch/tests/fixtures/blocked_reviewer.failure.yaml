@@ -41,7 +41,7 @@ expected_stations:
     worker_id: worker.reviewer.default.v1
     status: completed
 
-# (5) Mock TIP responses (deterministic). `live: false` keeps CI offline.
+# (5) Mock TPK responses (deterministic). `live: false` keeps CI offline.
 mock_tip:
   live: false
   worker_turns:

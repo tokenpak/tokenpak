@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TIP optimization route class — semantic request type taxonomy.
+"""TPK optimization route class — semantic request type taxonomy.
 
 ``OptimizationRouteClass`` classifies *what the user is trying to do*,
 independent of which client or model is being used. It drives route-class

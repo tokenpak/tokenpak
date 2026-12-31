@@ -9,7 +9,7 @@ Modes:
     tokenpak status             → runtime-first (default)
     tokenpak status --full      → current technical output (backward compatible)
     tokenpak status --minimal   → one-liner for scripts
-    tokenpak status --tip-cache → compact TIP cache attribution surface
+    tokenpak status --tpk-cache → compact TPK cache attribution surface
     tokenpak status --json      → machine-readable JSON
     tokenpak status --no-meme   → suppress tagline
 """
@@ -679,7 +679,7 @@ def _parse_since(since: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# TIP cache attribution helpers
+# TPK cache attribution helpers
 # ---------------------------------------------------------------------------
 
 
@@ -702,7 +702,7 @@ def _window_seconds(days: int = 0, hours: int = 0) -> Optional[int]:
 
 
 def _empty_tip_attribution(reason: str, db_path: Optional[str] = None) -> Dict[str, Any]:
-    """Return an unavailable TIP attribution payload."""
+    """Return an unavailable TPK attribution payload."""
     return {
         "available": False,
         "reason": reason,
@@ -753,7 +753,7 @@ def _query_rollup_daily_tip_attribution(
     days: int = 0,
     hours: int = 0,
 ) -> Optional[Dict[str, Any]]:
-    """Use an FTA-06-style rollup_daily table when it exposes TIP lanes.
+    """Use an FTA-06-style rollup_daily table when it exposes TPK lanes.
 
     The table shape is intentionally detected at runtime because FTA rollup
     migrations may add fields over time. If the expected attribution columns are
@@ -870,7 +870,7 @@ def _query_tip_cache_attribution(
     days: int = 0,
     hours: int = 0,
 ) -> Dict[str, Any]:
-    """Aggregate four distinct TIP/status savings lanes.
+    """Aggregate four distinct TPK/status savings lanes.
 
     Lanes:
     - platform_cache: observed provider/client cache, not TokenPak credit
@@ -945,7 +945,7 @@ def _query_tip_cache_attribution(
 
 
 def _fmt_tip_line(label: str, line: Dict[str, Any], note: str) -> str:
-    """Format one TIP attribution line."""
+    """Format one TPK attribution line."""
     status = line.get("status", "unavailable")
     if status == "unavailable":
         value = "unavailable"
@@ -963,7 +963,7 @@ def _print_tip_cache_attribution(
     attribution: Dict[str, Any],
     compact: bool = False,
 ) -> None:
-    """Render the four-lane TIP cache attribution panel."""
+    """Render the four-lane TPK cache attribution panel."""
     title = "TPK cache attribution" if compact else "TPK cache / savings attribution"
     if compact:
         print(f"\n  TOKENPAK {_get_version()}  |  {title}")
@@ -1150,7 +1150,7 @@ def run(
       --full         Expanded default view with all sections
       --by-source    Breakdown by request source (Claude Code, Codex, API, etc.)
       --by-provider  Breakdown by provider (Anthropic, OpenAI, etc.)
-      --tip-cache    Compact TPK cache attribution surface
+      --tpk-cache    Compact TPK cache attribution surface
       --minimal      One-line summary
       --json         Machine-readable JSON dump
       --days N       Filter to last N days
@@ -1979,7 +1979,14 @@ def run_full(
 if HAS_CLICK:
     import click
 
-    @click.command("status")
+    class _StatusCommand(click.Command):
+        """Reads the earlier ``--tip-cache`` too. A hidden option would be in the error texts."""
+
+        def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+            words = ["--tpk-cache" if word == "--tip-cache" else word for word in args]
+            return super().parse_args(ctx, words)
+
+    @click.command("status", cls=_StatusCommand)
     @click.option(
         "--proxy",
         default=PROXY_DEFAULT,
@@ -1991,7 +1998,9 @@ if HAS_CLICK:
     @click.option("--full", is_flag=True, help="Show full technical output (legacy format)")
     @click.option("--raw", is_flag=True, help="Dump raw JSON (with --full)")
     @click.option("--minimal", is_flag=True, help="One-line savings summary")
-    @click.option("--tip-cache", is_flag=True, help="Show compact TPK cache attribution only")
+    @click.option(
+        "--tpk-cache", "tip_cache", is_flag=True, help="Show compact TPK cache attribution only"
+    )
     @click.option("--json", "as_json", is_flag=True, help="Full JSON data dump")
     @click.option("--no-meme", is_flag=True, help="Suppress tagline")
     @click.option("--db", "db_path", default=None, help="Monitor DB path override")
@@ -2039,7 +2048,7 @@ if HAS_CLICK:
           tokenpak status --days 1 --hours 6  # last 30 hours
           tokenpak status --full              # legacy technical output
           tokenpak status --minimal           # one-liner for scripts
-          tokenpak status --tip-cache         # compact TPK attribution
+          tokenpak status --tpk-cache         # compact TPK attribution
           tokenpak status --json              # machine-readable
           tokenpak status --fleet             # fleet rollup (last 7d)
           tokenpak status --fleet --since 7d  # fleet rollup (last 7d)

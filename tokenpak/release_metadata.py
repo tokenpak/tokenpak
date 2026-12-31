@@ -16,12 +16,15 @@ _MAX_VERSION_CHARS = 512
 _MAX_PIN_CHARS = 512
 _METADATA_KEYS = {
     "tokenpak_version",
-    "asserted_tip_version",
     "pinned_registry_schema_tag",
     "pinned_docs_revision",
 }
 _SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z", re.ASCII)
-_TIP_RE = re.compile(r"TIP-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z", re.ASCII)
+_PROTOCOL_RE = r"-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z"
+_TPK_RE = re.compile("TPK" + _PROTOCOL_RE, re.ASCII)
+_TIP_RE = re.compile("TIP" + _PROTOCOL_RE, re.ASCII)
+# The protocol version has one of these fields, or both with the same version.
+_PROTOCOL_FIELDS = {"asserted_tpk_version": _TPK_RE, "asserted_tip_version": _TIP_RE}
 
 MetadataFailureReason = Literal["oss_metadata_missing", "oss_metadata_malformed"]
 
@@ -71,10 +74,10 @@ def _parse_semver(value: object) -> tuple[int, int, int] | None:
     return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
 
 
-def _parse_tip_version(value: object) -> tuple[int, int] | None:
+def _parse_tip_version(value: object, pattern: re.Pattern[str] = _TIP_RE) -> tuple[int, int] | None:
     if not isinstance(value, str) or len(value) > _MAX_VERSION_CHARS:
         return None
-    match = _TIP_RE.fullmatch(value)
+    match = pattern.fullmatch(value)
     if match is None:
         return None
     return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
@@ -104,11 +107,16 @@ def load_release_metadata() -> ReleaseMetadata:
     except Exception:
         raise ReleaseMetadataError("oss_metadata_malformed") from None
 
-    if not isinstance(payload, dict) or set(payload) != _METADATA_KEYS:
+    if not isinstance(payload, dict) or set(payload) - set(_PROTOCOL_FIELDS) != _METADATA_KEYS:
         raise ReleaseMetadataError("oss_metadata_malformed")
 
     tokenpak_version = _parse_semver(payload.get("tokenpak_version"))
-    asserted_tip_version = _parse_tip_version(payload.get("asserted_tip_version"))
+    asserted = {
+        _parse_tip_version(payload[name], pattern)
+        for name, pattern in _PROTOCOL_FIELDS.items()
+        if name in payload
+    }
+    asserted_tip_version = asserted.pop() if len(asserted) == 1 else None
     installed_version = _parse_semver(__version__)
     registry_pin = payload.get("pinned_registry_schema_tag")
     docs_pin = payload.get("pinned_docs_revision")

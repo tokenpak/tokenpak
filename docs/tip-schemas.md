@@ -1,8 +1,8 @@
-# TIP Optimization Schemas (v1)
+# TPK Optimization Schemas (v1)
 
-The TokenPak Integrity Protocol (TIP) optimization pipeline is defined by six
+The TokenPak Protocol (TPK) optimization pipeline is defined by six
 versioned, machine-readable JSON Schemas (draft-07). They are the vocabulary a
-third-party implementation needs to produce or consume TIP optimization
+third-party implementation needs to produce or consume TPK optimization
 artifacts: request route classes, content-fidelity tiers, cache and compression
 policy, capability labels, and the per-request optimization trace.
 
@@ -50,8 +50,8 @@ https://raw.githubusercontent.com/tokenpak/tokenpak/v1.16.0/tokenpak/tip/schemas
   under a v1 URL.
 - A breaking change ships as a new schema revision (`-v2`) at a new URL. The
   v1 URL and its meaning remain valid indefinitely.
-- Schema revisions are independent of the `TIP-<MAJOR>.<MINOR>` protocol
-  version label. All six v1 schemas belong to the TIP-1.0 surface.
+- Schema revisions are independent of the `TPK-<MAJOR>.<MINOR>` protocol
+  version label. All six v1 schemas belong to the TPK-1.0 surface.
 
 ---
 

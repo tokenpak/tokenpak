@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TIP optimization contract — top-level per-request optimization specification.
+"""TPK optimization contract — top-level per-request optimization specification.
 
 ``OptimizationContract`` aggregates all per-request policy decisions into
 a single object that the proxy optimization pipeline reads to determine which
@@ -37,7 +37,7 @@ class OptimizationContract:
     - ``adapter_format``: the format adapter's ``source_format`` string.
     - ``platform``: platform identifier from platform adapter, or None.
     - ``model``: model identifier as seen in the canonical request.
-    - ``capabilities``: frozenset of TIP capability labels declared by
+    - ``capabilities``: frozenset of TPK capability labels declared by
       the format adapter (from ``FormatAdapter.capabilities``).
     - ``route_class``: semantic request type (from content classification).
     - ``fidelity_policy``: content preservation constraint for this request.
@@ -69,7 +69,7 @@ class OptimizationContract:
     safety_flags: List[str] = field(default_factory=list)
 
     def has_capability(self, capability: str) -> bool:
-        """True when the adapter declared this TIP capability label."""
+        """True when the adapter declared this TPK capability label."""
         return capability in self.capabilities
 
     def is_optimization_eligible(self) -> bool:

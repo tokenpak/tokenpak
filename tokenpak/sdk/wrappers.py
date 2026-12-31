@@ -2,7 +2,7 @@
 """Drop-in wrappers for official Anthropic and OpenAI Python SDK clients.
 
 Routes an existing ``anthropic.Anthropic`` / ``AsyncAnthropic`` or
-``openai.OpenAI`` / ``AsyncOpenAI`` instance through the local TokenPak TIP
+``openai.OpenAI`` / ``AsyncOpenAI`` instance through the local TokenPak
 proxy (``http://127.0.0.1:8766``) with one line of code:
 
     from tokenpak.sdk import wrap_anthropic, wrap_openai
@@ -137,7 +137,7 @@ def _wrap_callable(
     *,
     capture_headers: Callable[[Mapping[str, Any]], None],
 ) -> Callable[..., Any]:
-    """Wrap a sync or async SDK method to translate HTTP 402s into typed TIP exceptions."""
+    """Wrap a sync or async SDK method to translate HTTP 402s into typed TPK exceptions."""
     fn = _own(fn, "_tokenpak_wraps", fn)  # Wrapped again: only once around the method.
 
     async def _awaited(pending: Any) -> Any:
@@ -248,7 +248,7 @@ def wrap_anthropic(
     auth_token: Optional[str] = None,
     on_reroute: Optional[Callable[[RerouteHeaderSummary], None]] = None,
 ) -> Any:
-    """Wrap an ``anthropic.Anthropic`` or ``anthropic.AsyncAnthropic`` client for TokenPak TIP.
+    """Wrap an ``anthropic.Anthropic`` or ``anthropic.AsyncAnthropic`` client for TokenPak.
 
     A refusal has its TokenPak type in every method, also in ``beta`` and in batches.
     """
@@ -281,7 +281,7 @@ def wrap_openai(
     auth_token: Optional[str] = None,
     on_reroute: Optional[Callable[[RerouteHeaderSummary], None]] = None,
 ) -> Any:
-    """Wrap an ``openai.OpenAI`` or ``openai.AsyncOpenAI`` client for TokenPak TIP.
+    """Wrap an ``openai.OpenAI`` or ``openai.AsyncOpenAI`` client for TokenPak.
 
     Supports both ``chat.completions.create`` and OpenAI's ``responses.create``.
     A refusal has its TokenPak type in every method, also in ``parse`` and in ``beta``.

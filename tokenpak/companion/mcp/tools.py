@@ -559,7 +559,7 @@ def _try_claim_verified_handoff(state: CompanionState, target: str) -> Optional[
 
 
 def _handle_load_capsule(state: CompanionState, args: dict[str, Any]) -> str:
-    """Load / list memory capsules and TIP Session Reroute Handoff Paks."""
+    """Load / list memory capsules and TPK Session Reroute Handoff Paks."""
     session_id = str(args.get("session_id", "")).strip()
     raw_session_ids = args.get("session_ids")
     raw_include_journal = args.get("include_journal", False)
@@ -1067,7 +1067,7 @@ def _handle_vault_retrieve(state: CompanionState, args: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# TIP Control-Plane MCP tools (check_reroute, cache_audit, resolve_ctx)
+# TPK Control-Plane MCP tools (check_reroute, cache_audit, resolve_ctx)
 # Registered with core=False so lean-profile schema overhead stays zero.
 # ---------------------------------------------------------------------------
 

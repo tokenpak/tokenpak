@@ -17,7 +17,7 @@ its id onto the run (``DispatchRun.receipt_id``), which is the shape the
 ``tokenpak dispatch receipt`` reader expects.
 
 Telemetry note (v0.1-alpha): the per-station token spend is not yet threaded
-back from TIP into the persisted :class:`DispatchStationRun` records, so token
+back from TPK into the persisted :class:`DispatchStationRun` records, so token
 totals here are aggregated from whatever the caller supplies via
 ``token_overrides`` (the deterministic fixtures pass the mocked turn spend). When
 the proxy attribution columns are wired through, this

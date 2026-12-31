@@ -3,7 +3,7 @@
 
 Kept minimal and free of internal dependencies so estimator/policy can run in
 contexts that don't import the full proxy stack (e.g. unit tests, the
-``[TIP: estimate=on]`` dry-run path, or future MCP/Pro consumers).
+``[TPK: estimate=on]`` dry-run path, or future MCP/Pro consumers).
 """
 
 from __future__ import annotations
@@ -115,7 +115,7 @@ class PreflightDecision:
 
     decision: DecisionKind
     reason: str  # short machine token, e.g. ``projected_tokens_exceeded``
-    requires_approval: bool  # True when caller can unblock with yes/[TIP]
+    requires_approval: bool  # True when caller can unblock with yes/[TPK]
     threshold_hit: Optional[str] = None  # the named threshold, for logging
     risk: Optional[RiskEstimate] = None
     approved: bool = False  # Only an approval released this request.
@@ -155,13 +155,13 @@ class PendingRequest:
 
 
 # ---------------------------------------------------------------------------
-# TIP directive
+# TPK directive
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class TIPDirective:
-    """Parsed ``[TIP: ...]`` control directive.
+    """Parsed ``[TPK: ...]`` control directive.
 
     All fields default-empty; presence indicates the directive set them. The
     raw text is preserved for audit.
@@ -187,7 +187,7 @@ class TIPDirective:
 
 OutcomeKind = Literal[
     "forward",  # forward_body to provider unchanged
-    "forward_modified",  # forward_body with TIP-stripped bytes
+    "forward_modified",  # forward_body with TPK-stripped bytes
     "block",  # return block_response_body to client; no provider call
     "hard_block",  # like block but explicitly cannot be bypassed
     "replay",  # forward_body is the consumed pending blob
@@ -223,7 +223,7 @@ class GuardOutcome:
     # Seconds for a ``Retry-After`` header on a retryable refusal (HTTP 503
     # when the local guard state store stays locked). None sends no header.
     retry_after_seconds: Optional[int] = None
-    # True when the request carried a one-request TIP directive (``allow=once``,
+    # True when the request carried a one-request TPK directive (``allow=once``,
     # ``bypass`` or a ``max=`` ceiling) that an earlier request of the same
     # user turn already used. The directive authorizes nothing further.
     tip_spent: bool = False

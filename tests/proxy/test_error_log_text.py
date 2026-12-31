@@ -34,7 +34,7 @@ def _fail(*_args, **_kwargs):
         ("tokenpak.proxy.reroute", "evaluate_reroute", "hello", "evaluation skipped"),
         ("tokenpak.services.optimization", "run_observe_only", "hello", "pipeline: skipped"),
         (f"{_GUARD}.orchestrator", "prepare_inbound", "hello", "internal error"),
-        (f"{_GUARD}.tip_header", "parse_and_strip_tip_header", "hello", "TIP header parse failed"),
+        (f"{_GUARD}.tip_header", "parse_and_strip_tip_header", "hello", "TPK header parse failed"),
         (f"{_GUARD}.rolling_caps", "check_rolling_caps_and_admit", "hello", "rolling-cap check"),
         (f"{_GUARD}._context_window", "get_model_max_context", "hello", "context_window lookup"),
         (f"{_GUARD}.pending.PendingStore", "store", "word " * 4000, "pending-store write failed"),
@@ -127,7 +127,7 @@ def test_a_failed_evaluation_is_not_in_the_traceback_of_a_failed_write(
         (f"{_GUARD}.rolling_caps", "check_rolling_caps_and_admit", 200, "rolling-cap check"),
         (f"{_GUARD}.pending.PendingStore", "store", 402, "pending-store write failed"),
         (f"{_GUARD}.orchestrator", "prepare_inbound", 402, "internal error"),
-        (f"{_GUARD}.tip_header", "parse_and_strip_tip_header", 200, "TIP header parse failed"),
+        (f"{_GUARD}.tip_header", "parse_and_strip_tip_header", 200, "TPK header parse failed"),
         (f"{_GUARD}._context_window", "get_model_max_context", 200, "context_window lookup"),
         (
             f"{_GUARD}.session_state",

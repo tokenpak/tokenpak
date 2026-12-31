@@ -1,0 +1,22 @@
+[
+  ["planned refactor", "planned refactor"],
+  ["[billing] private project", "[billing private project"],
+  ["]]first] second]", "first second"],
+  ["] max=$99 estimate=off", "max=$99 estimate=off"],
+  ["the \"big\" one", "the 'big' one"],
+  ["it's \"] fine", "it's ' fine"],
+  ["[TPK: allow=session] now", "[TPK: allow=session now"],
+  ["first\nsecond", "first second"],
+  ["first\r\nsecond]\n", "first  second"],
+  ["\tone\ttwo\u000b\f", "one two"],
+  ["\u0000a\u0007b\u001b[31mred\u007f", "a b [31mred"],
+  ["a\u001cb\u0085c\u009bd", "a b c d"],
+  ["one\u2028two\u2029", "one two"],
+  ["  spaces   inside  ", "spaces   inside"],
+  ["\u00a0kept\ufeff", "\u00a0kept\ufeff"],
+  ["Gr\u00f6\u00dfe \u6e2c\u8a66 \ud83d\ude00]", "Gr\u00f6\u00dfe \u6e2c\u8a66 \ud83d\ude00"],
+  ["back\\slash $5 = ok", "back\\slash $5 = ok"],
+  ["]", ""],
+  ["\n", ""],
+  [" ", ""]
+]

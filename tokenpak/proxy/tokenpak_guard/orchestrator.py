@@ -745,7 +745,7 @@ def _strip_inbound(
         pass
     except Exception as e:
         failure = type(e).__name__
-    _log_failure("TIP header parse", failure)
+    _log_failure("TPK header parse", failure)
     return tip_directive, forward_body, reply_at
 
 
@@ -2240,7 +2240,7 @@ def _admit_final(
                     + int(est.projected_output_tokens),
                     tip=tip_directive,
                 )
-            # Even with TIP-bypass we audit (allow path with tip_directive set).
+            # Even with TPK-bypass we audit (allow path with tip_directive set).
             # An invalid or refused directive approves nothing, so it is no bypass.
             if tip_directive is not None:
                 bypass = decision.reason == "tip_bypass_within_ceiling"
@@ -2435,7 +2435,7 @@ def evaluate(
     """Run the full pre-send pipeline (Phase 1 + Phase 3 with no transforms).
 
     Returns a :class:`GuardOutcome` the proxy hook will interpret. A
-    forwarded outcome whose request carried a one-request TIP directive that
+    forwarded outcome whose request carried a one-request TPK directive that
     an earlier request of its user turn already used has ``tip_spent`` set.
 
     In a replaced ``evaluate`` the proxy knows the request and its config, and

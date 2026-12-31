@@ -6,7 +6,7 @@
  *
  * @example
  * ```typescript
- * import { TokenPakControlClient, tipDirective } from 'tokenpak';
+ * import { TokenPakControlClient } from 'tokenpak';
  *
  * const tp = new TokenPakControlClient({ sessionId: 'auth-refactor' });
  * const decision = await tp.reroute({
@@ -14,6 +14,7 @@
  *   messages: [{ role: 'user', content: 'Switch to Kubernetes ingress debugging' }],
  * });
  * console.log(decision.action, decision.savings_usd);
+ * const prompt = `${await tp.tpkDirective({ maxCostUsd: 2.5 })} Continue`;
  * ```
  */
 
@@ -24,6 +25,8 @@ export {
   SessionRerouteError,
   parseControlPlaneError,
   parseRerouteHeaders,
+  tpkDirective,
+  prependTpkDirective,
   tipDirective,
   prependTipDirective,
 } from './ControlClient';
@@ -36,6 +39,7 @@ export type {
   CacheAuditOptions,
   HandoffListOptions,
   RerouteHeaderSummary,
+  TpkDirectiveOptions,
   TipDirectiveOptions,
   SpendGuardErrorDetails,
   SessionRerouteErrorDetails,

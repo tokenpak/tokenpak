@@ -17,7 +17,7 @@ implementations:
 The token budget inherits the Spend Guard cap. In v0.1-alpha that cap is
 modelled as an injected config value on the provider (``token_budget`` /
 ``ContextBudget.token_budget``) with a sane default; the runtime wires the live
-cap from Spend Guard through TIP. This module performs
+cap from Spend Guard through TPK. This module performs
 no Spend Guard enforcement itself — it only honors the budget value it is
 given.
 """

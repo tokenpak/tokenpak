@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TIP compression contract — per-request compression policy and protected span vocabulary.
+"""TPK compression contract — per-request compression policy and protected span vocabulary.
 
 ``CompressionPolicy`` describes how the optimization pipeline may compress
 request content. ``ProtectedSpanType`` provides a canonical vocabulary of

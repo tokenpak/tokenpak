@@ -81,7 +81,7 @@ class TokenPakAdapter(ABC):
     timeout_s:
         Request timeout in seconds.  Defaults to 120.
     session_id:
-        Optional TIP session identifier sent as ``X-TokenPak-Session``.
+        Optional TPK session identifier sent as ``X-TokenPak-Session``.
     agent_id:
         Optional agent identifier sent as ``X-TokenPak-Agent``.
     """
@@ -115,7 +115,7 @@ class TokenPakAdapter(ABC):
         self.logger = logging.getLogger(f"tokenpak.sdk.{self.provider_name}")
 
     def _tip_request_headers(self) -> dict[str, str]:
-        """Return optional TIP correlation headers for outbound proxy requests."""
+        """Return optional TPK correlation headers for outbound proxy requests."""
         headers: dict[str, str] = {}
         if self.session_id:
             headers["X-TokenPak-Session"] = self.session_id

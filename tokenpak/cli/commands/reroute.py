@@ -297,7 +297,7 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
     inputs = payload.get("input")
     if "messages" not in payload and isinstance(inputs, (str, list)):
         # A Responses request keeps its turns in ``input``; adding ``messages``
-        # would hide them, including a leading [TIP: reroute=skip].
+        # would hide them, including a leading [TPK: reroute=skip].
         if prompt:
             turns = [{"role": "user", "content": inputs}] if isinstance(inputs, str) else inputs
             payload["input"] = [*turns, {"role": "user", "content": prompt}]

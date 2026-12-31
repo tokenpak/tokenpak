@@ -8,7 +8,7 @@ execution backbone; proxy/ is the canonical transport over it.
 Current modules:
 
 - ``usage_parser`` (per-provider) — normalize provider-reported usage
-  objects (including reasoning-model usage) into the TIP-1.0
+  objects (including reasoning-model usage) into the TPK-1.0
   reasoning-usage-v1 schema. Dispatched dynamically from provider
   profile / capability metadata. Provider names MUST NOT be hardcoded
   by consumers — go through ``get_usage_parser(provider)`` instead.

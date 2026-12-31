@@ -10,8 +10,8 @@ Feature flag: ``TOKENPAK_ATTRIBUTION_V2`` (default off).
 
 Layering:
 - Protocol layer: SavingsSource vocabulary from tokenpak.protocol.telemetry_contract
-- TIP layer: SavingsAttribution from tokenpak.tip.trace_contract
-- Services layer: this module — consumes TIP types, operates on canonical context
+- TPK layer: SavingsAttribution from tokenpak.tip.trace_contract
+- Services layer: this module — consumes TPK types, operates on canonical context
 - Adapter layer: provider-specific parsing in telemetry/savings.py
 
 The stage intentionally does NOT claim provider/platform cache as TokenPak

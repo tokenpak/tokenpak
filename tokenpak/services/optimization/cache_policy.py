@@ -84,7 +84,7 @@ _RESPONSE_REUSE_THRESHOLDS: dict[str, float] = {
 def get_cache_policy_for_route(route: str | None) -> CachePolicy:
     """Return the canonical ``CachePolicy`` for *route*.
 
-    The TIP cache contract is part of TokenPak's in-package interface, so all
+    The TPK cache contract is part of TokenPak's in-package interface, so all
     callers receive the same concrete policy type.
     """
     route_key = (route or "unknown").lower()

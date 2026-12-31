@@ -1,20 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TokenPak TIP Control-Plane SDK Client (sync & async).
+"""TokenPak Control-Plane SDK Client (sync & async).
 
 Provides first-class Python access to the local TokenPak proxy control plane:
   - ``POST /v1/messages/forecast``           (calibrated spend & time bands)
-  - ``POST /v1/messages/reroute``            (continue-vs-cold-start + TIP Handoff Pak)
+  - ``POST /v1/messages/reroute``            (continue-vs-cold-start + TPK Handoff Pak)
   - ``POST /v1/messages/session-economics``  (deterministic session runway)
   - ``POST /v1/messages/count_tokens``       (local token count)
   - ``GET  /v1/cache-audit``                 (prompt-cache hit rate & invalidation forensics)
-  - ``GET  /v1/paks/handoffs``               (saved TIP-1.x Handoff Paks)
+  - ``GET  /v1/paks/handoffs``               (saved TPK-1.x Handoff Paks)
   - ``GET  /health``, ``/status``, ``/stats``, ``/savings``
 
 Also provides:
   - Typed HTTP 402 control-plane exceptions (``SpendGuardBlockedError``,
     ``SessionRerouteError``) subclassing ``TokenPakAdapterError``.
-  - ``tip_directive(...)`` & ``prepend_tip_directive(...)`` helpers for
-    inline directives.
+  - ``tpk_directive(...)`` & ``prepend_tpk_directive(...)`` helpers for
+    inline directives. ``tip_directive`` & ``prepend_tip_directive`` are their
+    earlier names.
   - ``parse_reroute_headers(...)`` to read ``X-TokenPak-Reroute*`` headers.
 """
 
@@ -26,9 +27,10 @@ import re
 import warnings
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence, TypedDict, Unpack
 
 import httpx
+from packaging.version import Version as _Version
 
 from tokenpak.protocol.control_plane_contract import (
     _ERROR_TYPES as _KNOWN_CONTROL_PLANE_ERROR_TYPES,
@@ -42,10 +44,11 @@ from tokenpak.sdk.base import (
 )
 
 DEFAULT_PROXY_URL = "http://127.0.0.1:8766"
+_FIRST_WITH_TPK = _Version("1.38.0")  # The first proxy that reads ``[TPK: ...]``.
 
 
 # ---------------------------------------------------------------------------
-# Typed TIP Control-Plane Exceptions (HTTP 402)
+# Typed TPK Control-Plane Exceptions (HTTP 402)
 # ---------------------------------------------------------------------------
 
 
@@ -481,7 +484,30 @@ def _cost_text(limit: float) -> str:
     return text if float(text) == cost else format(Decimal(repr(cost)), "f")
 
 
-def tip_directive(
+def _reason_text(reason: str) -> str:
+    """A reason that ends neither its quotes, nor the directive, nor the line.
+
+    The proxy would send the rest of it to the model. The TypeScript client has the same rule.
+    """
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", reason)
+    return text.replace('"', "'").replace("]", "").strip(" ")
+
+
+class _DirectiveOptions(TypedDict, total=False):
+    """The options of :func:`tpk_directive`."""
+
+    allow: Optional[str]
+    max_cost: Optional[float]
+    max_cost_usd: Optional[float]
+    max_tokens: Optional[int]
+    reroute: Optional[str]
+    bypass: Optional[bool]
+    estimate: bool
+    cancel: bool
+    reason: Optional[str]
+
+
+def tpk_directive(
     *,
     allow: Optional[str] = None,
     max_cost: Optional[float] = None,
@@ -493,13 +519,14 @@ def tip_directive(
     cancel: bool = False,
     reason: Optional[str] = None,
 ) -> str:
-    """Build a leading directive prefix.
+    """Build a leading directive prefix. ``tip_directive`` is the earlier name of this function.
 
-    It writes the earlier form ``[TIP: ...]``. Each proxy version reads it, but one
-    before 1.38 would send ``[TPK: ...]`` to the model and apply none of its limits.
+    Under both names it writes the earlier form ``[TIP: ...]``. Each proxy version reads it,
+    but one before 1.38 would send ``[TPK: ...]`` to the model and apply none of its limits.
+    :meth:`TokenPakClient.tpk_directive` asks the proxy, and writes ``[TPK: ...]`` if it can.
 
     Example:
-        >>> tip_directive(allow="once", max_cost=5.0, reroute="skip")
+        >>> tpk_directive(allow="once", max_cost=5.0, reroute="skip")
         '[TIP: allow=once max=$5.00 reroute=skip]'
     """
     parts: list[str] = []
@@ -519,41 +546,102 @@ def tip_directive(
     if cancel:
         parts.append("cancel=on")
     if reason:
-        safe_reason = reason.replace('"', "'").replace("]", "").strip()
-        parts.append(f'reason="{safe_reason}"')
+        parts.append(f'reason="{_reason_text(reason)}"')
     if not parts:
         return ""
     return "[TIP: " + " ".join(parts) + "]"
 
 
-def prepend_tip_directive(
+_QUOTED = re.compile(r"\"[^\"]*\"|'[^']*'")
+_LIMIT = re.compile(r"[\s:](?:max|estimate)\b", re.IGNORECASE)
+
+
+def prepend_tpk_directive(
     messages: Sequence[Mapping[str, Any]], directive: str
 ) -> list[dict[str, Any]]:
-    """Return a shallow copy of ``messages`` with ``directive`` prepended to the latest user turn."""
+    """Return a shallow copy of ``messages`` with ``directive`` in front of the latest user turn.
+
+    It reads messages of Anthropic, and Chat and Responses messages of OpenAI. In a turn
+    without a text, for example with only an image or a tool result, a directive with a limit
+    or an estimate is a text block of its own in front. A proxy takes the block out again from
+    1.39 on. An earlier one leaves it empty, and Anthropic refuses that request.
+
+    Any other directive leaves a turn without a text as it is and has no effect, because the
+    proxy can leave an empty text there too: send an approval together with a text.
+
+    Raises:
+        TokenPakConfigError: No message can hold the directive, so its limits would be lost.
+            Messages of Gemini have ``parts``: write the directive in front of their text.
+    """
     out = [dict(m) for m in messages]
-    if not directive or not out:
+    if not directive:
         return out
-    prefix = directive.strip() + " "
-    for i in range(len(out) - 1, -1, -1):
-        if out[i].get("role") != "user":
-            continue
-        content = out[i].get("content")
-        if isinstance(content, str):
-            out[i]["content"] = prefix + content
+    text = directive.strip()
+    at = next((n for n in reversed(range(len(out))) if out[n].get("role") == "user"), len(out))
+    turn: dict[str, Any] = out[at] if at < len(out) else {}
+    content = turn.get("content")
+    if isinstance(content, str):
+        turn["content"] = f"{text} {content}"
+        return out
+    blocks: list[Any] = []
+    if isinstance(content, list):
+        turn["content"] = blocks = [dict(b) if isinstance(b, Mapping) else b for b in content]
+    kinds = [b.get("type") for b in blocks if isinstance(b, dict)]
+    for blk in blocks:
+        if isinstance(blk, dict) and blk.get("type") in ("text", "input_text"):
+            blk["text"] = f"{text} {blk.get('text') or ''}"
             return out
-        if isinstance(content, list):
-            blocks = [dict(b) if isinstance(b, Mapping) else b for b in content]
-            for blk in blocks:
-                if isinstance(blk, dict) and blk.get("type") in ("text", "input_text"):
-                    blk["text"] = prefix + str(blk.get("text") or "")
-                    out[i]["content"] = blocks
-                    return out
-        break
+    if not _LIMIT.search(_QUOTED.sub("", text)):
+        return out
+    # Behind an answer or a tool result the proxy would leave the block empty.
+    if not blocks or any(m.get("role") not in ("system", "developer") for m in out[at + 1 :]):
+        raise TokenPakConfigError(
+            "The directive needs a user message with a text, or one with blocks at the end."
+        )
+    # Chat has blocks of the type `input_audio` too.
+    is_responses = turn.get("type") == "message" or any(
+        str(kind).startswith("input_") and kind != "input_audio" for kind in kinds
+    )
+    blocks.insert(0, {"type": "input_text" if is_responses else "text", "text": text})
     return out
 
 
+# The earlier names. They are the same functions.
+tip_directive = tpk_directive
+prepend_tip_directive = prepend_tpk_directive
+
+
+def _reads_tpk(health: Mapping[str, Any]) -> Optional[bool]:
+    """Whether the proxy with this ``/health`` answer reads ``[TPK: ...]``. None: unclear."""
+    version = health.get("version")
+    if not isinstance(version, str):
+        return None
+    try:
+        return _Version(version) >= _FIRST_WITH_TPK
+    except ValueError:
+        return None
+
+
+# Each version has this address. ``/v1/guard/summary`` is its name from 1.38 on.
+_GUARD_STATE = "/v1/spend-guard/summary?hours=1"
+
+
+def _needs_guard(directive: str) -> bool:
+    """Session Reroute reads ``reroute=skip`` too, also when the guard is off."""
+    return not directive.endswith(": reroute=skip]")
+
+
+def _check_guard(summary: Mapping[str, Any]) -> None:
+    config = summary.get("config")
+    if isinstance(config, Mapping) and config.get("enabled") is False:
+        raise TokenPakConfigError(
+            "The guard of this proxy is off (tokenpak_guard.enabled). It would send the "
+            "directive to the model and apply none of its limits."
+        )
+
+
 # ---------------------------------------------------------------------------
-# Sync & Async TIP Control-Plane Clients
+# Sync & Async TPK Control-Plane Clients
 # ---------------------------------------------------------------------------
 
 
@@ -648,6 +736,7 @@ class TokenPakClient:
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(base_url=self.base_url, timeout=timeout_s)
         self.last_reroute: Optional[RerouteHeaderSummary] = None
+        self._earlier_proxy = False  # One that does not read ``[TPK: ...]``.
 
     def close(self) -> None:
         if self._owns_client:
@@ -722,7 +811,47 @@ class TokenPakClient:
         params = {"since": since} if since else None
         return self._get("/savings", params=params)
 
-    # ── TIP Control-Plane Operations (zero upstream calls) ───────────────
+    def _asked(self, path: str) -> dict[str, Any]:
+        """The answer of the proxy, or nothing. ``last_reroute`` stays that of the user's call."""
+        kept = self.last_reroute
+        try:
+            return self._get(path)
+        except TokenPakAdapterError:
+            return {}
+        finally:
+            self.last_reroute = kept
+
+    def tpk_directive(self, **options: Unpack[_DirectiveOptions]) -> str:
+        """Build a leading directive prefix in the form that the proxy reads.
+
+        It takes the options of :func:`tpk_directive` and asks ``GET /health`` for the version
+        of the proxy. From 1.38.0 on it writes ``[TPK: ...]``. For an earlier version, an
+        unclear one or no answer it writes the earlier form, which each version reads, so that
+        no limit is lost.
+
+        The client remembers only an earlier version. Otherwise it asks each time, because an
+        earlier proxy can take the place of a later one. Call it just before you send the
+        message, and send that to the same proxy.
+
+        It also asks whether the guard of the proxy is on. If the proxy does not say it, the
+        directive comes without an error. ``reroute="skip"`` alone needs no guard.
+
+        Raises:
+            TokenPakConfigError: The guard is off, so the proxy would send the directive to
+                the model and apply none of its limits.
+        """
+        text = tpk_directive(**options)
+        if not text:
+            return text
+        if not self._earlier_proxy:
+            reads_tpk = _reads_tpk(self._asked("/health"))
+            self._earlier_proxy = reads_tpk is False
+            text = "[TPK" + text[4:] if reads_tpk else text
+        if _needs_guard(text):
+            _check_guard(self._asked(_GUARD_STATE))
+        return text
+
+    # ── TPK Control-Plane Operations (zero upstream calls) ───────────────
 
     def count_tokens(
         self,
@@ -767,7 +896,7 @@ class TokenPakClient:
         system_tokens: Optional[int] = None,
         include_handoff: bool = True,
     ) -> dict[str, Any]:
-        """Evaluate continue-vs-cold-start economics and generate a TIP-1.x Handoff Pak."""
+        """Evaluate continue-vs-cold-start economics and generate a TPK-1.x Handoff Pak."""
         body: dict[str, Any] = {
             "model": model,
             "messages": list(messages),
@@ -814,7 +943,7 @@ class TokenPakClient:
         limit: int = 20,
         session_id: str = "",
     ) -> dict[str, Any]:
-        """List saved local TIP-1.x Session Reroute Handoff Paks."""
+        """List saved local TPK-1.x Session Reroute Handoff Paks."""
         params: dict[str, Any] = {"limit": int(limit)}
         if session_id:
             params["session_id"] = session_id
@@ -844,6 +973,7 @@ class AsyncTokenPakClient:
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(base_url=self.base_url, timeout=timeout_s)
         self.last_reroute: Optional[RerouteHeaderSummary] = None
+        self._earlier_proxy = False  # One that does not read ``[TPK: ...]``.
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -915,6 +1045,28 @@ class AsyncTokenPakClient:
     async def savings(self, *, since: Optional[str] = None) -> dict[str, Any]:
         params = {"since": since} if since else None
         return await self._get("/savings", params=params)
+
+    async def _asked(self, path: str) -> dict[str, Any]:
+        kept = self.last_reroute
+        try:
+            return await self._get(path)
+        except TokenPakAdapterError:
+            return {}
+        finally:
+            self.last_reroute = kept
+
+    async def tpk_directive(self, **options: Unpack[_DirectiveOptions]) -> str:
+        """The same as :meth:`TokenPakClient.tpk_directive`."""
+        text = tpk_directive(**options)
+        if not text:
+            return text
+        if not self._earlier_proxy:
+            reads_tpk = _reads_tpk(await self._asked("/health"))
+            self._earlier_proxy = reads_tpk is False
+            text = "[TPK" + text[4:] if reads_tpk else text
+        if _needs_guard(text):
+            _check_guard(await self._asked(_GUARD_STATE))
+        return text
 
     async def forecast(
         self,
@@ -1008,5 +1160,7 @@ __all__ = [
     "parse_control_plane_error",
     "parse_reroute_headers",
     "prepend_tip_directive",
+    "prepend_tpk_directive",
     "tip_directive",
+    "tpk_directive",
 ]

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TIP telemetry contract — savings attribution policy and source vocabulary.
+"""TPK telemetry contract — savings attribution policy and source vocabulary.
 
 ``TelemetryPolicy`` describes how the optimization pipeline should record
 and attribute savings. ``SavingsSource`` provides the canonical vocabulary

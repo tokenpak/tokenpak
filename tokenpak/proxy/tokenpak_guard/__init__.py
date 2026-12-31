@@ -3,7 +3,7 @@
 
 Blocks risky requests before they reach the upstream provider, holds them in
 a TTL-bounded pending store, and replays only on explicit Yes/No approval or
-an explicit ``[TIP: ...]`` directive.
+an explicit ``[TPK: ...]`` directive.
 
 Public surface:
 
@@ -23,7 +23,7 @@ Public surface:
         Tagged-union result. Either ``forward_body`` (bytes to send upstream
         unchanged), ``block_response`` (bytes to return to the client now), or
         ``estimate_response`` (bytes carrying a RiskEstimate JSON for
-        ``[TIP: estimate=on]`` requests).
+        ``[TPK: estimate=on]`` requests).
 
 The whole subsystem is config-driven via ``tokenpak_guard.*`` (and legacy ``spend_guard.*``) keys
 (see ``proxy/config.py``). ``tokenpak_guard.enabled = false`` makes ``evaluate``

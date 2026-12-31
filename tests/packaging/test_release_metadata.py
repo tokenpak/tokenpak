@@ -107,6 +107,46 @@ def test_metadata_requires_exact_bounded_canonical_fields(tmp_path, monkeypatch,
     assert excinfo.value.reason == "oss_metadata_malformed"
 
 
+def _with_protocol(**fields: object) -> dict[str, object]:
+    payload = {k: v for k, v in _metadata().items() if k != "asserted_tip_version"}
+    return {**payload, **fields}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"asserted_tip_version": "TIP-1.0"},
+        {"asserted_tpk_version": "TPK-1.0"},
+        {"asserted_tpk_version": "TPK-1.0", "asserted_tip_version": "TIP-1.0"},
+    ],
+    ids=["earlier", "tpk", "both"],
+)
+def test_the_protocol_version_has_either_name(tmp_path, monkeypatch, fields):
+    (tmp_path / "version.json").write_text(json.dumps(_with_protocol(**fields)), encoding="utf-8")
+    monkeypatch.setattr(release_metadata.resources, "files", lambda _package: tmp_path)
+    assert release_metadata.load_release_metadata() == (VERSION_PARTS, (1, 0))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"asserted_tpk_version": "TIP-1.0"},
+        {"asserted_tip_version": "TPK-1.0"},
+        {"asserted_tpk_version": "TPK-1.1", "asserted_tip_version": "TIP-1.0"},
+        {"asserted_tpk_version": "TPK-1.x", "asserted_tip_version": "TIP-1.0"},
+        {"asserted_tpk_version": "TPK-1.0", "asserted_tip_version": None},
+        {"asserted_tpk_version": "TPK-1.0", "tpk_version": "TPK-1.0"},
+    ],
+)
+def test_an_unclear_protocol_version_is_malformed(tmp_path, monkeypatch, fields):
+    (tmp_path / "version.json").write_text(json.dumps(_with_protocol(**fields)), encoding="utf-8")
+    monkeypatch.setattr(release_metadata.resources, "files", lambda _package: tmp_path)
+    with pytest.raises(release_metadata.ReleaseMetadataError) as excinfo:
+        release_metadata.load_release_metadata()
+    assert excinfo.value.reason == "oss_metadata_malformed"
+
+
 def test_metadata_preserves_opaque_exact_pin_syntax(tmp_path, monkeypatch):
     payload = _metadata(
         pinned_registry_schema_tag="refs/tags/schema:2026-09-07",

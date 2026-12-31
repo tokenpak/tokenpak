@@ -1609,7 +1609,7 @@ def _render_seed_with_stats(
         > limit
     ):
         if mandatory_header and len(mandatory_header[0]) > 13:
-            mandatory_header = ["# TIP Handoff"]
+            mandatory_header = ["# TPK Handoff"]
         if len(active_heading) > 5:
             active_heading = "Task:"
         request_body = request_body.replace(_LIST_NOTE, "", 1)

@@ -704,6 +704,7 @@ def test_resolve_ctx_selective_pull_and_acl_refusal(tmp_path, monkeypatch):
 
 
 def test_load_pak_lists_and_resumes_saved_reroute_handoff_pak(tmp_path, monkeypatch):
+    """A file of an earlier version has the earlier name in its heading, and it stays readable."""
     handoff_dir = tmp_path / "handoffs"
     (handoff_dir / "checked").mkdir(parents=True)
     pak_file = handoff_dir / "checked" / handoff_name("sess-pivot")
@@ -717,7 +718,7 @@ def test_load_pak_lists_and_resumes_saved_reroute_handoff_pak(tmp_path, monkeypa
                     "source": {"created_at": "2026-12-11T00:00:00Z"},
                     "reroute_metadata": {"source_session_id": "sess-pivot"},
                 },
-                "seed_prompt": "## Resumed TIP Handoff Pak\nContinue auth migration.",
+                "seed_prompt": "# TIP Session Handoff Pak\nContinue auth migration.",
             }
         ),
         encoding="utf-8",
@@ -730,10 +731,10 @@ def test_load_pak_lists_and_resumes_saved_reroute_handoff_pak(tmp_path, monkeypa
     assert listed["handoff_paks"][0]["source_session_id"] == "sess-pivot"
 
     resumed = _handle_load_capsule(state, {"session_id": "sess-pivot"})
-    assert "Resumed TIP Handoff Pak" in resumed
+    assert "# TIP Session Handoff Pak" in resumed
 
     latest = _handle_load_capsule(state, {"session_id": "latest"})
-    assert "Resumed TIP Handoff Pak" in latest
+    assert "# TIP Session Handoff Pak" in latest
 
 
 # ---------------------------------------------------------------------------

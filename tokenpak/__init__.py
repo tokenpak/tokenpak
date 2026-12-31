@@ -5,7 +5,7 @@ Public API surface for TokenPak.
 Formalizes importable classes for agent integrations, deployment, and testing.
 
 Quick start:
-    from tokenpak import TokenPakClient, wrap_anthropic, wrap_openai, tip_directive
+    from tokenpak import TokenPakClient, wrap_anthropic, wrap_openai, tpk_directive
     from tokenpak import TelemetryCollector, CacheManager, Budgeter, Pak
 
 Sub-package imports:
@@ -130,7 +130,7 @@ def __getattr__(name: str) -> Any:
         "Handoff": lambda: (
             __import__("tokenpak.orchestration.handoff", fromlist=["HandoffWire"]).HandoffWire
         ),
-        # TIP Control-Plane SDK & Wrappers (lazy — zero startup overhead)
+        # TPK Control-Plane SDK & Wrappers (lazy — zero startup overhead)
         "TokenPakClient": lambda: (
             __import__("tokenpak.sdk.client", fromlist=["TokenPakClient"]).TokenPakClient
         ),
@@ -148,13 +148,16 @@ def __getattr__(name: str) -> Any:
         "tip_directive": lambda: (
             __import__("tokenpak.sdk.client", fromlist=["tip_directive"]).tip_directive
         ),
+        "tpk_directive": lambda: (
+            __import__("tokenpak.sdk.client", fromlist=["tpk_directive"]).tpk_directive
+        ),
         "wrap_anthropic": lambda: (
             __import__("tokenpak.sdk.wrappers", fromlist=["wrap_anthropic"]).wrap_anthropic
         ),
         "wrap_openai": lambda: (
             __import__("tokenpak.sdk.wrappers", fromlist=["wrap_openai"]).wrap_openai
         ),
-        # TIP Spine & Reroute (lazy)
+        # TPK Spine & Reroute (lazy)
         "Pak": lambda: __import__("tokenpak.tip.pak", fromlist=["Pak"]).Pak,
         "PakSubtype": lambda: __import__("tokenpak.tip.pak", fromlist=["PakSubtype"]).PakSubtype,
         "evaluate_reroute": lambda: (
@@ -217,15 +220,16 @@ __all__ = [
     "HandoffWire",
     "ContextRef",
     "TokenPak",
-    # TIP Control-Plane SDK & Wrappers
+    # TPK Control-Plane SDK & Wrappers
     "TokenPakClient",
     "AsyncTokenPakClient",
     "SpendGuardBlockedError",
     "SessionRerouteError",
     "tip_directive",
+    "tpk_directive",
     "wrap_anthropic",
     "wrap_openai",
-    # TIP Spine & Session Reroute
+    # TPK Spine & Session Reroute
     "Pak",
     "PakSubtype",
     "evaluate_reroute",

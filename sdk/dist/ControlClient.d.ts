@@ -74,7 +74,7 @@ export interface RerouteHeaderSummary {
     topicDrift: string | null;
     handoffPakPath: string | null;
 }
-export interface TipDirectiveOptions {
+export interface TpkDirectiveOptions {
     allow?: 'once' | '15m' | 'session';
     bypass?: boolean;
     maxCostUsd?: number;
@@ -84,6 +84,8 @@ export interface TipDirectiveOptions {
     reroute?: 'skip' | 'on';
     reason?: string;
 }
+/** The earlier name of {@link TpkDirectiveOptions}. It is the same type. */
+export type TipDirectiveOptions = TpkDirectiveOptions;
 export interface SpendGuardErrorDetails {
     errorType: string;
     reason: string;
@@ -170,19 +172,27 @@ export declare function parseControlPlaneError(statusCode: number | undefined, b
  */
 export declare function parseRerouteHeaders(headers: Record<string, string | string[] | undefined>): RerouteHeaderSummary | null;
 /**
- * Format an inline directive prefix.
+ * Format an inline directive prefix. `tipDirective` is the earlier name of this function.
  *
- * It writes the earlier form ``[TIP: ...]``. Each proxy version reads it, but one
- * before 1.38 would send ``[TPK: ...]`` to the model and apply none of its limits.
+ * Under both names it writes the earlier form ``[TIP: ...]``. Each proxy version reads it,
+ * but one before 1.38 would send ``[TPK: ...]`` to the model and apply none of its limits.
+ * {@link TokenPakControlClient.tpkDirective} asks the proxy, and writes ``[TPK: ...]`` if it can.
  */
-export declare function tipDirective(options: TipDirectiveOptions): string;
+export declare function tpkDirective(options: TpkDirectiveOptions): string;
 /**
- * Prepend a directive of {@link tipDirective} to a user prompt string.
+ * Prepend a directive of {@link tpkDirective} to a user prompt string.
+ * `prependTipDirective` is the earlier name of this function.
  */
-export declare function prependTipDirective(text: string, options: TipDirectiveOptions): string;
+export declare function prependTpkDirective(text: string, options: TpkDirectiveOptions): string;
+/** The earlier name of {@link tpkDirective}. It is the same function. */
+export declare const tipDirective: typeof tpkDirective;
+/** The earlier name of {@link prependTpkDirective}. It is the same function. */
+export declare const prependTipDirective: typeof prependTpkDirective;
 export declare class TokenPakControlClient {
     private readonly http;
     private readonly timeoutMs;
+    /** The proxy does not read ``[TPK: ...]``. */
+    private earlierProxy;
     readonly baseUrl: string;
     readonly sessionId?: string;
     readonly agentId?: string;
@@ -194,6 +204,26 @@ export declare class TokenPakControlClient {
     status(): Promise<Record<string, unknown>>;
     stats(): Promise<Record<string, unknown>>;
     savings(): Promise<Record<string, unknown>>;
+    /**
+     * Format an inline directive prefix in the form that the proxy reads.
+     *
+     * It takes the options of the function `tpkDirective` and asks ``GET /health`` for the
+     * version of the proxy. From 1.38.0 on it writes ``[TPK: ...]``. For an earlier version, an
+     * unclear one or no answer it writes the earlier form, which each version reads, so that no
+     * limit is lost.
+     *
+     * The client remembers only an earlier version. Otherwise it asks each time, because an
+     * earlier proxy can take the place of a later one. Call it just before you send the
+     * message, and send that to the same proxy.
+     *
+     * It also asks whether the guard of the proxy is on. If the guard is off, the proxy would
+     * send the directive to the model and apply none of its limits, so the promise is rejected
+     * with a `TokenPakError`. If the proxy does not say it, the directive comes without an
+     * error. `reroute: 'skip'` alone needs no guard.
+     */
+    tpkDirective(options: TpkDirectiveOptions): Promise<string>;
+    /** False if the proxy does not say it. */
+    private guardIsOff;
     forecast(req: ForecastRequest): Promise<Record<string, unknown>>;
     reroute(req: RerouteRequest): Promise<Record<string, unknown>>;
     sessionEconomics(req?: SessionEconomicsRequest): Promise<Record<string, unknown>>;

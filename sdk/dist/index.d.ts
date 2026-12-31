@@ -6,7 +6,7 @@
  *
  * @example
  * ```typescript
- * import { TokenPakControlClient, tipDirective } from 'tokenpak';
+ * import { TokenPakControlClient } from 'tokenpak';
  *
  * const tp = new TokenPakControlClient({ sessionId: 'auth-refactor' });
  * const decision = await tp.reroute({
@@ -14,10 +14,11 @@
  *   messages: [{ role: 'user', content: 'Switch to Kubernetes ingress debugging' }],
  * });
  * console.log(decision.action, decision.savings_usd);
+ * const prompt = `${await tp.tpkDirective({ maxCostUsd: 2.5 })} Continue`;
  * ```
  */
-export { DEFAULT_PROXY_URL, TokenPakControlClient, SpendGuardBlockedError, SessionRerouteError, parseControlPlaneError, parseRerouteHeaders, tipDirective, prependTipDirective, } from './ControlClient';
-export type { ControlClientConfig, ChatMessage, ForecastRequest, RerouteRequest, SessionEconomicsRequest, CacheAuditOptions, HandoffListOptions, RerouteHeaderSummary, TipDirectiveOptions, SpendGuardErrorDetails, SessionRerouteErrorDetails, } from './ControlClient';
+export { DEFAULT_PROXY_URL, TokenPakControlClient, SpendGuardBlockedError, SessionRerouteError, parseControlPlaneError, parseRerouteHeaders, tpkDirective, prependTpkDirective, tipDirective, prependTipDirective, } from './ControlClient';
+export type { ControlClientConfig, ChatMessage, ForecastRequest, RerouteRequest, SessionEconomicsRequest, CacheAuditOptions, HandoffListOptions, RerouteHeaderSummary, TpkDirectiveOptions, TipDirectiveOptions, SpendGuardErrorDetails, SessionRerouteErrorDetails, } from './ControlClient';
 export { CompressionEngine } from './CompressionEngine';
 export { CacheManager } from './CacheManager';
 export { BlockRegistry } from './BlockRegistry';
