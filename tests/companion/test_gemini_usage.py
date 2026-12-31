@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -100,7 +101,7 @@ def record(native: Native, **options):
 
 
 def rows(directory: Path, columns: str = "estimated_cost") -> list:
-    with sqlite3.connect(directory / "budget.db") as conn:
+    with closing(sqlite3.connect(directory / "budget.db")) as conn:
         return conn.execute(
             f"SELECT {columns} FROM companion_costs WHERE kind = 'actual' ORDER BY date, model"
         ).fetchall()

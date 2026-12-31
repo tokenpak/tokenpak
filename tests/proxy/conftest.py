@@ -240,3 +240,8 @@ def stub_upstream() -> Generator[_CountingHTTPServer, None, None]:
     yield server
     server.shutdown()
     t.join(timeout=2)
+
+
+@pytest.fixture(autouse=True)
+def _close_stores_after_each_test(close_companion_stores):
+    """See :func:`close_companion_stores`."""

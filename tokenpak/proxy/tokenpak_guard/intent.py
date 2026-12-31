@@ -14,6 +14,7 @@ import json
 import re
 import string
 from enum import Enum
+from typing import Iterator, Optional
 
 from tokenpak.core import shared_json
 
@@ -26,11 +27,55 @@ class Intent(Enum):
     AMBIGUOUS = "ambiguous"
 
 
-_BACKGROUND = re.compile(r"<(task-notification|system-reminder)\b[^>]*>.*?</\1\s*>", re.S | re.I)
+_TAG = re.compile(r"<(task-notification|system-reminder)\b", re.I)
+_END_TAG = re.compile(r"</(task-notification|system-reminder)\s*>", re.I)
+
+
+def _name(tag: re.Match[str]) -> str:
+    return tag[1].replace("\u0130", "i").lower()  # Like a back reference with ``re.I``.
+
+
+def _background(text: str) -> Iterator[tuple[int, int]]:
+    """The start and the end of each piece of background information.
+
+    It has a start tag with any attributes, and ends at the next end tag of the same name. This
+    reads the text once, also when many start tags have no end.
+    """
+    ends: dict[str, Optional[re.Match[str]]] = {}  # The next end tag of each name.
+    bracket = end = 0
+    for tag in _TAG.finditer(text):
+        if tag.start() < end:
+            continue
+        if bracket < tag.end():
+            bracket = text.find(">", tag.end())
+            if bracket < 0:
+                return
+        name = _name(tag)
+        found = ends.get(name)
+        if name not in ends or found and found.start() < bracket:
+            tags = _END_TAG.finditer(text, bracket)
+            found = ends[name] = next((one for one in tags if _name(one) == name), None)
+        if found:
+            end = found.end()
+            yield tag.start(), end
 
 
 def human_text(text: str) -> str:
-    return _BACKGROUND.sub("", text).strip()
+    kept, at = [], 0
+    for start, end in _background(text):
+        kept.append(text[at:start])
+        at = end
+    return ("".join(kept) + text[at:]).strip()
+
+
+def human_start(text: str) -> int:
+    """Where ``human_text`` starts, behind background information. 0 with none in front of it."""
+    at = 0
+    for start, end in _background(text):
+        if text[at:start].strip():
+            break
+        at = end
+    return len(text) - len(text[at:].lstrip()) if at else 0
 
 
 def has_human_text(body: bytes) -> bool:

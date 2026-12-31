@@ -5,7 +5,7 @@
 #   2. expected_manifest            — assertable DispatchManifest fields
 #   3. expected_route               — DispatchRoute selection
 #   4. expected_stations            — worker/station sequence
-#   5. mock_tip                     — deterministic mocked TIP responses (+ live flag)
+#   5. mock_tip                     — deterministic mocked TPK responses (+ live flag)
 #   6. expected_delivery_package    — DeliveryPackage shape + key fields
 #   7. expected_receipt             — DispatchReceipt shape + telemetry fields
 #   8. pass_fail                    — pass/fail criteria
@@ -48,7 +48,7 @@ expected_stations:
     worker_id: worker.builder.default.v1
     status: completed
 
-# (5) Mock TIP responses (deterministic). `live: false` keeps CI offline.
+# (5) Mock TPK responses (deterministic). `live: false` keeps CI offline.
 mock_tip:
   live: false
   # One builder turn that emits a schema-valid answer payload, no tools.

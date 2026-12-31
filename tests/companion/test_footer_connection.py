@@ -139,13 +139,41 @@ def test_a_touch_after_now_gives_no_more_than_the_lifetime():
 
 def test_credits_are_not_api_dollars():
     facts = {"connection": "subscription", "cost_usd": 0.5, "cost_credits": 3.0}
-    assert show("connection,session-cost", **facts) == (
-        "Sub | session API-equiv $0.5000, 3.00 credits"
+    assert show("connection,session-cost", **facts) == "Sub Session $0.50, 3.00 credits"
+
+
+@pytest.mark.parametrize(
+    "connection,detail,expected",
+    [("api", "Bedrock", "API·Bedrock"), ("subscription", "credits", "Sub·credits")],
+)
+def test_session_label_keeps_payment_details_and_custom_order(connection, detail, expected):
+    facts = dict(connection=connection, connection_detail=detail, cost_usd=0.25)
+    assert show("connection,session-cost", **facts) == f"{expected} Session $0.25"
+    assert show("connection,brand,session-cost", **facts) == f"{expected}  TokenPak  session $0.25"
+    assert show("session-cost,connection", **facts) == f"session $0.25  {expected}"
+    layout = FooterLayout((("connection",), ("session-cost",)))
+    assert (
+        render_text(build_footer_model(FooterInput(**facts), layout))
+        == f"{expected}\nsession $0.25"
     )
 
 
 def test_every_preset_includes_the_connection_badge():
     assert all("connection" in widgets for widgets in config.PRESETS.values())
+
+
+@pytest.mark.parametrize("connection,kind", [("subscription", "Sub"), ("api", "API")])
+def test_session_price_and_label_fit_as_whole_units(connection, kind):
+    layout = FooterLayout((("connection", "session-cost"),))
+    model = build_footer_model(FooterInput(connection=connection, cost_usd=1498.838), layout)
+    label = f"{kind} Session"
+    full = f"{label} $1498.84"
+    assert len(model.segments) == 1
+    assert render_text(model, len(full)) == full
+    assert render_text(model, len(full) - 1) == label
+    assert render_text(model, len(label)) == label
+    assert render_text(model, len(label) - 1) == kind
+    assert render_text(model, len(kind) - 1) == ""
 
 
 def test_provider_rules_still_apply_without_the_badge():
@@ -157,7 +185,7 @@ def test_provider_rules_still_apply_without_the_badge():
         "connection": "subscription",
         "cost_usd": 0.25,
     }
-    assert show("cache-ttl,session-cost", **facts) == "no cache seen | session API-equiv $0.2500"
+    assert show("cache-ttl,session-cost", **facts) == "no cache seen  Sub Session $0.25"
 
 
 # ── Money ───────────────────────────────────────────────────────────────────
@@ -166,7 +194,7 @@ def test_provider_rules_still_apply_without_the_badge():
 @pytest.mark.parametrize(
     "item,facts,said",
     [
-        ("session-cost", {"cost_usd": 0.25}, "session {}$0.2500"),
+        ("session-cost", {"cost_usd": 0.25}, "{}$0.25"),
         ("cache-saved", {"cache_saved_usd": 0.243}, "provider cache saved {}~$0.24 last call"),
         (
             "daily-budget",
@@ -185,7 +213,9 @@ def test_provider_rules_still_apply_without_the_badge():
 )
 def test_a_plan_shows_dollars_as_what_the_api_would_cost(item, facts, said, connection, label):
     shown = show(f"connection,{item}", connection=connection, **facts)
-    assert shown.split(" | ")[-1] == said.format(label)
+    if item == "session-cost":
+        label = {"subscription": "Sub Session ", "api": "API Session "}.get(connection, "session ")
+    assert shown.split("  ")[-1] == said.format(label)
     assert show(item, connection=connection, **facts) == said.format(label)
 
 
@@ -229,22 +259,22 @@ def draw(payload, tmp_path, items=ITEMS, **environ):
 @pytest.mark.parametrize(
     "payload,environ,said",
     [
-        (claude(rate_limits=plan()), {}, "Sub | Cache Hot ~1h00m | session API-equiv $0.2500"),
+        (claude(rate_limits=plan()), {}, "Sub  Cache Hot ~1h00m  session $0.25"),
         # Above the limit of the plan, Claude Code goes on with usage credits.
-        (claude(rate_limits=plan(100)), {}, "Sub·credits | Cache Hot ~5m00s"),
+        (claude(rate_limits=plan(100)), {}, "Sub·credits  Cache Hot ~5m00s"),
         # A gateway with spend limits gives only these. It can be either.
         # Five minutes or one hour: the footer does not guess.
-        (claude(rate_limits={"spend_limit": {"used_percentage": 3}}), {}, "? | Cache unknown"),
-        (claude(), {}, "? | Cache unknown | session $0.2500"),
-        (claude(), {"CLAUDE_CODE_USE_BEDROCK": "1"}, "API·Bedrock | Cache Hot ~5m00s"),
-        (claude(), {"CLAUDE_CODE_USE_VERTEX": "true"}, "API·Vertex | Cache Hot ~5m00s"),
-        (claude(), {"CLAUDE_CODE_USE_FOUNDRY": "1"}, "API·Foundry | Cache Hot ~5m00s"),
-        (claude(rate_limits=plan()), {"CLAUDE_CODE_USE_BEDROCK": "0"}, "Sub | Cache Hot ~1h00m"),
-        (claude(), {"TOKENPAK_CONNECTION": "api"}, "API | Cache Hot ~5m00s"),
-        (claude(), {"TOKENPAK_CONNECTION": "Subscription "}, "Sub | Cache Hot ~1h00m"),
-        (claude(), {"TOKENPAK_CONNECTION": "other"}, "? | Cache unknown"),
+        (claude(rate_limits={"spend_limit": {"used_percentage": 3}}), {}, "?  Cache unknown"),
+        (claude(), {}, "?  Cache unknown  session $0.25"),
+        (claude(), {"CLAUDE_CODE_USE_BEDROCK": "1"}, "API·Bedrock  Cache Hot ~5m00s"),
+        (claude(), {"CLAUDE_CODE_USE_VERTEX": "true"}, "API·Vertex  Cache Hot ~5m00s"),
+        (claude(), {"CLAUDE_CODE_USE_FOUNDRY": "1"}, "API·Foundry  Cache Hot ~5m00s"),
+        (claude(rate_limits=plan()), {"CLAUDE_CODE_USE_BEDROCK": "0"}, "Sub  Cache Hot ~1h00m"),
+        (claude(), {"TOKENPAK_CONNECTION": "api"}, "API  Cache Hot ~5m00s"),
+        (claude(), {"TOKENPAK_CONNECTION": "Subscription "}, "Sub  Cache Hot ~1h00m"),
+        (claude(), {"TOKENPAK_CONNECTION": "other"}, "?  Cache unknown"),
         # A setting of Claude Code names the lifetime also without the connection.
-        (claude(), {"ENABLE_PROMPT_CACHING_1H": "1"}, "? | Cache Hot ~1h00m"),
+        (claude(), {"ENABLE_PROMPT_CACHING_1H": "1"}, "?  Cache Hot ~1h00m"),
     ],
 )
 def test_how_claude_code_pays(tmp_path, payload, environ, said):
@@ -265,13 +295,13 @@ def test_how_claude_code_pays(tmp_path, payload, environ, said):
 )
 def test_the_settings_of_claude_code_count(tmp_path, environ, said):
     assert draw(claude(rate_limits=plan()), tmp_path, **environ).startswith(
-        f"Sub | Cache Hot {said}"
+        f"Sub  Cache Hot {said}"
     )
 
 
 def test_an_api_key_with_the_long_cache(tmp_path):
     environ = {"CLAUDE_CODE_USE_VERTEX": "1", "ENABLE_PROMPT_CACHING_1H": "1"}
-    assert draw(claude(), tmp_path, **environ).startswith("API·Vertex | Cache Hot ~1h00m")
+    assert draw(claude(), tmp_path, **environ).startswith("API·Vertex  Cache Hot ~1h00m")
 
 
 @pytest.mark.parametrize(
@@ -298,7 +328,7 @@ def test_what_claude_code_says_of_its_cache(tmp_path, known, said):
     line = draw(
         claude(rate_limits=plan(), prompt_cache=known), tmp_path, items="cache-ttl,connection"
     )
-    assert line.split(" | ")[0].removeprefix("Cache ") == said
+    assert line.split("  ")[0].removeprefix("Cache ") == said
 
 
 class Guarded(dict):
@@ -329,7 +359,7 @@ def test_no_key_is_read(tmp_path):
     line = _footer.format_footer(
         claude(), client="claude", environ=environ, session_dir=tmp_path, now_epoch=T0
     )
-    assert line.startswith("? | Cache")
+    assert line.startswith("?  Cache")
 
 
 # ── Antigravity ─────────────────────────────────────────────────────────────
@@ -365,13 +395,13 @@ def test_antigravity_has_no_documented_lifetime(tmp_path):
     line = agy_statusline.format_status(
         payload, environ=environ, session_dir=tmp_path, now_epoch=T0
     )
-    assert line == "Sub | Cache unknown"
+    assert line == "Sub  Cache unknown"
     # STOP rule: neither TOKENPAK_CACHE_TTL nor hiding the connection badge fabricates a clock.
     environ["TOKENPAK_CACHE_TTL"] = "5m"
     line = agy_statusline.format_status(
         payload, environ=environ, session_dir=tmp_path, now_epoch=T0
     )
-    assert line == "Sub | Cache unknown"
+    assert line == "Sub  Cache unknown"
     environ = {config.ITEMS_ENV: "cache-ttl"}
     line = agy_statusline.format_status(
         payload, environ=environ, session_dir=tmp_path, now_epoch=T0

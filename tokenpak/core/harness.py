@@ -62,9 +62,15 @@ from tokenpak.core.config_ownership import (
     value_digest,
 )
 from tokenpak.core.managed_sections import (
+    CODEX_GUIDANCE,
     DEFAULT_MARKER_NAME,
+    guidance_left,
     managed_section_state,
     merge_managed_section,
+    outside_sections,
+    remove_managed_sections,
+    scan_managed_sections,
+    split_bom,
 )
 
 HARNESS_API_VERSION: int = 1
@@ -857,7 +863,9 @@ class RevertedTargetOutcome:
 
     target: Path
     status: (
-        str  # "restored_exact" | "deleted" | "preserved" | "failed" | "already_absent" | "preview"
+        # "restored_exact" | "section_removed" | "deleted" | "preserved" | "failed"
+        # | "already_absent" | "preview"
+        str
     )
     detail: str = ""
 
@@ -1323,12 +1331,14 @@ def list_applied_harness_adapters(
     *,
     manifest_dir: Path | None = None,
     tokenpak_home: Path | None = None,
+    unreadable: dict[str, HarnessError] | None = None,
 ) -> tuple[str, ...]:
     """Return sorted adapter names with recorded ``--default on`` manifests.
 
     Fails closed (:class:`HarnessError`) if any manifest file under ``applied/``
     is a symlink, unreadable, or corrupt so callers (such as ``uninstall``)
-    never silently skip or purge recovery state.
+    never silently skip or purge recovery state. With *unreadable*, the error of a
+    manifest goes there under the name of its adapter, and the others are listed.
     """
     root, backup_root = _checked_manifest_dirs(
         manifest_dir=manifest_dir,
@@ -1347,11 +1357,17 @@ def list_applied_harness_adapters(
             validate_harness_name(stem)
         except ValueError as exc:
             raise HarnessError(f"Corrupt harness manifest filename {entry.name!r}: {exc}") from exc
-        manifest = _load_applied_manifest(
-            entry,
-            expected_adapter_name=stem,
-            backup_root=backup_root,
-        )
+        try:
+            manifest = _load_applied_manifest(
+                entry,
+                expected_adapter_name=stem,
+                backup_root=backup_root,
+            )
+        except HarnessError as exc:
+            if unreadable is None:
+                raise
+            unreadable[stem] = exc
+            continue
         targets = manifest.get("targets", [])
         if targets:
             names.append(stem)
@@ -3049,7 +3065,9 @@ _PRESERVED_RECOVERY = (
 )
 
 
-def _preserved_outcome(target: Path, *, latest_restored: bool = False) -> RevertedTargetOutcome:
+def _preserved_outcome(
+    adapter_name: str, target: Path, *, latest_restored: bool = False
+) -> RevertedTargetOutcome:
     reason = (
         "The latest backup was restored. An earlier rollback of this file remains unresolved."
         if latest_restored
@@ -3058,8 +3076,72 @@ def _preserved_outcome(target: Path, *, latest_restored: bool = False) -> Revert
     return RevertedTargetOutcome(
         target=target,
         status="preserved",
-        detail=f"{reason} {_PRESERVED_RECOVERY}",
+        detail=f"{_sentence_left(adapter_name, target) or reason} {_PRESERVED_RECOVERY}",
     )
+
+
+def _without_guidance(adapter_name: str, path: Path, content: bytes) -> tuple[bytes | None, str]:
+    """*content* without the section of the bundled Codex adapter, or ``None`` if in doubt.
+
+    That adapter writes one marked section in AGENTS.md and nothing else, so this can be
+    proven. What another adapter wrote is not in the list of preserved files. The second value
+    is a text of that section which is still there, but not in the section.
+    """
+    if adapter_name != "codex" or path.name != "AGENTS.md":
+        return None, ""
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, ""
+    if managed_section_state(text)[0] == "owned":  # Its text is as TokenPak wrote it.
+        text, _ = remove_managed_sections(text)
+    lines = split_bom(text)[1].splitlines(keepends=True)
+    scan = scan_managed_sections(lines)
+    heading = any(line.strip() == "## TokenPak Companion" for line in lines)
+    left = guidance_left(outside_sections(text, (), [CODEX_GUIDANCE]), CODEX_GUIDANCE)
+    if scan.blocks or scan.stray_markers or heading:
+        return None, left
+    return text.encode("utf-8"), left
+
+
+def _guidance_is_gone(adapter_name: str, path: Path) -> bool:
+    try:
+        content = path.read_bytes()
+    except OSError:
+        return False
+    return _without_guidance(adapter_name, path, content) == (content, "")
+
+
+def _sentence_left(adapter_name: str, path: Path) -> str:
+    """What the report of a preserved file says about such a text, or an empty text."""
+    try:
+        remaining, sentence = _without_guidance(adapter_name, path, path.read_bytes())
+    except OSError:
+        return ""
+    if not sentence:
+        return ""
+    section = "The TokenPak section with your changes stays. " if remaining is None else ""
+    return (
+        f"{section}This text of TokenPak is still in the file, without its marks: "
+        f'"{sentence}". Delete it if you do not need it, and run this command again.'
+    )
+
+
+def _open_harness_entries(
+    *,
+    manifest_dir: Path | None = None,
+) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
+    """Return the preserved files that still need a person, and the adapters with solved ones."""
+    entries = list_preserved_harness_entries(manifest_dir=manifest_dir)
+    still_open: list[tuple[str, str]] = []
+    solved: set[str] = set()
+    for entry in entries:
+        [outcome] = _prior_revert_outcomes(entry[0], (entry,), [])
+        if outcome.status == "preserved":
+            still_open.append(entry)
+        else:
+            solved.add(entry[0])
+    return tuple(still_open), tuple(sorted(solved))
 
 
 def _prior_revert_outcomes(
@@ -3076,22 +3158,22 @@ def _prior_revert_outcomes(
         path = Path(raw)
         if _target_identity_key(path) in active:
             continue
+        solved = ""
         try:
             _assert_no_symlink_in_path(path)
             path.lstat()
+            if _guidance_is_gone(name, path):
+                solved = "the TokenPak section is gone"
         except FileNotFoundError:
-            prior.append(
-                RevertedTargetOutcome(
-                    target=path,
-                    status="already_absent",
-                    detail="preserved client file no longer exists; cleared preservation marker",
-                )
-            )
-            continue
+            solved = "preserved client file no longer exists"
         except (OSError, SymlinkRefusedError):
             # Keep protection when path safety or removal cannot be verified.
             pass
-        prior.append(_preserved_outcome(path))
+        prior.append(
+            RevertedTargetOutcome(path, "already_absent", f"{solved}; cleared preservation marker")
+            if solved
+            else _preserved_outcome(adapter_name, path)
+        )
     return prior
 
 
@@ -3112,6 +3194,8 @@ def revert_adapter_state(
       the live content, and no symlink or junction exists in the path.
     - If a file was modified after ``--default on``, leaves it completely
       untouched (no merge with later edits) and reports ``status="preserved"``.
+      Only the marked section of the bundled Codex adapter is removed from such a file
+      if its text is unchanged (``status="section_removed"``); all other lines stay.
     - If any target fails verification (empty/unknown ops, symlink/junction,
       corrupt/legacy/unrelated ownership record, missing/unsafe/permissive
       backup, or concurrent modification), retains that target in the manifest
@@ -3387,8 +3471,35 @@ def revert_adapter_state(
 
                 # Narrow fail-closed contract: if the file changed after `--default on`,
                 # never merge with or modify later user edits — leave untouched and report.
+                # A marked section with unchanged text is not a merge: no line of the user goes.
+                remaining, sentence = _without_guidance(adapter_name, resolved, current_bytes)
+                if matched_via is None and remaining is not None:
+                    try:
+                        if remaining != current_bytes:
+                            atomic_write_bytes(
+                                resolved,
+                                remaining,
+                                mode=stat.S_IMODE(resolved.stat().st_mode),
+                                symlink_policy=policy,
+                                before_replace=_assert_revert_unchanged,
+                            )
+                    except (HarnessError, OSError) as exc:
+                        warn = f"{target_path}: section not removed ({exc}); retaining manifest"
+                        warnings.append(warn)
+                        incomplete_entries.append(entry)
+                        outcomes.append(RevertedTargetOutcome(target_path, "failed", warn))
+                        continue
+                    if not sentence:
+                        if record_existed_on_disk:
+                            _clear_record_after_full_revert()
+                        resolved_targets.append(target_path)
+                        detail = "the TokenPak section is gone; your later changes stay"
+                        outcomes.append(
+                            RevertedTargetOutcome(target_path, "section_removed", detail)
+                        )
+                        continue
                 if matched_via is None:
-                    preserved = _preserved_outcome(target_path)
+                    preserved = _preserved_outcome(adapter_name, target_path)
                     warnings.append(f"{target_path}: {preserved.detail}")
                     if record_existed_on_disk and record is not None:
                         preserved_records_to_clear.append(record)
@@ -3816,8 +3927,12 @@ def revert_adapter_state(
         preserved_restore_keys = prior_keys | restore_while_preserved_keys
         for index, outcome in enumerate(outcomes):
             target_id = _target_identity_key(outcome.target)
-            if outcome.status == "restored_exact" and target_id in preserved_restore_keys:
-                retained = _preserved_outcome(outcome.target, latest_restored=True)
+            if (
+                outcome.status in {"restored_exact", "section_removed"}
+                and target_id in preserved_restore_keys
+                and not _guidance_is_gone(adapter_name, outcome.target)
+            ):
+                retained = _preserved_outcome(adapter_name, outcome.target, latest_restored=True)
                 outcomes[index] = retained
                 warnings.append(f"{retained.target}: {retained.detail}")
                 if target_id not in prior_keys:
@@ -3885,7 +4000,15 @@ def revert_adapter_state(
                 manifest_path.unlink()
 
         # 3. Clear only absent targets AFTER the manifest update succeeds.
-        absent = [o.target for o in outcomes if o.status in {"already_absent", "deleted"}]
+        absent = [
+            o.target
+            for o in outcomes
+            if o.status in {"already_absent", "deleted"}
+            or (
+                o.status in {"restored_exact", "section_removed"}
+                and _guidance_is_gone(adapter_name, o.target)
+            )
+        ]
         if absent:
             _update_preserved_targets(
                 adapter_name=adapter_name,

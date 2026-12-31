@@ -19,11 +19,11 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.TokenPakControlClient = exports.SessionRerouteError = exports.SpendGuardBlockedError = exports.DEFAULT_PROXY_URL = void 0;
+exports.TokenPakControlClient = exports.prependTipDirective = exports.tipDirective = exports.SessionRerouteError = exports.SpendGuardBlockedError = exports.DEFAULT_PROXY_URL = void 0;
 exports.parseControlPlaneError = parseControlPlaneError;
 exports.parseRerouteHeaders = parseRerouteHeaders;
-exports.tipDirective = tipDirective;
-exports.prependTipDirective = prependTipDirective;
+exports.tpkDirective = tpkDirective;
+exports.prependTpkDirective = prependTpkDirective;
 const axios_1 = __importDefault(require("axios"));
 const types_1 = require("./types");
 exports.DEFAULT_PROXY_URL = 'http://127.0.0.1:8766';
@@ -51,6 +51,7 @@ class SessionRerouteError extends types_1.TokenPakError {
     constructor(message, details) {
         super(message, 402, details.raw);
         this.errorType = 'tokenpak_reroute_recommended';
+        /** Always true until a major version, also for a sub-agent. Read `wireRetryable` instead. */
         this.retryable = true;
         this.name = 'SessionRerouteError';
         this.action = details.action;
@@ -66,6 +67,7 @@ class SessionRerouteError extends types_1.TokenPakError {
         this.handoffPakPath = details.handoffPakPath ?? null;
         this.seedPrompt = details.seedPrompt ?? null;
         this.bypassDirective = details.bypassDirective;
+        this.wireRetryable = details.wireRetryable ?? true;
     }
 }
 exports.SessionRerouteError = SessionRerouteError;
@@ -125,7 +127,11 @@ function parseControlPlaneError(statusCode, body) {
             reasons,
             handoffPakPath: typeof err.handoff_pak_path === 'string' ? err.handoff_pak_path : null,
             seedPrompt: typeof err.seed_prompt === 'string' ? err.seed_prompt : null,
-            bypassDirective: String(err.bypass_directive ?? '[TPK: reroute=skip]'),
+            // An explicit null says that no directive works. Only an absent one gets the default.
+            bypassDirective: err.bypass_directive === undefined
+                ? '[TPK: reroute=skip]'
+                : String(err.bypass_directive ?? ''),
+            wireRetryable: err.retryable === undefined || err.retryable === true,
             raw: body,
         });
         return Object.assign(found, { statusCode });
@@ -190,12 +196,42 @@ function parseRerouteHeaders(headers) {
     };
 }
 /**
- * Format an inline directive prefix.
- *
- * It writes the earlier form ``[TIP: ...]``. Each proxy version reads it, but one
- * before 1.38 would send ``[TPK: ...]`` to the model and apply none of its limits.
+ * Whether a proxy of this version reads ``[TPK: ...]``: from 1.38.0 on, so not 1.38.0.dev1.
+ * It is null if the version is not clear.
  */
-function tipDirective(options) {
+function readsTpk(version) {
+    const found = typeof version === 'string'
+        ? /^(\d+)\.(\d+)(?:\.(\d+))?(?:\.\d+)*((?:(?:a|b|rc|\.post|\.dev)\d+)*)(?:\+[a-z\d.]+)?$/.exec(version)
+        : null;
+    if (!found) {
+        return null;
+    }
+    const [major, minor, patch] = found.slice(1, 4).map((part) => Number(part ?? 0));
+    if (major === 1 && minor === 38 && patch === 0) {
+        return !/^(a|b|rc|\.dev)/.test(found[4]);
+    }
+    return major > 1 || (major === 1 && minor >= 38);
+}
+/**
+ * A reason that ends neither its quotes, nor the directive, nor the line.
+ *
+ * The proxy would send the rest of it to the model. The Python client has the same rule.
+ */
+function reasonText(reason) {
+    return reason
+        .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ')
+        .replace(/"/g, "'")
+        .replace(/\]/g, '')
+        .replace(/^ +| +$/g, '');
+}
+/**
+ * Format an inline directive prefix. `tipDirective` is the earlier name of this function.
+ *
+ * Under both names it writes the earlier form ``[TIP: ...]``. Each proxy version reads it,
+ * but one before 1.38 would send ``[TPK: ...]`` to the model and apply none of its limits.
+ * {@link TokenPakControlClient.tpkDirective} asks the proxy, and writes ``[TPK: ...]`` if it can.
+ */
+function tpkDirective(options) {
     const parts = [];
     if (options.allow) {
         parts.push(`allow=${options.allow}`);
@@ -206,7 +242,7 @@ function tipDirective(options) {
     for (const limit of [options.maxCostUsd, options.maxTokens]) {
         if (limit !== undefined && !Number.isFinite(limit)) {
             // The guard would find no request above it.
-            throw new Error('tipDirective() requires a finite number as a limit.');
+            throw new Error('A directive requires a finite number as a limit.');
         }
     }
     if (options.maxCostUsd !== undefined) {
@@ -225,23 +261,29 @@ function tipDirective(options) {
         parts.push(`reroute=${options.reroute}`);
     }
     if (options.reason) {
-        const safe = options.reason.replace(/"/g, "'");
-        parts.push(`reason="${safe}"`);
+        parts.push(`reason="${reasonText(options.reason)}"`);
     }
     if (parts.length === 0) {
-        throw new Error('tipDirective() requires at least one directive option.');
+        throw new Error('A directive requires at least one option.');
     }
     return `[TIP: ${parts.join(' ')}]`;
 }
 /**
- * Prepend a directive of {@link tipDirective} to a user prompt string.
+ * Prepend a directive of {@link tpkDirective} to a user prompt string.
+ * `prependTipDirective` is the earlier name of this function.
  */
-function prependTipDirective(text, options) {
-    const prefix = tipDirective(options);
+function prependTpkDirective(text, options) {
+    const prefix = tpkDirective(options);
     return text ? `${prefix} ${text}` : prefix;
 }
+/** The earlier name of {@link tpkDirective}. It is the same function. */
+exports.tipDirective = tpkDirective;
+/** The earlier name of {@link prependTpkDirective}. It is the same function. */
+exports.prependTipDirective = prependTpkDirective;
 class TokenPakControlClient {
     constructor(config = {}) {
+        /** The proxy does not read ``[TPK: ...]``. */
+        this.earlierProxy = false;
         this.baseUrl = (config.baseUrl ?? exports.DEFAULT_PROXY_URL).replace(/\/+$/, '');
         this.timeoutMs = config.timeout ?? DEFAULT_CONTROL_TIMEOUT_MS;
         this.sessionId = config.sessionId;
@@ -326,6 +368,55 @@ class TokenPakControlClient {
     }
     async savings() {
         return this.get('/savings');
+    }
+    /**
+     * Format an inline directive prefix in the form that the proxy reads.
+     *
+     * It takes the options of the function `tpkDirective` and asks ``GET /health`` for the
+     * version of the proxy. From 1.38.0 on it writes ``[TPK: ...]``. For an earlier version, an
+     * unclear one or no answer it writes the earlier form, which each version reads, so that no
+     * limit is lost.
+     *
+     * The client remembers only an earlier version. Otherwise it asks each time, because an
+     * earlier proxy can take the place of a later one. Call it just before you send the
+     * message, and send that to the same proxy.
+     *
+     * It also asks whether the guard of the proxy is on. If the guard is off, the proxy would
+     * send the directive to the model and apply none of its limits, so the promise is rejected
+     * with a `TokenPakError`. If the proxy does not say it, the directive comes without an
+     * error. `reroute: 'skip'` alone needs no guard.
+     */
+    async tpkDirective(options) {
+        let text = tpkDirective(options);
+        if (!this.earlierProxy) {
+            let reads = null;
+            try {
+                const answer = await this.health();
+                reads = readsTpk(answer?.version);
+            }
+            catch {
+                // No answer is as unclear as one without a version. The guard can still be off.
+            }
+            this.earlierProxy = reads === false;
+            text = reads ? '[TPK' + text.slice(4) : text;
+        }
+        // Session Reroute reads `reroute=skip` too, also when the guard is off.
+        if (!text.endsWith(': reroute=skip]') && (await this.guardIsOff())) {
+            throw new types_1.TokenPakError('The guard of this proxy is off (tokenpak_guard.enabled). It would send the ' +
+                'directive to the model and apply none of its limits.');
+        }
+        return text;
+    }
+    /** False if the proxy does not say it. */
+    async guardIsOff() {
+        try {
+            // Each version has this address. `/v1/guard/summary` is its name from 1.38 on.
+            const summary = await this.get('/v1/spend-guard/summary?hours=1');
+            return summary?.config?.enabled === false;
+        }
+        catch {
+            return false;
+        }
     }
     async forecast(req) {
         const payload = {

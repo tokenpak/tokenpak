@@ -6,6 +6,140 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.41.0] — 2026-12-31
+
+Session Reroute judges a sub-agent by its own request, and the text of an agent can no longer skip an enforced pause. A handoff lists your requests and lets you choose, and never names one as the task. The footers of Claude Code, Codex and Antigravity have the same form. In texts, guides and commands, the short name of the TokenPak Protocol is now TPK. The earlier name TIP still works. TokenPak stores less of your text, and `tokenpak uninstall --hard` also deletes your stored provider keys and names what stays.
+
+**Read this before you upgrade:**
+
+- **You use `reroute.mode: enforce` with sub-agents of Codex or Claude Code:** a directive in the request of a sub-agent no longer skips the pause. If your sub-agents must go on, set `reroute.subagents: advise`. `advise`, the default mode, pauses nothing, as before.
+- **You use `TOKENPAK_DLP_MODE=redact`, or `block` with `TOKENPAK_DLP_PII_EMAIL=1`:** more requests with an e-mail address are refused, because the rule now also finds an address before a full stop. In `redact` mode this concerns only requests that TokenPak must not change, for example with a Claude subscription. `TOKENPAK_DLP_PII_EMAIL=0` turns the e-mail rule off.
+- **A program of yours reads handoffs:** `objective_status` is always `needs_selection`, and TokenPak holds back the portable Pak of more requests. See "Compatibility".
+- **You use `tokenpak uninstall --hard`:** it now also deletes the provider keys in `credentials.toml`. Copy them first, or add `--keep-data`. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+
+### Added
+
+- **Session Reroute**
+  - The setting `reroute.subagents: advise` (or `TOKENPAK_REROUTE_SUBAGENTS=advise`) lets requests of sub-agents go on in `enforce` mode and only records the recommendation. Without it, sub-agents are still paused. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - `tokenpak doctor` names the command that turns on the offer of a new session for held requests, while `reroute.handoff_mode` is not set. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Footers**
+  - The default footers of Claude Code, Codex and Antigravity show when TokenPak last saw you send something, in your local time, for example `last-sent 7:20a`. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **SDK**
+  - The Python and TypeScript clients have a new method, `tpk_directive()` or `tpkDirective()`. It asks the proxy for its version and writes `[TPK: ...]` only if the proxy reads it, else the earlier form. It gives an error if the directive needs TokenPakGuard and the guard is off. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - In Python, `prepend_tpk_directive` puts a spending limit or an estimate also in front of a message that has only an image, a file or a tool result. It gives an error when no message can hold it. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - `SessionRerouteError` of the TypeScript SDK has `wireRetryable`, which says whether the proxy lets the same request pass. Its `retryable` stays `true` until a major version. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Uninstall**
+  - In `tokenpak uninstall --json`, a step in `operations` can have the field `report`, with the lines that the text report shows for this step. It also has the reason when a step stops early. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+
+### Fixed
+
+- **Sub-agents**
+  - The Session Reroute forecast for a Codex or Claude Code sub-agent takes the size, model and cache state only from its own request. Before, a new sub-agent with a short task could get the recommendation or the pause of a large main conversation. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - A new request of a sub-agent no longer causes a pause of a small request in the main conversation, and no longer hides that the cache of the main conversation has expired. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - The status line, `tokenpak status`, the dashboard, the session economics and the `tokenpak reroute` commands show the main conversation, also after a request of a sub-agent. Totals and spending limits still count each request. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Handoff to a new session**
+  - A handoff that leaves out the private instructions of Claude Code or Codex no longer says that instructions changed when they did not. It says that private instructions are left out. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - The handoff of a held request says `savings not estimated`, where it showed a saving of 0 dollars that nobody had calculated. After a change of topic it still says nothing about a saving. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - When a possible credential stops a handoff, the text of the pause says so and tells you what to do. The text no longer refers to a `seed_prompt`, which Claude Code and Codex do not show. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - A handoff no longer lists a permission such as `I allow you to deploy` as a request, also behind a list mark, beside a question or with a limit after it. Of `Run the tests, but you may deploy`, it lists only `Run the tests`. It now lists a limit such as `You can only edit files in src/` as you typed it. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - The output of a shell command that you run with `!` in Claude Code or Codex no longer counts as your words. Before, a handoff could list it as a request of yours. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Held requests**
+  - The HTTP 402 of a held request has each reply and each command on its own line. The offer of a new session no longer ends with the command, so you can copy it from Codex. The text also says that words after `[TPK: allow=once]` are not sent while the hold is open. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **TokenPakGuard**
+  - In Claude Code, `[TPK: max=...]`, `[TPK: estimate]`, `[TPK: cancel]` and a plain `no` count in each message that you type when you refuse a tool call or while the agent works, also if the directive is your only text. Before, a limit there was lost. A `max` there approves nothing. It only lowers what you approve in your other messages. An approval there still does not count, and the answer to a held request says so. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - `[TPK: cancel]` and a plain `no` also end a held request when the client sends background information or a file after them. `[TPK: cancel]` at the start of your text also counts when the client puts background information in front of it. Before, the hold and an approval of the session stayed open. Such a cancel lifts no limit of the message, and next to an estimate nothing is sent. An approval such as `[TPK: allow=once]` there still does not count. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - When TokenPak applies a limit from your newest text, the directive no longer goes to the provider, also when the client puts background information in front of it. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - When the guard cannot start, a message with a limit, `estimate` or `cancel` is not sent, also when Claude Code puts its own words around it. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - When the proxy takes out a directive or adds vault text, it no longer changes a number in the rest of the request. The escapes and spaces around a directive stay too, also when your text has an example such as `[TPK: ...]` in the middle of a sentence. TokenPak adds no vault text if a number would get another value, for example `1e400`. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Session titles**
+  - A notification of a background task no longer names a Claude Code session. The first prompt that you write does. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Codex**
+  - `tokenpak codex uninstall` now also refuses beside a Codex that the Windows launcher or `tokenpak codex --receipt-only` started in the same Codex home, and beside one whose launcher was ended. On macOS, it no longer refuses because of a session that has ended. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - In the default mode, `tokenpak codex` waits up to ten seconds for a running uninstall in the same Codex home, and then stops with a message. Before, a new session could lose its hooks. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - An isolated or workspace session of Codex also starts when another launch of TokenPak made its folders first. If the TokenPak part for skills in a readable `config.toml` is damaged or there twice, the next start repairs it. If that would change a setting of yours, the file stays as it is, and TokenPak says so. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - In such a session, a TokenPak skill that you turn off in Codex stays off. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - `tokenpak codex` and `tokenpak permissions` keep the line ends of `config.toml` and change no example in a long text. `tokenpak permissions` also keeps a comment behind `approval_policy` or `sandbox_mode`, and it writes no file if nothing changes. If another setting would change, or the file is not readable, it leaves the file as it is and says so. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - If `hooks.json` has one name twice, `tokenpak codex` keeps a copy with all of its text and names it. The uninstall names this copy too. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Uninstall**
+  - `tokenpak uninstall --hard` now also deletes the files with your provider keys, and these first. It also deletes the logs of `tokenpak prove`, `tokenpak test` and the proxy, recovery records, and files that a home migration archived. It names each path that stays. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - `tokenpak uninstall --hard` looks at each private Codex home on its own. A home with content that can be yours, such as your settings in `config.toml`, a login or notes, stays, and the report says why. Before, it was deleted. The TokenPak entries go, and so do the other homes. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - `tokenpak uninstall` keeps all your settings in `config.toml` and `hooks.json` of Codex. This includes a setting that Codex writes between the TokenPak lines, for example an MCP server or the trust of a project. Before, the uninstall and the next start of an isolated or workspace session deleted it. If a setting would get lost, the uninstall does not change the file and says what to do. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - `tokenpak uninstall` no longer stops for all clients when you changed the `AGENTS.md` of Codex. It takes out the TokenPak section and keeps your text. If the section itself was changed, it stays, the other clients are disconnected, and the report says what to do. If you moved a TokenPak sentence of five words or more in `AGENTS.md` or `GEMINI.md`, the sentence stays, and the report names it when the uninstall cleans that file. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - `tokenpak codex uninstall` no longer reports success while the section of `tokenpak integrate codex --default on` is still there. It names the command that removes it. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - If a TokenPak command is stopped while it writes a settings file of a client, no text is lost. The next install or uninstall for this file completes it, if needed, and deletes the unfinished copy. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - After a stopped uninstall, the next one goes on. On Windows, you no longer need to delete `codex.pid`. The records that TokenPak left in the folders of Gemini CLI and Antigravity go too. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Privacy**
+  - A handoff note with a complete provider key is refused. In each other journal entry, the key is replaced. This includes a key between marks, quotes or brackets. A client name with a key is left out. The scan mode `warn` and `TOKENPAK_DLP_ENABLED=0` turn this off. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - A first prompt that holds a password, a token or a key gives no session title. A later prompt can give it. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - The usage ledger stores the address of a request without its query. Only `?beta=true` stays. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - When nobody can read a shared object in the context store any more, each summary of it goes too, also that of another writer. If another process reads the store at that moment, the text goes at the next use after that. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - The log of the proxy has no request address with a query and no headers, also at the log levels `info` and `debug`. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - On Windows, only you, the system and administrators can read `credentials.toml`. An existing file gets these rights when you next add or remove a key. `tokenpak creds doctor` reports a file that other accounts can read. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - `tokenpak cleanup --policy` names each store with its real place and period, and says whether `tokenpak uninstall --hard` deletes it. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Scan for secrets**
+  - A settings file that is damaged, locked or half-written no longer gives a weaker scan mode. The scan keeps the mode that it read before, or uses `block`. Before, it used the default mode, so a password could go out although you had set `block`. This also applies to a damaged `config.json` of an earlier version. `tokenpak doctor` names the file. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - The scan finds more complete keys: a key that is written with escapes in the name of a JSON field, or in a tool input, a tool result or metadata that looks like encrypted content of the provider, and a SendGrid, Google or AWS key with `_` or `-` directly after it. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - The scan reads a JSON request with a byte order mark. The WebSocket and async servers also read UTF-16 and UTF-32. Before, the scan could miss a key in such a request. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - A file name that starts like a key, for example with `glpat-` or `sk-proj-`, no longer counts as a key when it has words such as GitLab, OAuth2 or macOS. Before, the default mode refused the request. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - The mode `redact` refuses a request with a complete key or another secret in the name of a JSON field, because it does not change names. Before, the request went out with it. An e-mail address, a phone number or a social security number that TokenPak finds in a name stays, and the request goes out, as before. Where TokenPak must not change the request, such a finding refuses it. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Speed**
+  - TokenPak looks up the full name of your computer only when a request needs it. A request with a name that starts with the name of your computer and a dot waits for the answer, as before. A request with each other unknown name is refused after at most 2 seconds. Before, it could wait 35 seconds on a Mac. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - The redaction of a long list under a long field name, and a message with thousands of opening tags without an end, no longer take many seconds. The handoff of a conversation with one very long answer takes less time. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **E-mail addresses**
+  - The e-mail rule now also finds an address before the full stop at the end of a sentence. It is replaced in a handoff, in a diagnostic report and in `redact` mode. On a route where TokenPak must not change the request, `redact` refuses the request. The rule does not find each form of an address, for example a quoted address with the full stop inside the quotes. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - The e-mail rule no longer takes image names with a pixel ratio, such as `@2x.png` or `@2x-dark.png` at the end, for an address. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **SDK**
+  - The Python and TypeScript SDKs no longer show a directive that skips the pause of a sub-agent, because none does. If the proxy sends `bypass_directive: null`, the directive of `SessionRerouteError` is now empty. In Python, a `retryable` of `false` is kept too. An answer of an earlier proxy is read as before. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - In TypeScript, a `]` in the reason of a directive no longer lets the rest of the reason reach the provider. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Guides**
+  - The guard guide says that `TOKENPAK_GUARD_BLOCK_TOKENS` holds nothing for a Claude model with a known window, and which setting to use there. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+
+### Changed
+
+- **Sub-agents**
+  - With `reroute.mode: enforce`, a directive in a request of a Codex or Claude Code sub-agent no longer skips the pause of Session Reroute. The HTTP 402 for a sub-agent names what works there: a new sub-agent with a short summary or a smaller task, or the new setting. TokenPak writes each such pause to the audit log of TokenPakGuard, if the log can be written. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Handoff to a new session**
+  - A handoff never names one of your requests as the current task, also when there is only one. It lists the requests and asks which one to continue. "None of these" is an answer too. The HTTP 402 says how many requests it lists. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - A handoff lists your first and your four newest requests and says how many it leaves out. It also lists what you typed when you refused a tool call or while the agent worked. If some of your words, such as `yes`, `no`, `stop` or a permission, are not listed, it says so. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Footers**
+  - The footers of Claude Code, Codex and Antigravity have the same default row, with two spaces between the fields. `Sub Session` is the total at API prices for a subscription, and `API Session` the total for an API key. The total is rounded to cents, and the cost of the last turn is gone from this field. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+  - On Linux and macOS, the footer of Claude Code shows this row in place of the forecast line, as on Windows. The preset `economics` shows the forecast. The footer refreshes each 5 seconds. `TOKENPAK_STATUS_REFRESH_SECONDS` sets another interval, from 1 to 300. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **The name TPK**
+  - Texts, guides, commands and SDK helpers say TPK where they said TIP. New names are `tokenpak status --tpk-cache`, `tpk_directive`, `prepend_tpk_directive`, `tpkDirective` and `prependTpkDirective`. The earlier names still work. The [release log](docs/release-log/v1.41.0.md#the-name-tpk) has the list. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- **Uninstall**
+  - TokenPak never deletes an unfinished copy with a name from an earlier version, because it can be yours. Each uninstall report names these copies, and you can delete them yourself. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+
+### Compatibility
+
+- The HTTP 402 of Session Reroute for a sub-agent has `retryable: false`, `bypass_directive: null` and another text. In Python, `SessionReroutePayload.bypass_directive` is then `None`. The answer for the main conversation has the same fields as before. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- In the data of a handoff, `objective_status` is always `needs_selection`. The value `selected` no longer occurs, `next_task` is empty, and the requests are in `candidates`. `objective_reason` never says that a task was selected. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- `tokenpak reroute pack` and `tokenpak reroute check --pack` with `--json`, `pack --out` and `POST /v1/messages/reroute` no longer return the portable Pak for a request without system text, as already for Claude Code and Codex. They return `authorization_required: true` and the text in `seed_prompt`. The two commands still give the Pak with `--reader-capabilities`, `--authorization-record` and the matching `--session`. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- For each handoff, `tokenpak reroute transfer` needs `--reader-capabilities` and `--authorization-record` for `--confirm --out`, for `--retrieve` with `--json` or `--out`, and for the `pak` in a preview with `--json`. A refused confirm leaves the hold open. The plain output needs neither. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- The text of an HTTP 402 for a held request has line breaks and other words. Read the fields, not the text, in a script. In the data of its handoff, `estimated_savings_usd` is `null`, not 0. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- A `--confirmation-digest` from a preview before the upgrade can be refused, because the text of the handoff is different. The hold stays open. Run the preview again. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- In Python, `prepend_tip_directive` and `prepend_tpk_directive` give a `TokenPakConfigError` when no message can hold a limit or an estimate. Before, the messages came back without it. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- The usage database gets the new column `is_subagent`. An earlier version ignores it. New rows have the address of the request without its query, except `?beta=true`. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- If the settings file cannot be read and the proxy read no scan mode before, the mode is `block`, not `block-keys`. A request with a password or a phone number then gets HTTP 403. The answer names the reason. A mode in `TOKENPAK_DLP_MODE` still counts. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- `POST /tpk/v1/journal/{session_id}/entry` answers HTTP 400 with `credential_in_note` for a handoff note with a complete key. If it replaced a key in another entry, the answer has the field `redacted`. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+
+### Known issues
+
+- With `reroute.mode: enforce`, a sub-agent is still paused although nobody can answer there, unless you set `reroute.subagents: advise`. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- TokenPak cannot see that the prompt cache of a sub-agent has expired. A request with cache markers counts as warm, also on its first turn. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- Requests from before the upgrade, and requests of a Claude Code before 2.1.139, have no mark in the usage database. A sub-agent among them can still hide that the cache of the main conversation has expired. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- If you send `[TPK: max=...]` or `[TPK: estimate]` alone in an ordinary message while a request is held, and then `yes`, the held request can be sent without the limit or the estimate. Send `[TPK: allow=once max=$5]` in one message. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- `tokenpak codex uninstall` can miss a Codex that starts at the same moment. Close Codex first. The [limits page](docs/KNOWN_LIMITATIONS.md) names the cases. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- The e-mail rule takes some names for an address, for example the SSH address of a Git server, or an image name with `@2x.png.bak` at the end. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- Session titles, notes and usage rows from before the update stay as they are. `tokenpak cleanup --policy` says how to delete them. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- A password under 8 characters, or one that looks like a plain word, can still be in a session title. In the default scan mode, a password alone in a note is stored. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- `tokenpak uninstall --hard` deletes whole folders of TokenPak, such as `cache`, `paks` and `templates`, also with files of yours in them. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- The [release log](docs/release-log/v1.41.0.md#known-issues) has the full list.
+
+### Security
+
+- In the mode `redact`, a request went out with an AWS secret key that only the name of its JSON field shows, for example in a tool input or in metadata. The default mode, `block-keys`, refused it. `redact` now replaces the key. It also refuses each request in which a complete key is left that `block-keys` refuses, for example in a signed thinking block. If you used `redact` and an AWS secret key can have been in a request, replace that key at AWS. ([#981](https://github.com/tokenpak/tokenpak/pull/981))
+- The lock files of the two JavaScript packages now have js-yaml 3.15.3 and semver 6.3.2 and 7.8.6. js-yaml 3.15.2 had an advisory of high severity (GHSA-2xrw-5p2q-h55j). Only the test tools of these packages use them. They are in no published package, and you do not need to do anything. ([#980](https://github.com/tokenpak/tokenpak/pull/980))
+
 ## [1.40.1] — 2026-12-30
 
 This is the first published version of 1.40. The tag `v1.40.0` exists, but 1.40.0 was never published: its release run stopped, because two test files needed FastAPI, which a plain install does not have. 1.40.1 repairs these tests ([#978](https://github.com/tokenpak/tokenpak/pull/978)). The program is the same.

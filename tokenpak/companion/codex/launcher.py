@@ -43,6 +43,7 @@ from tokenpak._codex_hook_cmd import (
     require_guard_env_state,
     validate_launch_id,
 )
+from tokenpak.core.runtime import _launch_lease
 
 from .. import _proxy_endpoint as _endpoint
 from .. import _titles
@@ -99,6 +100,8 @@ _TOKENPAK_MODEL_PROVIDER = "tokenpak"
 # Seconds the launch health probe may take, unless
 # TOKENPAK_PROXY_PROBE_TIMEOUT_SECONDS sets another value at launch.
 _DEFAULT_PROBE_TIMEOUT_S = 0.5
+# Seconds a launch waits for an uninstall that works in the same Codex home.
+_UNINSTALL_WAIT_S = 10.0
 
 _BYPASS_FLAG = "--dangerously-bypass-approvals-and-sandbox"
 _BYPASS_ENV_VAR = "TOKENPAK_CODEX_BYPASS_APPROVALS_AND_SANDBOX"
@@ -692,6 +695,42 @@ def _launcher_mode_banner(
     )
 
 
+_hang_ups: list[int] | None = None  # The signals that came, while a launch notes them.
+
+
+@contextlib.contextmanager
+def _survive_hang_up() -> _Iterator[None]:
+    """Note SIGHUP and go on, so that the launcher can remove its files.
+
+    A terminal that closes sends SIGHUP to the whole group, often twice. The
+    default action would end the launcher at once. A handler, unlike SIG_IGN,
+    does not pass to Codex: ``exec`` gives it the default action again. An
+    inner use joins the outer one. ``nohup`` starts with SIG_IGN; that stays.
+    """
+    global _hang_ups
+    sighup = getattr(signal, "SIGHUP", None)
+    previous = None
+    came: list[int] = []
+
+    def note(signum: int, _frame: object) -> None:
+        came.append(signum)
+
+    with contextlib.suppress(OSError, ValueError):
+        if sighup is not None and signal.getsignal(sighup) == signal.SIG_DFL:
+            previous = signal.signal(sighup, note)
+            _hang_ups = came
+    try:
+        yield
+    finally:
+        if previous is not None:
+            _hang_ups = None
+            # After a hang-up, the second signal must not end the launcher either.
+            if not came:
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(sighup, previous)
+
+
+@_survive_hang_up()
 def _run_codex_process(
     codex_args: list[str],
     env: dict[str, str],
@@ -700,11 +739,14 @@ def _run_codex_process(
 ) -> tuple[int, dict[str, int | None]]:
     """Supervise Codex, optionally teeing JSONL and extracting usage.
 
-    The launcher never signals or terminates the child.  Terminal-generated
-    interrupts reach both foreground processes naturally; the parent keeps
+    The launcher never terminates the child.  Terminal-generated interrupts and
+    hang-ups reach both foreground processes naturally; the parent keeps
     waiting until Codex exits so lifecycle cleanup cannot race a live child.
+    Only a hang-up that came before Codex could get it is sent on.
     """
     usage = empty_usage()
+    if _hang_ups:
+        return 128 + _hang_ups[0], usage  # The terminal is gone: do not start Codex.
     json_mode = "--json" in codex_args
     proc = subprocess.Popen(
         codex_args,
@@ -714,6 +756,9 @@ def _run_codex_process(
         text=True,
         bufsize=1,
     )
+    if _hang_ups:
+        with contextlib.suppress(OSError):
+            proc.send_signal(_hang_ups[0])
     # The terminal delivers Ctrl-C to the whole foreground process group.
     # Codex may consume SIGINT as an operation cancel and continue running;
     # the supervisory parent therefore ignores SIGINT after the child has
@@ -1021,6 +1066,37 @@ def _leave_missing_default_home_to_codex(env: dict[str, str]) -> None:
         del env["CODEX_HOME"]
 
 
+def _uninstall_is_running(sentinel: Path) -> bool:
+    """Whether the uninstall in ``codex.pid`` still runs after a short wait. Then say so.
+
+    Call this when the launch has its note, and look only after it at the hooks of an
+    older install. The uninstall takes ``codex.pid`` and then looks for notes, so one of
+    the two always sees the other. The record of a process that has ended does not count.
+    """
+    if not os.path.exists(sentinel):
+        return False
+    from .session_home import read_pid_sentinel, sentinel_is_live
+
+    deadline = time.monotonic() + _UNINSTALL_WAIT_S
+    seen = None
+    while (record := read_pid_sentinel(sentinel)) is not None and record != seen:
+        if record.session_id != _launch_lease.UNINSTALL:
+            break
+        seen = record
+        # Windows does not delete a file that somebody reads, so only ask if it is there.
+        while os.path.exists(sentinel) and sentinel_is_live(record):
+            if time.monotonic() >= deadline:
+                print(
+                    "tokenpak: Codex was not started, because an uninstall of TokenPak "
+                    f"(PID {record.pid}) works in {sentinel.parent}. "
+                    "Start Codex again when it is done.",
+                    file=sys.stderr,
+                )
+                return True
+            time.sleep(0.1)
+    return False
+
+
 def _launch_shared_per_launch(
     args: list[str],
     paths: "SessionPaths",
@@ -1067,10 +1143,19 @@ def _launch_shared_per_launch(
             "tokenpak_local_proxy" if proxy_routed else "client_default"
         )
         codex_args = ["codex", *routed_args]
+        # Nothing here is for Codex. The uninstall finds this launch by the note in it.
+        launch_dir: Path | None = None
+        with contextlib.suppress(OSError):
+            launch_dir = create_launch_dir(_paths.companion_run_dir())
+            _launch_lease.hold(launch_dir, codex_home=paths.home)
+        if _uninstall_is_running(paths.pid_sentinel):
+            return 1
         started_at = utc_now()
         start_monotonic = time.monotonic()
         try:
-            exit_code, usage = _run_codex_process(codex_args, env)
+            exit_code, usage = _run_codex_process(
+                codex_args, env, on_start=lambda pid: _launch_lease.add_client(launch_dir, pid)
+            )
             status = (
                 "completed" if exit_code == 0 else "interrupted" if exit_code == 130 else "failed"
             )
@@ -1079,6 +1164,9 @@ def _launch_shared_per_launch(
             usage = empty_usage()
             status = "launch_failed"
             print(f"tokenpak: failed to launch codex: {exc}", file=sys.stderr)
+        finally:
+            if launch_dir is not None:
+                shutil.rmtree(launch_dir, ignore_errors=True)
         try:
             _write_accounting_receipt(
                 receipt_out=receipt_out,
@@ -1197,6 +1285,10 @@ def _launch_shared_per_launch(
     env.update(env_vars)
     env["TOKENPAK_COMPANION_PYTHON"] = sys.executable
     session_dir = create_launch_dir(config.run_dir)
+    # This launch leaves CODEX_HOME alone, so the uninstall finds it by this note.
+    _launch_lease.hold(session_dir, codex_home=paths.home)
+    if _uninstall_is_running(paths.pid_sentinel):
+        return 1
     env[session_dir_env] = str(session_dir)
     env["TOKENPAK_SESSION_DIR"] = str(session_dir)
     if receipt_out and run_id:
@@ -1370,7 +1462,9 @@ def _launch_shared_per_launch(
                     "tokenpak: forecast panel unavailable; use tokenpak status --line --session ID",
                     file=sys.stderr,
                 )
-        exit_code, usage = _run_codex_process(codex_args, env)
+        exit_code, usage = _run_codex_process(
+            codex_args, env, on_start=lambda pid: _launch_lease.add_client(session_dir, pid)
+        )
         status = "completed" if exit_code == 0 else "interrupted" if exit_code == 130 else "failed"
     except (OSError, RuntimeError) as exc:
         exit_code = 1
@@ -1561,7 +1655,7 @@ def main(
                 return 1
         return 1
 
-    with _lease_with_post_retention(lease, session_home_api, paths):
+    with _survive_hang_up(), _lease_with_post_retention(lease, session_home_api, paths):
         try:
             try:
                 lease.assert_home_binding()

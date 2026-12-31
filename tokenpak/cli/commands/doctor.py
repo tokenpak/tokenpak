@@ -1791,6 +1791,7 @@ def run_doctor(
 
     # The checks of the values name a wrong number, which stops this import.
     with contextlib.suppress(ValueError):
+        from tokenpak.proxy._retention_policy import _unread_settings_file
         from tokenpak.proxy.config import get_dlp_mode
 
         level = "pass"
@@ -1800,6 +1801,12 @@ def run_doctor(
             level, dlp_mode = "fail", f"{exc} The proxy refuses each request."
         if os.environ.get("TOKENPAK_DLP_ENABLED", "1") == "0":
             level, dlp_mode = "warn", "off (TOKENPAK_DLP_ENABLED=0)"
+        elif unread := _unread_settings_file():
+            level = "warn"
+            dlp_mode += (
+                f" — the settings file cannot be read: {unread}. So this mode counts for a proxy that"
+                " starts now. A running proxy keeps the mode that it read before, if there was one"
+            )
         elif dlp_mode == "block-keys":
             dlp_mode += (
                 " — refuses complete provider keys and private keys. Passwords, bearer tokens,"
@@ -2129,6 +2136,26 @@ def run_doctor(
             f"TokenPakGuard       could not load config: {type(_sg_e).__name__}",
             detail=str(_sg_e),
         )
+
+    # The offer of a new session in the answer to a held request. Only an absent setting
+    # gets a line: it is no fault, so it is no warning. The configuration checks report a
+    # file that cannot be read.
+    try:
+        from tokenpak.core.config_loader import config_read_path as _offer_path
+        from tokenpak.core.config_loader import read_file as _offer_file
+        from tokenpak.proxy.reroute import load_reroute_config
+
+        with contextlib.suppress(FileNotFoundError):
+            _offer_file(_offer_path())
+        if load_reroute_config().handoff.effective == "not_set":
+            _record(
+                "handoff_mode",
+                "pass",
+                "Handoff offer       reroute.handoff_mode is not set — to offer a new session for "
+                "held requests: tokenpak config set reroute.handoff_mode confirm",
+            )
+    except (ImportError, OSError, ValueError):
+        pass
 
     # Required dirs
     required_dirs = [tokenpak_dir / "cache"]

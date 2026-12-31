@@ -74,7 +74,7 @@
     }
   },
   "additionalProperties": false,
-  "description": "A registry-loaded TIP worker profile.\n\n``capabilities`` is registry-bound: the loader rejects any string not in\nthe capability registry at construction time (fail-loud, per the registry\ngovernance rule). ``kind`` is the fixed literal ``\"tip_worker_profile\"``.",
+  "description": "A registry-loaded TPK worker profile.\n\n``capabilities`` is registry-bound: the loader rejects any string not in\nthe capability registry at construction time (fail-loud, per the registry\ngovernance rule). ``kind`` is the fixed literal ``\"tip_worker_profile\"``.",
   "properties": {
     "allowed_tools": {
       "description": "registry-bound",

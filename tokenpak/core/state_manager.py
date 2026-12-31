@@ -38,12 +38,11 @@ def _json_object(value: object) -> StateDict | None:
 
 class StateManager:
     """
-    Manages compact JSON session state for the TokenPak Integrity Protocol (TIP).
+    Manages compact JSON session state for the TokenPak Protocol (TPK).
 
     Persists to: .tpk/state/session_<id>.state.json   (`.tpk/` is the brand-shortform
     on-disk path, frozen by the 2026-05-06 terminology transition; do not rename.
-    The protocol layer is **TIP** — `TPK` is brand-shortform only, not an acronym.
-    See `08-naming-glossary.md` §TPK and §TIP.)
+    The protocol layer has the same short name, TPK.)
     Wire format: compact JSON (no whitespace), prefixed with STATE_JSON:
     """
 

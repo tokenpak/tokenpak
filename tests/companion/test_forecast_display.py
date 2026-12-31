@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -34,11 +35,12 @@ def observed(session="sess-fixture-1"):
     return SessionEconomics.from_dict(data)
 
 
-def cache(monkeypatch, directory, session="sess-fixture-1"):
+def cache(monkeypatch, directory, session="sess-fixture-1", *, longer=0.0):
+    """Write the status files. They count for 10 seconds, or *longer* seconds more."""
     monkeypatch.setenv(session_binding.ENV, str(directory))
     directory.mkdir(exist_ok=True)
     session_binding.write_session(session)
-    fact = snapshot.StatusSnapshot(session, time.time(), "proxy", observed(session), "")
+    fact = snapshot.StatusSnapshot(session, time.time() + longer, "proxy", observed(session), "")
     monkeypatch.setattr(worker, "fetch_snapshot", lambda *a, **kw: fact)
     worker.refresh(directory, "http://127.0.0.1:8766", "proxy")
     return fact
@@ -311,6 +313,7 @@ def test_claude_overlay_refreshes_when_idle_and_preserves_user_file(tmp_path, mo
     from tokenpak.companion.config import CompanionConfig
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("TOKENPAK_STATUS_REFRESH_SECONDS", raising=False)
     user = tmp_path / ".claude/settings.json"
     user.parent.mkdir()
     original = '{"statusLine":{"type":"command","command":"echo custom"}}'
@@ -321,7 +324,7 @@ def test_claude_overlay_refreshes_when_idle_and_preserves_user_file(tmp_path, mo
     overlay = json.loads(
         Path(launcher._write_settings(config, run_dir=directory, status_line=True)).read_text()
     )
-    assert overlay["statusLine"]["refreshInterval"] == 2
+    assert overlay["statusLine"]["refreshInterval"] == 5
     assert "native.sh" in overlay["statusLine"]["command"]
     assert "SessionStart" in overlay["hooks"]
     assert user.read_text() == original
@@ -525,7 +528,8 @@ def native_with_footer(directory, places, command, *, settings=None, payload=_PA
 
 
 def real_footer(tmp_path, monkeypatch, *, version_info=None):
-    """The places and the command that the launcher gives native.sh, in a test home."""
+    """The current overlay, or the earlier command in an existing session."""
+    from tokenpak import _paths
     from tokenpak.companion import launcher
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -536,6 +540,7 @@ def real_footer(tmp_path, monkeypatch, *, version_info=None):
     if version_info is not None:
         from tokenpak._python_spawn import python_module_command
 
+        places = [str(home / "footer.json") for home in _paths.read_candidates()]
         command = python_module_command(
             "tokenpak.companion.hooks.windows_native", version_info=version_info
         )
@@ -631,10 +636,9 @@ def test_an_older_overlay_keeps_the_forecast_line(tmp_path, monkeypatch):
     assert got.stdout.startswith("TP sess-fix") and not got.stderr
 
 
-def test_overlay_names_the_footer_places_and_the_shared_footer(tmp_path, monkeypatch):
+def test_overlay_uses_shared_footer_by_default(tmp_path, monkeypatch):
     import shlex
 
-    from tokenpak import _paths
     from tokenpak.companion import launcher
     from tokenpak.companion.config import CompanionConfig
 
@@ -650,10 +654,9 @@ def test_overlay_names_the_footer_places_and_the_shared_footer(tmp_path, monkeyp
     words = shlex.split(overlay["statusLine"]["command"])
     assert words[0] == "bash" and Path(words[1]).resolve() == NATIVE.resolve()
     split = words.index("--")
-    assert words[2:split] == [str(home / "footer.json") for home in _paths.read_candidates()]
-    assert str(tmp_path / "chosen home" / "footer.json") in words[2:split]
+    assert split == 2
     command = words[split + 1 :]
-    assert command[1:3] == ["-X", "utf8"] and command[-1] == "chosen-status"
+    assert command[1:3] == ["-X", "utf8"] and command[-1] == "status"
     assert any("tokenpak.companion.hooks.windows_native" in word for word in command)
 
 
@@ -662,7 +665,8 @@ def test_overlay_names_the_footer_places_and_the_shared_footer(tmp_path, monkeyp
 def test_the_shared_footer_decides_by_the_rules_of_python(tmp_path, monkeypatch, version_info):
     places, command = real_footer(tmp_path, monkeypatch, version_info=version_info)
     launch_dir = tmp_path / "launch"
-    cache(monkeypatch, launch_dir)
+    # Each call starts programs, so a slow computer needs more than 10 seconds for all.
+    cache(monkeypatch, launch_dir, longer=600)
     forecast = forecast_line(launch_dir)
     payload = json.dumps({"session_id": "sess-fixture-1", "model": {"display_name": "Opus"}})
 
@@ -678,16 +682,24 @@ def test_the_shared_footer_decides_by_the_rules_of_python(tmp_path, monkeypatch,
         assert not got.stderr
         return got.stdout
 
-    # An unknown preset chooses nothing: Python says so, and the forecast line stays.
-    assert footer({"TOKENPAK_FOOTER_PRESET": "bogus"}) == forecast
-    assert footer({"TOKENPAK_FOOTER_ITEMS": ","}) == forecast
+    def without_countdown(row):
+        """Time passes between two calls, so a later row has a second less. The rest is equal."""
+        return re.sub(r"(?<= Cache Hot )\d+m\d\ds(?= \(til )", "...", row)
+
+    balanced = footer({"TOKENPAK_FOOTER_PRESET": "balanced"})
+    assert " Cache Hot ... (til " in without_countdown(balanced)
+    default = without_countdown(balanced) if version_info is None else forecast
+    assert without_countdown(footer({})) == default
+    assert without_countdown(footer({"TOKENPAK_FOOTER_PRESET": "bogus"})) == default
+    assert without_countdown(footer({"TOKENPAK_FOOTER_ITEMS": ","})) == default
     # The default preset by name is a choice.
-    assert footer({"TOKENPAK_FOOTER_PRESET": "balanced"}).startswith("TokenPak | sess-fix")
+    assert footer({"TOKENPAK_FOOTER_PRESET": "balanced"}).startswith("TokenPak  sess-fix")
     # Each field off: the line is empty.
     assert footer({"TOKENPAK_FOOTER_ITEMS": "none"}) == ""
     # Rows give lines.
-    places[0].parent.mkdir(exist_ok=True)
-    places[0].write_text(
+    settings_file = tmp_path / ".tpk" / "footer.json"
+    settings_file.parent.mkdir(exist_ok=True)
+    settings_file.write_text(
         json.dumps(
             {
                 "clients": {
@@ -699,7 +711,7 @@ def test_the_shared_footer_decides_by_the_rules_of_python(tmp_path, monkeypatch,
     )
     assert footer({}) == "Opus\nTokenPak"
     # Without COLUMNS the width of the terminal bounds the line, as on the forecast line.
-    places[0].write_text('{"preset": "all"}', encoding="utf-8")
+    settings_file.write_text('{"preset": "all"}', encoding="utf-8")
     narrow = footer({}, columns=None)
     assert narrow and all(len(line) <= 76 for line in narrow.splitlines())
 
@@ -732,7 +744,7 @@ def _from_now(node, now):
                 },
             },
             {},
-            r"Sub \| Cache Hot (4\d|50)m\d\ds \(til .+\)",
+            r"Sub  Cache Hot (4\d|50)m\d\ds \(til .+\)",
         ),
         (  # A plan, the cache of one hour, cold.
             {
@@ -745,7 +757,7 @@ def _from_now(node, now):
                 },
             },
             {},
-            r"Sub \| Cache Expired \(cold start\)",
+            r"Sub  Cache Expired \(cold start\)",
         ),
         (  # An API key, the cache of five minutes.
             {
@@ -757,7 +769,7 @@ def _from_now(node, now):
                 }
             },
             {"TOKENPAK_CONNECTION": "api"},
-            r"API \| Cache Hot [23]m\d\ds \(til .+\)",
+            r"API  Cache Hot [23]m\d\ds \(til .+\)",
         ),
         (  # Bedrock.
             {
@@ -769,7 +781,7 @@ def _from_now(node, now):
                 }
             },
             {"CLAUDE_CODE_USE_BEDROCK": "1"},
-            r"API·Bedrock \| Cache Hot [23]m\d\ds \(til .+\)",
+            r"API·Bedrock  Cache Hot [23]m\d\ds \(til .+\)",
         ),
         (  # Claude Code without prompt_cache, and no clock of this session: no guess.
             {"rate_limits": _PLAN},
@@ -787,7 +799,7 @@ def _from_now(node, now):
                 },
             },
             {},
-            r"Sub \| no cache seen",
+            r"Sub  no cache seen",
         ),
     ],
     ids=["plan-1h-warm", "plan-1h-cold", "api-5m", "bedrock", "no-prompt-cache", "no-caching"],
@@ -795,8 +807,6 @@ def _from_now(node, now):
 def test_the_shared_footer_follows_the_cache_rules_on_linux_and_macos(
     tmp_path, monkeypatch, payload, settings, expected
 ):
-    import re
-
     places, command = real_footer(tmp_path, monkeypatch)
     directory = tmp_path / "launch"
     directory.mkdir()

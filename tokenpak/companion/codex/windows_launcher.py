@@ -22,11 +22,12 @@ from tokenpak.companion import _proxy_endpoint as _endpoint
 from tokenpak.companion import _titles
 from tokenpak.companion.codex import _mcp_env, _native_footer
 from tokenpak.companion.codex import hooks as _hooks
-from tokenpak.companion.codex.launcher import _existing_codex_gateway
+from tokenpak.companion.codex.launcher import _existing_codex_gateway, _uninstall_is_running
 from tokenpak.companion.codex.mcp_config import SERVER_NAME
-from tokenpak.companion.codex.session_home import canonical_codex_home
+from tokenpak.companion.codex.session_home import PID_SENTINEL_NAME, canonical_codex_home
 from tokenpak.companion.statusline import launch as _statusline_launch
 from tokenpak.core.harness import HookTrustState
+from tokenpak.core.runtime import _launch_lease
 from tokenpak.harnesses._common import has_no_url_secret
 from tokenpak.harnesses.codex import (
     _HOOK_EVENTS,
@@ -191,6 +192,17 @@ def _codex_draws_footer(
     return not problem
 
 
+def _run_codex(command: list[str], *, env: dict[str, str], folder: Path) -> int:
+    """Like ``subprocess.call``, and the note in *folder* also names the started Codex."""
+    with subprocess.Popen(command, env=env) as codex:
+        try:
+            _launch_lease.add_client(folder, codex.pid)
+            return codex.wait()
+        except BaseException:
+            codex.kill()
+            raise
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -245,6 +257,10 @@ def main(argv: list[str] | None = None) -> int:
                     raise RuntimeError("TokenPak proxy did not become healthy")
         journal = env.get("TOKENPAK_COMPANION_JOURNAL_DIR", "").strip()
         directory = create_launch_dir((Path(journal) if journal else home / "companion") / "run")
+        # An uninstall finds this launch by the note. The hooks are read only after both lines.
+        _launch_lease.hold(directory, codex_home=codex_home)
+        if _uninstall_is_running(codex_home / PID_SENTINEL_NAME):
+            return 1
         env[ENV] = str(directory)
         env["TOKENPAK_SESSION_DIR"] = str(directory)
         env["TOKENPAK_COMPANION_PYTHON"] = sys.executable
@@ -400,7 +416,8 @@ def main(argv: list[str] | None = None) -> int:
             _titles.write_osc_title(_titles.DEFAULT_CODEX_TITLE)
         _warn_stale_hooks(env)
         # No approval, sandbox, or hook-trust bypass flags are added.
-        return subprocess.call([binary, *overrides, *route, *forwarded], env=env)
+        command = [binary, *overrides, *route, *forwarded]
+        return _run_codex(command, env=env, folder=directory)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"tokenpak: {exc}", file=sys.stderr)
         return 1

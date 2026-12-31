@@ -92,6 +92,7 @@ from tokenpak.core.harness import (
     _canonical_non_symlink_path,
     _is_symlink_or_junction,
 )
+from tokenpak.core.managed_sections import CODEX_GUIDANCE, hide_toml_values
 from tokenpak.harnesses._common import (
     has_no_url_secret,
     is_default_on,
@@ -189,12 +190,6 @@ _CAPABILITY_DISCLOSURE = (
     "Codex session hooks require one-time manual approval inside Codex `/hooks` TUI; "
     "per-launch CLI skills are not supported by Codex CLI flags "
     "(skills/extraRoots/set applies to app-server only)."
-)
-
-_TOKENPAK_MANAGED_AGENTS_SNIPPET = (
-    "## TokenPak Companion\n"
-    "Use TokenPak companion MCP tools (`journal_read`, `journal_write`, `load_capsule`, "
-    "`load_pak`, `vault_search`, `resolve_ctx`) when durable project context is needed.\n"
 )
 
 _SHELL_SPECIAL_RE = re.compile(r"[^\w@%+=:,./~\x80-\U0010ffff-]")
@@ -2623,16 +2618,21 @@ def _detect_legacy_leftovers(
             text = config_toml.read_text(encoding="utf-8", errors="replace")
         except OSError:
             text = ""
-        if _MCP_SERVER_NAME in text:
-            leftovers.append(f"{config_toml}: legacy global [mcp_servers.{_MCP_SERVER_NAME}]")
-        if ("codex_hooks" in text or "suppress_unstable_features_warning" in text) and (
-            "tokenpak" in text.lower()
-        ):
-            leftovers.append(f"{config_toml}: legacy global TokenPak hooks feature flag")
         try:
             parsed_cfg = tomllib.loads(text.removeprefix("\ufeff"))
         except (ValueError, RecursionError):
             parsed_cfg = None
+        # A name in a text of the user is no setting. If nobody can read the file, it can be one.
+        names: str | set[str] = text
+        if parsed_cfg is not None:
+            tables = (parsed_cfg, parsed_cfg.get("mcp_servers"), parsed_cfg.get("features"))
+            names = {name for table in tables if isinstance(table, dict) for name in table}
+        if _MCP_SERVER_NAME in names:
+            leftovers.append(f"{config_toml}: legacy global [mcp_servers.{_MCP_SERVER_NAME}]")
+        if ("codex_hooks" in names or "suppress_unstable_features_warning" in names) and (
+            "tokenpak" in hide_toml_values(text).lower()
+        ):
+            leftovers.append(f"{config_toml}: legacy global TokenPak hooks feature flag")
         if isinstance(parsed_cfg, dict) and isinstance(parsed_cfg.get("hooks"), dict):
             toml_err = _validate_codex_hooks_document_schema(
                 {"hooks": parsed_cfg["hooks"]}, config_toml, is_toml=True
@@ -3420,7 +3420,7 @@ class CodexHarnessAdapter:
                 target=agents_path,
                 kind=EditOpKind.MANAGED_SECTION,
                 description="Add managed TokenPak Companion guidance section to CODEX_HOME/AGENTS.md",
-                content=_TOKENPAK_MANAGED_AGENTS_SNIPPET,
+                content=CODEX_GUIDANCE,
                 touches_permission_tier=False,
             ),
         ]

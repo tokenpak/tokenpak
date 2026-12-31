@@ -32,7 +32,8 @@ def is_link(path: Path) -> bool:
     """Whether *path* is a symbolic link or, on Windows, a junction."""
     try:
         info = os.lstat(path)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
+        # A path below a file is not there. Windows says so with ``FileNotFoundError``.
         return False
     junction = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
     return stat.S_ISLNK(info.st_mode) or (

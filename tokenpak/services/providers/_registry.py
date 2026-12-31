@@ -6,7 +6,7 @@ modules in ``tokenpak.services.providers`` that expose:
     PROVIDER_NAME: str
     parse_usage(response_usage: dict) -> dict
 
-The returned dict conforms to the TIP-1.0 reasoning-usage-v1 schema
+The returned dict conforms to the TPK-1.0 reasoning-usage-v1 schema
 (``schemas/tip/reasoning-usage-v1.json`` in the tokenpak/registry repo).
 
 Provider names are NOT hardcoded by callers. Use ``get_usage_parser``

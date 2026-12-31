@@ -1,8 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://docs.tokenpak.ai/schemas/tip/tip-fidelity-policy-v1.json",
-  "title": "TIP Fidelity Policy",
-  "description": "Content preservation constraint for TIP optimization stages.",
+  "title": "TPK Fidelity Policy",
+  "description": "Content preservation constraint for TPK optimization stages.",
   "type": "string",
   "enum": [
     "lossless_required",

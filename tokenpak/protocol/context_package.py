@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TIP Context Package contract — packaged context for the current AI session.
+"""TPK Context Package contract — packaged context for the current AI session.
 
 A ``ContextPackage`` is the bundle PakRecall hands to the current AI tool: it
 references one or more :class:`tokenpak.protocol.pak.Pak` instances and declares
@@ -214,7 +214,7 @@ class OrderingHints:
         Unknown ``anchor_block_position`` values raise ``ValueError`` —
         the registry is the source of truth and unknown values indicate a
         receiver-side bug, not a benign extension (the field set itself is
-        additive, but the enum is closed within a given TIP minor)."""
+        additive, but the enum is closed within a given TPK minor)."""
         raw_pos = data.get("anchor_block_position", AnchorBlockPosition.END.value)
         try:
             pos = AnchorBlockPosition(raw_pos)

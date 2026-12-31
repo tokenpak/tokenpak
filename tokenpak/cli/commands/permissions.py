@@ -83,14 +83,17 @@ __all__ = (
 import argparse
 import json
 import os
-import re
 import shutil
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, TypedDict, cast
+
+from tokenpak.core import _parts
+from tokenpak.core import managed_sections as _managed_sections
 
 try:
     import tomllib  # py311+
@@ -300,8 +303,27 @@ def _get_launcher_mode(client: str) -> str:
         return _DEFAULT_LAUNCHER_MODE
 
 
+def _is_in_state(text: str) -> bool:
+    """Whether the state file has the settings of *text*, no matter who set them and when."""
+
+    def settings(source: str) -> str:
+        state = tomllib.loads(source)
+        for name in ("set_at", "set_by"):
+            state["launcher"].pop(name, None)
+        # As text, because ``0 == False``, but only ``false`` is a valid setting.
+        return json.dumps(state, sort_keys=True, default=repr)
+
+    try:
+        return settings(_state_path().read_text(encoding="utf-8")) == settings(text)
+    except Exception:
+        return False  # No file, or a damaged one, which must be written again.
+
+
 def _write_state(state: dict[str, object]) -> None:
-    """Serialize the known v2 launcher state schema atomically (0644)."""
+    """Serialize the known v2 launcher state schema atomically (0644).
+
+    If no setting changes, the file stays as it is. The user can have a comment in it.
+    """
     launcher = state.get("launcher", {})
     if not isinstance(launcher, dict):
         launcher = {}
@@ -338,12 +360,15 @@ def _write_state(state: dict[str, object]) -> None:
             if tier not in PERSISTENT_TIERS:
                 continue
             lines.append(f'"{client}" = "{tier}"')
+    text = "\n".join(lines) + "\n"
+    if _is_in_state(text):
+        return
     p = _state_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         "w", dir=p.parent, delete=False, suffix=".tmp", encoding="utf-8"
     ) as f:
-        f.write("\n".join(lines) + "\n")
+        f.write(text)
         tmp = f.name
     os.replace(tmp, p)
     try:
@@ -629,7 +654,8 @@ def _codex_config_path() -> Path:
 def _backup_codex_config() -> Optional[Path]:
     """Copy ~/.codex/config.toml to config.toml.bak beside it.
 
-    Each call replaces the previous ``config.toml.bak``. This differs from
+    Each call replaces the previous ``config.toml.bak``, so only a change makes one.
+    This differs from
     the Claude Code helper in install.py, which writes a new
     ``settings.json.bak.<timestamp>`` each time. Returns None when
     config.toml is absent.
@@ -653,60 +679,58 @@ def _read_codex_config() -> dict[str, object]:
         return {}
 
 
-def _top_level_extent(lines: list[str]) -> int:
-    """Index of the first TOML table header (= end of top-level scope)."""
-    for i, ln in enumerate(lines):
-        if re.match(r"^\s*\[", ln):
-            return i
-    return len(lines)
-
-
 def _set_codex_top_level_keys(text: str, updates: dict[str, str]) -> str:
-    """Return text with top-level keys set, preserving everything else."""
-    lines = text.splitlines()
-    extent = _top_level_extent(lines)
-    seen: set[str] = set()
-    for i in range(extent):
-        for key, val in updates.items():
-            if re.match(rf"^\s*{re.escape(key)}\s*=", lines[i]):
-                lines[i] = f'{key} = "{val}"'
-                seen.add(key)
-    missing = [k for k in updates if k not in seen]
-    if missing:
-        inserts = [f'{k} = "{updates[k]}"' for k in missing]
-        head, tail = lines[:extent], lines[extent:]
-        if head and head[-1].strip():
-            head.append("")
-        head.extend(inserts)
-        if tail:
-            head.append("")
-        lines = head + tail
-    out = "\n".join(lines)
-    return out + "\n" if out and not out.endswith("\n") else (out or "")
+    """Return text with top-level keys set, preserving everything else and the line ends.
+
+    A line that has the wanted value stays as it is. A comment behind another value stays there.
+    """
+    settings = tomllib.loads(text)
+
+    def with_new_value(key: str, line: str) -> str:
+        if settings.get(key) == updates[key]:
+            return line
+        return f'{key} = "{updates[key]}"{_managed_sections.end_of_setting(line)}'
+
+    newline = _managed_sections.newline_of(text)
+    head, tail, found = _managed_sections.edit_top_level(text, updates, with_new_value)
+    if missing := [key for key in updates if key not in found]:
+        if head and not head.endswith("\n"):
+            head += newline
+        if head and head[head.rfind("\n", 0, -1) + 1 :].strip():
+            head += newline
+        head += "".join(f'{key} = "{updates[key]}"{newline}' for key in missing)
+        head += newline if tail else ""
+    return _checked_codex_config(text, head + tail, updates)
 
 
 def _remove_codex_top_level_keys(text: str, keys: tuple[str, ...]) -> str:
-    """Return text with the given top-level keys removed (line-scoped)."""
-    lines = text.splitlines()
-    extent = _top_level_extent(lines)
-    kept: list[str] = []
-    for i, ln in enumerate(lines):
-        if i < extent and any(re.match(rf"^\s*{re.escape(k)}\s*=", ln) for k in keys):
-            continue
-        kept.append(ln)
-    out = "\n".join(kept)
-    return out + "\n" if out and not out.endswith("\n") else (out or "")
+    """Return text without the given top-level keys. A comment behind one gets its own line."""
+    head, tail, _ = _managed_sections.edit_top_level(text, keys, _managed_sections.without_setting)
+    return _checked_codex_config(text, head + tail, dict.fromkeys(keys))
+
+
+def _checked_codex_config(old: str, new: str, updates: Mapping[str, str | None]) -> str:
+    """*new*, if Codex reads the same from it as from *old*, apart from *updates*.
+
+    ``None`` stands for a key that must be gone. It raises ``ValueError`` in all other cases.
+    """
+    wanted = {**tomllib.loads(old), **updates}
+    wanted = {key: value for key, value in wanted.items() if value is not None}
+    if repr(sorted(tomllib.loads(new).items())) != repr(sorted(wanted.items())):
+        raise ValueError("another setting in config.toml would get lost or change")
+    return new
 
 
 def _atomic_write_codex_config(text: str) -> None:
     p = _codex_config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
-        "w", dir=p.parent, delete=False, suffix=".tmp", encoding="utf-8"
+        "wb", dir=p.parent, delete=False, prefix=_parts.prefix(p), suffix=".tmp"
     ) as f:
-        f.write(text)
+        f.write(text.encode("utf-8"))
         tmp = f.name
     os.replace(tmp, p)
+    _parts.clear(p)  # At the end, because it can wait and there is no lock.
 
 
 def read_codex_tier() -> tuple[str, str]:
@@ -750,25 +774,21 @@ def apply_codex_tier(tier: str, backup: bool = True) -> TierApplyResult:
     p = _codex_config_path()
     bak: Optional[Path] = None
     try:
-        if backup:
-            bak = _backup_codex_config()
-        old_text = p.read_text(encoding="utf-8") if p.exists() else ""
-        new_text = _set_codex_top_level_keys(old_text, CODEX_TIER_TO_SETTINGS[tier])
-
-        # Parse-validate before committing; a malformed result must never
-        # land on disk.
+        old_text = p.read_bytes().decode("utf-8") if p.exists() else ""
+        # A malformed result must never land on disk.
         try:
-            tomllib.loads(new_text)
+            new_text = _set_codex_top_level_keys(old_text, CODEX_TIER_TO_SETTINGS[tier])
         except Exception as exc:
             return TierApplyResult(
                 ok=False,
                 summary="Codex config edit failed TOML validation — file left untouched.",
                 error=str(exc),
-                backup_path=str(bak) if bak else None,
             )
 
         changes: list[str] = []
         if new_text != old_text:
+            if backup:
+                bak = _backup_codex_config()
             _atomic_write_codex_config(new_text)
             wanted = CODEX_TIER_TO_SETTINGS[tier]
             changes.append(
@@ -806,11 +826,11 @@ def reset_codex_tier() -> TierApplyResult:
         if not p.exists():
             _clear_last_set_tier("codex")
             return TierApplyResult(ok=True, summary="Codex config.toml absent — nothing to reset.")
-        bak = _backup_codex_config()
-        old_text = p.read_text(encoding="utf-8")
+        old_text = p.read_bytes().decode("utf-8")
         new_text = _remove_codex_top_level_keys(old_text, _CODEX_MANAGED_KEYS)
         changes: list[str] = []
         if new_text != old_text:
+            bak = _backup_codex_config()
             _atomic_write_codex_config(new_text)
             changes.append("removed top-level approval_policy + sandbox_mode")
         _clear_last_set_tier("codex")

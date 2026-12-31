@@ -42,6 +42,14 @@ An honest list of what isn't yet at production quality in the open-source releas
 - **Workaround:** answer or cancel open holds before you upgrade, and run `tokenpak doctor` afterwards.
 - **Retirement condition:** the same steps are recorded in a real user session on a Mac.
 
+## `tokenpak codex uninstall` can miss a Codex that starts at the same moment
+
+- **What this affects:** a shared Codex home that still has the TokenPak hooks of an older version.
+- **Intentional vs. bug:** known gap.
+- **Current behavior:** the uninstall refuses beside a launch, and a launch waits for a running uninstall, but not if the launch uses another `TOKENPAK_COMPANION_JOURNAL_DIR`, if only one of the two runs in a container, or, on macOS, if the two terminals have different time zones (`TZ`).
+- **Workaround:** close Codex before the uninstall, and start it again when the uninstall is done.
+- **Retirement condition:** both find each other also in these cases.
+
 ## A response that the client stops shows two different results
 
 - **What this affects:** diagnostics of a streamed response when the client closes the connection before the end.

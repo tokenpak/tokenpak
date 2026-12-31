@@ -196,8 +196,9 @@ def test_the_right_to_redact_still_redacts(bodies, scans, admissions, proxy):
     assert len(bodies) == 1
     assert _SECRET.encode() not in bodies[0]
     assert b"[REDACTED:" in bodies[0]
-    # The redacted body is a changed body, so the final outbound scan runs too.
-    assert scans == ["_redact_request_text", "_redact_request_text"]
+    # The redacted body is a changed body, so the final outbound scan runs too. Each one
+    # ends with the look of ``block-keys``.
+    assert scans == ["_redact_request_text", "scan_request_text"] * 2
     assert len(admissions) == 1
 
 

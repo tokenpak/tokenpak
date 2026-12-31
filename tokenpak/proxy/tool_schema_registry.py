@@ -28,9 +28,11 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import threading
 import time
 from collections import OrderedDict
+from decimal import Decimal
 from typing import Any
 
 from tokenpak.core import shared_json
@@ -67,6 +69,32 @@ def _exact_int(text: str) -> int:
 
 def _not_json(text: str) -> None:
     raise ValueError(f"{text} is not JSON")
+
+
+def _same_value(text: str) -> float:
+    """The number, or ValueError if JSON output would write another value.
+
+    Another spelling of the same value is fine: ``0.70`` and ``0.7`` are equal.
+    """
+    value = float(text)
+    try:
+        same = math.isfinite(value) and Decimal(repr(value)) == Decimal(text)
+    except ArithmeticError:  # Its exponent is too large for a Decimal.
+        same = False
+    if not same:
+        raise ValueError("the number would change")
+    return value
+
+
+def numbers_would_change(body: bytes) -> bool:
+    """Whether JSON output would write another value for a number of this JSON body."""
+    try:
+        json.loads(body, parse_float=_same_value, parse_constant=_not_json)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    except ValueError:
+        return True
+    return False
 
 
 def _normalize_schema(schema: dict[str, Any]) -> dict[str, Any]:

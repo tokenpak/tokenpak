@@ -157,6 +157,7 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
         "config": {
             "enabled": cfg.enabled,
             "mode": cfg.mode,
+            "subagents": cfg.subagents,
             "handoff_mode": cfg.handoff.to_dict(),
             "horizon_turns": cfg.horizon_turns,
             "min_history_tokens": cfg.min_history_tokens,
@@ -179,6 +180,9 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
     for line in section_header("Session Reroute", f"mode: {cfg.mode}"):
         print(line)
     print(f"  Mode:                 {mode_badge} ({'active' if cfg.enabled else 'disabled'})")
+    if cfg.mode == "enforce":
+        paused = "recommendation only" if cfg.subagents == "advise" else "paused too"
+        print(f"  Sub-agents:           {cfg.subagents} ({paused})")
     print(f"  Handoff preference:   {cfg.handoff.effective} ({cfg.handoff.reason})")
     print(f"  Forecast horizon:     {cfg.horizon_turns} turns")
     print(f"  Min history tokens:   {cfg.min_history_tokens:,}")
@@ -293,7 +297,7 @@ def cmd_reroute_check(args: argparse.Namespace) -> int:
     inputs = payload.get("input")
     if "messages" not in payload and isinstance(inputs, (str, list)):
         # A Responses request keeps its turns in ``input``; adding ``messages``
-        # would hide them, including a leading [TIP: reroute=skip].
+        # would hide them, including a leading [TPK: reroute=skip].
         if prompt:
             turns = [{"role": "user", "content": inputs}] if isinstance(inputs, str) else inputs
             payload["input"] = [*turns, {"role": "user", "content": prompt}]

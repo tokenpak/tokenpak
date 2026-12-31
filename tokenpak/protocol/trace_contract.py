@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TIP optimization trace — per-request observability record.
+"""TPK optimization trace — per-request observability record.
 
 ``OptimizationTrace`` is the top-level record emitted for every request
 that passes through the optimization pipeline. It aggregates per-stage

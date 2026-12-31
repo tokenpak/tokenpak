@@ -31,12 +31,23 @@ def current_session() -> str:
         return ""
 
 
+def make_private_dir(folder: Path) -> None:
+    """Make *folder*, and each missing folder above it, for this user alone.
+
+    A Codex home of its own starts only below folders that no other user can read.
+    """
+    if not folder.is_dir():
+        if folder.parent != folder:
+            make_private_dir(folder.parent)
+        folder.mkdir(mode=0o700, exist_ok=True)
+
+
 def create_launch_dir(parent: Path) -> Path:
     import tempfile  # Slow to load, and most hooks and displays do not need it.
 
     from tokenpak.core.runtime import _launch_lease
 
-    parent.mkdir(parents=True, exist_ok=True)
+    make_private_dir(parent)
     folder = Path(tempfile.mkdtemp(prefix="session-", dir=parent))
     _launch_lease.hold(folder)
     return folder
@@ -49,7 +60,7 @@ def write_session(value: str) -> None:
     import tempfile
 
     directory = run_dir()
-    directory.mkdir(parents=True, exist_ok=True)
+    make_private_dir(directory)
     fd, name = tempfile.mkstemp(prefix=".session-", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="ascii") as handle:

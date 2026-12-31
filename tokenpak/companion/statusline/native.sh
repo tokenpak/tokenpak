@@ -4,13 +4,9 @@
 #
 #   native.sh [FOOTER_FILE ...] [-- PYTHON_COMMAND ...]
 #
-# The launcher gives the places of footer.json and the command of the shared footer.
-# Without TOKENPAK_FOOTER_ITEMS or TOKENPAK_FOOTER_PRESET, and without a footer.json
-# that can choose the footer of Claude Code, a redraw uses no HTTP, database scan,
-# Python or cache write: it prints the forecast line that the status writer made.
-# Otherwise the shared footer of TokenPak draws the line, as on Windows. It decides
-# by the rules of Python; when it finds no choice for Claude Code, or fails, the
-# forecast line is printed.
+# New launches pass just -- and the shared renderer. Older overlays with a list of
+# footer.json paths selected it only for a custom layout. Preserve those sessions
+# and the cached forecast fallback if the shared renderer cannot run.
 source "$(dirname "${BASH_SOURCE[0]}")/cache.sh"
 footer_files=()
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
@@ -24,6 +20,7 @@ footer_command=("$@")
 # that exists, at most 64 KiB of it.
 tp_footer_chosen() {
     local file
+    [ "${#footer_files[@]}" -eq 0 ] && return 0
     [[ "${TOKENPAK_FOOTER_ITEMS:-}" =~ [^[:space:]] ]] && return 0
     [[ "${TOKENPAK_FOOTER_PRESET:-}" =~ [^[:space:]] ]] && return 0
     for file in "${footer_files[@]}"; do

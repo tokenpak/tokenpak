@@ -45,6 +45,7 @@ EXCLUDED = {
     ".env": "user-owned env file; config_env only checks its permissions",
     "windows-env.json": "operator-written Windows path profile; the native launchers only read it",
     "cards": "named only in the uninstall purge list; no product code writes it",
+    "auth.json": "login file of Codex in a Codex home, which uninstall compares with; no TokenPak store",
 }
 
 #: Files whose home-relative segment is a variable, with why that is fine.
@@ -52,6 +53,7 @@ DYNAMIC = {
     "tokenpak/core/paths.py": "get_db_path(name): each caller's literal is collected separately",
     "tokenpak/cli/commands/uninstall.py": "iterates the purge list; it deletes, it does not define state",
     "tokenpak/_cli_core.py": "first-run flag file name constant, a registry file (.seen_intro)",
+    "tokenpak/security/retention_policy.py": "names the stores of other modules; it defines no state",
 }
 
 

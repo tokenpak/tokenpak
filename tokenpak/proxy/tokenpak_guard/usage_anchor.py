@@ -88,7 +88,7 @@ def _parts(history: list[Any]) -> Iterator[tuple[object, int, int]]:
 
     Clients send one conversation in different shapes: text as a string or as a
     block, and a second user message (such as the "yes" that approves a held
-    request) on its own or merged into the first. A ``[TIP: ...]`` directive is
+    request) on its own or merged into the first. A ``[TPK: ...]`` directive is
     removed before the send and is there again in the next request. All of these
     give the same parts.
     """

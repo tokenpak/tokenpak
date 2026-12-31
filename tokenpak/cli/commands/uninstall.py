@@ -15,8 +15,9 @@ reversible-by-default command.
           session journal and the budget history with all files of their
           databases, journal lines that still wait, and the capsules) +
           offer to remove the package as the final step, with the program
-          that installed it (pip, pipx or uv). Links and
-          databases that TokenPak did not make stay too, with the reason.
+          that installed it (pip, pipx or uv). Links, databases that
+          TokenPak did not make, names that it does not know, and all data
+          outside that home stay too. The receipt names each with the reason.
 
 Design contract (so dry-run output exactly mirrors the real run): every
 side-effect is expressed as an ``Op`` in a single ordered plan. ``--dry-run``
@@ -30,6 +31,7 @@ Uses the standard library only (no new third-party dependencies).
 from __future__ import annotations
 
 import bisect
+import contextlib
 import contextvars
 import errno
 import hashlib
@@ -38,14 +40,17 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
-from collections.abc import Container
+from collections.abc import Container, Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Sequence
 
+from tokenpak.core import _parts
+from tokenpak.core._verified_json import rewrite_problem
 from tokenpak.core.runtime import _installation
 from tokenpak.core.runtime import _storage_safety as _storage
 
@@ -87,6 +92,24 @@ _OUTCOME_FAIL = "fail"
 _OUTCOME_SKIP = "skip"
 # A preserved file needs manual recovery, while other safe operations can still proceed.
 _KEEP_RECOVERY = "Keep recovery metadata, backups and preserved client files intact."
+_KEEP_CONTENT = "It stays while {} has content that can be yours."
+_KEEP_COPY = "It stays while this copy is in it: {}. The copy can be yours."
+#: The files in a Codex home that TokenPak changes.
+_CODEX_FILES = ("AGENTS.md", "config.toml", "hooks.json")
+#: Where TokenPak makes them, and what else it writes there.
+_CODEX_HOME_FOLDERS = {
+    "sessions": (".tokenpak-retention.lock", ".tokenpak-retention.jsonl"),
+    "workspaces": (),
+}
+#: What the settings of a Codex home can have although the user set nothing.
+_OUR_CODEX_SETTINGS = {
+    "suppress_unstable_features_warning": True,
+    "features": {"hooks": True},
+}
+#: What TokenPak itself writes in a Codex home for a time. All other content can be of the user.
+_OWN_IN_CODEX_HOME = re.compile(
+    r"codex\.pid|\.tokenpak-codex-home\.lock|\.codex\.pid\.(acquire|transfer)\..*\.tmp"
+)
 _KEEP_PACKAGE = (
     "Rollback failed or preserved modified client files. Keep the package installed "
     "so recovery commands remain available."
@@ -116,6 +139,10 @@ class Op:
     # Exact target path for hard-delete ops and tag for harness recovery ops.
     target_path: Optional[Path] = None
     harness_op: bool = False
+    # The client that a soft step belongs to.
+    client: str = ""
+    # The private Codex home that it cleans. A problem with a file of another home is not its own.
+    codex_home: Optional[Path] = None
     # What to run if a problem with other files stops the steps: it only gives advice.
     advise: Optional[Callable[[], "tuple[str, str]"]] = None
 
@@ -127,6 +154,8 @@ class Companion(NamedTuple):
     installed: Callable[[], bool]
     #: Returns 0, or another number if something of the companion stays.
     remove: Callable[[], int]
+    #: A line for each file that the removal only names. Each run says it, also without a removal.
+    copies: Callable[[], Sequence[str]] = tuple
 
 
 @dataclass
@@ -140,10 +169,10 @@ class Receipt:
     retained: list[str] = field(default_factory=list)
     errors: int = 0
 
-    def record(self, op: Op, outcome: str, detail: str) -> None:
-        self.lines.append(
-            {"phase": op.phase, "op": op.describe, "outcome": outcome, "detail": detail}
-        )
+    def record(self, op: Op, outcome: str, detail: str, report: Sequence[str] = ()) -> None:
+        """Add a step. *report* has the lines that the step itself says in a text run."""
+        line = {"phase": op.phase, "op": op.describe, "outcome": outcome, "detail": detail}
+        self.lines.append({**line, "report": list(report)} if report else line)
         if outcome == _OUTCOME_FAIL:
             self.errors += 1
 
@@ -2689,7 +2718,27 @@ def _unroute_changes(
 
 
 def _unroute_settings() -> "tuple[str, str]":
-    """Update only owned routing and permission values."""
+    """Update only owned routing and permission values, and clear unfinished copies."""
+    from . import install
+
+    file = install._settings_path()
+    lock = partial(install._claude_settings_lock, file)
+    copies = list(_parts.report(file, _parts.GENERAL, lock))
+    outcome, detail = _unroute_file()
+    if outcome == _OUTCOME_NOOP and any(deleted for deleted, _ in copies):
+        outcome = _OUTCOME_DONE
+    return outcome, "\n".join([detail, *(line for _, line in copies)])
+
+
+def _cannot_rewrite(settings_path: Path, raw: bytes) -> str:
+    """Why these Claude Code settings must stay as they are, or an empty text."""
+    text = raw.decode(json.detect_encoding(raw), "surrogatepass")
+    if problem := rewrite_problem(text):
+        return f"Claude Code {settings_path.name} still has the TokenPak settings: {problem}."
+    return ""
+
+
+def _unroute_file() -> "tuple[str, str]":
     from . import install
 
     settings_path = install._settings_path()
@@ -2755,6 +2804,8 @@ def _unroute_settings() -> "tuple[str, str]":
                 note = "; ".join(part for part in (note, mode_note) if part)
                 detail = f"already un-routed ({settings_path})"
                 return _OUTCOME_NOOP, f"{detail}; {note}" if note else detail
+            if problem := _cannot_rewrite(settings_path, expected_bytes):
+                return _OUTCOME_FAIL, problem
 
             for key, value in changes.items():
                 if value is _DELETE:
@@ -2815,24 +2866,28 @@ def _routing_status(*, evidence_out: Optional[dict[str, Any]] = None) -> "tuple[
         if evidence_out is not None:
             evidence_out["plan_error"] = str(exc)
         return "permission recovery incomplete", str(exc)
-    if changes or has_record:
+    if (changes or has_record) and raw_bytes is not None:
+        if problem := _cannot_rewrite(settings_path, raw_bytes):
+            if evidence_out is not None:
+                evidence_out["plan_error"] = problem
+            return "active → left unchanged", problem
         return "active → un-route", "; ".join(part for part in (note, mode_note) if part)
     return "not routed (idempotent)", "; ".join(part for part in (note, mode_note) if part)
 
 
-def _teardown_codex() -> "tuple[str, str]":
+def _teardown_codex(home: Path | None = None) -> "tuple[str, str]":
     """Reverse the Codex companion install via its own orchestrator.
 
     The orchestrator already retains user data (journal.db/budget.db) and is
-    idempotent. It prints its own report; we capture the return code.
+    idempotent. It prints its own report; we capture the return code. *home* is one more
+    Codex home than the one of this terminal.
     """
     try:
-        from ...companion.codex.uninstall import _MCP_NOT_CHECKED
-        from ...companion.codex.uninstall import _run_global as codex_uninstall
+        from ...companion.codex.uninstall import _MCP_NOT_CHECKED, _run_global, _run_home
     except Exception as exc:
         return _OUTCOME_NOOP, f"codex companion not present ({exc.__class__.__name__})"
     try:
-        rc = codex_uninstall()
+        rc = _run_global() if home is None else _run_home(home)
     except Exception as exc:
         return _OUTCOME_FAIL, f"codex teardown error: {exc}"
     if rc is None:
@@ -2842,12 +2897,22 @@ def _teardown_codex() -> "tuple[str, str]":
     return _OUTCOME_FAIL, f"codex teardown reported {rc} error(s)"
 
 
+def _codex_home_of_this_terminal() -> str:
+    """The home that the main Codex step cleans. ``CODEX_HOME`` does not always name it."""
+    try:
+        from ...companion.codex.uninstall import _home_of_this_terminal
+    except Exception:
+        return ""
+    home = _home_of_this_terminal()
+    return os.path.realpath(home) if home else ""
+
+
 def _teardown(companion: Companion) -> "tuple[str, str]":
     """Remove a companion with its own command, which keeps user data."""
     name = companion.name
     try:
         if not companion.installed():
-            return _OUTCOME_NOOP, f"{name} companion not present"
+            return _OUTCOME_NOOP, "\n".join([f"{name} companion not present", *companion.copies()])
         code = companion.remove()
     except Exception as exc:
         return _OUTCOME_FAIL, f"{name} teardown error: {exc}"
@@ -3072,13 +3137,119 @@ def _remove_path(target: Path) -> "tuple[str, str]":
     return (_OUTCOME_DONE, f"removed {target}") if found else (_OUTCOME_NOOP, f"absent ({target})")
 
 
+def _is_file(path: Path) -> bool:
+    """Whether *path* is a regular file: no folder, and no link."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def _remove_file(target: Path) -> "tuple[str, str]":
+    """Delete a file, or a database with its files. A folder with such a name stays."""
+    files = [target]
+    if _storage.database_of(target.name) == target.name:
+        files += [target.with_name(target.name + ending) for ending in _storage.SIDECARS]
+    try:
+        if os.path.lexists(target) and not _is_file(target):
+            raise OSError("it is no regular file")
+        files = list(filter(_is_file, files))
+        for file in files:
+            file.unlink(missing_ok=True)
+    except OSError as exc:
+        return _OUTCOME_FAIL, f"could not remove {target}: {exc}"
+    return (_OUTCOME_DONE, f"removed {target}") if files else (_OUTCOME_NOOP, f"absent ({target})")
+
+
+def _is_own_file(place: str, file: Path) -> bool:
+    """Whether *file*, in the folder *place* of the home, is one that TokenPak wrote."""
+    from ...proxy.upstream_retry import _is_windows_recovery_record as is_recovery_record
+
+    if not _OWN_FILES[place].fullmatch(file.name) or not _is_file(file):
+        return False
+    try:
+        return place != _RECOVERY or is_recovery_record(file)
+    except OSError:
+        return False
+
+
+def _remove_own_files(folder: Path) -> "tuple[str, str]":
+    """Delete the files of TokenPak in a folder of the home, and each folder that is empty then.
+
+    A file that a program holds, which Windows does not delete, keeps no other file.
+    """
+    home = folder.parent
+    found = _Purge()
+    _sort_folder(home, folder.name, found)
+    problems: list[str] = []
+    for path in found.own:
+        try:
+            if _is_file(path):
+                path.unlink(missing_ok=True)
+            else:
+                path.rmdir()
+        except OSError as exc:
+            problems.append(f"could not remove {path}: {exc}")
+    above = {up for path in found.own for up in path.parents if home in up.parents}
+    for empty in sorted(above, reverse=True):
+        with contextlib.suppress(OSError):  # Something else is in it.
+            empty.rmdir()
+    if problems:
+        return _OUTCOME_FAIL, "\n".join(problems)
+    if not found.own:
+        return _OUTCOME_NOOP, f"absent (our files in {folder})"
+    return _OUTCOME_DONE, f"removed our files in {folder}"
+
+
 # ---------------------------------------------------------------------------
 # Purge target enumeration (--hard)
 # ---------------------------------------------------------------------------
 
+# Files with provider keys. They go first, so that a stop in the middle leaves none.
+# A command that was ended while it wrote the first one leaves the second one, and
+# `home migrate` leaves the third one.
+_KEY_FILES = ("credentials.toml", "credentials.toml.tmp", "credentials.toml.legacy")
+
+# Folders in which files of the user can be too, with the names that TokenPak writes there.
+# The logs of `prove` and `test` hold whole prompts and answers. The name of a recovery record
+# is a general one, so its content must fit too.
+_RECOVERY = "recovery/upstream"
+_DAY = r"20[0-9]{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
+_OWN_FILES = {
+    # The first version of `prove` wrote ``_arm_a`` and ``_arm_b``.
+    "prove/logs": re.compile(r"prf_[0-9a-f]{8}_arm_(?:[1-9][0-9]*|[ab])\.log"),
+    "test/logs": re.compile(r"prf_[0-9a-f]{8}_[1-9][0-9]*\.log"),
+    "logs": re.compile(rf"proxy-{_DAY}\.log(?:\.{_DAY})?|errors-{_DAY}\.jsonl"),
+    "logs/archive": re.compile(rf"errors-{_DAY}\.jsonl\.gz"),
+    _RECOVERY: re.compile(r"[A-Za-z0-9._-]{1,128}\.json"),
+}
+
+# `home migrate` keeps the older files here, also requests that waited for an answer.
+# Each archive has the time of a run in its name. The user can put files into one.
+_COPIES = "backups"
+_COPY = re.compile(r"home-migrate-[0-9]{8}T[0-9]{6}Z(?:-[a-z0-9_]{8})*")
+
+# The folders of which only our files go.
+_SHARED = (_COPIES, *dict.fromkeys(place.split("/")[0] for place in _OWN_FILES))
+
+# The private Codex homes. The user can have settings and notes in them.
+_CODEX_HOMES = ("companion", "codex")
+
+_NOT_DELETED = "uninstall does not delete it; delete it yourself if you do not need it"
+_NOT_OURS = (
+    "TokenPak writes something else under this name; delete it yourself if you do not need it"
+)
+_LOCK = "it is empty and shows whether a proxy runs; delete it yourself when no proxy runs"
+_CODEX_COPY = (
+    "a Codex home in it can have content of yours; delete it yourself if you do not need it"
+)
+_OTHER_HOME = "it is another TokenPak home; uninstall deletes data only in the active home"
+_OUTSIDE = "it is outside the TokenPak home, where uninstall deletes nothing"
+
 # Top-level entries deleted under --hard. Anything not listed (notably the
 # companion/ subtree) is handled specially so user data survives.
 _HARD_PURGE_NAMES = (
+    "proxy-startup.log",
     "config.json",
     "config.yaml",
     "license.json",
@@ -3099,6 +3270,8 @@ _HARD_PURGE_NAMES = (
     "paks",
     "cards",
 )
+# These are folders. Each other name is of a file.
+_OWN_FOLDERS = frozenset(("cache", "dispatch", "pro", "templates", "paks", "cards"))
 
 # Copies and the lock that the configuration commands leave beside the file.
 _CONFIG_LEFTOVER = re.compile(r"config\.(?:yaml|json)\.(?:bak|migrated)\d*|\.config\.yaml\.lock")
@@ -3125,7 +3298,10 @@ _COMPANION_DATABASES = ("recall.db",)
 class _Purge:
     """What ``--hard`` deletes, the user data it keeps, and what else stays and why."""
 
-    delete: list[Path] = field(default_factory=list)
+    #: Each path with the function that deletes it.
+    delete: dict[Path, Callable[[Path], tuple[str, str]]] = field(default_factory=dict)
+    #: Our files in the folders in which the user can have files too.
+    own: list[Path] = field(default_factory=list)
     retained: list[Path] = field(default_factory=list)
     kept: list[tuple[Path, str]] = field(default_factory=list)
 
@@ -3140,17 +3316,24 @@ class _Purge:
         self.kept.append((path, reason))
         return False
 
-    def add(self, path: Path) -> None:
-        """Delete *path*, unless it is a link."""
-        if path not in self.delete and self.plain(path):
-            self.delete.append(path)
+    def add(self, path: Path, *, folder: bool = False) -> None:
+        """Delete the regular file, or the *folder*, that TokenPak writes at *path*.
+
+        A name alone proves nothing: each other thing with it stays, with the reason.
+        """
+        if not self.plain(path):
+            return
+        if path.is_dir() if folder else _is_file(path):
+            self.delete[path] = _remove_path if folder else _remove_file
+        else:
+            self.kept.append((path, _NOT_OURS))
 
     def add_unless_records(self, path: Path) -> None:
         """Delete *path*, unless it is a folder with records in it."""
         if _holds_records(path):
             self.kept.append((path, "records of your sessions or your budget are in it"))
-        else:
-            self.add(path)
+        elif self.plain(path):
+            self.delete[path] = _remove_path
 
     def add_database(self, file: Path, owned: Container[str]) -> bool:
         """Sort one file of a database. Return whether it is one.
@@ -3166,7 +3349,12 @@ class _Purge:
             self.kept.append((file, "TokenPak did not make this database"))
         elif name in (database, *(database + ending for ending in _storage.SIDECARS)):
             main = file.with_name(database)
-            self.add(main if os.path.lexists(main) else file)
+            if name == database or not os.path.lexists(main):
+                self.add(file)
+            elif not _is_file(file):
+                self.add(file)  # It stays, with the reason.
+            elif not _is_file(main):
+                self.kept.append((file, f"{database} stays"))
         else:
             self.kept.append((file, f"it is a copy of {database}"))
         return True
@@ -3219,30 +3407,59 @@ def _hard_targets(home: Path, keep_data: bool) -> _Purge:
     if keep_data:
         purge.retained.append(home)
         return purge
+    _sort_home(home, purge)
+    purge.kept += _elsewhere(home, [path for path, _ in purge.kept])
+    return purge
 
+
+def _sort_home(home: Path, purge: _Purge) -> None:
+    """Sort each file of a home, or of the archive that a migration made of one."""
     owned = _owned_databases()
+    for name in _KEY_FILES:
+        if os.path.lexists(home / name):
+            purge.add(home / name)
+    for name in _SHARED:
+        _sort_folder(home, name, purge)
+        if any(home / name in file.parents for file in purge.own):
+            purge.delete[home / name] = _remove_own_files
     for name in _HARD_PURGE_NAMES:
         if name not in owned and os.path.lexists(home / name):
-            purge.add(home / name)
+            purge.add(home / name, folder=name in _OWN_FOLDERS)
+    _sort_folder(home, _RUN, purge)
 
+    # The other steps handle these.
+    done = {*_KEY_FILES, *_SHARED, *_HARD_PURGE_NAMES, "companion", "proxy.pid", _RUN}
     for child in _children(home, purge):
         name = os.path.normcase(child.name)
         if _CONFIG_LEFTOVER.fullmatch(name):
             purge.add(child)
         elif _is_record(child.name):
             purge.retained.append(child)
-        else:
-            purge.add_database(child, owned)
+        elif not purge.add_database(child, owned) and name not in done:
+            purge.kept.append((child, _NOT_DELETED))
 
     companion = home / "companion"
     if not purge.plain(companion):
-        return purge
+        return
+    if os.path.lexists(companion) and not companion.is_dir():
+        purge.kept.append((companion, _NOT_OURS))
     for child in _children(companion, purge):
         name = child.name.casefold()
         if _is_record(name) or name == _CAPSULES:
             purge.retained.append(child)
         elif not purge.plain(child) or purge.add_database(child, _COMPANION_DATABASES):
             continue
+        elif name == "codex":
+            # One home that stays does not keep the others, so each is a target.
+            for path in _codex_homes(home):
+                purge.add_unless_records(path)
+            for folder, files in _CODEX_HOME_FOLDERS.items():
+                if _storage.is_link(child / folder):
+                    continue  # ``_codex_homes`` has the link. The files are not ours to delete.
+                for file in (child / folder / name for name in files):
+                    if file.is_file():
+                        purge.add(file)
+            purge.add_unless_records(child)
         elif name == _RUN and _has_entries(child / _WAITING_LINES):
             purge.retained.append(child / _WAITING_LINES)
             for entry in _children(child, purge):
@@ -3252,7 +3469,142 @@ def _hard_targets(home: Path, keep_data: bool) -> _Purge:
                     purge.add_unless_records(entry)
         else:
             purge.add_unless_records(child)
-    return purge
+
+
+def _sort_folder(home: Path, place: str, purge: _Purge) -> None:
+    """Sort a folder of the home in which files of TokenPak and of the user can be."""
+    folder = home / place
+    if not os.path.lexists(folder) or not purge.plain(folder):
+        return
+    if not folder.is_dir():
+        purge.kept.append((folder, _NOT_OURS))
+        return
+    for child in _children(folder, purge):
+        inner = f"{place}/{child.name}"
+        if inner in _OWN_FILES:
+            _sort_folder(home, inner, purge)
+        elif place in _OWN_FILES and _is_own_file(place, child):
+            purge.own.append(child)
+        elif not purge.plain(child):
+            continue
+        elif place == _COPIES and _COPY.fullmatch(child.name) and child.is_dir():
+            _sort_archive(child, purge)
+        else:
+            is_lock = inner == "run/proxy.lock" and _is_file(child)
+            purge.kept.append((child, _LOCK if is_lock else _NOT_DELETED))
+
+
+def _sort_archive(folder: Path, purge: _Purge) -> None:
+    """Sort the archive of a migration, whose files are copies of files in a home.
+
+    The rules of the home decide here too. A folder never goes with what is in it, because
+    the user can have put a file there: only what a migration writes goes, file by file.
+    """
+    rules = _Purge()
+    _sort_home(folder, rules)
+    goes = {path for path, remove in rules.delete.items() if remove is not _remove_own_files}
+    goes.update(rules.own)
+    stays = dict(rules.kept)
+    codex = folder.joinpath(*_CODEX_HOMES)
+    if _has_entries(codex):
+        stays.setdefault(codex, _CODEX_COPY)
+    waiting = [folder]
+    while waiting:
+        path = waiting.pop()
+        if path in rules.retained:
+            purge.retained.append(path)
+        elif path in stays:
+            purge.kept.append((path, stays[path]))
+        elif not purge.plain(path):
+            continue
+        elif path.is_dir():
+            if _has_entries(path):
+                waiting += reversed(_children(path, purge))
+            else:
+                purge.own.append(path)
+        else:
+            main = _main_file(path)
+            if _is_archived(main.relative_to(folder)) and _is_file(path):
+                if not goes.isdisjoint((path, main, *path.parents)):
+                    purge.own.append(path)
+                    continue
+            purge.kept.append((path, _NOT_DELETED))
+
+
+def _main_file(file: Path) -> Path:
+    """The database for a file that SQLite keeps beside it, and *file* for each other one."""
+    name = _storage.database_of(file.name)
+    beside = name is not None and file.name in [name + ending for ending in _storage.SIDECARS]
+    return file.with_name(name) if name and beside else file
+
+
+def _is_archived(place: Path) -> bool:
+    """Whether a migration can write a file at *place* in its archive.
+
+    It keeps there what it changes: a database, a list of lines, the configuration and an
+    older ``.legacy`` file.
+    """
+    from ... import _paths
+    from .home_migrate import _LEGACY_SUFFIX, _SQLITE_SUFFIXES
+
+    if place.parts[0].removesuffix(_LEGACY_SUFFIX) not in _paths.product_state_names():
+        return False
+    endings = (_LEGACY_SUFFIX, ".jsonl", *_SQLITE_SUFFIXES)
+    return place == Path(_paths.CONFIG_CANONICAL) or place.name.endswith(endings)
+
+
+def _elsewhere(home: Path, named: Iterable[Path]) -> Iterator[tuple[Path, str]]:
+    """Data of TokenPak that is not in *home*, and in no *named* place. No uninstall deletes it."""
+    from ... import _paths
+    from ...proxy._retention_policy import build_retention_redaction_policy
+
+    def real(path: Path) -> str:
+        return _norm_client_path(Path(os.path.realpath(path)))
+
+    places: list[tuple[Path, str]] = []
+    if not os.environ.get(_paths.ENV_VAR, "").strip():  # A chosen home stands alone.
+        homes = (_paths.canonical_home(), _paths.legacy_home())
+        places += [
+            (other, _OTHER_HOME)
+            for other in homes
+            if _has_entries(other) and real(other) != real(home)
+        ]
+    with contextlib.suppress(Exception):  # Settings that cannot be read stop no uninstall.
+        places += [
+            (Path(store["location"]), _OUTSIDE)
+            for store in build_retention_redaction_policy()["stores"]
+            if store["in_active_home"] is False and store["exists"] is not False
+        ]
+    seen = list(map(_norm_client_path, named))
+    for path, reason in places:
+        spellings = {_norm_client_path(path), real(path)}
+        if not any(f"{one}{os.sep}".startswith(f"{n}{os.sep}") for one in spellings for n in seen):
+            seen.extend(spellings)
+            yield path, reason
+
+
+def _codex_homes(home: Path) -> list[Path]:
+    """Each Codex home in TokenPak's folder, as they are on the disk now.
+
+    No record and no variable names all of them. What TokenPak did not make there is in the
+    list too, because it needs the same protection.
+    """
+    root = home / "companion" / "codex"
+    found: list[Path] = []
+    for folder, own in (
+        (root, tuple(_CODEX_HOME_FOLDERS)),
+        *((root / name, files) for name, files in _CODEX_HOME_FOLDERS.items()),
+    ):
+        try:
+            if _storage.is_link(folder):
+                found.append(folder)
+            else:
+                found.extend(entry for entry in sorted(folder.iterdir()) if entry.name not in own)
+        except FileNotFoundError:
+            continue
+        except OSError:  # It is a file, or nobody knows what is in it.
+            found.append(folder)
+    return found
 
 
 def _has_entries(folder: Path) -> bool:
@@ -3292,9 +3644,143 @@ def _protected_harness_path(path: Path | None, home: Path, state: dict[str, Any]
     companion = home / "companion"
     if path in {companion, companion / "harnesses", companion / "ownership"}:
         return True
+    # A copy of these records can be in the archives of a migration.
+    if path.parent == home and path.name == _COPIES:
+        return True
     norm = _norm_client_path(path)
     prefix = norm if norm.endswith(os.sep) else norm + os.sep
     return any(p == norm or p.startswith(prefix) for p in state["protected_targets"])
+
+
+def _recorded_files(adapters: Iterable[str], manifest_dir: Path) -> set[Path]:
+    """The client files that the records of ``--default on`` name. Nothing is changed.
+
+    A record of Codex names only AGENTS.md. TokenPak writes two more files beside it.
+    """
+    from tokenpak.core.harness import list_preserved_harness_entries, revert_adapter_state
+
+    preserved = list_preserved_harness_entries(manifest_dir=manifest_dir)
+    found = {(name, Path(raw)) for name, raw in preserved}
+    for name in adapters:
+        with contextlib.suppress(Exception):  # The step of this record reports it.
+            preview = revert_adapter_state(name, manifest_dir=manifest_dir, dry_run=True)
+            found.update((name, outcome.target) for outcome in preview.outcomes)
+    files = {target for _, target in found}
+    for name, target in found:
+        if name == "codex":
+            files.update(map(target.with_name, _CODEX_FILES))
+    return files
+
+
+def _name_copies(files: Iterable[Path]) -> tuple[str, str]:
+    """Clear the unfinished copies of the recorded *files*, and name each that stays."""
+    from tokenpak.core.atomic_config_io import locked
+
+    copies: list[tuple[bool, str]] = []
+    for file in sorted(files):
+        copies.extend(_parts.report(file, _parts.older(file), partial(locked, file)))
+    done = any(deleted for deleted, _ in copies)
+    return _OUTCOME_DONE if done else _OUTCOME_SKIP, "\n".join(line for _, line in copies)
+
+
+def _active_codex_files() -> list[Path]:
+    """Our files in the folder that ``CODEX_HOME`` names, which can be in TokenPak's home."""
+    folder = os.environ.get("CODEX_HOME", "").strip()
+    return [Path(os.path.expanduser(folder), name) for name in _CODEX_FILES] if folder else []
+
+
+def _is_in(path: Path, folder: Path) -> bool:
+    place, root = (os.path.normcase(os.path.realpath(item)) for item in (path, folder))
+    return place == root or place.startswith(root + os.sep)
+
+
+def _has_only_our_settings(config: bytes) -> bool:
+    """Whether the text of a ``config.toml`` is what stays there of TokenPak after a removal."""
+    import tomllib
+
+    try:
+        text = config.decode("utf-8").removeprefix("\ufeff")
+        settings = tomllib.loads(text)
+    except ValueError:
+        return False
+    return "#" not in text and settings.items() <= _OUR_CODEX_SETTINGS.items()
+
+
+def _content_of_user(path: Path, home: Path | None = None) -> Path | None:
+    """The first file in *path* that is not proven to be of TokenPak and has content.
+
+    When ``--hard`` deletes, the entries of TokenPak are gone from the files of the client.
+    """
+    try:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            # A private home has a link to the login of the user, not the login.
+            return None if home and path == home / "auth.json" else path
+        if stat.S_ISREG(info.st_mode):
+            if info.st_size > 65536:
+                return path
+            data = path.read_bytes()
+            ours = path.name == "config.toml" and _has_only_our_settings(data)
+            return None if ours or not data.strip() else path
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return path
+        entries = sorted(path.iterdir())
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return path  # Nobody knows what is in it.
+    for entry in entries:
+        if home is None and _OWN_IN_CODEX_HOME.fullmatch(entry.name):
+            continue
+        if found := _content_of_user(entry, home or path):
+            return found
+    return None
+
+
+def _reason_to_keep(path: Path | None, files: Iterable[Path], home: Path) -> str:
+    """Why *path* must stay, or an empty text. *files* are the client files that TokenPak knows.
+
+    The folder of such a file is a home of that client, and so is each Codex home in *home*. The
+    client and the user write more files there, so one file with content protects the home. A
+    copy that the removal only names does too, also if it is empty.
+    """
+    if path is None:
+        return ""
+    homes = [place for place in _codex_homes(home) if path in (place, *place.parents)]
+    for place in homes:
+        if found := _content_of_user(place):
+            return _KEEP_CONTENT.format(found)
+    for file in sorted(files):
+        for place in map(Path, map(os.path.realpath, (file.parent, file))):
+            if _is_in(place, path) and (found := _content_of_user(place)):
+                return _KEEP_CONTENT.format(found)
+    for file in sorted({*files, *(place / name for place in homes for name in _CODEX_FILES)}):
+        for place in (file, Path(os.path.realpath(file))):
+            for copy in _parts.named(place, f"{_parts.older(place)}|{_parts.OWN}"):
+                if _is_in(copy, path):
+                    return _KEEP_COPY.format(copy)
+    return ""
+
+
+def _harness_problem_stops(op: Op, state: dict[str, Any]) -> bool:
+    """Whether an open harness problem stops this soft step.
+
+    The bundled Codex adapter writes only a file of Codex, so the other clients go on. A
+    plug-in can write the file of any client. While a problem is open, the proxy stays. A private
+    home of Codex goes on if each such file is only preserved, and none of them is in it.
+    """
+    if op.phase != "soft" or op.harness_op:
+        return False
+    if state.get("list_failed") or state["protected_adapters"] - {"codex"}:
+        return True
+    if "codex" not in state["protected_adapters"] or op.client not in ("", "codex"):
+        return False
+    home = op.codex_home
+    if home is None or state.get("failed"):
+        return True
+    return any(_is_in(Path(target), home) for target in state["protected_targets"])
 
 
 def _build_plan(
@@ -3314,6 +3800,8 @@ def _build_plan(
             "protected_adapters": set(),
             "has_preserved": False,
         }
+    client_files: set[Path] = harness_state.setdefault("client_files", set())
+    client_files.update(_active_codex_files())
 
     # Ask before anything is changed or stopped, so Ctrl+C leaves all as it was.
     # These two files have no other step here.
@@ -3337,36 +3825,54 @@ def _build_plan(
     try:
         from tokenpak.core.harness import (
             _PRESERVED_RECOVERY,
+            _open_harness_entries,
+            _sentence_left,
             list_applied_harness_adapters,
-            list_preserved_harness_entries,
             revert_adapter_state,
         )
 
-        _applied_harnesses = list_applied_harness_adapters(manifest_dir=_manifest_dir)
-        _prior_preserved_entries = list_preserved_harness_entries(manifest_dir=_manifest_dir)
+        _unreadable: dict[str, Any] = {}
+        _applied_harnesses = list_applied_harness_adapters(
+            manifest_dir=_manifest_dir, unreadable=_unreadable
+        )
+        _prior_preserved_entries, _solved = _open_harness_entries(manifest_dir=_manifest_dir)
+        # The revert of a solved entry only clears its marker.
+        _applied_harnesses += tuple(
+            n for n in _solved if n not in {*_applied_harnesses, *_unreadable}
+        )
         if _prior_preserved_entries:
             harness_state["has_preserved"] = True
             for _p_adp, _pt in _prior_preserved_entries:
                 harness_state["protected_targets"].add(_norm_client_path(Path(_pt)))
+                harness_state["protected_adapters"].add(_p_adp.lower())
             _preserved_summary = "; ".join(f"{a}:{t}" for a, t in _prior_preserved_entries)
+            _sentences = {_sentence_left(a, Path(t)) for a, t in _prior_preserved_entries}
+            _recovery = " ".join([*sorted(_sentences - {""}), _PRESERVED_RECOVERY])
 
             def _report_prior_preserved(_msg: str = _preserved_summary) -> tuple[str, str]:
                 return (
                     _OUTCOME_INCOMPLETE,
-                    f"Rollback incomplete for preserved client files ({_msg}). {_PRESERVED_RECOVERY}",
+                    f"Rollback incomplete for preserved client files ({_msg}). {_recovery}",
                 )
 
             ops.append(
                 Op(
                     describe="Check preserved harness --default on client files",
                     run=_report_prior_preserved,
-                    plan_detail=f"Preserved {_preserved_summary}. {_PRESERVED_RECOVERY}",
+                    plan_detail=f"Preserved {_preserved_summary}. {_recovery}",
                     phase="soft",
                     harness_op=True,
                 )
             )
     except Exception as _list_exc:
-        _list_err = f"{type(_list_exc).__name__}: {_list_exc}"
+        harness_state["list_failed"] = True
+        _list_errors, _applied_harnesses = [_list_exc], ()
+    else:
+        harness_state["protected_adapters"].update(name.lower() for name in _unreadable)
+        harness_state["failed"] = bool(_unreadable)
+        _list_errors = list(_unreadable.values())
+    for _list_error in _list_errors:
+        _list_err = f"{type(_list_error).__name__}: {_list_error}"
 
         def _report_harness_list_failure(_err: str = _list_err) -> tuple[str, str]:
             return (_OUTCOME_FAIL, f"failed to list harness --default on manifests: {_err}")
@@ -3379,7 +3885,7 @@ def _build_plan(
                 harness_op=True,
             )
         )
-    else:
+    if not harness_state.get("list_failed"):
         for _adapter_name in _applied_harnesses:
 
             def _revert_harness(
@@ -3390,11 +3896,13 @@ def _build_plan(
                 try:
                     res = revert_adapter_state(_name, manifest_dir=_mdir)
                 except Exception as exc:
+                    _state["failed"] = True
                     _state["protected_adapters"].add(_name.lower())
                     return (_OUTCOME_FAIL, f"{_name}: {exc}")
                 if not res.outcomes:
                     return (_OUTCOME_NOOP, f"{_name}: no recorded edits")
                 parts: list[str] = []
+                client_files.update(o.target for o in res.outcomes)
                 for o in res.outcomes:
                     if o.status in ("preserved", "failed"):
                         _state["protected_targets"].add(_norm_client_path(o.target))
@@ -3408,6 +3916,7 @@ def _build_plan(
                 if res.warnings:
                     summary += f" ({len(res.warnings)} warning(s))"
                 if any(o.status == "failed" for o in res.outcomes):
+                    _state["failed"] = True
                     return (_OUTCOME_FAIL, summary)
                 if any(o.status == "preserved" for o in res.outcomes):
                     return (_OUTCOME_INCOMPLETE, f"Rollback incomplete. {summary}")
@@ -3422,6 +3931,22 @@ def _build_plan(
                 )
             )
 
+        # The files can be in another home than the one of this terminal, and a problem with a
+        # record stops the steps of its client. So these copies have a step of their own.
+        recorded = _recorded_files(_applied_harnesses, _manifest_dir)
+        client_files.update(recorded)
+        copies = [c for f in recorded for c in _parts.named(f, f"{_parts.older(f)}|{_parts.OWN}")]
+        if copies:
+            ops.append(
+                Op(
+                    describe="Check the unfinished copies beside recorded client files",
+                    run=partial(_name_copies, recorded),
+                    phase="soft",
+                    plan_detail="\n".join(map(str, sorted(copies))),
+                    harness_op=True,
+                )
+            )
+
     claude_evidence: dict[str, Any] = harness_state.setdefault("claude_evidence", {})
     routed_note, routed_detail = _routing_status(evidence_out=claude_evidence)
     ops.append(
@@ -3429,17 +3954,49 @@ def _build_plan(
             describe=f"Un-route Claude Code settings.json [{routed_note}]",
             run=_unroute_settings,
             phase="soft",
+            client="claude-code",
             plan_detail=routed_detail,
         )
     )
+    this = _codex_home_of_this_terminal() if hard and not keep_data else ""
+    private = Path(this) if os.path.isdir(this) and _is_in(Path(this), home) else None
     ops.append(
         Op(
             describe="Reverse Codex companion install (retains journal/budget/capsules)",
-            run=_teardown_codex,
+            # The home with a preserved file can need the global skills.
+            run=lambda: (
+                _teardown_codex(private)
+                if private and harness_state["has_preserved"]
+                else _teardown_codex()
+            ),
             phase="soft",
+            client="codex",
+            codex_home=private,
             prints=True,
         )
     )
+    if hard and not keep_data:
+        # A Codex home in TokenPak's folder stays if it has content of the user. Then our
+        # entries must go, also when this terminal uses another home.
+        homes = {file.parent for file in client_files if file.name == "AGENTS.md"}
+        for place in _codex_homes(home):
+            if not _storage.is_link(place) and any(
+                (place / name).is_file() for name in _CODEX_FILES
+            ):
+                homes.add(place)
+        for codex_home in sorted(homes):
+            if codex_home.is_dir() and _is_in(codex_home, home):
+                if os.path.realpath(codex_home) != this:
+                    ops.append(
+                        Op(
+                            describe=f"Reverse Codex companion install in {codex_home}",
+                            run=partial(_teardown_codex, codex_home),
+                            phase="soft",
+                            client="codex",
+                            codex_home=codex_home,
+                            prints=True,
+                        )
+                    )
     for companion in teardowns:
         ops.append(
             Op(
@@ -3448,6 +4005,7 @@ def _build_plan(
                 ),
                 run=partial(_teardown, companion),
                 phase="soft",
+                client=companion.name,
                 prints=True,
             )
         )
@@ -3474,7 +4032,7 @@ def _build_plan(
                     phase="check",
                 )
             )
-            for target in to_delete:
+            for target, remove in to_delete.items():
                 if _protected_harness_path(target, home, harness_state):
                     ops.append(
                         Op(
@@ -3485,11 +4043,13 @@ def _build_plan(
                         )
                     )
                     continue
+                what = "our files in " if remove is _remove_own_files else ""
                 ops.append(
                     Op(
-                        describe=f"Delete {target}",
-                        run=partial(_remove_path, target),
+                        describe=f"Delete {what}{target}",
+                        run=partial(remove, target),
                         phase="hard",
+                        plan_detail=_reason_to_keep(target, client_files, home),
                         target_path=target,
                     )
                 )
@@ -3528,10 +4088,10 @@ def _confirm_hard(
 ) -> bool:
     """Show every path that will be deleted + the package step, require explicit y."""
     print(_c("⚠️  HARD uninstall — this will permanently delete:", _YELLOW))
-    deletes = [op.describe for op in ops if op.phase == "hard"]
+    deletes = [op for op in ops if op.phase == "hard"]
     if deletes:
-        for line in deletes:
-            print(f"    {line}")
+        for op in deletes:
+            print(f"    {op.describe}" + (f": {op.plan_detail}" if op.plan_detail else ""))
     else:
         print("    (no state files found to delete)")
     if retained:
@@ -3681,9 +4241,10 @@ def _choose_mode() -> "Optional[str]":
     print("      `tokenpak gemini --install-only`.")
     print()
     print(f"  {_c('[2] Remove stored state', _YELLOW)} — un-route, then delete")
-    print("      stored state including your configuration, caches, local")
-    print("      databases, saved Paks, templates, cards and license, and")
-    print("      offer to remove the package.")
+    print("      stored state including your configuration, provider keys,")
+    print("      caches, logs, local databases, copies of a home migration,")
+    print("      saved Paks, templates, cards and license, and offer to")
+    print("      remove the package.")
     print("      Your session journal, budget history and capsules are KEPT.")
     print()
     print("  [q] Cancel")
@@ -3733,9 +4294,9 @@ def run_uninstall(
         if not interactive:
             _emit_error(
                 "specify --soft (un-route; keeps everything) or --hard (also "
-                "delete stored state including config, caches, databases, saved "
-                "Paks, templates, cards and license; keeps the session journal, "
-                "budget history and capsules)",
+                "delete stored state including config, provider keys, caches, logs, "
+                "databases, copies of a home migration, saved Paks, templates, cards "
+                "and license; keeps the session journal, budget history and capsules)",
                 output_json,
             )
             return 2
@@ -3801,8 +4362,7 @@ def run_uninstall(
         for op in ops:
             if (
                 harness_state["has_preserved"]
-                and op.phase == "soft"
-                and not op.harness_op
+                and _harness_problem_stops(op, harness_state)
                 and op.advise is None
                 # A failed Claude recovery preflight stays visible in the preview.
                 and not (op.run is _unroute_settings and claude_plan_error)
@@ -3843,6 +4403,7 @@ def run_uninstall(
     # skip ALL earlier harness teardowns and every downstream destructive op.
     claude_recovery_failed = bool((harness_state.get("claude_evidence") or {}).get("plan_error"))
     for op in ops:
+        report: list[str] = []
         if harness_state.get("stopped"):
             outcome, detail = _OUTCOME_SKIP, "skipped: you stopped the uninstall"
         elif op.advise and (claude_recovery_failed or harness_state["has_preserved"]):
@@ -3900,10 +4461,8 @@ def run_uninstall(
                 "until recovery state is repaired"
             )
         elif (
-            (harness_list_failed or harness_revert_failed or harness_state["has_preserved"])
-            and op.phase == "soft"
-            and not op.harness_op
-        ):
+            harness_list_failed or harness_revert_failed or harness_state["has_preserved"]
+        ) and _harness_problem_stops(op, harness_state):
             outcome = _OUTCOME_SKIP
             if op.run is _stop_proxy:
                 detail = (
@@ -3955,6 +4514,10 @@ def run_uninstall(
             )
         elif op.phase == "hard" and _protected_harness_path(op.target_path, home, harness_state):
             outcome, detail = _OUTCOME_SKIP, _KEEP_RECOVERY
+        elif op.phase == "hard" and (
+            reason := _reason_to_keep(op.target_path, harness_state.get("client_files", ()), home)
+        ):
+            outcome, detail = _OUTCOME_SKIP, reason
         elif op.run is _unroute_settings:
             token = _PLANNED_CLAUDE_EVIDENCE.set(harness_state.get("claude_evidence") or None)
             try:
@@ -3962,7 +4525,7 @@ def run_uninstall(
             finally:
                 _PLANNED_CLAUDE_EVIDENCE.reset(token)
         elif output_json and op.prints:
-            outcome, detail = _silenced(op.run)
+            outcome, detail, report = _silenced(op.run)
         else:
             outcome, detail = op.run()
         if op.run in (_stop_proxy, _check_no_proxy) and outcome == _OUTCOME_FAIL:
@@ -3977,7 +4540,7 @@ def run_uninstall(
             # Preserve the existing receipt format and distinguish this from an I/O
             # failure above so the existing protected-target checks still run.
             outcome = _OUTCOME_FAIL
-        receipt.record(op, outcome, detail)
+        receipt.record(op, outcome, detail, report)
 
     # ── Package removal LAST (after all home purging) ───────────────────────
     if package:
@@ -4003,18 +4566,32 @@ def run_uninstall(
     return _finish(receipt, output_json, dry=False)
 
 
-def _silenced(fn: Callable[[], "tuple[str, str]"]) -> "tuple[str, str]":
-    """Run *fn* without its output, which keeps ``--json`` clean. Errors go to stderr."""
-    import contextlib
+def _silenced(fn: Callable[[], "tuple[str, str]"]) -> "tuple[str, str, list[str]]":
+    """Run *fn* without its output, which keeps ``--json`` clean, and return its lines too.
+
+    The receipt has each of them, so it says as much as the text report. The files that stay
+    are also in the detail, and errors go to stderr. What the step itself writes to stderr goes
+    there too: a step that stops early says the reason only there.
+    """
     import io
 
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        result = fn()
-    for line in buf.getvalue().splitlines():
-        if line.lstrip().startswith("[!!]"):  # The reason of an error is in no receipt.
-            print(line.strip(), file=sys.stderr)
-    return result
+    buf, said, errors = io.StringIO(), io.StringIO(), sys.stderr
+
+    class Both(io.StringIO):
+        def write(self, text: str) -> int:
+            print(text, end="", file=errors)
+            said.write(text)
+            return buf.write(text)
+
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(Both()):
+        outcome, detail = fn()
+    report = [line.strip() for line in buf.getvalue().split("\n") if line.strip()]
+    for line in report:
+        if line.startswith("[!!]") and line not in map(str.strip, said.getvalue().split("\n")):
+            print(line, file=sys.stderr)
+        elif line.startswith("[--] left "):
+            detail += "\n" + line.removeprefix("[--] ")
+    return outcome, detail, report
 
 
 def _finish(receipt: Receipt, output_json: bool, *, dry: bool) -> int:

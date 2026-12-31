@@ -14,7 +14,7 @@ foundation pieces P-EXEC-01 orchestrates:
 * the **Run Ledger** (the per-station run record is committed *only after* its
   schema-valid output is written — acceptance criterion 4).
 
-The worker "thinking" call goes through TIP via the injected :class:`WorkerLLM`
+The worker "thinking" call goes through TPK via the injected :class:`WorkerLLM`
 boundary (mirroring the FrontDock ``TipClient`` / Reviewer ``ReviewerLLM``
 pattern): **no provider SDK is imported here**, and tests inject a deterministic
 mock. The runner runs a **bounded loop** per a resolved
@@ -22,14 +22,14 @@ mock. The runner runs a **bounded loop** per a resolved
 (precedence resolved by :mod:`.loop_policy`), stopping on the EXACT
 ``stop_when`` set.
 
-Spend Guard inheritance: the per-station token budget flows through TIP. The
+Spend Guard inheritance: the per-station token budget flows through TPK. The
 runner models the live Spend-Guard cap as an injected callable
 (:class:`SpendGuard`) so it is deterministic in tests; a hard-stop mid-station
 surfaces as a ``station_failure`` with ``reason=spend_guard_exceeded`` (the
 FulfillmentLine runner turns that into a :class:`DispatchDecision`).
 
 Cancellation: a cancel token checked before each iteration propagates as
-the ``cancel_requested`` stop condition; a TIP result that arrives *after* a
+the ``cancel_requested`` stop condition; a TPK result that arrives *after* a
 cancel is captured as a :class:`LateResult` with ``effects_applied=false`` and no
 effects are applied.
 """
@@ -80,7 +80,7 @@ SPEND_GUARD_EXCEEDED_REASON = "spend_guard_exceeded"
 
 
 # ---------------------------------------------------------------------------
-# Injected boundaries (TIP worker call, Spend Guard, cancellation)
+# Injected boundaries (TPK worker call, Spend Guard, cancellation)
 # ---------------------------------------------------------------------------
 
 
@@ -100,7 +100,7 @@ class WorkerToolRequest:
 
 @dataclass(frozen=True)
 class WorkerTurn:
-    """One TIP worker "thinking" turn (the injected :class:`WorkerLLM` output).
+    """One TPK worker "thinking" turn (the injected :class:`WorkerLLM` output).
 
     A turn either:
 
@@ -125,10 +125,10 @@ class WorkerTurn:
 
 @runtime_checkable
 class WorkerLLM(Protocol):
-    """Injected TIP worker boundary — routes through TIP at runtime.
+    """Injected TPK worker boundary — routes through TPK at runtime.
 
     Mirrors the FrontDock ``TipClient`` / Reviewer ``ReviewerLLM`` contracts: in
-    production this is the TIP worker invocation (Spend Guard enforced); in tests
+    production this is the TPK worker invocation (Spend Guard enforced); in tests
     it is a deterministic mock. **No provider SDK is imported or called by this
     module.** :meth:`run_turn` is called once per loop iteration with the
     composed prompt, the assembled context bundle, and the tool outputs from the
@@ -149,7 +149,7 @@ class WorkerLLM(Protocol):
 
 # A Spend-Guard cap source: returns the remaining token budget for the station.
 # A return value <= 0 means the cap is exhausted (hard stop). Modeled as a
-# callable so it is deterministic in tests and the live cap can flow from TIP.
+# callable so it is deterministic in tests and the live cap can flow from TPK.
 SpendGuard = Callable[[], int]
 
 
@@ -157,7 +157,7 @@ def unlimited_spend_guard() -> int:
     """A non-binding Spend Guard cap (effectively unlimited).
 
     Default when the runner is constructed without a Spend Guard: the per-station
-    token budget is not enforced locally (TIP enforces it at runtime). Tests
+    token budget is not enforced locally (TPK enforces it at runtime). Tests
     inject a binding cap to exercise the hard-stop path.
     """
 
@@ -198,7 +198,7 @@ class StationRunOutcome:
     """The result of running one station (returned by :meth:`StationRunner.run`).
 
     Carries the committed :class:`DispatchStationRun`, the stop condition
-    that ended the loop, any :class:`LateResult` captured on a post-cancel TIP
+    that ended the loop, any :class:`LateResult` captured on a post-cancel TPK
     result, the ids of effects recorded during the run, and a failure reason
     (set only on a failed run — e.g. :data:`SPEND_GUARD_EXCEEDED_REASON`).
     """
@@ -226,7 +226,7 @@ class StationRunOutcome:
 class StationRunner:
     """Runs one route station's bounded loop.
 
-    Construct with the injected :class:`WorkerLLM` (the TIP boundary), a
+    Construct with the injected :class:`WorkerLLM` (the TPK boundary), a
     :class:`ContextProvider`, a :class:`RunLedger`, and optional Spend Guard /
     cancel token. Call :meth:`run` with the run id, the manifest, the route
     station, the bound worker (+ overlay), and the autonomy mode.
@@ -410,7 +410,7 @@ class StationRunner:
                 status = StationRunStatus.FAILED
                 break
 
-            # --- one worker "thinking" turn through TIP ----------------------
+            # --- one worker "thinking" turn through TPK ----------------------
             iteration += 1
             turn = self._worker_llm.run_turn(
                 prompt=prompt,
@@ -425,7 +425,7 @@ class StationRunner:
             # the guard owns the running token total and reports the
             # remaining cap, which the NEXT iteration's pre-turn check reads. The
             # turn reports its spend (``turn.tokens_used``) for that bookkeeping;
-            # the runner does not enforce the cap itself — TIP / the guard does.
+            # the runner does not enforce the cap itself — TPK / the guard does.
 
             # --- if the turn arrived after a cancel, capture a LateResult ----
             # (defensive: covers an adapter that does not support hard-kill, so
@@ -645,9 +645,9 @@ class StationRunner:
         station_run_id: str,
         turn: WorkerTurn,
     ) -> LateResult:
-        """Capture a post-cancel TIP result as a LateResult (effects_applied=False).
+        """Capture a post-cancel TPK result as a LateResult (effects_applied=False).
 
-        A TIP output that arrives after cancellation is recorded
+        A TPK output that arrives after cancellation is recorded
         as a :class:`LateResult` with ``effects_applied=false`` and NO effects are
         applied. ``recovery_allowed`` is False (v0.1-alpha is inspect-only).
         """

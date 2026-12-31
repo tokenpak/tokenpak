@@ -199,7 +199,7 @@ tokenpak protocol conformance
 
 ## 5. Protocol capability inspection
 
-TokenPak Protocol (`TPK-1.0`, formerly TIP) is the open contract layer that
+TokenPak Protocol (`TPK-1.0`) is the open contract layer that
 adapter providers and platform integrations declare against. List
 every capability label this install knows about:
 
@@ -218,7 +218,7 @@ tokenpak protocol validate tip.compression.v1
 
 Expected: `✅ tip.compression.v1 — valid TokenPak Protocol capability label`.
 
-Validate a JSON file against a TIP schema:
+Validate a JSON file against a TPK schema:
 
 ```bash
 echo '["tip.compression.v1"]' > /tmp/caps.json

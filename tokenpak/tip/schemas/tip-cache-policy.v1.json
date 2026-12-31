@@ -1,8 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://docs.tokenpak.ai/schemas/tip/tip-cache-policy-v1.json",
-  "title": "TIP Cache Policy",
-  "description": "Per-request cache behavior contract for the TIP optimization pipeline.",
+  "title": "TPK Cache Policy",
+  "description": "Per-request cache behavior contract for the TPK optimization pipeline.",
   "type": "object",
   "properties": {
     "enabled": {

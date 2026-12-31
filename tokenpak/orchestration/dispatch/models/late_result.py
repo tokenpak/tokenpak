@@ -10,7 +10,7 @@ from .common import DispatchBaseModel
 
 
 class LateResult(DispatchBaseModel):
-    """A TIP result that arrived after cancellation.
+    """A TPK result that arrived after cancellation.
 
     ``effects_applied`` is always ``False`` in v0.1-alpha (late effects are
     never applied); ``recovery_allowed`` gates the inspect-only path

@@ -27,6 +27,7 @@ def invoke(method, data, status=200):
         send_response=statuses.append,
         send_header=headers.__setitem__,
         end_headers=lambda: None,
+        _reroute_subagent=lambda: "",
     )
     method(req)
     body = req.wfile.getvalue()

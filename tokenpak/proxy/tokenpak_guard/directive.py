@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import islice
+from json import decoder, scanner
 from typing import Any, Callable, Optional
 
 from tokenpak.core import shared_json
@@ -177,8 +179,26 @@ def parse_directive(text: str) -> tuple[Optional[ProtocolDirective], str]:
     return directive, remainder
 
 
-#: An object of the request, one of its fields, and the new text of that field.
-_Change = tuple[dict[str, Any], str, str]
+#: An object of the request, one of its fields, the new text of that field, and the position
+#: of what goes away.
+_Change = tuple[dict[str, Any], str, str, int]
+
+
+def _read(text: str, stopped: bool = False) -> tuple[Optional[ProtocolDirective], str, int]:
+    """The directive of a text, the text without it, and its position.
+
+    Behind background information only ``cancel`` counts here. ``read_turn`` reads the limits
+    and estimates there, and an approval does not count. With ``stopped``, when the message has
+    a cancel, which approves nothing, each directive there is read.
+    """
+    from .intent import human_start
+
+    directive, rest = parse_directive(text)
+    if directive is None and (start := human_start(text)):
+        found, words = parse_directive(text[start:])
+        if found is not None and (stopped or found.cancel):
+            return found, text[:start] + words, start
+    return directive, rest, 0
 
 
 def _in_blocks(content: list, start: int) -> tuple[Optional[ProtocolDirective], list[_Change]]:
@@ -188,17 +208,27 @@ def _in_blocks(content: list, start: int) -> tuple[Optional[ProtocolDirective], 
     block, last = human_block(content, start), human_block(content, start or 1)
     if block is None:
         return None, []
-    directive, rest = parse_directive(str(block["text"]))
-    changes: list[_Change] = [(block, "text", rest)]
+    directive, rest, behind = _read(str(block["text"]))
+    changes: list[_Change] = [(block, "text", rest, behind)]
     if last is not None and last is not block:
         # "[TPK: cancel]" approves nothing. So it also counts as the last text of any message.
-        stop, text = parse_directive(str(last["text"]))
+        stop, rest, at = _read(str(last["text"]))
         if stop is not None and stop.cancel:
-            if directive and stop.max_cost_usd is None and stop.max_tokens is None:
+            if directive is None:
+                directive, first, behind = _read(str(block["text"]), stopped=True)
+                changes = [(block, "text", first, behind)]
+            hidden = bool(at or behind)
+            if directive and (hidden or stop.max_cost_usd is None and stop.max_tokens is None):
                 # It ends a hold, and it does not lift the limit of the message.
-                stop.max_cost_usd, stop.max_tokens = directive.max_cost_usd, directive.max_tokens
+                for name in ("max_cost_usd", "max_tokens"):
+                    limits = (getattr(directive, name), getattr(stop, name))
+                    setattr(stop, name, min((n for n in limits if n is not None), default=None))
+                # Behind background information it also lifts no estimate, and no cancel without
+                # words in front of it: with ``bare`` nothing is sent.
+                quiet = directive.estimate_only or directive.cancel and directive.bare
+                stop.bare = stop.bare or hidden and quiet
             directive = stop
-            changes.append((last, "text", text))
+            changes.append((last, "text", rest, at))
     return directive, changes
 
 
@@ -210,8 +240,8 @@ def _find_directive(
     for field in ("messages", "input"):
         history = view.get(field)
         if field == "input" and isinstance(history, str):
-            directive, rest = parse_directive(history)
-            return directive, [(request, "input", rest)]
+            directive, rest, at = _read(history)
+            return directive, [(request, "input", rest, at)]
         # A client can send its complete history. A directive in an earlier
         # question is not for this request.
         for message in reversed(history) if isinstance(history, list) else ():
@@ -219,14 +249,117 @@ def _find_directive(
                 continue
             content = message.get("content")
             if isinstance(content, str):
-                directive, rest = parse_directive(content)
-                return directive, [(message, "content", rest)]
+                directive, rest, at = _read(content)
+                return directive, [(message, "content", rest, at)]
             if isinstance(content, list):
                 directive, changes = _in_blocks(content, start)
                 if directive is not None:
                     return directive, changes
             break
     return None, []
+
+
+class _Located(str):
+    """A string of a request, with the position of its JSON text."""
+
+    begin = 0  # behind the first quotation mark
+
+
+class _Object(dict[str, Any]):
+    """An object of a request, with the position of its JSON text."""
+
+    begin = end = 0
+
+
+#: A part of the request text that goes away. True for an object of a list, which goes
+#: away together with its comma.
+_Place = tuple[int, int, bool]
+
+#: The JSON text of one character.
+_CHARACTER_RE = re.compile(
+    r"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\.|.", re.DOTALL
+)
+_COMMA_RE = re.compile(r"[ \t\r\n]*,[ \t\r\n]*")
+
+
+def _load(text: str) -> Any:
+    """``json.loads(text)``, with the positions when this version of Python can give them."""
+    from tokenpak.proxy.prompt_builder import _reject_duplicate_json_keys
+
+    def string(source: str, begin: int, strict: bool = True) -> tuple[_Located, int]:
+        value, end = decoder.scanstring(source, begin, strict)  # type: ignore[attr-defined]
+        found = _Located(value)
+        found.begin = begin
+        return found, end
+
+    try:
+        reader: Any = json.JSONDecoder(
+            object_pairs_hook=lambda pairs: _Object(_reject_duplicate_json_keys(pairs))
+        )
+        read_object = reader.parse_object
+
+        def located(state: tuple[str, int], *rest: Any) -> tuple[Any, int]:
+            found, end = read_object(state, *rest)
+            found.begin, found.end = state[1] - 1, end
+            return found, end
+
+        reader.parse_string, reader.parse_object = string, located
+        reader.scan_once = scanner.py_make_scanner(reader)  # type: ignore[attr-defined]
+        return reader.decode(text)
+    except Exception:  # Also when the reader of another Python version has other parts.
+        return json.loads(text)
+
+
+def _characters(text: str, value: Any, start: int, count: int) -> list[_Place]:
+    """The place of ``value[start : start + count]``. Empty when it is not known."""
+    if not isinstance(value, _Located) or count <= 0:
+        return []
+    begin = end = value.begin
+    characters = islice(_CHARACTER_RE.finditer(text, value.begin), start + count)
+    for number, found in enumerate(characters, 1):
+        end = found.end()
+        if number == start:
+            begin = end
+    return [(begin, end, False)]
+
+
+def _object(value: Any) -> list[_Place]:
+    """The place of an object in a list. Empty when it is not known."""
+    return [(value.begin, value.end, True)] if isinstance(value, _Object) else []
+
+
+def _remove(text: str, own: dict[str, Any], places: list[_Place]) -> bytes:
+    """Write *own*, the request that ``_load`` read from *text*, without what went away.
+
+    This cuts the *places* out of *text*, so the rest keeps its bytes: numbers,
+    escapes and spaces. It writes the whole request again, as JSON output does, for
+    a key that comes twice, for very deep nesting, and for a number without a finite
+    value (the later checks refuse its ``Infinity``).
+    """
+    outer: list[_Place] = []
+    for place in sorted(places, key=lambda place: (place[0], -place[1])):
+        if not outer or place[0] >= outer[-1][1]:  # Not inside an object that goes away.
+            outer.append(place)
+    kept: list[str] = []
+    rest = len(text)
+    for begin, end, item in reversed(outer):
+        if item and (comma := _COMMA_RE.match(text, end, rest)):
+            end = comma.end()
+        elif item:
+            before = begin
+            while text[before - 1] in " \t\r\n":
+                before -= 1
+            begin = before - 1 if text[before - 1] == "," else begin
+        kept.append(text[end:rest])
+        rest = begin
+    kept.append(text[:rest])
+    cut = "".join(reversed(kept))
+    written = json.dumps(own)
+    try:
+        same = json.dumps(json.loads(cut), allow_nan=False) == written
+    except (ValueError, RecursionError):
+        same = False
+    return (cut if same else written).encode("utf-8")
 
 
 def parse_and_strip_directive(
@@ -259,11 +392,14 @@ def parse_and_strip_directive(
         return None, body
 
     # Other code reads the same parsed body, so the directive leaves a copy.
-    own = json.loads(body.decode("utf-8", errors="replace"))
+    text = body.decode("utf-8", errors="replace")
+    own = _load(text)
     directive, changes = _find_directive(own, start)
-    for holder, field, text in changes:
-        holder[field] = text
-    return directive, json.dumps(own).encode("utf-8")
+    places: list[_Place] = []
+    for holder, field, rest, at in changes:
+        places += _characters(text, holder[field], at, len(holder[field]) - len(rest))
+        holder[field] = rest
+    return directive, _remove(text, own, places)
 
 
 def _directive_identity(d: ProtocolDirective) -> tuple[Any, ...]:
@@ -304,7 +440,9 @@ def _strip_expected_merged_directive(
     if not body or json.detect_encoding(body) != "utf-8":
         return None
     try:
-        own = json.loads(body.decode("utf-8"), parse_constant=_reject_non_finite_constant)
+        request = body.decode("utf-8")
+        json.loads(request, parse_constant=_reject_non_finite_constant)
+        own = _load(request)
     except Exception:
         return None
     if not isinstance(own, dict):
@@ -390,9 +528,12 @@ def _strip_expected_merged_directive(
     # the latest user turn (for example mid-text in another block after collapse).
     if expected_raw_lower and any(expected_raw_lower in txt.lower() for txt in remaining_texts):
         return None
-    target_holder[target_field] = target_rest
     try:
-        serialized = json.dumps(own, allow_nan=False).encode("utf-8")
+        json.dumps(own, allow_nan=False)
+        old = target_holder[target_field]
+        places = _characters(request, old, 0, len(old) - len(target_rest))
+        target_holder[target_field] = target_rest
+        serialized = _remove(request, own, places)
     except (TypeError, ValueError):
         return None
     return serialized if serialized != body else None

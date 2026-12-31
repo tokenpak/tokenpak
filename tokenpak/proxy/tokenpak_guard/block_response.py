@@ -114,9 +114,10 @@ def _describe_input(
     msg = response.get("message")
     if not isinstance(msg, str):
         return
+    # Each part starts a new line, because the message can end with the line of a reply.
     if prior_count is not None:
         msg += (
-            f" The provider counted {prior_count:,} input tokens for the matching earlier request."
+            f"\nThe provider counted {prior_count:,} input tokens for the matching earlier request."
         )
     if encrypted:
         msg += _describe_encrypted(encrypted, response, decision)
@@ -128,7 +129,7 @@ def _describe_input(
     allowance_unit = "token" if allowance == 1 else "tokens"
     allowance_verb = "is" if allowance == 1 else "are"
     msg += (
-        f" Estimated input is {base:,} {base_unit} before the allowance."
+        f"\nEstimated input is {base:,} {base_unit} before the allowance."
         f" {allowance:,} {allowance_unit} {allowance_verb} an allowance for files, images,"
         " thought signatures or other input of uncertain size."
         " A file ID or URL alone gives no verified token count."
@@ -154,7 +155,7 @@ def _describe_input(
 def _describe_encrypted(encrypted: int, response: dict, decision: PreflightDecision | None) -> str:
     """What the estimate of encrypted reasoning did to this answer."""
     text = (
-        f" The estimate has {encrypted:,} tokens for encrypted reasoning, taken from its length."
+        f"\nThe estimate has {encrypted:,} tokens for encrypted reasoning, taken from its length."
         " The real number is most often lower."
     )
     reason = response.get("reason")
@@ -180,9 +181,11 @@ def block(
     """Describe a block, offering approval only when it can release the request."""
     risk = decision.risk
     message = (
-        "TokenPakGuard blocked this request before provider send. "
-        "Reply 'yes' to proceed, 'no' to cancel, or prepend "
-        "'[TPK: allow=once]' to bypass."
+        "TokenPakGuard blocked this request before provider send.\n"
+        "Reply 'yes' to send it once.\n"
+        "Reply 'no' to cancel it.\n"
+        "Reply '[TPK: allow=once]' to send it once.\n"
+        "While the hold is open, words after the directive are not sent."
         if decision.requires_approval
         else "TokenPakGuard blocked this request before provider send. "
         "The configured limit cannot be overridden by approval. "
@@ -199,9 +202,9 @@ def block(
         )
     if decision.reason == "tip_dollar_limit_unavailable":
         message += (
-            " The directive has a limit in dollars, and this setup counts only tokens"
-            " (accounting_basis: provider_tokens). Use max=Nk_tokens, or reply 'yes' to send"
-            " the request without the limit."
+            "\nThe directive has a limit in dollars, and this setup counts only tokens"
+            " (accounting_basis: provider_tokens). Use max=Nk_tokens for a limit. A 'yes' sends"
+            " the request without one."
         )
     payload = {
         "error": {
@@ -445,13 +448,21 @@ def cancelled(pending: PendingRequest | None) -> bytes:
     return _json_output.dumps(payload).encode()
 
 
-def reprompt(pending: PendingRequest) -> bytes:
+def reprompt(pending: PendingRequest, *, not_approved: bool = False) -> bytes:
     """Ambiguous reply — re-prompt user."""
+    unread = "Could not parse approval intent.\n"
+    if not_approved:
+        unread = (
+            "An approval at a refused tool call, or while the agent works, does not count. "
+            "Send it as a message of its own.\n"
+        )
     payload = {
         "error": {
             "type": ERR_REPROMPT,
-            "message": "Could not parse approval intent. Reply yes or no. "
-            "If you changed the question, reply no and send it again.",
+            "message": f"{unread}"
+            "Reply 'yes' to send the held request once.\n"
+            "Reply 'no' to cancel it.\n"
+            "If you changed the question, cancel first and send it again.",
             "pending_id": pending.pending_id,
             "approval_prompt": "Proceed? Yes / No",
             "retryable": True,

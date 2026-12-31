@@ -19,6 +19,8 @@ Operational definitions are deliberately small and hand-checkable:
 * token burn is normalized input plus output for each turn;
 * context growth is ``max(0, C[t] - C[t-1])``;
 * EWMA alpha is 0.5, and burn slope changes only beyond a 5% tolerance;
+* the state is that of the main conversation: a request that is marked as one of
+  a sub-agent counts only in the totals and against the caps on the spend;
 * runway is the minimum whole-turn distance to every active measurable
   TokenPakGuard/configured constraint.  A known hard stop always wins.
 """
@@ -31,7 +33,7 @@ import os
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as datetime_time
-from typing import TYPE_CHECKING, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Mapping, NamedTuple, Sequence
 
 if TYPE_CHECKING:
     from tokenpak.proxy.time_forecast_calibration import PublishedTimeCellEvidence
@@ -97,6 +99,17 @@ class _SessionForecastDataError(ValueError):
 class _Turn:
     row: _SessionLedgerRow
     at: datetime
+
+
+class _Measured(NamedTuple):
+    """Requests in their order, and what they show."""
+
+    turns: Sequence[_Turn]
+    costs: Sequence[float] | None
+    state: SessionState
+    contexts: list[float] | None
+    token_burns: list[float] | None
+    cache_burns: list[float] | None
 
 
 @dataclass(frozen=True)
@@ -658,19 +671,20 @@ def _rolling_value(usage: Mapping[str, object], key: str) -> float:
 
 
 def _resolve_runway(
-    turns: Sequence[_Turn],
-    state: SessionState,
-    cost: CostValue,
-    cost_series: Sequence[float] | None,
-    contexts: Sequence[float] | None,
-    token_burns: Sequence[float] | None,
-    cache_burns: Sequence[float] | None,
+    session: _Measured,
+    lead: _Measured,
     *,
     as_of: datetime,
     config: SpendGuardConfig,
     monitor_db_path: str | None,
     rolling_usage: object,
 ) -> Runway:
+    """The turns until the first limit.
+
+    A limit for one request is compared with *lead*, the main conversation. A cap on the
+    spend counts the requests of all agents, so it uses *session*.
+    """
+    turns, cost_series, state, _, token_burns, cache_burns = session
     if not turns:
         return Runway(
             status=RunwayStatus.UNAVAILABLE,
@@ -691,23 +705,26 @@ def _resolve_runway(
     candidates: list[_RunwayCandidate] = []
     unavailable: list[str] = []
     learning: list[str] = []
-    context_current = contexts[-1] if contexts else None
-    context_growth_value = state.context_growth_ewma.value
+    # What is unknown about a main conversation beside sub-agents hides no cap that is reached.
+    lead_unavailable: list[str] = unavailable if lead is session else []
+    context_current = lead.contexts[-1] if lead.contexts else None
+    context_growth_value = lead.state.context_growth_ewma.value
     context_growth = (
         float(context_growth_value)
-        if state.context_growth_ewma.state is ValueState.OBSERVED
+        if lead.state.context_growth_ewma.state is ValueState.OBSERVED
         and context_growth_value is not None
         else None
     )
-    token_current = token_burns[-1] if token_burns else None
+    own_burns = lead.token_burns
+    token_current = own_burns[-1] if own_burns else None
     token_growth = (
         _ewma(
             [
-                max(0.0, token_burns[index] - token_burns[index - 1])
-                for index in range(1, len(token_burns))
+                max(0.0, own_burns[index] - own_burns[index - 1])
+                for index in range(1, len(own_burns))
             ]
         )
-        if token_burns is not None and len(token_burns) >= 2
+        if own_burns is not None and len(own_burns) >= 2
         else None
     )
     token_burn_value = state.burn_tokens_per_turn.value
@@ -724,8 +741,8 @@ def _resolve_runway(
         and usd_burn_value is not None
         else None
     )
-    latest_cost = cost_series[-1] if cost_series else None
-    model = _text(turns[-1].row.model)
+    latest_cost = lead.costs[-1] if lead.costs else None
+    model = _text(lead.turns[-1].row.model)
     model_context = get_model_max_context(model or None)
 
     def add(
@@ -747,7 +764,7 @@ def _resolve_runway(
         soft = model_context * config.default_context_window_percent / 100.0
         hard = model_context * config.hard_stop_context_window_percent / 100.0
         if context_current is None:
-            unavailable.append("context measurement is unavailable")
+            lead_unavailable.append("context measurement is unavailable")
         elif context_current >= hard:
             candidates.append(
                 _RunwayCandidate(0, BindingConstraint.CONTEXT_HARD, 0, hard_stop=True)
@@ -771,7 +788,7 @@ def _resolve_runway(
     fixed_hard = fixed_hard or 0
     if fixed_soft is not None or fixed_hard > 0:
         if token_current is None:
-            unavailable.append("fallback request-token measurement is unavailable")
+            lead_unavailable.append("fallback request-token measurement is unavailable")
         elif token_current >= fixed_hard > 0:
             candidates.append(
                 _RunwayCandidate(0, BindingConstraint.CONTEXT_HARD, 1, hard_stop=True)
@@ -802,17 +819,9 @@ def _resolve_runway(
     per_request_cost_constraints = any(
         value > 0 for value in (config.hard_block_cost_usd, config.block_cost_usd)
     )
-    cost_constraints = any(
-        value > 0
-        for value in (
-            config.hard_block_cost_usd,
-            config.block_cost_usd,
-            config.session_block_cost_usd,
-        )
-    )
-    if cost_constraints and (latest_cost is None or usd_burn is None):
-        unavailable.append("active dollar guard lacks complete fresh pricing")
-    elif latest_cost is not None and usd_burn is not None:
+    no_prices = "active dollar guard lacks complete fresh pricing"
+    # The limits for one request need only the requests and prices of the lead.
+    if latest_cost is not None and len(lead.turns) > 1:
         per_request_cost_is_binding = False
         if config.hard_block_cost_usd > 0 and latest_cost >= config.hard_block_cost_usd:
             candidates.append(_RunwayCandidate(0, BindingConstraint.BUDGET, 2, hard_stop=True))
@@ -822,7 +831,12 @@ def _resolve_runway(
             per_request_cost_is_binding = True
         if per_request_cost_constraints and not per_request_cost_is_binding:
             learning.append("per-request dollar runway needs a measured request-cost growth series")
-        if config.session_block_cost_usd > 0 and cost_series is not None:
+    elif per_request_cost_constraints:
+        lead_unavailable.append(no_prices)
+    if config.session_block_cost_usd > 0:
+        if cost_series is None or usd_burn is None:
+            unavailable.append(no_prices)
+        else:
             cutoff = as_of - timedelta(seconds=config.session_window_seconds)
             window_cost = sum(
                 turn_cost for turn, turn_cost in zip(turns, cost_series) if turn.at >= cutoff
@@ -991,6 +1005,14 @@ def _resolve_runway(
             binding_constraint=winner.binding,
             guard_state=GuardState.SOFT_BLOCK,
             reason="an active soft-block constraint is already binding",
+        )
+    if lead_unavailable:
+        return Runway(
+            status=RunwayStatus.UNAVAILABLE,
+            turns=None,
+            binding_constraint=BindingConstraint.UNKNOWN,
+            guard_state=GuardState.UNKNOWN,
+            reason="; ".join(dict.fromkeys(lead_unavailable)),
         )
     if learning:
         return Runway(
@@ -1222,21 +1244,25 @@ def _build_session_economics(
             as_of=as_of,
             rate_provenance=rate_provenance,
         )
-        state, contexts, token_burns, cache_burns = _state_values(
-            turns,
-            as_of=as_of,
-            cost=cost,
-            cost_series=cost_series,
-        )
+
+        def measured(own: Sequence[_Turn], costs: Sequence[float] | None) -> _Measured:
+            # The contract has a dollar burn only beside a cost of the whole session.
+            shown = None if cost_series is None else costs
+            values = _state_values(own, as_of=as_of, cost=cost, cost_series=shown)
+            return _Measured(own, costs, *values)
+
+        # A sub-agent has its own context and cache. If its requests are marked, they count
+        # in the totals and not in the state, unless the session has no others.
+        whole = lead = measured(turns, cost_series)
+        own = [turn for turn in turns if turn.row.is_subagent != 1]
+        if 0 < len(own) < len(turns):
+            _, costs = _cost_value(own, as_of=as_of, rate_provenance=rate_provenance)
+            lead = measured(own, costs)
+        state = lead.state
         config = spend_guard_config or load_config()
         runway = _resolve_runway(
-            turns,
-            state,
-            cost,
-            cost_series,
-            contexts,
-            token_burns,
-            cache_burns,
+            whole,
+            lead,
             as_of=as_of,
             config=config,
             monitor_db_path=monitor_db_path,

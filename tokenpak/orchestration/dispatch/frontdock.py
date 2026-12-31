@@ -20,10 +20,10 @@ Design contracts:
 * **Deterministic path works with NO LLM.** Intent detection runs a fixed
   keyword/heuristic battery first; when that resolves a confident intent, no LLM
   call is made. The LLM is strictly a *fallback* for ambiguous intent / judgment.
-* **LLM calls go through TIP. No direct provider calls.** The dispatch runtime /
-  TIP wiring is unbuilt, so this module defines a thin injectable boundary — the
+* **LLM calls go through TPK. No direct provider calls.** The dispatch runtime /
+  TPK wiring is unbuilt, so this module defines a thin injectable boundary — the
   :class:`TipClient` ``Protocol`` — and takes it as a constructor dependency. In
-  production that is the real TIP client (wired by P-RUNTIME-01 / P-EXEC-01); in
+  production that is the real TPK client (wired by P-RUNTIME-01 / P-EXEC-01); in
   tests it is a deterministic mock. **This module imports / calls no provider
   SDK.** Passing ``None`` for the client is legal: the deterministic path is fully
   functional without an LLM, and an ambiguous request with no client falls back
@@ -240,20 +240,20 @@ class UnknownRiskFlagError(ValueError):
 
 
 # ---------------------------------------------------------------------------
-# Injectable LLM boundary (routes through TIP at runtime; NO provider SDK here)
+# Injectable LLM boundary (routes through TPK at runtime; NO provider SDK here)
 # ---------------------------------------------------------------------------
 
 
 @runtime_checkable
 class TipClient(Protocol):
-    """Injected LLM boundary for FrontDock — routes through TIP at runtime.
+    """Injected LLM boundary for FrontDock — routes through TPK at runtime.
 
     The Front Dock is deterministic-first; this client is consulted **only** when
     the rule battery cannot confidently resolve an intent. In production the
-    concrete binding is the TIP client (wired by P-RUNTIME-01 / P-EXEC-01); in
+    concrete binding is the TPK client (wired by P-RUNTIME-01 / P-EXEC-01); in
     tests it is a deterministic mock. **No real provider SDK is imported or called
     by this module** — all LLM access goes through this contract, which itself
-    goes through TIP (and therefore Spend Guard) at runtime.
+    goes through TPK (and therefore Spend Guard) at runtime.
 
     A conforming client implements at least :meth:`classify_intent`; the optional
     :meth:`complete` method is reserved for future judgment calls (assumption
@@ -278,7 +278,7 @@ class IntentResolution:
     """Result of intent detection: the intent plus how it was resolved.
 
     ``source`` is ``"deterministic"`` when the rule battery resolved it (no LLM
-    call), ``"llm"`` when the injected TIP client was consulted, or
+    call), ``"llm"`` when the injected TPK client was consulted, or
     ``"unknown"`` when neither could resolve a confident intent.
     """
 
@@ -424,7 +424,7 @@ class FrontDock:
 
     Deterministic-first: :meth:`intake` resolves intent by rules and only consults
     the injected :class:`TipClient` when the rules cannot. It is **not a worker**:
-    it produces records, never executes them. Construct with an optional TIP
+    it produces records, never executes them. Construct with an optional TPK
     client (``None`` is legal — the deterministic path needs no LLM; an ambiguous
     request with no client resolves to ``unknown`` rather than calling a provider).
     """
@@ -439,7 +439,7 @@ class FrontDock:
 
         Deterministic rules run first. If they resolve a confident intent, the
         injected client is **never** called (the LLM is strictly a fallback). If
-        the rules are ambiguous (no keyword signal) and a TIP client is present,
+        the rules are ambiguous (no keyword signal) and a TPK client is present,
         exactly one ``classify_intent`` call is made; its answer is validated
         against :data:`KNOWN_INTENTS` (an out-of-vocabulary answer falls back to
         ``unknown``). With no client, ambiguity resolves to ``unknown`` — never a
@@ -453,7 +453,7 @@ class FrontDock:
         if self._tip is None:
             return IntentResolution(intent=INTENT_UNKNOWN, source="unknown")
 
-        # Ambiguous + client present → exactly one LLM fallback call (via TIP).
+        # Ambiguous + client present → exactly one LLM fallback call (via TPK).
         candidates = [
             INTENT_CODE_TASK,
             INTENT_DOC_TASK,

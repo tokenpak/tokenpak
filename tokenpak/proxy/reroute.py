@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TIP Session Reroute — automatic continue-vs-cold-start forecasting and circuit breaker.
+"""TPK Session Reroute — automatic continue-vs-cold-start forecasting and circuit breaker.
 
 Evaluates whether continuing an active coding-agent session (with warm, expired, or
 cold prompt cache) is cheaper or more expensive than cold-starting a fresh session
-seeded with a compact TIP Handoff Pak.
+seeded with a compact TPK Handoff Pak.
 
 Core economics:
   - Continuing a warm cached session still pays ``cache_read_rate`` on the entire
@@ -12,17 +12,19 @@ Core economics:
     ``cache_write_rate`` (1.25x or more) rewrite penalty on the entire stale history.
   - Pivoting off-topic drags irrelevant history into every cached read while
     degrading answer quality; cold-starting drops stale history to ~0–250 tokens
-    (or a compact TIP Handoff Pak for on-topic continuation).
+    (or a compact TPK Handoff Pak for on-topic continuation).
 
 Modes (mirrors TokenPakGuard):
   - ``off``: disabled.
   - ``advise`` (default): evaluates every request with zero upstream calls,
-    emits ``X-TokenPak-Reroute*`` headers, and writes a ready-to-use TIP Handoff
+    emits ``X-TokenPak-Reroute*`` headers, and writes a ready-to-use TPK Handoff
     Pak whenever cold-starting wins — never blocks.
   - ``enforce``: pauses before upstream send with HTTP 402
     (``error.type = "tokenpak_reroute_recommended"``) carrying the exact cost
-    comparison, break-even turns, and ready-to-paste TIP Handoff Pak; callers
+    comparison, break-even turns, and ready-to-paste TPK Handoff Pak; callers
     can continue anyway with ``[TPK: reroute=skip]`` or ``[TPK: allow=once]``.
+    Nobody can answer in a sub-agent, so text there skips no pause. With
+    ``reroute.subagents: advise`` its requests go on and the advice is recorded.
 """
 
 from __future__ import annotations
@@ -46,7 +48,7 @@ from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Union, c
 from tokenpak import _json_output, _paths
 from tokenpak.core._handoff_mode import HandoffMode, resolve_handoff_mode
 from tokenpak.core._ledger_time import request_epoch
-from tokenpak.core._reroute_mode import resolve_reroute_mode
+from tokenpak.core._reroute_mode import resolve_reroute_mode, resolve_subagent_mode
 from tokenpak.proxy._handoff_check import (
     OMITTED_REASON,
     HandoffOmitted,
@@ -294,6 +296,8 @@ class RerouteConfig:
     write_handoff_pak: bool = True
     handoff_dir: str = ""
     handoff: HandoffMode = HandoffMode()
+    #: ``advise``: ``enforce`` does not pause a sub-agent, it only records the recommendation.
+    subagents: str = "enforce"
 
     def resolved_handoff_dir(self) -> Path:
         """The folder of the checked files. Versions up to 1.37.0 wrote into the one above."""
@@ -327,10 +331,14 @@ def _saved_section(name: str, config_path: Optional[Union[str, Path]] = None) ->
     return dict(section) if isinstance(section, dict) else {}
 
 
-def _unknown_mode_warning() -> str:
-    """What to say if the configured mode is not a known one, or ``""``."""
-    _, name, problem = resolve_reroute_mode(_saved_section("reroute").get("mode"), os.environ)
-    return f"{name}: {problem}" if problem else ""
+def _unknown_mode_warnings() -> list[str]:
+    """What to say about each configured mode that is not a known one."""
+    saved = _saved_section("reroute")
+    found = (
+        resolve_reroute_mode(saved.get("mode"), os.environ),
+        resolve_subagent_mode(saved.get("subagents"), os.environ),
+    )
+    return [f"{name}: {problem}" for _, name, problem in found if problem]
 
 
 def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> RerouteConfig:
@@ -395,6 +403,7 @@ def load_reroute_config(config_path: Optional[Union[str, Path]] = None) -> Rerou
             os.environ.get("TOKENPAK_REROUTE_HANDOFF_DIR", raw.get("handoff_dir", "")) or ""
         ),
         handoff=resolve_handoff_mode(raw, os.environ, reroute_on=enabled and mode != "off"),
+        subagents=resolve_subagent_mode(raw.get("subagents"), os.environ)[0],
     )
 
 
@@ -580,10 +589,10 @@ def _turn_directives(body: Mapping[str, Any], *, start: int = 0) -> list[Any]:
 
 
 def has_reroute_skip_directive(body: Mapping[str, Any], *, start: int = 0) -> bool:
-    """Return True if the latest user turn starts with ``[TIP: reroute=skip]`` / ``allow=once``.
+    """Return True if the latest user turn starts with ``[TPK: reroute=skip]`` / ``allow=once``.
 
     Reads Messages and Chat ``messages`` and Responses ``input`` (a string or a list of
-    items), the same turns the TokenPakGuard TIP header parser strips the directive from.
+    items), the same turns the TokenPakGuard TPK header parser strips the directive from.
     When ``start > 0``, inspects only the raw reply slice starting at ``start``.
     """
     return any(
@@ -771,6 +780,23 @@ def _decompose(
     return counts["system"], counts["history"], counts["current"], markers, marked
 
 
+def _provider_keeps_history(body: Mapping[str, Any]) -> bool:
+    """Whether earlier messages are at the provider, so that the request does not show their size.
+
+    The item that a Responses request refers to can also come without a type. A compaction item
+    is different: it brings its content. The row before it has the size that the compaction
+    removed. A stored prompt or a cached document is no conversation.
+    """
+    return bool(body.get("previous_response_id") or body.get("conversation")) or any(
+        isinstance(item, Mapping)
+        and (
+            item.get("type") == "item_reference"
+            or (item.get("type") is None and bool(item.get("id")) and "role" not in item)
+        )
+        for item in request_messages(body)
+    )
+
+
 def decompose_request_tokens(
     body: Mapping[str, Any], *, count: Optional[Callable[[str], int]] = None
 ) -> tuple[int, int, int, bool]:
@@ -860,6 +886,9 @@ def _read_session_cache_context(
     Returns ``(inferred_cache_state, seconds_since_last_turn, last_input_tokens,
     last_model, observed_cache_lifetime)``. Every model has its own cache, and a
     request that used none (a title, a short prompt) says nothing about it.
+
+    The rows of sub-agents have the same session. One with their mark does not count, unless
+    the session has no other.
     """
     nothing = None, None, None, None, None
     if not db_path or not session_id:
@@ -883,11 +912,14 @@ def _read_session_cache_context(
         conn.row_factory = sqlite3.Row
         now = now_epoch if now_epoch is not None else time.time()
 
+        lead = " AND is_subagent IS NOT 1" if "is_subagent" in cols else ""
+
         def latest(condition: str, *values: str) -> Optional[sqlite3.Row]:
             row: Optional[sqlite3.Row] = conn.execute(
                 _history_select(cols, reroute=True)
                 + " WHERE session_id = ?"
                 + _answered(cols)
+                + lead
                 + condition
                 + " ORDER BY id DESC LIMIT 1",
                 (session_id, *values),
@@ -901,6 +933,9 @@ def _read_session_cache_context(
             return max(0.0, now - epoch) if epoch is not None else None
 
         row = latest("")
+        if row is None and lead:
+            lead = ""  # Each row is of a sub-agent.
+            row = latest("")
         if row is None:
             return nothing
         last_in = (_count(row["input_tokens"]) or 0) if "input_tokens" in cols else None
@@ -964,7 +999,7 @@ def _usd(tokens: float, rate_per_mtok: float) -> float:
 
 
 # ---------------------------------------------------------------------------
-# TIP-1.x Handoff Pak generation for cold starts
+# TPK-1.x Handoff Pak generation for cold starts
 # ---------------------------------------------------------------------------
 
 
@@ -982,15 +1017,16 @@ def build_reroute_handoff_pak(
     model: str,
     topic_drift: TopicDriftResult,
     tokens_shed: int,
-    savings_usd: float,
+    savings_usd: Optional[float],
     max_summary_chars: int = 2400,
     request_text: Optional[str] = None,
     request_findings: Any = None,
 ) -> tuple[dict[str, Any], str]:
-    """Build a local-only TIP-1.x ``handoff`` Pak and concise seed prompt for cold-starting.
+    """Build a local-only TPK-1.x ``handoff`` Pak and concise seed prompt for cold-starting.
 
     Raises ``HandoffOmitted`` if the request or the finished handoff holds a credential.
     *request_text* is the JSON as it came in: it also has directives and repeated fields.
+    *savings_usd* is ``None`` without a forecast, and the handoff then says so.
     """
     _check_request(body, request_text, request_findings)
     pak, seed = _handoff_parts(
@@ -1006,7 +1042,7 @@ def _handoff_parts(
     model: str,
     topic_drift: TopicDriftResult,
     tokens_shed: int,
-    savings_usd: float,
+    savings_usd: Optional[float],
     max_summary_chars: int = 2400,
 ) -> tuple[dict[str, Any], str]:
     from tokenpak.protocol.pak import (
@@ -1038,13 +1074,16 @@ def _handoff_parts(
     pivot = topic_drift.label == "topic_pivot"
     if pivot:
         header = [
-            "# Fresh Session Seed (TIP Handoff — Topic Pivot)",
+            "# Fresh Session Seed (TPK Handoff — Topic Pivot)",
             f"Prior session history ({tokens_shed:,} stale tokens) was dropped on topic pivot.",
         ]
     else:
+        saving = (
+            "savings not estimated" if savings_usd is None else f"est. savings ${savings_usd:.4f}"
+        )
         header = [
-            "# TIP Session Handoff Pak",
-            f"Carried over from session `{session_id or 'local'}` (shed {tokens_shed:,} raw history tokens, est. savings ${savings_usd:.4f}).",
+            "# TPK Session Handoff Pak",
+            f"Carried over from session `{session_id or 'local'}` (shed {tokens_shed:,} raw history tokens, {saving}).",
         ]
     listed = ""
     for name in (drift["new_files"] if pivot else sorted(seed.files))[:12]:
@@ -1099,8 +1138,6 @@ def _handoff_parts(
             int(seed_meta["follow_ups_omitted"]) + rendered_follow_ups_omitted
         )
     seed_meta["request_truncated"] = bool(request_truncated)
-    if seed.status == "selected" and seed.objective and seed.objective not in seed_prompt:
-        seed_meta["objective_shortened"] = True
     if seed.candidates and any(cand not in seed_prompt for cand in seed.candidates):
         seed_meta["candidates_shortened"] = True
     pak_dict["reroute_metadata"] = {
@@ -1108,9 +1145,9 @@ def _handoff_parts(
         "model": model,
         "topic_drift": drift,
         "referenced_files": sorted(seed.files),
-        "next_task": seed.next_task,
+        "next_task": "",  # The user chooses from the candidates.
         "tokens_shed": tokens_shed,
-        "estimated_savings_usd": round(savings_usd, 6),
+        "estimated_savings_usd": None if savings_usd is None else round(savings_usd, 6),
         **seed_meta,
     }
     return pak_dict, seed_prompt
@@ -1211,7 +1248,7 @@ def persist_handoff_pak(
     *,
     keep_live: bool = False,
 ) -> Optional[str]:
-    """Write a TIP Handoff Pak to ``<tokenpak_home>/paks/handoffs/checked/`` best-effort.
+    """Write a TPK Handoff Pak to ``<tokenpak_home>/paks/handoffs/checked/`` best-effort.
 
     On POSIX only the owner can read the file. On Windows the folder decides. If the
     check refuses the Pak, the call raises, and the file gets the record of an omission.
@@ -1318,7 +1355,7 @@ def evaluate_reroute(
         cur_tok = max(1, int(current_turn_tokens_override))
     total_in = sys_tok + hist_tok + cur_tok
 
-    # Check bypass directive ([TIP: reroute=skip] / [TIP: allow=once] / [TIP: bypass=on])
+    # Check bypass directive ([TPK: reroute=skip] / [TPK: allow=once] / [TPK: bypass=on])
     bypassed = has_reroute_skip_directive(body, start=reply_start)
 
     # Read monitor.db cache warmth & calibrated output estimate
@@ -1336,6 +1373,8 @@ def evaluate_reroute(
     if (
         hist_tok == 0
         and history_tokens_override is None
+        # Else a live request has its whole history: the size of another row is not its size.
+        and (not live_request or _provider_keeps_history(body))
         and db_last_in
         and db_last_in > sys_tok + cur_tok
     ):
@@ -1385,7 +1424,7 @@ def evaluate_reroute(
         # Responses input is read as turns; the provider-bound request is unchanged.
         drift = compute_topic_drift(request_messages(body), drift_threshold=cfg.drift_threshold)
 
-    # Effective compact TIP Handoff Pak size
+    # Effective compact TPK Handoff Pak size
     if hist_tok == 0:
         handoff_tok = 0
     elif drift.label == "topic_pivot":
@@ -1418,7 +1457,7 @@ def evaluate_reroute(
     curve: list[TurnCostPoint] = []
 
     for t in range(1, horizon + 1):
-        # Continue the session, or start a fresh one with the compact TIP Handoff Pak.
+        # Continue the session, or start a fresh one with the compact TPK Handoff Pak.
         if t == 1:
             if cache_state == "warm":
                 c_turn = price(sys_tok + hist_tok, cur_tok)
@@ -1544,6 +1583,41 @@ def evaluate_reroute(
     )
 
 
+def _evaluate_subagent(
+    body: Mapping[str, Any],
+    *,
+    session_id: str,
+    config: RerouteConfig,
+    cache_state_override: Optional[CacheWarmth] = None,
+    **kwargs: Any,
+) -> RerouteDecision:
+    """``evaluate_reroute`` for a request of a sub-agent, from what the request itself has.
+
+    The usage database has no name of a sub-agent: its rows and those of the lead have the
+    same session. So the size, the model, the idle time, the cache state and the cache
+    lifetime of the latest row can be those of another agent, and none of them is used.
+    The length of an answer comes from all rows of the model, as in a new session.
+    """
+    model = str(body.get("model") or "")
+    # An item that no user wrote is from an earlier turn of this sub-agent. If the provider
+    # caches without a marker, that turn is in the cache; nothing shows that it has expired.
+    answered = any(
+        isinstance(item, Mapping) and item.get("role") not in ("user", "system", "developer")
+        for item in request_messages(body)
+    )
+    automatic = _cache_terms(
+        model, _requested_lifetime(body, set()), None, config.cache_ttl_seconds
+    ).automatic
+    decision = evaluate_reroute(
+        body,
+        session_id="",  # Without a session, no row of one is read.
+        config=config,
+        cache_state_override=cache_state_override or ("warm" if answered and automatic else None),
+        **kwargs,
+    )
+    return replace(decision, session_id=session_id)
+
+
 def checked_decision(
     decision: RerouteDecision,
     body: Mapping[str, Any],
@@ -1612,10 +1686,14 @@ def build_reroute_block_response(decision: RerouteDecision) -> bytes:
     """Build structured HTTP 402 JSON response for ``reroute.mode == 'enforce'``."""
     if decision.seed_prompt:
         fresh = "a fresh session with the generated Handoff Pak"
-        start = "Start a new session with the seed_prompt below"
+        # Claude Code and Codex show only this text, not the other fields of the answer.
+        start = "Start a new session with a short summary of the work so far"
     else:
         fresh = "a fresh session"
-        start = "Start a new session (no seed_prompt: a credential check left it out)"
+        start = (
+            "No handoff was made, because a check found a possible credential or could not finish. "
+            "Start a new session with a short summary of your own"
+        )
     payload = {
         "error": {
             "type": ERR_REROUTE_RECOMMENDED,
@@ -1645,6 +1723,55 @@ def build_reroute_block_response(decision: RerouteDecision) -> bytes:
         }
     }
     return _json_output.dumps(payload).encode()
+
+
+def _subagent_block_response(decision: RerouteDecision) -> bytes:
+    """The same response for a sub-agent, in which nobody can answer.
+
+    The lead agent gets only the text, as the result of the sub-agent, so it names only what
+    works from there. Only the user can change the setting.
+    """
+    response = json.loads(build_reroute_block_response(decision))
+    response["error"].update(
+        message=(
+            "Session Reroute paused this request of a subagent before provider send: "
+            "a fresh subagent is estimated to save "
+            f"~${decision.savings_usd:.4f} ({decision.savings_pct:.1f}%) over the next "
+            f"{decision.horizon_turns} turns (break-even: turn {decision.break_even_turns}, "
+            f"cache={decision.cache_state}, drift={decision.topic_drift.label}). "
+            "Nobody can answer in a subagent, and text in its prompt does not skip this pause. "
+            "Do not send the same request again, and do not start the same task again unchanged. "
+            "Start a new subagent with a short summary of the work so far, or with a smaller task. "
+            "Or the user can set 'reroute.subagents: advise' in the TokenPak settings. Then "
+            "requests of subagents go on, and the recommendation is only recorded."
+        ),
+        retryable=False,
+        bypass_directive=None,
+    )
+    return _json_output.dumps(response).encode()
+
+
+def _record_subagent(decision: RerouteDecision, agent: str, *, paused: bool) -> None:
+    """One row in the audit log of the guard for a pause of a sub-agent, or for one left out."""
+    with contextlib.suppress(Exception):
+        from tokenpak.proxy.tokenpak_guard.audit import write_audit, write_audit_async
+        from tokenpak.proxy.tokenpak_guard.policy import load_config
+
+        # A refusal is written before its answer, and advice does not delay its request.
+        write = write_audit if paused else write_audit_async
+        write(
+            load_config().audit_db_path,
+            event_type="reroute_pause" if paused else "reroute_advice",
+            session_id=decision.session_id,
+            decision_str="block" if paused else "allow",
+            reason="reroute_recommended:subagent",
+            projected_tokens=decision.total_input_tokens,
+            extra={
+                "subagent": agent,
+                "savings_usd": round(decision.savings_usd, 6),
+                "horizon_turns": decision.horizon_turns,
+            },
+        )
 
 
 def scan_recent_reroute_opportunities(
@@ -1698,9 +1825,11 @@ def scan_recent_reroute_opportunities(
 
         # Each session's estimate needs only its first input size, last observation,
         # turn count and the last use of each model's cache. Stream through the
-        # ordered history.
+        # ordered history. The rows of sub-agents count only in a session without others.
         by_sess: dict[str, tuple[int, sqlite3.Row, int]] = {}
         caches: dict[tuple[str, str], tuple[sqlite3.Row, Optional[str]]] = {}
+        lead = by_sess, caches
+        agents: tuple[dict[str, Any], dict[tuple[str, str], Any]] = {}, {}
         for r in rows:
             if cutoff_utc:
                 raw_ts = str(r["timestamp"] or "").strip()
@@ -1713,6 +1842,7 @@ def scan_recent_reroute_opportunities(
             sid = r["session_id"]
             if not isinstance(sid, str) or not sid.strip():
                 continue
+            by_sess, caches = agents if "is_subagent" in cols and r["is_subagent"] == 1 else lead
             previous = by_sess.get(sid)
             first = previous[0] if previous else int(r["input_tokens"] or 0)
             by_sess[sid] = (first, r, previous[2] + 1 if previous else 1)
@@ -1727,6 +1857,20 @@ def scan_recent_reroute_opportunities(
                 if lifetime not in _CACHE_LIFETIMES:
                     lifetime = caches[key][1] if key in caches else None
                 caches[key] = r, lifetime
+
+        by_sess, caches = lead
+        # The main conversation can have its requests before the window.
+        others = (
+            f"SELECT 1 FROM requests{where}"  # nosec B608 - fixed conditions
+            "AND is_subagent IS NOT 1 AND session_id = ?"
+        )
+        only = {
+            sid
+            for sid in agents[0].keys() - by_sess.keys()
+            if conn.execute(others, (sid,)).fetchone() is None
+        }
+        caches.update((key, value) for key, value in agents[1].items() if key[0] in only)
+        by_sess.update((sid, value) for sid, value in agents[0].items() if sid in only)
 
         sess_rows: list[dict[str, Any]] = []
         total_saveable = 0.0

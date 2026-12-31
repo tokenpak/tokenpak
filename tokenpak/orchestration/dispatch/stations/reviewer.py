@@ -1,4 +1,4 @@
-"""Reviewer Station — semantic review via a single TIP LLM call.
+"""Reviewer Station — semantic review via a single TPK LLM call.
 
 The Reviewer Station validates **substance**: does the build/draft station's
 output actually satisfy the manifest's acceptance criteria and constraints? It
@@ -10,7 +10,7 @@ are the Reviewer Station's fixed contracts. The result's
 ``delivery_recommendation`` is **derived** from ``status`` (never authored
 independently) via the single source-of-truth map :data:`STATUS_TO_DELIVERY`.
 
-Runtime: the Reviewer goes "through TIP (single LLM call per review)". The
+Runtime: the Reviewer goes "through TPK (single LLM call per review)". The
 dispatch runtime is not built yet, so this module does NOT wire a real provider.
 Instead it takes an *injected* client conforming to the :class:`ReviewerLLM`
 protocol. :class:`ReviewerStation.review` builds the review prompt, makes
@@ -179,11 +179,11 @@ class ReviewerStationResult(DispatchBaseModel):
 
 @runtime_checkable
 class ReviewerLLM(Protocol):
-    """Injected single-call review client (routes through TIP at runtime).
+    """Injected single-call review client (routes through TPK at runtime).
 
-    The dispatch runtime (TIP worker invocation) is a later packet; the Reviewer
+    The dispatch runtime (TPK worker invocation) is a later packet; the Reviewer
     Station depends only on this thin contract so it can be exercised with a fake
-    client in tests and bound to the real TIP path once the runner lands. The
+    client in tests and bound to the real TPK path once the runner lands. The
     callable takes the rendered review prompt and returns the model's raw output
     — either a JSON string or an already-parsed mapping. Exactly one call is made
     per review.
@@ -208,7 +208,7 @@ REVIEW_PROMPT_TEMPLATE_ID = "dispatch.reviewer.review.v1"
 
 
 class ReviewerStation:
-    """Semantic-review station: one TIP LLM call per review.
+    """Semantic-review station: one TPK LLM call per review.
 
     Construct with an injected :class:`ReviewerLLM`; call :meth:`review` with a
     :class:`ReviewerStationInput`. The station builds the review prompt, makes

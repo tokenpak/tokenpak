@@ -80,6 +80,42 @@ def test_guard_answers_suggest_a_form_that_works():
         assert directive.allow_scope or directive.cancel
 
 
+def test_a_hold_has_each_reply_on_its_own_short_line(cfg):
+    held, body = ask(cfg, BIG, ANSWER, user("what is next?"))
+    first, *lines, last = message_of(held).splitlines()
+    assert first == "TokenPakGuard blocked this request before provider send."
+    replies = [re.findall(r"'([^']+)'", line) for line in lines]
+    assert replies == [["yes"], ["no"], ["[TPK: allow=once]"]]
+    assert all(len(line) <= 100 for line in (first, *lines, last))
+    # The text says so, and the proxy does so.
+    assert last == "While the hold is open, words after the directive are not sent."
+    said = user("[TPK: allow=once] go on with WORDS-MARKER")
+    outcome, _ = ask(cfg, BIG, ANSWER, user("what is next?"), ANSWER, said)
+    assert (outcome.kind, outcome.body) == ("replay", body) and b"WORDS-MARKER" not in body
+
+
+@pytest.mark.parametrize("described", [False, True])
+@pytest.mark.parametrize("answer", ["hold", "dollar limit", "unclear reply"])
+def test_nothing_follows_on_the_line_of_a_reply(answer, described):
+    reason = (
+        "tip_dollar_limit_unavailable" if answer == "dollar limit" else "projected_cost_exceeded"
+    )
+    decision = PreflightDecision("block", reason, requires_approval=True, risk=RISK)
+    if answer == "unclear reply":
+        raw = block_response.reprompt(types.SimpleNamespace(pending_id="p"))
+    else:
+        raw = block_response.block(decision, None, prior_count=1_000 if described else None)
+    text = json.loads(raw)["error"]["message"]
+    replies = [line for line in text.splitlines() if "Reply '" in line]
+    assert len(replies) == (2 if answer == "unclear reply" else 3)
+    for line in replies:
+        assert re.fullmatch(r"Reply '[^']+' to (send|cancel) [a-z ]+\.", line), line
+    assert ("\nThe provider counted 1,000 input tokens" in text) is (
+        described and answer != "unclear reply"
+    )
+    assert ("\nThe directive has a limit in dollars" in text) is (answer == "dollar limit")
+
+
 def test_guard_errors_have_the_product_name():
     for error in (SpendGuardBlocked(), SpendGuardHardBlocked()):
         assert "TokenPakGuard" in str(error) and "TIP" not in str(error)

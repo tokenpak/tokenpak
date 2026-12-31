@@ -574,7 +574,9 @@ def _build_checked_seed_for_hold(
             model=pending.model,
             topic_drift=drift,
             tokens_shed=tokens_shed,
-            savings_usd=0.0,
+            # The forecast depends on the time and the ledger. The digest must not, so the
+            # figure stands only in the answer to the held request.
+            savings_usd=None,
             request_text=raw_text,
         )
     except HandoffOmitted:

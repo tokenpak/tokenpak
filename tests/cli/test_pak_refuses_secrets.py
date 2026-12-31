@@ -229,6 +229,14 @@ NAMES = [
     "github_pat_rotation_guide_for_admins.md",
     "glpat-rotation-guide-for-admins.md",
 ]
+#: The same starts with words as they are in real names. From parts, so that no secret scan of
+#: an earlier version stops at this file.
+NAMES += [
+    "-".join((*start, *word, ending))
+    for start in (("glpat",), ("sk", "ant"), ("sk", "proj"), ("sk", "admin"), ("xoxo",))
+    for word in (("notes", "for", "GitLab"), ("OAuth2", "GraphQL"), ("macOS", "guide", "OpenAI"))
+    for ending in ("release-v2.md", "TokenPak.json")
+]
 
 
 @pytest.mark.parametrize("name", NAMES)

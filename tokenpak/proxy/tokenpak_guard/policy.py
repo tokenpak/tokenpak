@@ -8,9 +8,9 @@ the projected request against the configured policy bands:
 
 - ``allow`` — quietly forward; not surfaced.
 - ``warn`` — forward but emit a warn audit row (advisory; no client UX yet).
-- ``block`` — caller can release with Yes/[TIP].
-- ``hard_block`` — cannot be released; even ``[TIP: bypass=on]`` /
-  ``[TIP: allow=once]`` does NOT cross it.
+- ``block`` — caller can release with Yes/[TPK].
+- ``hard_block`` — cannot be released; even ``[TPK: bypass=on]`` /
+  ``[TPK: allow=once]`` does NOT cross it.
 
 **Canonical default basis (2026-05-11 rev 2):**
 context-window utilisation percent against the selected model's max
@@ -21,7 +21,7 @@ context window — applied universally to every agent profile.
     hard_stop_context_window_percent    = 100   # absolute ceiling (no bypass)
 
 The 90% line is the soft-block threshold (operator may release with Yes/
-``[TIP: allow=once]``). The 100% line is the absolute hard stop — by
+``[TPK: allow=once]``). The 100% line is the absolute hard stop — by
 definition the request cannot fit in the model's window, and no override
 crosses it.
 
@@ -305,7 +305,7 @@ class TokenPakGuardConfig:
       in context-window utilisation %, not dollars.
     - ``default_context_window_percent = 90`` — soft block at 90% of the
       selected model's max context window. Operator may release with Yes/
-      ``[TIP: allow=once]``.
+      ``[TPK: allow=once]``.
     - ``hard_stop_context_window_percent = 100`` — absolute hard stop;
       no override crosses it.
     - ``dollar_cap_enabled_by_default = False`` — dollar bands disabled
@@ -328,11 +328,11 @@ class TokenPakGuardConfig:
     default_basis: str = DEFAULT_BASIS_CONTEXT_WINDOW_PERCENT
     # Soft-block threshold as a whole-percent integer (e.g. ``90`` = 90%).
     # Block fires when projected_input_tokens / model_max_context_window
-    # ≥ this percentage. Bypassable by Yes/``[TIP: allow=once]``.
+    # ≥ this percentage. Bypassable by Yes/``[TPK: allow=once]``.
     default_context_window_percent: int = 90
     # Absolute hard-stop ceiling as a whole-percent integer. Hard-stop
     # fires when projected_input_tokens / model_max_context_window ≥ this
-    # percentage. NOT bypassable — neither Yes/no nor any ``[TIP: ...]``
+    # percentage. NOT bypassable — neither Yes/no nor any ``[TPK: ...]``
     # directive crosses it. Must be ≥ default_context_window_percent and
     # ≤ 100 (enforced in :func:`load_config`).
     hard_stop_context_window_percent: int = 100
@@ -1094,16 +1094,16 @@ def decide(
 
     1. **Context-window-% hard stop** (canonical) — projected
        input tokens ≥ ``hard_stop_context_window_percent`` × max-context.
-       NOT bypassable. Fires regardless of any ``[TIP: ...]`` directive.
+       NOT bypassable. Fires regardless of any ``[TPK: ...]`` directive.
     2. Legacy hard-block bands (dollar + token-fallback) — when the dollar
        plane is engaged or the model's context window is unknown. Also
        immutable. For GPT-5 and later models with a known window, the
        token limits that the user set count here and in 5 too.
-    3. Session-cumulative cap, then any TIP-declared ceiling. Approval
+    3. Session-cumulative cap, then any TPK-declared ceiling. Approval
        never lifts the session cap.
     4. **Context-window-% soft block** (canonical) — projected
        input tokens ≥ ``default_context_window_percent`` × max-context.
-       Bypassable by Yes/``[TIP: allow=once]``.
+       Bypassable by Yes/``[TPK: allow=once]``.
     5. Legacy block band — dollar (when engaged) + token-fallback (when
        context unknown). A one-request approval lifts these soft bands;
        persistent context grants do not.
@@ -1197,7 +1197,7 @@ def decide(
         )
 
     # 1. Context-window-% hard stop — canonical absolute ceiling.
-    #    No TIP/Yes/bypass crosses it. Fires before any TIP processing.
+    #    No TPK/Yes/bypass crosses it. Fires before any TPK processing.
     if pct_hard_stop_tokens is not None and input_tokens - uncertain >= pct_hard_stop_tokens:
         return PreflightDecision(
             decision="hard_block",
@@ -1282,13 +1282,15 @@ def decide(
                     or (priced and cost_without <= _micros(tip.max_cost_usd))
                 ),
             )
-        context_scope = not tip.limit_only
+        context_scope = tip.bypass or not tip.limit_only
 
     request_soft_approved = request_soft_approved or (
         tip is not None
         and context_scope
         and tip.allow_scope not in ("15m", "session")
-        and not (tip.bypass and tip.max_cost_usd is None and tip.max_tokens is None)
+        and not (
+            tip.bypass and (tip.limit_only or (tip.max_cost_usd is None and tip.max_tokens is None))
+        )
     )
 
     # 4. Context-window-% soft block (canonical). An operator can set it above

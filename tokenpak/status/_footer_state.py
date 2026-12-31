@@ -33,10 +33,10 @@ _MAX_JSON_BYTES = 1024 * 1024
 SNAPSHOT_GRACE_SECONDS = 25.0
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def _atomic_write_json(path: Path, data: dict[str, Any], *, wait: float = 0.0) -> None:
     with contextlib.suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
-        replace_text(path, json.dumps(data, separators=(",", ":")))
+        replace_text(path, json.dumps(data, separators=(",", ":")), wait=wait)
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
@@ -67,6 +67,36 @@ def _resolve_session_dir(
         return session_dir
     raw = (environ.get(SESSION_DIR_ENV) or "").strip()
     return Path(raw) if raw else None
+
+
+# -- The send clock ----------------------------------------------------------
+
+
+def record_last_sent(session_id: str) -> None:
+    """Record an allowed send in this launch, without the prompt or a transcript.
+
+    Use a separate marker because the footer can rewrite the cache clock while
+    the hook runs. A reply, a redraw and a cache hit cannot advance this clock.
+    """
+    directory = _resolve_session_dir(None, os.environ)
+    if directory is None or not valid_session(session_id):
+        return
+    _atomic_write_json(
+        directory / f"footer_sent_{session_id}.json",
+        {"session_id": session_id, "sent_at": time.time()},
+        # On Windows a redraw can have the file open. No later write brings this time back.
+        wait=0.2,
+    )
+
+
+def read_last_sent(session_dir: Path | None, session_id: str) -> float | None:
+    """Return only this conversation's send time, including on case-insensitive disks."""
+    if session_dir is None or not valid_session(session_id):
+        return None
+    marker = _read_json_dict(session_dir / f"footer_sent_{session_id}.json")
+    if marker is None or marker.get("session_id") != session_id:
+        return None
+    return _amount(marker.get("sent_at"))
 
 
 # -- Today's spend, from the hooks --------------------------------------------

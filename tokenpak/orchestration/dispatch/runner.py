@@ -30,7 +30,7 @@ What the FulfillmentLine wires together:
 * **Resume** — :meth:`FulfillmentLine.resume` reconciles an interrupted
   run via :func:`reconcile_run` before continuing;
 * **Cancellation** — a cancel token marks queued stations ``cancelled``
-  and captures a late TIP result as a :class:`LateResult`.
+  and captures a late TPK result as a :class:`LateResult`.
 """
 
 from __future__ import annotations
@@ -160,7 +160,7 @@ class FulfillmentResult:
 class FulfillmentLine:
     """Sequential station-execution engine.
 
-    Construct with the foundation seams — a :class:`WorkerLLM` (the TIP worker
+    Construct with the foundation seams — a :class:`WorkerLLM` (the TPK worker
     boundary), a context provider, a :class:`RunLedger`, a worker registry, and
     optional Spend Guard / cancel token / reviewer client / overlay loader. Call
     :meth:`run` with a *selected, bound* route, the manifest, and the autonomy

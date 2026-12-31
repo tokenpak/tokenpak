@@ -16,6 +16,7 @@ import pytest
 
 from tokenpak.cli import cli_doctor
 from tokenpak.cli.commands import doctor
+from tokenpak.security import dlp
 
 
 class _ClosedSocket:
@@ -106,6 +107,22 @@ def test_doctor_names_a_wrong_mode_of_the_file(monkeypatch, tmp_path, value):
     check = json.dumps(_find_check(_doctor_json(monkeypatch, tmp_path), "secret_scan"))
     assert '"fail"' in check and "security.dlp_mode" in check
     assert "refuses each request" in check
+
+
+def test_doctor_names_the_mode_while_the_settings_file_is_damaged(monkeypatch, tmp_path):
+    config = tmp_path / "damaged.yaml"
+    config.write_text("security:\n  dlp_mode: redact\nreroute: [private-note\n")
+    monkeypatch.delenv("TOKENPAK_DLP_MODE", raising=False)
+    monkeypatch.setenv("TOKENPAK_DLP_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_CONFIG", str(config))
+    monkeypatch.setattr(dlp, "_file_mode", getattr(dlp, "_FileMode", tuple)(), raising=False)
+    payload = _doctor_json(monkeypatch, tmp_path)
+    check = _find_check(payload, "secret_scan")
+    assert check["status"] == "warn"
+    assert "Secret scan         block — the settings file cannot be read" in check["message"]
+    assert f"{config} (ConfigFileError)" in check["message"]
+    assert _find_check(payload, "config_file")["status"] == "fail"
+    assert "private-note" not in json.dumps(payload)
 
 
 def _parser_verbs() -> set[str]:

@@ -35,7 +35,6 @@ import {
   SpendGuardBlockedError,
   SessionRerouteError,
   parseRerouteHeaders,
-  prependTipDirective,
 } from './dist';
 
 const tp = new TokenPakControlClient({
@@ -60,13 +59,26 @@ const audit = await tp.cacheAudit({ hours: 24 });
 const handoffs = await tp.handoffs({ limit: 10 });
 
 // 4. Inline directives
-const prompt = prependTipDirective('Continue anyway', {
-  reroute: 'skip',
-  maxCostUsd: 2.5,
-});
+const directive = await tp.tpkDirective({ reroute: 'skip', maxCostUsd: 2.5 });
+const prompt = `${directive} Continue anyway`;
 ```
 
 A cost limit is sent without rounding. `NaN` and infinity are refused.
+
+A proxy before 1.38 does not read a directive that starts with `[TPK:`. It sends the text to the model
+and applies none of its limits. So `tp.tpkDirective()` asks the proxy for its version with `GET /health`
+and writes `[TPK: ...]` from 1.38.0 on. With an earlier version, an unclear one or no answer it writes
+the earlier form, which each version reads. The client remembers only an earlier version and otherwise
+asks each time, because another proxy can take the place of the first. Call it just before you send the
+message, and send the message to the same proxy.
+
+A proxy with its guard switched off (`tokenpak_guard.enabled`) sends the directive to the model too. So
+`tp.tpkDirective()` also asks for the state of the guard and fails with a `TokenPakError` if it is off. Only
+`{ reroute: 'skip' }` alone needs no guard. If the proxy does not say it, there is no error.
+
+The functions `tpkDirective(options)` and `prependTpkDirective(text, options)` ask no proxy. They always
+write the earlier form, and they do not know whether the guard is on. `tipDirective`, `prependTipDirective` and the type `TipDirectiveOptions` are the
+earlier names of the same functions and of `TpkDirectiveOptions`.
 
 ### Handling HTTP 402 Interventions
 
@@ -85,20 +97,26 @@ if (err instanceof SpendGuardBlockedError) {
 }
 ```
 
-`err.retryable` says whether the same request can still pass. It is not an instruction to
+`err.retryable` of a `SpendGuardBlockedError` says whether the same request can still pass. It is not an instruction to
 send it again: after HTTP 402, a program must not repeat a request by itself.
 
 | Answer | `retryable` | What to do |
 |---|---|---|
 | HTTP 402 with an `approvalPrompt` | `true` | Ask the user. The answer releases or cancels the request. |
-| HTTP 402, `tokenpak_spend_guard_reservation_blocked` | `true` | Nobody can approve it. Other requests that still run hold a part of the cap. Send it again when they have ended. `retry_after_seconds` in `err.raw.error` says how long to wait. |
+| HTTP 402, `tokenpak_spend_guard_reservation_blocked` | `true` | Nobody can approve it. Other requests that still run hold a part of the cap. Send it again when they have ended. `retry_after_seconds` in `err.cause.error` says how long to wait. |
 | HTTP 402, another type or without an `approvalPrompt` | `true` | Follow `err.message`, then send the request again. |
-| HTTP 503, `tokenpak_spend_guard_unavailable` | `true` | The guard is busy. Send the same request again after `retry_after_seconds` in `err.raw.error`. |
-| Each type | `false` | `isHardStop` is `true`. The same submission cannot simply be repeated. Change first what `err.message` names, or, for a rolling cap, wait until usage has left the window. A request that is still held can be answered on its own route (model, provider and endpoint). |
+| HTTP 503, `tokenpak_spend_guard_unavailable` | `true` | The guard is busy. Send the same request again after `retry_after_seconds` in `err.cause.error`. |
+| Each type of `SpendGuardBlockedError` | `false` | `isHardStop` is `true`. The same submission cannot simply be repeated. Change first what `err.message` names, or, for a rolling cap, wait until usage has left the window. A request that is still held can be answered on its own route (model, provider and endpoint). |
 
 Some answers do not have the field. The SDK then uses `false` for the
 types that no answer releases, such as `tokenpak_spend_guard_rolling_cap_blocked`, and `true`
 for the others.
+
+For a `SessionRerouteError`, `err.retryable` stays `true` until a major version, whatever the proxy
+says. The true signals are `err.wireRetryable` and an empty `err.bypassDirective`, which says that no
+directive skips this pause. The answer for a sub-agent now has `wireRetryable` `false` and an empty
+directive, and `err.message` names what works. Without the field in the answer, `wireRetryable` is
+`true`. This error has no `isHardStop`.
 
 ---
 
@@ -112,6 +130,7 @@ for the others.
 | `status()` | `GET /status` | Runtime configuration and proxy status |
 | `stats()` | `GET /stats` | Current session token/request statistics |
 | `savings()` | `GET /savings` | Aggregated savings telemetry |
+| `tpkDirective(options)` | `GET /health`, `GET /v1/spend-guard/summary` | An inline directive in the form that the proxy reads |
 | `forecast(req)` | `POST /v1/messages/forecast` | Calibrated cost & latency bands before send |
 | `reroute(req)` | `POST /v1/messages/reroute` | Continue-vs-cold-start math + Handoff Pak |
 | `sessionEconomics(req?)` | `POST /v1/messages/session-economics` | Deterministic session runway & guard state |

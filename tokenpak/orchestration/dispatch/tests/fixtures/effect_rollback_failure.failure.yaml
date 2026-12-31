@@ -46,7 +46,7 @@ expected_stations:
     worker_id: worker.builder.default.v1
     status: needs_recovery
 
-# (5) Mock TIP responses (deterministic). The resume reconciliation is pure
+# (5) Mock TPK responses (deterministic). The resume reconciliation is pure
 #     filesystem-hash policy (no LLM); the seeded effect + drift drive it.
 #     `live: false` keeps CI offline — no provider is ever called on this path.
 mock_tip:

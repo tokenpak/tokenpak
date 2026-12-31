@@ -32,6 +32,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, cast
 
+from . import _parts
+from ._verified_json import _unique
+
 LOCK_TIMEOUT_SECONDS = 10.0
 _LOCK_POLL_SECONDS = 0.05
 _LOCK_SUFFIX = ".lock"
@@ -162,6 +165,7 @@ def locked(
         acquirer = _acquire if acquire_fn is None else acquire_fn
         release = acquirer(fd, deadline=time.monotonic() + wait, target=target)
         try:
+            _parts.clear(target)
             yield target
         finally:
             if release is not None:
@@ -183,7 +187,7 @@ def atomic_write_bytes(
     """Atomically write raw *data* to *path* with fsync and temp cleanup."""
     target = resolve_write_target(path, symlink_policy=symlink_policy)
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    fd, tmp_name = tempfile.mkstemp(".tmp", _parts.prefix(target), target.parent)
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -335,6 +339,7 @@ def parse_json_object_bytes(
     *,
     allow_empty: bool = True,
     reject_unencodable: bool = False,
+    reject_duplicates: bool = False,
 ) -> dict[str, Any]:
     """Parse a JSON object directly from *raw* bytes with strict validation.
 
@@ -342,7 +347,8 @@ def parse_json_object_bytes(
     or too deeply nested JSON, contains non-finite numbers (``NaN``, ``Infinity``,
     ``1e400``), or has a non-object root. When *reject_unencodable* is ``True``,
     also rejects strings/keys containing escaped lone surrogates that UTF-8
-    cannot encode.
+    cannot encode. With *reject_duplicates* also an object that has a key two
+    times: only the last value stays when the data is written again.
     """
     try:
         text = raw.decode("utf-8")
@@ -351,7 +357,12 @@ def parse_json_object_bytes(
     if allow_empty and not text.strip():
         return {}
     try:
-        parsed = json.loads(text, parse_constant=_refuse_constant, parse_float=_finite_float)
+        parsed = json.loads(
+            text,
+            parse_constant=_refuse_constant,
+            parse_float=_finite_float,
+            object_pairs_hook=_unique if reject_duplicates else None,
+        )
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"{path} contains invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -372,6 +383,7 @@ def read_json_object(
     *,
     allow_empty: bool = True,
     reject_unencodable: bool = False,
+    reject_duplicates: bool = False,
 ) -> dict[str, Any]:
     """Read a JSON object from *path*, returning ``{}`` when absent or blank.
 
@@ -386,6 +398,7 @@ def read_json_object(
         path,
         allow_empty=allow_empty,
         reject_unencodable=reject_unencodable,
+        reject_duplicates=reject_duplicates,
     )
 
 

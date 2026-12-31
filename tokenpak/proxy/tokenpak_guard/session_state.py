@@ -68,9 +68,12 @@ _SESSION_LEDGER_COLUMNS = (
     "ttfb_ms",
     "stream_duration_ms",
     "stream_mode",
+    "is_subagent",
 )
 
-_OPTIONAL_SESSION_LEDGER_COLUMNS = frozenset({"reasoning_effort_source", "reasoning_effort_raw"})
+_OPTIONAL_SESSION_LEDGER_COLUMNS = frozenset(
+    {"reasoning_effort_source", "reasoning_effort_raw", "is_subagent"}
+)
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,7 @@ class _SessionLedgerRow:
     ttfb_ms: object
     stream_duration_ms: object
     stream_mode: object
+    is_subagent: object = None
 
 
 @dataclass(frozen=True)

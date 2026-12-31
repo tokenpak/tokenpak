@@ -27,6 +27,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from tokenpak.core.managed_sections import (
+    outside_sections,
+    remove_managed_sections,
+    sentence_note,
+)
+
 from .. import _style
 from ._atomic_io import OwnershipRecord, atomic_write_text, locked
 from .clients import resolve_paths
@@ -268,25 +274,17 @@ def remove_gemini_md_blocks(existing: str) -> tuple[str, int]:
     A removed block that ends the file also takes the one blank separator line
     that :func:`merge_gemini_md` put before it.
     """
-    bom, existing = _split_bom(existing)
-    remaining, removed = _remove(existing)
-    return bom + remaining, removed
+    return remove_managed_sections(existing)
 
 
-def _remove(existing: str) -> tuple[str, int]:
-    lines = existing.splitlines(keepends=True)
-    owned = [b for b in _scan(lines).blocks if b.owned]
-    if not owned:
-        return existing, 0
-    out: list[str] = []
-    cursor = 0
-    for found in owned:
-        out.extend(lines[cursor : found.start])
-        cursor = found.end + 1
-        if cursor >= len(lines) and out and not _strip_eol(out[-1]):
-            out.pop()
-    out.extend(lines[cursor:])
-    return "".join(out), len(owned)
+def _sentence_note(path: Path) -> str:
+    """What a report says about a text of our block that is in *path*, but not in a block."""
+    try:
+        text = _read_text(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return ""
+    ours = [generate_gemini_md(style) for style in (_style.STANDARD, _style.LEAN)]
+    return sentence_note(path, outside_sections(text, ours), *ours)
 
 
 def _read_text(target: Path) -> str:

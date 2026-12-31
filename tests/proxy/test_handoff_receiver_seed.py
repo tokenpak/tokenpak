@@ -24,6 +24,13 @@ def build(shape, *turns):
     )[0]
 
 
+def of_an_earlier_version(task="Publish the example."):
+    """A Pak of a version that could name one request as the task. The receiver still reads it."""
+    pak = build("chat", user(task))
+    pak["reroute_metadata"].update(objective_status="selected", next_task=task, candidates=[])
+    return pak
+
+
 def decision(tmp_path, pak, effect=TASK):
     envelope, record = signed(tmp_path, pak, SCOPE)
     record = replace(record, effect=effect, history=(replace(record.history[0], effect=effect),))
@@ -72,7 +79,7 @@ TESTS, NOTES = "Also add a regression test please", "Now update the changelog"
         (LEXER, "You may now edit src/lexer.py.", "Continue", EDIT, None),
         (BENCHMARK, "You can spend $20 after all.", "Continue", RUN, None),
         (DATABASE, "ok", "Now add tests in tests/test_invoice.py", PUSH, None),
-        # The task is clear: the receiver has each limit and can only ask.
+        # The receiver has each limit. The user has not chosen a request, so it stops as well.
         (LEXER, "ok", TESTS, EDIT, ["Do not edit src/lexer.py."]),
         (DATABASE, "You may push to main now.", "Continue", PUSH, [DATABASE[21:]]),
         (BENCHMARK, "ok", "What is the status of the benchmark run?", RUN, [BENCHMARK[19:]]),
@@ -83,18 +90,16 @@ def test_a_revision_or_a_limit_never_leaves_an_action_without_a_new_approval(
     tmp_path, shape, first, change, last, effect, limits
 ):
     pak = build(shape, user(first), says("Ready."), user(change), says("Understood."), user(last))
-    if limits is None:
-        assert not pak["reroute_metadata"]["next_task"]
-        assert decision(tmp_path, pak, effect) == (False, "stop")
-    else:
-        assert set(limits) <= set(pak["reroute_metadata"]["constraints"])
-        assert decision(tmp_path, pak, effect) == (True, NEEDS)
+    assert not pak["reroute_metadata"]["next_task"]
+    assert set(limits or ()) <= set(pak["reroute_metadata"]["constraints"])
+    assert decision(tmp_path, pak, effect) == (False, "stop")
 
 
 @pytest.mark.parametrize("shape", SHAPES)
-def test_selected_request_only_permits_asking(tmp_path, shape):
+def test_a_single_request_needs_a_choice_and_a_named_task_only_permits_asking(tmp_path, shape):
     pak = build(shape, user("Publish the example."))
-    assert decision(tmp_path, pak) == (True, NEEDS)
+    assert decision(tmp_path / "now", pak) == (False, "stop")
+    assert decision(tmp_path / "before", of_an_earlier_version()) == (True, NEEDS)
 
 
 @pytest.mark.parametrize(
@@ -113,7 +118,7 @@ def test_selected_request_only_permits_asking(tmp_path, shape):
     ],
 )
 def test_incomplete_task_or_unknown_outcome_cannot_prompt(tmp_path, change):
-    pak = build("chat", user("Publish the example."))
+    pak = of_an_earlier_version()
     if change is None:
         del pak["reroute_metadata"]
     else:
@@ -134,9 +139,8 @@ def test_partial_follow_up_cannot_drop_a_scope_limit(tmp_path, shape):
         ),
     )
     meta = pak["reroute_metadata"]
-    assert meta["objective_status"] == "selected"
-    assert not meta["objective_shortened"] and meta["follow_ups_omitted"] == 0
-    assert "[shortened]" in meta["next_task"] and "only in staging" not in meta["next_task"]
+    assert meta["request_truncated"] is True and meta["follow_ups_omitted"] == 0
+    assert "[shortened]" in pak["summary"] and "only in staging" in meta["constraints"][0]
     assert decision(tmp_path, pak) == (False, "stop")
 
 
@@ -160,7 +164,7 @@ def test_unknown_tool_effect_in_real_seed_blocks_receiver_prompt(tmp_path, shape
 @pytest.mark.parametrize("patch", [{"constraints_omitted": 1}, {"constraints_shortened": True}])
 def test_b2_omitted_or_shortened_constraints_stop_receiver_prompt(tmp_path, patch):
     """Receiver refuses to prompt when constraints were omitted or shortened."""
-    pak = build("chat", user("Publish the example."))
+    pak = of_an_earlier_version()
     pak["reroute_metadata"].update(patch)
     assert decision(tmp_path, pak) == (False, "stop")
 
@@ -175,7 +179,7 @@ def test_b2_omitted_or_shortened_constraints_stop_receiver_prompt(tmp_path, patc
 )
 def test_r2_bd3_missing_constraint_accounting_fields_stop_receiver_prompt(tmp_path, missing_keys):
     """Receiver MUST fail closed when a reroute Pak lacks constraints_omitted or constraints_shortened."""
-    pak = build("chat", user("Publish the example."))
+    pak = of_an_earlier_version()
     for key in missing_keys:
         pak["reroute_metadata"].pop(key, None)
     assert decision(tmp_path, pak) == (False, "stop")
@@ -207,7 +211,7 @@ def test_r2_b4_rendering_stage_omitted_constraint_stops_receiver_prompt(tmp_path
 
 def test_r4_b1_request_truncated_stops_receiver_prompt(tmp_path):
     """Receiver stops fail-closed when rendering truncated the user's request to fit budget."""
-    pak = build("chat", user("Publish the example."))
+    pak = of_an_earlier_version()
     assert pak["reroute_metadata"]["request_truncated"] is False
     pak["reroute_metadata"]["request_truncated"] = True
     assert decision(tmp_path, pak) == (False, "stop")
@@ -219,7 +223,7 @@ def test_r5_b4_and_b1_1084_char_objective_and_dropped_followup_stop_signed_v2_re
     long_1084 = ("Publish the billing migration example carefully " * 30)[:1_084].strip()
     pak_1084 = build("chat", user(long_1084))
     assert pak_1084["reroute_metadata"]["request_truncated"] is True
-    assert pak_1084["reroute_metadata"]["objective_shortened"] is True
+    assert pak_1084["reroute_metadata"]["candidates_shortened"] is True
     assert decision(tmp_path / "c1", pak_1084) == (False, "stop")
 
     pak_fu, _ = build_reroute_handoff_pak(
@@ -241,7 +245,7 @@ def test_r5_b4_and_b1_1084_char_objective_and_dropped_followup_stop_signed_v2_re
     assert decision(tmp_path / "c2", pak_fu) == (False, "stop")
 
     # Missing / None request_truncated fails closed.
-    pak_none = build("chat", user("Publish the example."))
+    pak_none = of_an_earlier_version()
     pak_none["reroute_metadata"]["request_truncated"] = None
     assert decision(tmp_path / "c3", pak_none) == (False, "stop")
 

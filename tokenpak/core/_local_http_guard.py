@@ -23,11 +23,12 @@ import ipaddress
 import json
 import os
 import re
-import socket
 import time
 from collections.abc import Awaitable, Callable, Iterable, MutableMapping
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
+
+from tokenpak.core import _machine_name
 
 _MAX_BODY_BYTES = 32 * 1024 * 1024
 _MAX_DROPPED_BYTES = 2 * _MAX_BODY_BYTES
@@ -84,18 +85,15 @@ def _host_name(value: str) -> str:
         return ""
 
 
-@functools.lru_cache(maxsize=1)
-def _names_of_this_computer() -> frozenset[str]:
-    names = set()
-    for lookup in (socket.gethostname, socket.getfqdn):
-        try:
-            names.add(lookup().lower().rstrip("."))
-        except (OSError, UnicodeError):
-            continue
-    return frozenset(names - {""})
+def _is_name_of_this_computer(name: str, wait: bool) -> bool:
+    """Only a name that is not the host name asks the resolver."""
+    names = _machine_name._names
+    return name == names.short().lower().rstrip(".") or (
+        name == names.full(wait=wait, asked=name).lower().rstrip(".")
+    )
 
 
-def _is_trusted_host(value: str, own_name: str) -> bool:
+def _is_trusted_host(value: str, own_name: str, wait: bool) -> bool:
     name = _host_name(value)
     if not name:
         return False
@@ -107,7 +105,7 @@ def _is_trusted_host(value: str, own_name: str) -> bool:
         allowed = _host_name(entry.partition("://")[2].partition("/")[0] or entry.lstrip("."))
         if name == allowed or (allowed and entry.startswith(".") and name.endswith(f".{allowed}")):
             return True
-    return name in _names_of_this_computer()
+    return _is_name_of_this_computer(name, wait)
 
 
 def _is_trusted_origin(origin: str, host: str) -> bool:
@@ -123,17 +121,19 @@ def _refusal(
     *,
     own_name: str = "",
     in_process: bool = False,
+    wait: bool = True,
 ) -> _Refusal | None:
     """Return why a request must be refused, or None.
 
     ``own_name`` is the name of the server in a request that came through no socket.
+    With ``wait``, an unknown ``Host`` can wait for the full name of this computer.
     """
     found: dict[bytes, list[str]] = {}
     for name, text in headers:
         found.setdefault(name.lower(), []).append(text.decode("latin-1").strip())
 
     hosts = found.get(b"host", [])
-    if len(hosts) != 1 or not _is_trusted_host(hosts[0], own_name):
+    if len(hosts) != 1 or not _is_trusted_host(hosts[0], own_name, wait):
         return _Refusal(
             403,
             "forbidden_host",
@@ -203,12 +203,18 @@ class _LocalHttpGuard:
         # A test client calls the application without a socket. A server that listens on
         # a port has the address of its socket here, which no header can change.
         in_process = bool(server and client) and not (_address(server) or _address(client))
-        refused = _refusal(
+        check = functools.partial(
+            _refusal,
             scope["headers"],
             client,
             own_name="" if _address(server) else server.lower(),
             in_process=in_process,
         )
+        refused = check(wait=False)
+        if refused is not None and refused.code == "forbidden_host":
+            # The check can wait for the name of this computer. Here that would stop
+            # all requests of the server.
+            refused = await asyncio.to_thread(check)
         if scope["type"] == "websocket":
             if refused is None:
                 await self.app(scope, receive, send)

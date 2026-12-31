@@ -217,7 +217,8 @@ class SessionReroutePayload:
     reasons: tuple[str, ...] = field(default_factory=tuple)
     handoff_pak_path: Optional[str] = None
     seed_prompt: Optional[str] = None
-    bypass_directive: str = "[TPK: reroute=skip]"
+    #: ``None`` if no directive skips the pause, as in a sub-agent.
+    bypass_directive: Optional[str] = "[TPK: reroute=skip]"
     # Callers can pass the fields above by position. Add new fields only at the end.
     topic_drift: Optional[dict[str, Any]] = None
     retryable: bool = True
@@ -264,7 +265,12 @@ class SessionReroutePayload:
             handoff_pak_path=err.get("handoff_pak_path"),
             seed_prompt=err.get("seed_prompt"),
             retryable=bool(err.get("retryable", True)),
-            bypass_directive=str(err.get("bypass_directive") or "[TPK: reroute=skip]"),
+            # An explicit null says that no directive works. Only an absent one gets the default.
+            bypass_directive=(
+                None
+                if err.get("bypass_directive", "") is None
+                else str(err.get("bypass_directive") or "[TPK: reroute=skip]")
+            ),
         )
 
 

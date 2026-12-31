@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TIP Pak contract — Portable AI Knowledge bundle schema.
+"""TPK Pak contract — Portable AI Knowledge bundle schema.
 
 A ``Pak`` is a portable, AI-ready knowledge bundle that can be injected
 into prompts, handed off across sessions, or shared across agents. This

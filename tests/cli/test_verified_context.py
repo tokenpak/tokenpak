@@ -257,7 +257,7 @@ def test_metadata_request_tail_blocks_conflicts_before_recovery(state):
     wire, m = fixture(state, request)
     pak = json.loads(wire)
     assert "version 43" not in pak["summary"]
-    assert pak["reroute_metadata"]["next_task"] == request
+    assert pak["reroute_metadata"]["candidates"] == [request]
     with pytest.raises(ValueError, match="conflicting evidence"):
         verify_handoff(wire, m, **SCOPE, lookup=lambda key: pytest.fail("premature lookup"))
 

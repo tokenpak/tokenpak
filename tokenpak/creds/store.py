@@ -13,8 +13,12 @@ racy, but the write surface isn't expected to run concurrently.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import struct
+import sys
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -49,17 +53,129 @@ def load() -> CredentialStore:
 
 
 def save(creds: CredentialStore) -> Path:
-    """Write ``creds`` to the config file with 0600 perms atomically."""
+    """Write ``creds`` atomically to the config file, which only the user can read."""
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     body = _serialise(creds)
     tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
-    tmp.write_text(body)
+    tmp.unlink(missing_ok=True)  # What a stopped command left can have other rights.
+    with open(tmp, "x", opener=partial(os.open, mode=0o600)) as stream:
+        # Before the keys are in it. On a disk without access rights the file has those of
+        # its folder, and `tokenpak creds doctor` reports it.
+        with contextlib.suppress(OSError):
+            _limit_windows_rights(tmp)
+        stream.write(body)
     os.chmod(tmp, 0o600)
     os.replace(tmp, CONFIG_PATH)
     # os.replace preserves perms of the src, but belt-and-braces:
     os.chmod(CONFIG_PATH, 0o600)
     return CONFIG_PATH
+
+
+#: The accounts of the system and of the administrators on Windows (S-1-5-18, S-1-5-32-544).
+_SYSTEM = bytes([1, 1, 0, 0, 0, 0, 0, 5]) + struct.pack("<I", 18)
+_ADMINISTRATORS = bytes([1, 2, 0, 0, 0, 0, 0, 5]) + struct.pack("<2I", 32, 544)
+#: OWNER RIGHTS (S-1-3-4) stands for the owner of the file.
+_OWNER_RIGHTS = bytes([1, 1, 0, 0, 0, 0, 0, 3]) + struct.pack("<I", 4)
+_ANYBODY = b""
+#: To read a file, or to change its access rights or its owner and then read it: all rights,
+#: generic read, WRITE_OWNER, WRITE_DAC and FILE_READ_DATA.
+_CAN_READ = 0x10000000 | 0x80000000 | 0x00080000 | 0x00040000 | 0x1
+
+
+def _account(data: bytes, start: int = 0) -> bytes:
+    """The binary form of the account (SID) that begins at *start*."""
+    return data[start : start + 8 + 4 * data[start + 1]]
+
+
+def _windows_user() -> bytes:
+    """The account of this process on Windows."""
+    if sys.platform != "win32":
+        raise OSError("not on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    token = wintypes.HANDLE()
+    if not security.OpenProcessToken(wintypes.HANDLE(-1), 0x0008, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # TOKEN_USER starts with the pointer to the account, which is in the same buffer.
+        user = (ctypes.c_void_p * 64)()
+        size = wintypes.DWORD()
+        if not security.GetTokenInformation(
+            token, 1, user, ctypes.sizeof(user), ctypes.byref(size)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return _account(ctypes.string_at(user[0], 68))
+    finally:
+        kernel.CloseHandle(token)
+
+
+def _limit_windows_rights(path: Path) -> None:
+    """Give a file on Windows its own rights: the user, the system and administrators.
+
+    The replacement of the config file keeps them. Other systems use the file mode.
+    """
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    # An access list: revision 2 and its entries, each with all rights for one account.
+    entries = b"".join(
+        struct.pack("<BBHI", 0, 0, 8 + len(account), 0x1F01FF) + account
+        for account in (_windows_user(), _SYSTEM, _ADMINISTRATORS)
+    )
+    rights = struct.pack("<BBHHH", 2, 0, 8 + len(entries), 3, 0) + entries
+    # A descriptor with this list only. 0x9004: self-relative, protected from the folder.
+    descriptor = struct.pack("<BBH4I", 1, 0, 0x9004, 0, 0, 0, 20) + rights
+    if not security.SetFileSecurityW(str(path), 0x4, descriptor):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _readers(descriptor: bytes) -> set[bytes]:
+    """The accounts that can read a file with this security descriptor of Windows.
+
+    The owner always counts, because it can change the access rights.
+    """
+    owner, _, _, rights = struct.unpack_from("<4I", descriptor, 4)
+    readers = {_account(descriptor, owner) if owner else _ANYBODY}
+    if not rights:  # No list: no limit.
+        return {_ANYBODY}
+    [count] = struct.unpack_from("<H", descriptor, rights + 4)
+    entry = rights + 8
+    for _ in range(count):
+        kind, flags, size, mask = struct.unpack_from("<BBHI", descriptor, entry)
+        # Not an entry that refuses a right (1), or that is only for new files in a folder (8).
+        if kind != 1 and not flags & 0x8 and mask & _CAN_READ:
+            readers.add(_account(descriptor, entry + 8) if kind == 0 else _ANYBODY)
+        entry += size
+    return readers - {_OWNER_RIGHTS}
+
+
+def _is_private_on_windows(path: Path) -> bool:
+    """Whether only the user, the system and administrators can read a file on Windows."""
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    parts = 0x1 | 0x4  # The owner and the access list.
+    size = wintypes.DWORD()
+    security.GetFileSecurityW(str(path), parts, None, 0, ctypes.byref(size))
+    found = ctypes.create_string_buffer(size.value)
+    if not size.value or not security.GetFileSecurityW(
+        str(path), parts, found, size, ctypes.byref(size)
+    ):
+        return False
+    try:
+        return _readers(found.raw) <= {_windows_user(), _SYSTEM, _ADMINISTRATORS}
+    except (OSError, IndexError, struct.error):
+        return False
 
 
 def add(cred_id: str, entry: CredentialEntry) -> None:
@@ -101,7 +217,7 @@ def _serialise(creds: CredentialStore) -> str:
     """
     lines: list[str] = [
         "# tokenpak credentials — managed by `tokenpak creds add/remove`",
-        "# file perms should be 0600; `tokenpak creds doctor` will flag otherwise",
+        "# only you should be able to read it (0600); `tokenpak creds doctor` checks this",
         "",
     ]
     display_order = (

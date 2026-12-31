@@ -146,9 +146,25 @@ An explicit `auth_token` takes precedence over `TOKENPAK_PROXY_AUTH_TOKEN`.
 | Client methods | Use |
 | --- | --- |
 | `health()`, `status()`, `stats()`, `savings()` | Check readiness, counters and savings reports. |
+| `tpk_directive()` | Build a directive in the form that the proxy reads. |
 | `count_tokens()`, `forecast()` | Send input to the proxy for a local count or projection. |
 | `session_economics()`, `cache_audit()` | Inspect recorded usage. Pass `hours=None` for the full cache history. |
 | `reroute()`, `list_handoffs()` | Evaluate a session or list handoff files. Use `include_handoff=False` to skip creating a handoff. |
+
+A proxy before 1.38 does not read a directive that starts with `[TPK:`. It sends the text
+to the model and applies none of its limits. So the function `tpk_directive()` writes the
+earlier form of the prefix, which each version reads. The method `tpk_directive()` of a
+client takes the same options and asks the proxy for its version with `GET /health`. From
+1.38.0 on it writes `[TPK: ...]`. With an earlier version, an unclear one or no answer it
+writes the earlier form. The client remembers only an earlier version and otherwise asks
+each time, because another proxy can take the place of the first. Call the method just
+before you send the message, and send the message to the same proxy.
+
+A proxy with its guard switched off (`tokenpak_guard.enabled`) sends the directive to the
+model too. So the method also asks for the state of the guard with
+`GET /v1/spend-guard/summary` and raises `TokenPakConfigError` if it is off. Only
+`reroute="skip"` alone needs no guard. If the proxy does not say it, there is no error. The
+function `tpk_directive()` asks nothing and does not know whether the guard is on.
 
 Read `last_reroute` immediately after the call. It describes the latest answer to a
 client, also one that raises an error. It is `None` when that answer has no
@@ -183,6 +199,9 @@ by itself.
 | Each type | `False` | `is_hard_stop` is `True`. The same submission cannot simply be repeated. Change first what the message names, or, for a rolling cap, wait until usage has left the window. A request that is still held can be answered on its own route (model, provider and endpoint). |
 
 A session recommendation (`SessionRerouteError`) is separate from a spend decision.
+An empty `bypass_directive` says that no directive skips this pause. The answer for a
+sub-agent has it now, with a `retryable` that is `False`, and its message names what works.
+Each field is read by itself: an answer without `retryable` gives `True`.
 
 ```python
 from tokenpak.sdk import SpendGuardBlockedError, parse_control_plane_error, parse_reroute_headers
@@ -528,6 +547,14 @@ savings(*, since: Optional[str] = None) -> dict[str, Any]
 
 Read savings over the requested interval.
 
+#### `TokenPakClient.tpk_directive`
+
+```text
+tpk_directive(**options: Unpack[_DirectiveOptions]) -> str
+```
+
+Build a directive from the options of the function `tpk_directive()`. It asks the proxy for its version and writes `[TPK: ...]` if the proxy reads that, else the earlier form.
+
 #### `TokenPakClient.count_tokens`
 
 ```text
@@ -670,6 +697,14 @@ await savings(*, since: Optional[str] = None) -> dict[str, Any]
 ```
 
 Read savings over the requested interval.
+
+#### `AsyncTokenPakClient.tpk_directive`
+
+```text
+await tpk_directive(**options: Unpack[_DirectiveOptions]) -> str
+```
+
+Build a directive from the options of the function `tpk_directive()`. It asks the proxy for its version and writes `[TPK: ...]` if the proxy reads that, else the earlier form.
 
 #### `AsyncTokenPakClient.forecast`
 
@@ -844,17 +879,18 @@ SessionRerouteError(
     seed_prompt: Optional[str] = None,
     bypass_directive: str = '[TPK: reroute=skip]',
     raw: Any = None,
+    retryable: bool = True,
 )
 ```
 
-### `tokenpak.sdk.tip_directive`
+### `tokenpak.sdk.tpk_directive`
 
-Also available as `tokenpak.tip_directive`.
+Also available as `tokenpak.tip_directive`, `tokenpak.tpk_directive`, `tokenpak.sdk.tip_directive`.
 
-Build a leading TokenPak directive. With a cost ceiling and a token ceiling, only the cost ceiling is sent.
+Build a leading TokenPak directive. With a cost ceiling and a token ceiling, only the cost ceiling is sent. It is the same function under each name, and writes the earlier form of the prefix, which each proxy version reads. The clients have a `tpk_directive()` that asks the proxy.
 
 ```text
-tip_directive(
+tpk_directive(
     *,
     allow: Optional[str] = None,
     max_cost: Optional[float] = None,
@@ -868,12 +904,14 @@ tip_directive(
 ) -> str
 ```
 
-### `tokenpak.sdk.prepend_tip_directive`
+### `tokenpak.sdk.prepend_tpk_directive`
 
-Return a shallow copy of `messages` with `directive` prepended to the latest user turn.
+Also available as `tokenpak.sdk.prepend_tip_directive`.
+
+Return a shallow copy of `messages` with `directive` in front of the latest user turn.
 
 ```text
-prepend_tip_directive(
+prepend_tpk_directive(
     messages: Sequence[Mapping[str, Any]],
     directive: str,
 ) -> list[dict[str, Any]]

@@ -13,6 +13,7 @@ import csv
 import io
 import json
 import sqlite3
+import time
 from contextlib import closing
 from datetime import date
 from pathlib import Path
@@ -42,6 +43,24 @@ CLEAN = [
     "=1+2",
     "",
 ]
+
+#: The value is hidden or empty already. What stands after it is none.
+MASKED = [
+    "password: ****\nadmin1234 logged in",
+    "password=**** user=admin1234",
+    "password: ---\nadmin1234 is new",
+    "DB_PASSWORD=***\nDB_HOST=db1.example.com",
+    "secret: `****` admin1234x",
+    "* password: \n* admin1234",
+    "**password**:\n- admin1234",
+    'password: REQUIRED\n"has_password":[1,2e4,null]',
+]
+
+
+@pytest.mark.parametrize("text", MASKED)
+def test_a_text_after_a_masked_value_stays(text):
+    value = {"text": text, "list": [text]}
+    assert retention_policy._redact_export_value(value) == value
 
 
 @pytest.fixture(autouse=True)
@@ -160,6 +179,52 @@ def fixed_starts():
     missing = [word for word in words if not any(key.startswith(word) for key, _ in keys)]
     assert missing == []
     return keys
+
+
+def keys_in_text():
+    """A made-up key for each rule of the scanner that knows a key, as rule, text and key.
+
+    ``{}`` in the text is the place of the key.
+    """
+    from tests.security.test_dlp import _pem
+
+    keys = [(rule, "{}", key) for key, rule in fixed_starts()]
+    # The alphabet of these holds "_" and "-", so a key can end in a mark too.
+    keys += [
+        (rule, "{}", key[:-1] + end)
+        for rule, _, key in list(keys)
+        if rule in ("anthropic-api-key", "google-api-key", "sendgrid-key")
+        for end in "_-"
+    ]
+    keys.append(("private-key-block", "{}", _pem("PRIVATE" + " KEY")))
+    keys.append(("aws-secret-key", "aws_secret_access_key: {}", "Ab1/" * 10))
+    assert {rule for rule, _, _ in keys} == dlp_rules._FIXED_KEY_RULES | {"jwt-token"}
+    return keys
+
+
+#: What people put around a key in a text.
+MARKS = {
+    "underscore": ("_", "_"),
+    "two underscores": ("__", "__"),
+    "three underscores": ("___", "___"),
+    "star": ("*", "*"),
+    "two stars": ("**", "**"),
+    "stars and underscore": ("**_", "_**"),
+    "tildes": ("~~", "~~"),
+    "backtick": ("`", "`"),
+    "backticks": ("```", "```"),
+    "quote": ("'", "'"),
+    "double quote": ('"', '"'),
+    "square brackets": ("[", "]"),
+    "round brackets": ("(", ")"),
+    "braces": ("{", "}"),
+    "angle brackets": ("<", ">"),
+    "dashes": ("--", "--"),
+    "typographic quotes": ("\u201c", "\u201d"),
+    "pipes": ("| ", " |"),
+    "no-break space": ("\u00a0", "\u00a0"),
+    "hidden underscore": ("\\_", "\\_"),
+}
 
 
 #: What people put between the parts of a name.
@@ -438,3 +503,35 @@ def test_the_policy_and_the_message_store_give_the_same_time():
     from tokenpak.companion import _task_capture
 
     assert _task_capture._KEPT_SECONDS == 30 * 24 * 3600
+
+
+@pytest.mark.parametrize(
+    "value", ["short", {"n": 1}, {"a": ["short"]}, '{"n": 1}', '["short"]', 'x: [{"n": 1}]']
+)
+def test_a_long_name_with_many_values_takes_linear_time(value) -> None:
+    def seconds(size: int) -> float:
+        row = {"x" * size + "_api_key": [value] * (size // 50)}
+        best = float("inf")
+        for _ in range(3):
+            start = time.perf_counter()
+            _retention_policy._redact_export_value(row)
+            retention_policy._secrets_in(row)
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    assert seconds(80_000) < 8 * seconds(20_000)  # Four times as much, sixteen if quadratic.
+
+
+@pytest.mark.parametrize("length", [0, 150, 199, 200, 201, 5000])
+def test_the_end_of_a_long_name_counts(length) -> None:
+    part = "Zq7xKp2vLm9TqR4w"
+    for name in ("api_key", "db_password", "x-api-key", "Authorization"):
+        value = f"Bearer {part * 2}" if name == "Authorization" else part * 2
+        named = "x" * (length - 1) + "_" * bool(length) + name
+        for given in (value, [value], [[value]]):
+            clean = _retention_policy._redact_export_value({named: given})
+            if part in json.dumps(clean):
+                pytest.fail(f"a value of {name} stays")
+        assert _retention_policy._redact_export_value({named: ["short", 7]}) == {
+            named: ["short", 7]
+        }

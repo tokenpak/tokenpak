@@ -3,9 +3,9 @@
 # Fixture acceptance contract — all 8 required elements
 # (see quick_answer.golden.yaml for the element index).
 #
-# Failure path: cancellation is requested DURING a station's TIP turn (an
+# Failure path: cancellation is requested DURING a station's TPK turn (an
 # adapter with no hard-kill). The station is marked `cancelled`, the post-cancel
-# TIP output is captured as a LateResult with `effects_applied=false` and
+# TPK output is captured as a LateResult with `effects_applied=false` and
 # `recovery_allowed=false`, and the queued reviewer station is also marked
 # cancelled. No late effect is ever applied.
 name: late_result_cancellation
@@ -43,9 +43,9 @@ expected_stations:
     worker_id: worker.reviewer.default.v1
     status: cancelled
 
-# (5) Mock TIP responses (deterministic). The cancellation arrives during the
+# (5) Mock TPK responses (deterministic). The cancellation arrives during the
 #     worker turn — modeled by the harness's cancel-during-turn worker. The
-#     late TIP payload is captured but never applied. `live: false` keeps CI offline.
+#     late TPK payload is captured but never applied. `live: false` keeps CI offline.
 mock_tip:
   live: false
   cancel_during_turn: true

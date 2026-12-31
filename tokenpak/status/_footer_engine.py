@@ -17,6 +17,7 @@ import re
 import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
@@ -27,7 +28,8 @@ _LONGEST_CACHE = 3600.0 + 60.0  # And a minute for the clocks of two programs.
 ALWAYS, ALERT = "always", "alert"
 #: How the client pays the provider. ``unknown``: the client said nothing about it.
 SUBSCRIPTION, API, UNKNOWN = "subscription", "api", "unknown"
-SEPARATOR = " | "
+# Native Codex rows use the same gap. A wrapped row never strands a delimiter.
+SEPARATOR = "  "
 
 _RATE_LIMIT_WARN_THRESHOLD = 70.0
 _BUDGET_WARN_RATIO = 0.80
@@ -79,7 +81,7 @@ _ESCAPES_RE = re.compile(
 
 
 def _clean_text(value: object) -> str:
-    """One line without escape sequences, control characters and our own separator."""
+    """One line without escape sequences, control characters or extra spacing."""
     if not isinstance(value, str):
         return ""
     text = _ESCAPES_RE.sub(" ", value[:4096])
@@ -335,6 +337,7 @@ class FooterInput:
     cache_rule: CacheRule | None = None
     update_version: str = ""
     memory_available: bool = False
+    last_sent_at: float | None = None
 
 
 class FooterSegment(NamedTuple):
@@ -345,6 +348,7 @@ class FooterSegment(NamedTuple):
     priority: int
     tone: str
     is_alert: bool
+    short_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -381,12 +385,14 @@ class _View(NamedTuple):
     #: Provider cache, connection-money, and rate-limit rules always apply so hiding
     #: the connection badge in a custom layout can never bypass the STOP rule.
     provider_rules: bool = True
+    has_connection: bool = False
 
 
 class _Said(NamedTuple):
     text: str
     tone: str = "neutral"
     alert: bool = False
+    short_text: str = ""
 
 
 _Build = Callable[[FooterInput, _View], "_Said | None"]
@@ -487,7 +493,8 @@ def _cache_ttl(data: FooterInput, view: _View) -> _Said | None:
             rule = CacheRule(ttl)  # Without a clock, but cold all the same.
         else:
             label = _clip(_clean_text(rule.label), 32) or "unknown"
-            return _Said(f"Cache {label}", "state")
+            short = "TTL unknown" if label in ("unknown", "no documented expiry") else ""
+            return _Said(f"Cache {label}", "state", short_text=short)
     if rule is not None and rule.window_seconds is not None:
         ttl = rule.window_seconds
     approximate = rule.approximate if rule is not None else data.cache_ttl_approximate
@@ -497,24 +504,31 @@ def _cache_ttl(data: FooterInput, view: _View) -> _Said | None:
     # A touch that a clock of another program puts after now gives no more than the lifetime.
     remaining = 0.0 if cold else min(ttl, max(0.0, expires - data.now))
     tier = cache_tier(remaining, ttl)
-    text = format_cache_segment(
-        remaining,
-        ttl,
-        expires_epoch=expires,
-        approximate=approximate,
-        include_clock=not view.compact,
-        include_cold_hint=not view.compact,
-        # "Hot 4m57s" alone does not say what is hot.
-        prefix_cache=view.after != "cache-hit",
-        clock_only=data.clock_only,
-        minimum=minimum,
-    )
+    suffix = ""
     if rule is not None and rule.is_override:
-        text = f"{text} (override)"
+        suffix = " (override)"
     elif rule is not None and rule.refresh_implied and not cold:
-        text = f"{text} (implied)"
+        suffix = " (implied)"
+
+    def display(*, brief: bool) -> str:
+        full = not (brief or view.compact)
+        return (
+            format_cache_segment(
+                remaining,
+                ttl,
+                expires_epoch=expires,
+                approximate=approximate,
+                include_clock=full,
+                include_cold_hint=full,
+                prefix_cache=not brief and view.after != "cache-hit",
+                clock_only=data.clock_only,
+                minimum=minimum,
+            )
+            + suffix
+        )
+
     tone = {"Hot": "ok", "Warm": "warn"}.get(tier, "warn" if minimum else "danger")
-    return _Said(text, tone, tier != "Hot")
+    return _Said(display(brief=False), tone, tier != "Hot", display(brief=True))
 
 
 def _connection(data: FooterInput, _view: _View) -> _Said | None:
@@ -543,17 +557,48 @@ def _cache_saved(data: FooterInput, _view: _View) -> _Said | None:
     )
 
 
-def _session_cost(data: FooterInput, _view: _View) -> _Said | None:
-    costs, turn = [], data.turn_cost_usd
-    if data.cost_usd is not None:
-        text = f"${data.cost_usd:.4f}"
-        if turn is not None and turn >= 0.0001:
-            text += f" (+${turn:.2f})" if turn >= 0.01 else f" (+${turn:.4f})"
-        costs.append(_priced(data, _view, text))
-    if data.cost_credits is not None:
-        # Credits are what a plan really uses.
-        costs.append(f"{data.cost_credits:.2f} credits")
-    return _Said(f"session {', '.join(costs)}", "usage") if costs else None
+def _last_sent(data: FooterInput, _view: _View) -> _Said | None:
+    sent = _amount(data.last_sent_at)
+    when = _clock(sent) if sent and sent <= data.now else ""
+    return _Said(f"last-sent {when}", "state") if when else None
+
+
+def _session_amounts(data: FooterInput) -> str:
+    total, credits = _amount(data.cost_usd), _amount(data.cost_credits)
+    costs = []
+    if total is not None:
+        # Round the reported total once, at display time. Never sum rounded turns.
+        with localcontext() as ctx:
+            ctx.rounding = ROUND_HALF_UP
+            costs.append(f"${Decimal(str(total or 0)):.2f}")
+    if credits is not None:
+        costs.append(f"{credits:.2f} credits")
+    return ", ".join(costs)
+
+
+def _session_cost(data: FooterInput, view: _View) -> _Said | None:
+    amounts = _session_amounts(data)
+    if not amounts:
+        return None
+    # Custom rows can place the connection elsewhere or show only the total.
+    label = "session"
+    if not view.has_connection:
+        label = {SUBSCRIPTION: "Sub Session", API: "API Session"}.get(data.connection, label)
+    return _Said(f"{label} {amounts}", "usage")
+
+
+def _session_field(data: FooterInput, connection: FooterSegment) -> FooterSegment:
+    """Keep the connection and its optional total together when Codex wraps."""
+    amounts = _session_amounts(data)
+    label = f"{connection.text} Session"
+    return FooterSegment(
+        "session-cost" if amounts else "connection",
+        f"{label} {amounts}" if amounts else label,
+        WIDGET_REGISTRY["session-cost"].priority if amounts else connection.priority,
+        connection.tone,
+        False,
+        connection.text,
+    )
 
 
 def _guard(data: FooterInput, _view: _View) -> _Said | None:
@@ -722,11 +767,17 @@ _WIDGETS = (
     ),
     FooterWidget("cache-hit", "the share of the last prompt from the cache", 2, _cache_hit),
     FooterWidget("cache-ttl", "when the prompt cache expires", 1, _cache_ttl, can_alert=True),
-    FooterWidget("connection", "Sub / API badge: a plan or an API key", 2, _connection),
+    FooterWidget("connection", "Sub / API identifies a plan or an API key", 2, _connection),
+    FooterWidget("last-sent", "local time of the last send observed by TokenPak", 1, _last_sent),
     FooterWidget(
         "cache-saved", "what the cache saved on the last request, at list prices", 6, _cache_saved
     ),
-    FooterWidget("session-cost", "the session cost that the client reports", 3, _session_cost),
+    FooterWidget(
+        "session-cost",
+        "session total rounded to cents (Sub Session estimates equivalent API cost)",
+        3,
+        _session_cost,
+    ),
     FooterWidget("proxy-cost", "the session cost that the proxy recorded", 5, _proxy_cost),
     FooterWidget("burn-rate", "cost or tokens per turn", 5, _burn_rate, can_alert=True),
     FooterWidget("runway", "turns until a limit stops the session", 4, _runway, can_alert=True),
@@ -775,21 +826,37 @@ def build_footer_model(
     A narrow footer (below 95 columns) uses the short form of the cache expiry.
     """
     compact = max_columns is not None and max_columns < _COMPACT_COLUMNS
-    provider_rules = True
+    has_connection = "connection" in layout.items
     rows: list[tuple[FooterSegment, ...]] = []
     for names in layout.rows:
         row: list[FooterSegment] = []
-        for name in names:
+        for index, name in enumerate(names):
             widget = WIDGET_REGISTRY.get(name)
             if widget is None:
                 continue
-            said = widget.build(data, _View(compact, row[-1].id if row else "", provider_rules))
+            # Join only adjacent choices. A custom order or row break stays intact.
+            if (
+                name == "session-cost"
+                and row
+                and row[-1].id == "connection"
+                and names[index - 1] == "connection"
+                and data.connection in (SUBSCRIPTION, API)
+            ):
+                row[-1] = _session_field(data, row[-1])
+                continue
+            said = widget.build(
+                data, _View(compact, row[-1].id if row else "", has_connection=has_connection)
+            )
             if said is None or not said.text:
                 continue
             mode = layout.modes.get(name, widget.mode) if widget.can_alert else ALWAYS
             if mode == ALERT and not said.alert:
                 continue
-            row.append(FooterSegment(name, said.text, widget.priority, said.tone, said.alert))
+            row.append(
+                FooterSegment(
+                    name, said.text, widget.priority, said.tone, said.alert, said.short_text
+                )
+            )
         if row:
             rows.append(tuple(row))
     return FooterModel(tuple(rows))
@@ -802,8 +869,34 @@ def _fit(row: tuple[FooterSegment, ...], columns: int | None) -> str:
         line = SEPARATOR.join(segment.text for segment in active)
         if columns is None or columns <= 0 or _cell_width(line) <= columns:
             return line
+        # A nearby hit rate already identifies the cache. Try its shorter expiry
+        # before dropping another field, only while the hit rate remains visible.
+        if any(s.id == "cache-hit" for s in active):
+            short = SEPARATOR.join(
+                s.short_text if s.id == "cache-ttl" and s.short_text else s.text for s in active
+            )
+            if _cell_width(short) <= columns:
+                return short
         # The highest number is the least important; of two equal ones the right one goes.
-        active.pop(max(range(len(active)), key=lambda index: (active[index].priority, index)))
+        index = max(range(len(active)), key=lambda index: (active[index].priority, index))
+        field = active[index]
+        if field.id == "session-cost" and field.short_text:
+            # Lose the price before shortening "Sub Session" or "API Session".
+            active[index] = field._replace(id="connection", text=f"{field.short_text} Session")
+        elif field.id == "connection" and field.short_text:
+            active[index] = field._replace(
+                text=field.short_text,
+                short_text="",
+                priority=WIDGET_REGISTRY["connection"].priority,
+            )
+        else:
+            active.pop(index)
+            # A countdown next to a cache hit rate borrowed its "Cache" label.
+            # Restore it when the hit rate no longer fits.
+            if field.id == "cache-hit" and index < len(active):
+                following = active[index]
+                if following.id == "cache-ttl" and "cache" not in following.text.lower():
+                    active[index] = following._replace(text=f"Cache {following.text}")
     return ""
 
 

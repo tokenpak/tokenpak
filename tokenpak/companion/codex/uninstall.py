@@ -19,6 +19,10 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Callable as _Callable
 from typing import cast as _cast
 
+from tokenpak.core import managed_sections as _managed_sections
+from tokenpak.core._verified_json import rewrite_problem as _rewrite_problem
+from tokenpak.core.runtime import _launch_lease
+
 from . import _files
 from . import agents_md as _agents_md
 from . import hooks as _hooks
@@ -40,7 +44,7 @@ from .mcp_config import SERVER_NAME
 from .mcp_config import _unregister as mcp_unregister
 from .mcp_config import _unregister_status as _mcp_unregister_status
 from .rates_snapshot import default_snapshot_path
-from .skills_installer import _clean_skills_config, uninstall_skills
+from .skills_installer import _clean_skills_config, _left_in_config, uninstall_skills
 
 if _TYPE_CHECKING:
     from .session_home import SessionPaths
@@ -88,7 +92,7 @@ def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
         return False, "no dict-shaped hooks to clean"
 
     mixed = _hooks._mixed_ownership_handlers(data)
-    has_pure = _hooks._has_pure_tokenpak_hook(data)
+    cleaned = _hooks._without_own_hooks(data)
     mixed_note = ""
     if mixed:
         mixed_note = (
@@ -97,18 +101,18 @@ def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
             "valid for Codex)"
         )
 
-    if not has_pure:
+    if cleaned == data:
         if mixed:
             return False, f"manual cleanup required for {path}{mixed_note}"
         return False, "no tokenpak entries to remove"
 
-    merged = _hooks._merge_hooks(data, {"hooks": {}})
-    cleaned = merged["hooks"]
-    if not cleaned:
+    if problem := _rewrite_problem(text):
+        raise ValueError(f"{path} stays as it is, with the TokenPak hooks: {problem}")
+    if cleaned == {"hooks": {}} and not path.is_symlink():
         path.unlink()
         return True, f"deleted {path} (no other hooks remained)"
 
-    _files.write_text(path, json.dumps(merged, indent=2) + "\n", keep_mark=False)
+    _files.write_text(path, json.dumps(cleaned, indent=2) + "\n", keep_mark=False)
     return True, f"stripped tokenpak entries from {path}{mixed_note}"
 
 
@@ -133,6 +137,39 @@ def clean_agents_md(path: Path | None = None) -> "tuple[bool, str]":
 
     _agents_md._write(path, remaining)
     return True, f"removed tokenpak section from {path}"
+
+
+def _clean_guidance(path: Path) -> "tuple[bool, str]":
+    """:func:`clean_agents_md`, and an error if the section of ``--default on`` stays."""
+    changed, detail = clean_agents_md(path)
+    if path.exists():
+        text = _agents_md._read(path).removeprefix("\ufeff")
+        note = _agents_md._sentence_note(path, text)
+        lines = text.splitlines(keepends=True)
+        scan = _managed_sections.scan_managed_sections(lines)
+        if scan.blocks or scan.stray_markers:
+            raise RuntimeError(
+                f"the marked TokenPak section is still in {path}. Run `tokenpak integrate codex "
+                "--default off`. If the section stays, remove it by hand"
+                + (f" ({detail})" if changed or _agents_md._has_section(text.split("\n")) else "")
+                + note
+            )
+        detail += note
+    return changed, detail
+
+
+def _launcher_beside(home: Path) -> int | None:
+    """The process of another running launch that uses *home* without ``codex.pid``.
+
+    Its Codex can use the hooks of an older install in *home*, and reads them again.
+    """
+    from tokenpak.companion.config import journal_read_dirs
+
+    from .session_home import _is_own_session
+
+    places = {default_snapshot_path().parent, *(d / "run" for d in journal_read_dirs())}
+    launchers = _launch_lease.codex_launchers(places, home)
+    return next((pid for pid in launchers if not _is_own_session(pid)), None)
 
 
 def clean_rates_snapshot() -> "tuple[bool, str]":
@@ -161,9 +198,16 @@ def clean_rates_snapshot() -> "tuple[bool, str]":
 def _clean_selected_skills_config(path: Path) -> "tuple[bool, str]":
     """Remove TokenPak skill references from one selected config."""
     changed = _clean_skills_config(path)
+    left = _left_in_config(path)
+    detail = f"\nleft in {path}, because you or Codex changed it: {', '.join(left)}" if left else ""
+    if _hooks._has_unstable_setting(path):
+        detail += (
+            f"\nleft `{_hooks._UNSTABLE_SETTING}` in {path}: you can have set it too. It only "
+            "stops a message of Codex. If you do not need it, delete the line yourself"
+        )
     if changed:
-        return True, f"removed TokenPak skill references from {path}"
-    return False, f"no TokenPak skill references in {path}"
+        return True, f"removed TokenPak skill references from {path}{detail}"
+    return False, f"no unchanged TokenPak skill references in {path}{detail}"
 
 
 def _global_skill_removal_is_safe(paths: "SessionPaths") -> "tuple[bool, str]":
@@ -248,7 +292,7 @@ def _run_selected(
             return 2
 
     from . import state_lock
-    from .session_home import HomeInUseError, SessionLease
+    from .session_home import HomeInUseError, SessionLease, _is_home_of_one_session
 
     status = state_lock.probe(paths.home)
     if status.locked:
@@ -258,8 +302,16 @@ def _run_selected(
     lease: SessionLease | None = None
     if paths.home.exists():
         try:
-            lease = SessionLease.acquire(paths, join_unknown=False)
+            lease = SessionLease.acquire(
+                paths, session_id=_launch_lease.UNINSTALL, join_unknown=False
+            )
+            # Look only now. A launch writes its note first and then looks for this lease,
+            # so one of the two always sees the other.
+            if (pid := _launcher_beside(paths.home)) is not None:
+                raise HomeInUseError(f"{paths.home} is already claimed by PID {pid}")
         except (OSError, RuntimeError, HomeInUseError) as exc:
+            if lease is not None:
+                lease.release()
             print(
                 f"tokenpak codex uninstall: selected home is active or unsafe: {exc}",
                 file=sys.stderr,
@@ -283,6 +335,16 @@ def _run_selected(
     print()
 
     try:
+        for path in (paths.hooks, paths.agents, paths.config):
+            try:
+                for deleted, detail in _files.report(path):
+                    print(f"  [{'ok' if deleted else '--'}] {detail}")
+            except Exception as exc:
+                errors.append(f"copies of {path.name}: {exc}")
+                print(f"  [!!] copies of {path.name}: {exc}")
+        for copy in sorted(paths.home.glob("hooks.json.invalid*")):
+            print(f"  [--] left {copy}: your hooks.json from before an install repaired it")
+
         try:
             mcp_status = _remove_mcp_status(paths.home)
             if mcp_status == _MCP_STATUS_REMOVED:
@@ -301,19 +363,23 @@ def _run_selected(
 
         cleaners: list[tuple[str, _Callable[[], tuple[bool, str]]]] = [
             ("hooks.json", lambda: clean_hooks_json(paths.hooks)),
-            ("AGENTS.md", lambda: clean_agents_md(paths.agents)),
+            ("AGENTS.md", lambda: _clean_guidance(paths.agents)),
         ]
-        if paths.mode != "shared":
+        # CODEX_HOME can also name a home that TokenPak made.
+        if paths.mode != "shared" or _is_home_of_one_session(paths.home):
             cleaners.append(("skills config", lambda: _clean_selected_skills_config(paths.config)))
         cleaners.append(("rates snapshot", clean_rates_snapshot))
         for label, fn in cleaners:
             try:
                 changed, detail = fn()
                 tag = "ok" if changed else "—"
-                print(f"  [{tag}] {label}: {detail}")
             except Exception as exc:
                 errors.append(f"{label}: {exc}")
-                print(f"  [!!] {label}: {exc}")
+                tag, detail = "!!", str(exc)
+            detail, *left = detail.split("\n")
+            print(f"  [{tag}] {label}: {detail}")
+            for line in left:
+                print(f"  [--] {line}")
 
         removal_reason = "explicit top-level uninstall"
         if remove_global_skills is None:
@@ -355,6 +421,21 @@ def run() -> int:
 def _run_global() -> int | None:
     """Reverse the global install as part of top-level TokenPak uninstall."""
     return _run_selected(remove_global_skills=True)
+
+
+def _home_of_this_terminal() -> Path | None:
+    """The home that :func:`_run_global` cleans, or None if it cannot tell which one."""
+    from .session_home import current_paths
+
+    try:
+        return current_paths().home
+    except (OSError, ValueError):
+        return None
+
+
+def _run_home(home: Path) -> int | None:
+    """Remove our entries from one more *home*, which top-level uninstall can keep."""
+    return _run_selected(codex_home=home, session_mode="shared", remove_global_skills=False)
 
 
 def main(argv: list[str] | None = None) -> int:

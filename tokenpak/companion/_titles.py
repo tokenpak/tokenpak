@@ -11,8 +11,8 @@ and ``tokenpak codex``:
   ``--name`` / ``/rename``, or deterministic first-prompt derivation):
   ``📦 <Session Title>``.
 
-All helpers are stdlib-only and fail-open so hooks and launchers never block
-or break an interactive session.
+All helpers fail open so hooks and launchers never block or break an interactive
+session. They use the stdlib, and the secret scanner for a prompt that gives a title.
 """
 
 from __future__ import annotations
@@ -49,6 +49,61 @@ _CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]{1,120}>")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _SPACE_RE = re.compile(r"\s+")
+
+# Text that a client writes into a prompt by itself. It is known by its complete form, so a
+# sentence of the user can mention each tag. A handoff leaves out the same blocks
+# (``tokenpak.proxy._handoff_seed``), but a hook has no time to load the proxy.
+_LINES_TAGS = "system-reminder|environment_context|user_instructions|turn_aborted"
+_SPAN_TAGS = (
+    "local-command-caveat|local-command-stdout|local-command-stderr"
+    "|command-name|command-message|command-args|bash-input|bash-stdout|bash-stderr"
+)
+_IDE_TAGS = "ide_opened_file|ide_selection"
+_CLIENT_TEXT_RE = re.compile(
+    r"^[ \t]*(?:"
+    # The tags stand on lines of their own.
+    rf"<(?P<lines>{_LINES_TAGS})>[ \t\r]*\n"
+    r"|# AGENTS\.md instructions[^\n]*\n\s*<(?P<rules>INSTRUCTIONS)>[ \t\r]*\n"
+    # The text begins and ends at the tags, and nothing else is on the line.
+    rf"|<(?P<span>{_SPAN_TAGS})>"
+    rf"|<(?P<ide>{_IDE_TAGS})>The user "
+    r"|<(?P<notification>task-notification)>\s*<(?:task-id|summary)>"
+    r"|(?P<interrupted>\[Request interrupted by user(?: for tool use)?\])[ \t\r]*$"
+    r"|(?P<output>Read the output file to retrieve the result|Full transcript available at):"
+    r"[ \t]*(?:[A-Za-z]:)?[\\/~][^\n]*\.\w{1,10}[ \t\r]*$"
+    r")",
+    re.MULTILINE,
+)
+_CLOSING_TAGS = {
+    tag: re.compile(rf"^[ \t]*</{tag}>", re.MULTILINE)
+    for tag in [*_LINES_TAGS.split("|"), "INSTRUCTIONS"]
+} | {tag: re.compile(rf"</{tag}>") for tag in f"{_SPAN_TAGS}|{_IDE_TAGS}".split("|")}
+_AFTER_SPAN_RE = re.compile(rf"[ \t\r]*(?:\n|\Z|<(?:{_SPAN_TAGS}|{_LINES_TAGS})>)")
+_NOTIFICATION_TAG_RE = re.compile(r"^[ \t]*<(/?)task-notification>", re.MULTILINE)
+_SUMMARY_RE = re.compile(
+    r"\s*(?:This session is being continued from a previous conversation that ran out of context\."
+    r"|Another language model started to solve this problem and produced a summary of its"
+    r" thinking process\.)(?!\S)"
+)
+
+# The scanner knows a secret by its form or by a name such as ``password:`` before it. These
+# find the value in ``<value> is the password`` and ``the password for the server is <value>``.
+_VALUE_BEFORE_RE = re.compile(
+    r" is(?= (?:the|my|our|your) (?:[\w.-]{1,64} ){0,3}?"
+    r"(?:password\b|(?:token|key)(?: (?:for|of|to)\b| ?[^\w ]|\Z)))",
+    re.IGNORECASE,
+)
+_VALUE_AFTER_RE = re.compile(
+    r"\b(?:password|token|key)(?: (?:for|of|to|in|on|at)(?: \S{1,64}(?<![.?!])){1,6}?)?"
+    r" is:? (\S{8,256})",
+    re.IGNORECASE,
+)
+#: What can stand around a value: quotes and brackets, and also other marks, which can be a
+#: part of a password.
+_QUOTE_RE = re.compile(r"[\"'`()\[\]{}<>]")
+_MARKS = "\"'`()[]{}<>*_~.,:;?!\u2026"
+#: Ordinary words, also ``read-only``, ``user_id`` or ``src/auth.py``. They are no password.
+_WORDS_RE = re.compile(r"[^\W\d_]+(?:[-_'\u2019/.][^\W\d_]+)*")
 
 _BOILERPLATE_PREFIX_RE = re.compile(
     r"^(?:"
@@ -273,16 +328,129 @@ def _recase_word(word: str, *, is_first: bool) -> str:
     return word
 
 
+def _notification_end(text: str, at: int) -> int:
+    """Where the notification that is open at *at* ends, or 0 when nothing closes it.
+
+    The answer of an agent is in its notification and can quote another one or one tag of it.
+    """
+    depth, end = 1, 0
+    for tag in _NOTIFICATION_TAG_RE.finditer(text, at):
+        if tag[1]:
+            depth, end = max(depth - 1, 0), tag.end()
+        elif depth:
+            depth += 1
+        else:
+            break
+    return end
+
+
+def _block_end(text: str, found: re.Match[str], closing: dict[str, re.Match[str] | None]) -> int:
+    """Where the block that *found* opens ends, or 0 when it is text of the user.
+
+    *closing* remembers the next closing tags, so that each part of *text* is read once.
+    """
+    kind = found.lastgroup or ""
+    tag = found[kind]
+    close = closing.get(tag, found)
+    if close is not None and close.start() < found.end():
+        close = closing[tag] = _CLOSING_TAGS[tag].search(text, found.end())
+    if close is None:
+        return 0
+    if kind == "span":
+        # A tag that opens again before it closes is a word of the user in front of an example.
+        if text.find(f"<{tag}>", found.end(), close.start()) >= 0:
+            return 0
+        # So is one with a blank behind it. Only a shell line and its output begin with one.
+        if text.startswith((" ", "\t"), found.end()) and tag.startswith("command-"):
+            return 0
+        # `<bash-input> and </bash-input> are tags` is a sentence.
+        blank = close.start() > found.end() and text[close.start() - 1] in " \t"
+        if blank or not _AFTER_SPAN_RE.match(text, close.end()):
+            return 0
+    return close.end()
+
+
+def _without_client_text(text: str) -> str:
+    """*text* without the parts that a client wrote, in linear time."""
+    notified = False
+    # The text behind a part that is left out can be the next part.
+    for _ in range(10):
+        kept: list[str] = []
+        at = 0
+        closed = True
+        closing: dict[str, re.Match[str] | None] = {}
+        found = _CLIENT_TEXT_RE.search(text)
+        while found is not None:
+            end = 0
+            if found["notification"]:
+                end = _notification_end(text, found.end()) if closed else 0
+                closed = end > 0
+                notified = notified or closed
+            elif found["interrupted"] or found["output"]:
+                # The line about the output file belongs to a notification.
+                end = found.end() if notified or found["interrupted"] else 0
+            else:
+                end = _block_end(text, found, closing)
+            if end:
+                kept.append(text[at : found.start()])
+                at = end
+            found = _CLIENT_TEXT_RE.search(text, end or found.end())
+        if not at:
+            break
+        text = "".join([*kept, text[at:]])
+    return "" if _SUMMARY_RE.match(text) else text
+
+
+def _passwords(value: str) -> list[str]:
+    """What the password in *value* can be: ``Ab1!``, ``Ab1`` for ``"Ab1!".``, none for a word."""
+    plain = value.strip(_MARKS)
+    if not plain or _WORDS_RE.fullmatch(plain):
+        return []
+    if plain == value:
+        return [plain]
+    before, _, after = value.partition(plain)
+    # At the end, because "!" before a value is a tag of YAML for the scanner.
+    marks = _QUOTE_RE.split(after, maxsplit=1)[0] + _QUOTE_RE.split(before)[-1]
+    return [plain + marks, plain]
+
+
+def _named_values(text: str) -> str:
+    """The values that a sentence of *text* calls a password, a token or a key, for the scanner."""
+    plain = " ".join(text.split())
+    values = [
+        plain[max(0, found.start() - 256) : found.start()].rpartition(" ")[2]
+        for found in _VALUE_BEFORE_RE.finditer(plain)
+    ]
+    values += _VALUE_AFTER_RE.findall(plain)
+    return "\n".join(f"password: {found}" for value in values for found in _passwords(value))
+
+
+def _holds_secret(title: str, *texts: str) -> bool:
+    """Whether one of *texts* holds a credential, in linear time. The scan mode does not count.
+
+    Of the *title*, which is cut from them, only a complete key counts.
+    """
+    try:
+        from tokenpak.proxy._retention_policy import _holds_credential, _secrets_in
+
+        return any(is_key for _, is_key in _secrets_in(title)) or any(
+            _holds_credential(part) for text in {*texts} for part in (text, _named_values(text))
+        )
+    except Exception:
+        return True
+
+
 def derive_session_title(prompt: str | None, *, max_len: int = 44) -> str | None:
     """Derive a concise, human-readable session title from a first user prompt.
 
-    Returns ``None`` for slash commands, empty text, or trivial acknowledgements
-    so the session keeps its default placeholder until a substantive prompt
-    arrives.
+    Returns ``None`` for slash commands, empty text, trivial acknowledgements,
+    text that the client wrote, such as the notification of a background task, and
+    a prompt with a credential, so the session keeps its default placeholder until
+    a substantive prompt arrives.
     """
     if not isinstance(prompt, str):
         return None
-    stripped = prompt.strip()
+    stripped = _without_client_text(prompt).strip()
     if not stripped or stripped.startswith("/"):
         return None
 
@@ -329,7 +497,9 @@ def derive_session_title(prompt: str | None, *, max_len: int = 44) -> str | None
     trimmed = _truncate_words(recased, max_len)
     if sum(1 for ch in trimmed if ch.isalnum()) < 3:
         return None
-    return trimmed
+    # The clean-up can cut a text so that a key is left, so the title itself counts too.
+    # Without a tag, the words before a password can become a sentence: only near the title.
+    return None if _holds_secret(trimmed, stripped, first_line[:1000]) else trimmed
 
 
 def title_state_path(journal_dir: Path, session_id: str) -> Path | None:

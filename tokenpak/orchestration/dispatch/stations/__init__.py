@@ -8,7 +8,7 @@ v0.1-alpha ships the **Reviewer Station** (:mod:`.reviewer`): the single
 semantic-review station that validates *substance* (does the build satisfy the
 acceptance criteria / constraints?) as opposed to the deterministic Gatehouse,
 which validates *structure*. The Reviewer Station performs exactly one LLM call
-per review, routed through TIP; the dispatch runtime is not built yet, so the
+per review, routed through TPK; the dispatch runtime is not built yet, so the
 station takes an injected client (see :class:`.reviewer.ReviewerLLM`) rather
 than wiring a provider directly.
 """

@@ -14,10 +14,12 @@ behavior — that lives in ``hooks.py`` / ``mcp_config.py``.
 from __future__ import annotations
 
 import builtins
+import contextlib
 import errno
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -32,6 +34,7 @@ from tokenpak import _cli_core
 from tokenpak.companion.codex import launcher, mcp_config
 from tokenpak.companion.codex import session_home as sh
 from tokenpak.companion.codex.mcp_config import SERVER_NAME
+from tokenpak.core.runtime import _launch_lease
 
 # ── main() session selection, provisioning, and supervision ───────────
 
@@ -540,6 +543,272 @@ def test_shared_install_does_not_mutate_client_home_skills(monkeypatch, tmp_path
     canonical = Path.home() / ".agents" / "skills" / name
     assert not canonical.exists()
     assert (legacy / "SKILL.md").read_bytes() == legacy_bytes
+
+
+@pytest.mark.parametrize("receipt_only", [False, True], ids=["companion", "receipt-only"])
+@pytest.mark.parametrize("own", [False, True], ids=["other-terminal", "own-shell"])
+def test_uninstall_refuses_beside_a_shared_launch(monkeypatch, tmp_path, capsys, own, receipt_only):
+    """That launch writes no ``codex.pid``. It can use the hooks of an older install."""
+    from tokenpak.companion import config as companion_config
+    from tokenpak.companion.codex import uninstall
+    from tokenpak.companion.statusline import launch as display
+
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    monkeypatch.setattr(launcher, "_local_proxy_is_healthy", lambda *a, **kw: True)
+    monkeypatch.setattr(display, "interactive", lambda *a: True)
+    monkeypatch.setattr(companion_config, "journal_read_dirs", lambda: [tmp_path / "journal"])
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda _home: "absent")
+    monkeypatch.setattr(uninstall, "clean_rates_snapshot", lambda: (False, "absent"))
+    monkeypatch.setattr(sh, "_is_own_session", lambda pid: own and pid == os.getpid())
+    paths = sh.select_paths("shared", workspace_dir=tmp_path)
+    paths.agents.write_text("mine\n", encoding="utf-8")
+    other = sh.select_paths("shared", selected_home=tmp_path / "other-home")
+    other.home.mkdir()
+
+    def run(selected):
+        return uninstall._run_selected(paths=selected, remove_global_skills=False)
+
+    results = []
+
+    def child(_argv, _env, *, on_start=None):
+        assert not list(paths.home.glob("*codex.pid*"))
+        results.extend([run(paths), run(other)])
+        return 0, launcher.empty_usage()
+
+    monkeypatch.setattr(launcher, "_run_codex_process", child)
+    args = ["--status-surface=off"]  # Without it, the launch goes on in a real tmux.
+    if receipt_only:
+        args += ["--receipt-only", "login"]
+        receipt = str(tmp_path / "receipt.json")
+        assert launcher.main(args, receipt_out=receipt, run_id="r") == 0
+        assert not list(tmp_path.rglob("session-*"))
+    else:
+        assert launcher.main(args) == 0
+    assert results == [0 if own else 1, 0]
+    refused = f"already claimed by PID {os.getpid()}" in capsys.readouterr().err
+    assert refused is not own
+    # The note stays after the launch. The process that made it has ended by then.
+    monkeypatch.setattr(launcher._launch_lease, "use", lambda _folder: ("ended", os.getpid()))
+    assert run(paths) == 0
+
+
+@pytest.fixture
+def older_install(monkeypatch, tmp_path):
+    """The shared home with the hooks of an older install, a launch and an uninstall."""
+    from tokenpak.companion.codex import hooks, uninstall
+
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path / "journal"))
+    launcher.CompanionConfig.from_env().hooks_enabled = True
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda _home: "absent")
+    monkeypatch.setattr(sh, "_is_own_session", lambda _pid: False)
+    paths = sh.select_paths("shared", workspace_dir=tmp_path)
+    hooks._install_hooks(codex_home=paths.home)
+    started = []
+
+    def codex(argv, _env, **_kwargs):
+        started.append({arg.partition("=")[0] for arg in argv if arg.startswith("hooks.")})
+        return 0, launcher.empty_usage()
+
+    monkeypatch.setattr(launcher, "_run_codex_process", codex)
+
+    def launch(*args):
+        receipt = str(tmp_path / "receipt.json")
+        return launcher.main(list(args) or ["exec", "hi"], receipt_out=receipt, run_id="r")
+
+    def remove():
+        return uninstall._run_selected(paths=paths, remove_global_skills=False)
+
+    # What each started Codex got as its own hooks. The older hooks replace all of them.
+    return SimpleNamespace(paths=paths, started=started, launch=launch, remove=remove)
+
+
+@pytest.mark.parametrize("receipt_only", [False, True], ids=["companion", "receipt-only"])
+def test_a_launch_during_an_uninstall_waits_for_its_end(older_install, monkeypatch, receipt_only):
+    """It counted on the hooks of the older install, and then the uninstall removed them."""
+    from tokenpak.companion.codex import uninstall
+    from tokenpak.harnesses.codex import _HOOK_EVENTS
+
+    # Set when the launch has seen the uninstall, or when Codex has started without that look.
+    came, results = threading.Event(), []
+    args = ["--receipt-only", "login"] if receipt_only else ["exec", "hi"]
+    other = threading.Thread(target=lambda: results.append(older_install.launch(*args)))
+    is_live, codex = sh.sentinel_is_live, launcher._run_codex_process
+
+    def look(record):
+        if threading.current_thread() is other:
+            came.set()
+        return is_live(record)
+
+    def start(*args, **kwargs):
+        result = codex(*args, **kwargs)
+        came.set()
+        return result
+
+    def remove_mcp(_home):  # The uninstall has looked for notes. The hooks are still there.
+        other.start()
+        assert came.wait(30)
+        assert older_install.started == []
+        return "absent"
+
+    monkeypatch.setattr(sh, "sentinel_is_live", look)
+    monkeypatch.setattr(launcher, "_run_codex_process", start)
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", remove_mcp)
+    try:
+        assert older_install.remove() == 0
+    finally:
+        other.join(30)
+    assert results == [0]
+    assert not older_install.paths.hooks.exists()
+    own = set() if receipt_only else {f"hooks.{event}" for event in _HOOK_EVENTS}
+    assert older_install.started == [own]
+
+
+def test_an_uninstall_looks_for_notes_after_it_has_the_home(older_install, monkeypatch, capsys):
+    came, results, hold = threading.Event(), [], launcher._launch_lease.hold
+    other = threading.Thread(target=lambda: results.append(older_install.launch()))
+    acquire = sh.SessionLease.acquire
+
+    def note(folder, codex_home=None):
+        hold(folder, codex_home)
+        if codex_home is not None:
+            came.set()
+
+    def acquire_and_wait(*args, **kwargs):
+        lease = acquire(*args, **kwargs)
+        other.start()
+        assert came.wait(30)
+        return lease
+
+    monkeypatch.setattr(launcher._launch_lease, "hold", note)
+    monkeypatch.setattr(sh.SessionLease, "acquire", acquire_and_wait)
+    try:
+        assert older_install.remove() == 1
+    finally:
+        other.join(30)
+    assert f"already claimed by PID {os.getpid()}" in capsys.readouterr().err
+    assert results == [0]
+    # The launch counts on the older hooks, and they are still there.
+    assert older_install.started == [set()]
+    assert older_install.paths.hooks.exists()
+    assert not older_install.paths.pid_sentinel.exists()
+
+
+def test_a_launch_waits_only_for_an_uninstall_that_runs(older_install, monkeypatch, capsys):
+    script = (
+        "import sys; from pathlib import Path; "
+        "from tokenpak.companion.codex import session_home as sh; "
+        "paths = sh.select_paths('shared', selected_home=Path(sys.argv[1])); "
+        "lease = sh.SessionLease.acquire(paths, session_id=sys.argv[2]); "
+        "print('in', flush=True); input()"
+    )
+    monkeypatch.setattr(launcher, "_UNINSTALL_WAIT_S", 0.1, raising=False)
+    home = older_install.paths.home
+    for session, refused in (("another", False), ("uninstall", True)):
+        with subprocess.Popen(
+            [sys.executable, "-c", script, str(home), session],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(launcher.__file__).parents[3])},
+        ) as program:
+            try:
+                assert program.stdout.readline() == "in\n"
+                for args in ([], ["--receipt-only", "login"]):
+                    assert older_install.launch(*args) == int(refused)
+                    message = f"works in {home}. Start Codex again"
+                    assert (message in capsys.readouterr().err) is refused
+            finally:
+                program.kill()
+        # Its record is still there, but the process is not.
+        assert sh.read_pid_sentinel(older_install.paths.pid_sentinel).session_id == session
+        assert older_install.launch() == 0
+        older_install.paths.pid_sentinel.unlink()
+    assert len(older_install.started) == 4
+
+
+@pytest.mark.parametrize("kind", ["companion", "receipt-only", "windows"])
+def test_a_codex_that_outlives_its_launcher_keeps_the_hooks(older_install, tmp_path, capsys, kind):
+    """Only the launcher was ended. A real process stands in for Codex and lives on."""
+    from tokenpak.platform import process
+
+    script = """
+import os, subprocess, sys
+from pathlib import Path
+from tokenpak.companion.codex import launcher, windows_launcher
+
+class Program(subprocess.Popen):
+    def __init__(self, command, **options):
+        self.codex = Path(command[0]).stem == "codex"
+        if self.codex:
+            command = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+        super().__init__(command, **options)
+
+    def wait(self, *args, **kwargs):
+        if self.codex:  # The launcher has done all that it does after the start.
+            print("started", os.getpid(), self.pid, flush=True)
+        return super().wait(*args, **kwargs)
+
+subprocess.Popen = Program
+launcher._local_proxy_is_healthy = lambda *a, **kw: False
+windows_launcher._endpoint.bounded_call = lambda *a: True
+windows_launcher._has_mcp_server = lambda *a: True
+kind, receipt = sys.argv[1:]
+if kind == "windows":
+    sys.exit(windows_launcher.main(["exec", "hi"]))
+args = ["--receipt-only", "login"] if kind == "receipt-only" else ["exec", "hi"]
+sys.exit(launcher.main(args, receipt_out=receipt, run_id="r"))
+"""
+    binary = tmp_path / "codex.exe"
+    binary.write_text("not executed", encoding="utf-8")
+    program = subprocess.Popen(
+        [sys.executable, "-c", script, kind, str(tmp_path / "receipt.json")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path(launcher.__file__).parents[3]),
+            "TOKENPAK_CODEX_BINARY": str(binary),
+        },
+    )
+    with program:
+        try:
+            word, started_by, codex = program.stdout.readline().split()
+            assert word == "started"
+            os.kill(int(started_by), getattr(signal, "SIGKILL", signal.SIGTERM))
+            program.wait(30)
+            assert process.pid_alive(int(codex))
+            assert older_install.remove() == 1
+            assert f"already claimed by PID {codex}" in capsys.readouterr().err
+            assert older_install.paths.hooks.exists()
+        finally:
+            program.kill()
+            program.stdin.close()  # The stand-in ends with its input.
+    deadline = time.monotonic() + 30
+    while process.pid_alive(int(codex)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert older_install.remove() == 0
+    assert not older_install.paths.hooks.exists()
+
+
+def test_receipt_only_launch_starts_without_a_place_for_its_note(monkeypatch, tmp_path):
+    _stub_session_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", "shared")
+    monkeypatch.setenv("TOKENPAK_COMPANION_JOURNAL_DIR", str(tmp_path / "file"))
+    (tmp_path / "file").write_text("no folder", encoding="utf-8")
+    started = []
+
+    def run(argv, _env, **_kwargs):
+        started.append(argv)
+        return 0, launcher.empty_usage()
+
+    monkeypatch.setattr(launcher, "_run_codex_process", run)
+    receipt = str(tmp_path / "receipt.json")
+    assert launcher.main(["--receipt-only", "login"], receipt_out=receipt, run_id="r") == 0
+    assert started == [["codex", "login"]]
 
 
 def test_shared_per_launch_writes_nothing_to_codex_home_and_uses_oauth_safe_route(
@@ -1378,6 +1647,43 @@ def test_selected_home_setup_installs_the_skills_its_doctor_requires(monkeypatch
         doctor._ACTIVE_CODEX_HOME.reset(home)
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["LF", "CRLF"])
+@pytest.mark.parametrize("mode", ["shared", "isolated", "workspace"])
+def test_each_launch_keeps_a_table_that_codex_put_between_our_markers(
+    monkeypatch, tmp_path, mode, newline
+):
+    from tokenpak.companion.codex import skills_installer
+
+    install, configure = skills_installer.install_skills, skills_installer._configure_skills
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(skills_installer, "install_skills", install)
+    monkeypatch.setattr(skills_installer, "_configure_skills", configure)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", mode)
+    config = tmp_path / "user" / ".codex" / "config.toml"
+    install()
+    config.write_bytes(f'model = "gpt-test"{newline}'.encode())
+    configure(config)
+    table = (
+        '\n[mcp_servers.demo]\ncommand = "echo"\n\n[projects."example"]\ntrust_level = "trusted"\n'
+    )
+    table = table.replace("\n", newline)
+    marker = skills_installer._SKILLS_CONFIG_END
+    content = config.read_bytes().decode()
+    config.write_bytes(content.replace(marker, table + marker).encode())
+    source = config.read_bytes()
+    receipt = tmp_path / "receipt.json"
+    for run in range(3):
+        arguments = {"receipt_out": str(receipt), "run_id": f"run_{run}"}
+        assert launcher.main(["--install-only"], **arguments) == 0
+        setup = json.loads(receipt.read_text(encoding="utf-8"))["tokenpak_setup"]
+        used = Path(setup["codex_home"]) / "config.toml"
+        assert (used == config) is (mode == "shared")
+        assert table.encode() in used.read_bytes()
+        assert config.read_bytes() == source
+        paths = skills_installer._configured_skill_paths(used)
+        assert [path.name for path in paths] == list(skills_installer.bundled_skill_names())
+
+
 def test_receipt_only_mode_skips_companion_setup_and_writes_no_body_receipt(monkeypatch, tmp_path):
     from tokenpak.companion.codex import (
         agents_md,
@@ -1531,6 +1837,189 @@ def test_process_supervision_uses_fast_child_result_when_transfer_is_too_late(mo
 
     assert result == 0
     assert process.waited
+
+
+@pytest.mark.parametrize("closed", ["", "before", "starting", "running"])
+@pytest.mark.parametrize("nohup", [True, False], ids=["nohup", "terminal"])
+def test_supervision_survives_the_hang_up_of_the_terminal(monkeypatch, closed, nohup):
+    """Without this, the launcher ended before it removed ``codex.pid``."""
+    default = signal.SIG_IGN if nohup else signal.SIG_DFL
+    handlers = {1: default, signal.SIGINT: signal.SIG_DFL}
+    started, sent = [], []
+
+    def install(number, handler):
+        before, handlers[number] = handlers[number], handler
+        return before
+
+    def hang_up():
+        assert handlers[1] != signal.SIG_DFL, "the signal ended the launcher"
+        if callable(handlers[1]):
+            handlers[1](1, None)
+
+    class Process:
+        pid = 12345
+        stdout = None
+
+        def __init__(self, *_args, **_kwargs):
+            # Codex inherits only "ignore": exec resets a handler to the default.
+            assert (handlers[1] == signal.SIG_IGN) is nohup
+            assert closed != "before" or nohup, "started Codex without a terminal"
+            started.append(self)
+            if closed == "starting":
+                hang_up()
+
+        def send_signal(self, number):
+            sent.append(number)
+
+        def wait(self):
+            if closed == "running":
+                hang_up()
+            return -1 if closed and not nohup else 0
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", Process)
+    monkeypatch.setattr(
+        launcher,
+        "signal",
+        SimpleNamespace(
+            SIGINT=signal.SIGINT,
+            SIGHUP=1,
+            SIG_IGN=signal.SIG_IGN,
+            SIG_DFL=signal.SIG_DFL,
+            signal=install,
+            getsignal=handlers.get,
+        ),
+    )
+    with launcher._survive_hang_up():  # From before the marker until the cleanup.
+        if closed == "before":
+            hang_up()
+        result, _usage = launcher._run_codex_process(["codex"], {})
+        assert handlers[1] != signal.SIG_DFL
+    assert result == (129 if closed and not nohup else 0)
+    assert len(started) == (0 if closed == "before" and not nohup else 1)
+    assert sent == ([1] if closed == "starting" and not nohup else [])
+    if closed:
+        hang_up()  # The second signal, after the cleanup.
+    else:
+        assert handlers[1] == default
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows keeps a file that somebody reads")
+def test_a_launch_that_reads_the_files_stops_neither_the_release_nor_the_note(tmp_path):
+    """A launch waits for an uninstall and reads ``codex.pid``. An uninstall reads the notes."""
+    home, place = tmp_path / "codex-home", tmp_path / "session-1"
+    home.mkdir()
+    place.mkdir()
+    paths = sh.select_paths("shared", selected_home=home, source_home=home)
+    lease = sh.SessionLease.acquire(paths)
+    with open(home / "codex.pid", "rb") as reader:
+        later = threading.Timer(0.2, reader.close)
+        later.start()
+        assert lease.release()
+        later.join()
+    assert not (home / "codex.pid").exists()
+    _launch_lease.hold(place, home)
+    with open(place / _launch_lease.NAME, "rb") as reader:
+        later = threading.Timer(0.2, reader.close)
+        later.start()
+        _launch_lease.add_client(place, os.getpid())
+        later.join()
+    note = json.loads((place / _launch_lease.NAME).read_text(encoding="utf-8"))
+    assert note["client"] == os.getpid()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGHUP")
+@pytest.mark.parametrize("nohup", [False, True], ids=["terminal", "nohup"])
+def test_a_hang_up_while_codex_starts_reaches_it_and_leaves_no_file(tmp_path, nohup):
+    """Only the launcher gets the signal, between the marker and the start of Codex."""
+    home = tmp_path / "codex-home"
+    home.mkdir(mode=0o700)
+    script = """
+import os, signal, subprocess, sys
+from pathlib import Path
+from tokenpak.companion.codex import launcher, session_home as sh
+
+home = Path(sys.argv[1])
+paths = sh.select_paths("shared", selected_home=home, source_home=home)
+real = subprocess.Popen
+
+def start(command, *args, **kwargs):
+    if command == child:  # macOS also starts ps, to ask for the start time of a process.
+        assert list(home.glob(".codex.pid.transfer.*"))
+        os.kill(os.getpid(), signal.SIGHUP)
+    return real(command, *args, **kwargs)
+
+launcher.subprocess.Popen = start
+child = [
+    sys.executable,
+    "-c",
+    "import signal, time; "
+    "time.sleep(60 if signal.getsignal(signal.SIGHUP) == signal.SIG_DFL else 0)",
+]
+lease = sh.SessionLease.acquire(paths)
+with launcher._survive_hang_up(), lease:
+    lease.begin_transfer()
+    code, _ = launcher._run_codex_process(child, None, on_start=lease.transfer_to)
+    print("cleanup", flush=True)
+    os.kill(os.getpid(), signal.SIGHUP)
+sys.exit(code)
+"""
+    program = subprocess.run(
+        [sys.executable, "-c", script, str(home)],
+        stdout=subprocess.PIPE,
+        text=True,
+        timeout=40,
+        start_new_session=True,
+        preexec_fn=lambda: signal.signal(
+            signal.SIGHUP, signal.SIG_IGN if nohup else signal.SIG_DFL
+        ),
+    )
+    assert program.stdout == "cleanup\n"
+    assert program.returncode == (0 if nohup else 129)
+    assert not list(home.glob("*codex.pid*"))
+    assert not list(home.glob(".codex.pid.*"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGHUP")
+def test_a_closed_terminal_leaves_no_pid_file(tmp_path):
+    home = tmp_path / "codex-home"
+    home.mkdir(mode=0o700)
+    script = """
+import sys
+from pathlib import Path
+from tokenpak.companion.codex import launcher, session_home as sh
+
+home = Path(sys.argv[1])
+paths = sh.select_paths("shared", selected_home=home, source_home=home)
+child = [sys.executable, "-c", "import time; time.sleep(60)"]
+with sh.SessionLease.acquire(paths) as lease:
+    lease.begin_transfer()
+
+    def started(pid):
+        lease.transfer_to(pid)
+        print("ready", flush=True)
+
+    code, _ = launcher._run_codex_process(child, None, on_start=started)
+sys.exit(code)
+"""
+    program = subprocess.Popen(
+        [sys.executable, "-c", script, str(home)],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        # A test run under nohup passes the ignored signal on, also to Codex.
+        preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
+    )
+    try:
+        assert program.stdout is not None
+        assert program.stdout.readline() == "ready\n"
+        assert (home / "codex.pid").exists()
+        os.killpg(program.pid, signal.SIGHUP)
+        assert program.wait(timeout=20) == 129
+        assert not (home / "codex.pid").exists()
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(program.pid, signal.SIGKILL)
+        program.communicate()
 
 
 def test_json_supervision_continues_after_interrupts_and_reaps(monkeypatch, capsys):

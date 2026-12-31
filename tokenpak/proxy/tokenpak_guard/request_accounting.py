@@ -130,7 +130,7 @@ class RequestAccounting:
     @property
     def preflight_config(self):
         # The final provider body receives the durable rolling check. Early
-        # TIP/pending/context policy still runs, without a second local hold.
+        # TPK/pending/context policy still runs, without a second local hold.
         return replace(self.config, rolling_caps_enabled=False)
 
     def admit(self, *args: Any, **kwargs: Any) -> GuardOutcome | None:

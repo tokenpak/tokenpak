@@ -34,6 +34,7 @@ from tokenpak.companion import _footer, _titles
 from tokenpak.companion import _sqlite as _db
 from tokenpak.companion import config as _companion_config
 from tokenpak.companion.budget import gate
+from tokenpak.status._footer_state import record_last_sent
 from tokenpak.status.binding import ENV as _SESSION_DIR_ENV
 
 if TYPE_CHECKING:
@@ -296,6 +297,9 @@ def handle_antigravity_event(event: str, payload: dict[str, Any]) -> dict[str, A
             }
         if warning:
             print(warning, file=sys.stderr)
+        # AGY also reports model invocations after tool calls within a turn.
+        if type(raw_inv) is int and raw_inv >= 0:
+            record_last_sent(conv_id)
         if is_first:
             if conv_id and prompt_text:
                 raw_sdir = (os.environ.get(_SESSION_DIR_ENV) or "").strip()
@@ -363,6 +367,8 @@ def handle_gemini_event(event: str, payload: dict[str, Any]) -> dict[str, Any]:
         if block_msg:
             print(block_msg, file=sys.stderr)
             return {"decision": "deny", "reason": block_msg}
+        if prompt_text:
+            record_last_sent(session_id)
         answer: dict[str, Any] = {"systemMessage": warning} if warning else {}
         hint = _recall_hint(prompt_text)
         if hint:

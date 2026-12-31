@@ -88,10 +88,8 @@ class TestAntigravityStatusline:
             environ={"TOKENPAK_COMPANION_BUDGET": "5.0"},
             now_epoch=now,
         )
-        assert line.startswith(
-            "TokenPak | 12345678 | context 15% | Cache 25.0% | ? | Cache unknown"
-        )
-        assert " | session $0.4213 | cap $5.00/d" in line
+        assert line.startswith("TokenPak  12345678  context 15%  Cache 25.0%  Cache unknown  ?")
+        assert "  session $0.42  cap $5.00/d" in line
 
     def test_format_status_ignores_invalid_fields_and_falls_back_cost_key(self):
         payload = {
@@ -103,7 +101,7 @@ class TestAntigravityStatusline:
             "cost": {"total_cost_usd": 1.25},
         }
         line = _statusline.format_status(payload, environ={"TOKENPAK_COMPANION_BUDGET": "nan"})
-        assert line == "TokenPak | ? | session $1.2500"
+        assert line == "TokenPak  ?  session $1.25"
 
     def test_statusline_cli_subprocess_valid_and_invalid_inputs(self):
         payload = json.dumps(
@@ -122,7 +120,7 @@ class TestAntigravityStatusline:
             check=False,
         )
         assert ok.returncode == 0, ok.stderr
-        assert ok.stdout.strip() == "TokenPak | abcd1234 | context 42% | ? | session $0.0500"
+        assert ok.stdout.strip() == "TokenPak  abcd1234  context 42%  ?  session $0.05"
 
         bad = subprocess.run(
             [sys.executable, "-X", "utf8", "-m", _statusline.STATUSLINE_MODULE],

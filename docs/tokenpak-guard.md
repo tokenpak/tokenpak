@@ -177,6 +177,8 @@ names a limit that is ignored, and `tokenpak config validate` finds it.
 
 For all other models with a known window, such as Claude and Gemini, the fixed
 limits do not apply, also when you set them.
+So `TOKENPAK_GUARD_BLOCK_TOKENS`, and its earlier name `TOKENPAK_SPEND_GUARD_BLOCK_TOKENS`, holds nothing
+for a Claude model with a known window. To hold earlier there, lower `TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT`.
 
 `tokenpak doctor`, the dashboard (TokenPakGuard tab) and `model_limits` in
 `GET /v1/guard/summary` show which rules apply to the models that you used last:
@@ -203,7 +205,7 @@ bands when the window is unavailable.
 {
  "error": {
  "type": "tokenpak_spend_guard_blocked",
- "message": "TokenPakGuard blocked this request before provider send. Reply 'yes' to proceed, 'no' to cancel, or prepend '[TPK: allow=once]' to bypass.",
+ "message": "TokenPakGuard blocked this request before provider send.\nReply 'yes' to send it once.\nReply 'no' to cancel it.\nReply '[TPK: allow=once]' to send it once.\nWhile the hold is open, words after the directive are not sent.",
  "reason": "projected_exceeds_context_window_percent",
  "threshold_hit": "default_context_window_percent>=90 max_context=200000 projected_input=184000",
  "projected_input_tokens": 184000,
@@ -241,7 +243,8 @@ is used, and the response carries `reason=limit_unmeasurable`. This includes
 spend that could not be recorded: a session cap or a rolling cap that you set
 then refuses the next request until the proxy has written every such row. A
 stream that the provider breaks off records no cost, so a cap does not count it. The rolling caps
-answer with `cap_dimension=rolling_cap_unmeasurable`. In most cases the usage
+answer with `cap_dimension=rolling_cap_unmeasurable`. When the guard cannot start, a message
+with `estimate` or `cancel` is not sent either. In most cases the usage
 database (`monitor.db`) is the cause; the message and the proxy log name it:
 
 | Cause | What to do |
@@ -348,10 +351,17 @@ Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the firs
 | `max` | `$N` (cost USD) / `Nk_tokens` / `Nm_tokens` | Additional approval ceiling; it cannot raise a configured cap. |
 | `estimate` | `on` (default if bare) | Return RiskEstimate JSON, no provider call. |
 | `cancel` | `on` (default if bare) | Discard any pending request of this agent thread, and end the persistent grants of the session. |
-| `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. |
+| `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. In a sub-agent it does not skip that pause. |
 | `reason` | `"text"` | Annotation written to the audit log. |
 
 Mid-sentence `[TPK: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
+
+Claude Code puts words of its own around what you type when you refuse a tool call, and around a
+message that you send while it works. There `max`, `estimate`, `cancel` and a plain `no` at the
+start of your words count, in each of these messages. When you send an `estimate` and a `cancel` and
+then more text, nothing is sent and the hold ends. A `max` there approves nothing. It only lowers
+what you approve in your other messages. An approval (`allow`, `bypass`, `yes`) and `reroute=skip`
+do not count: send them as a message of their own.
 
 Unknown directives are gracefully ignored (warning row in the audit log) so future TokenPak Protocol revisions remain backwards-compatible.
 
@@ -451,7 +461,9 @@ WHERE event_type IN ('block', 'anti_loop_hit', 'pending_waiting')
 ORDER BY id DESC LIMIT 50;
 ```
 
-Event types: `block`, `hard_block`, `warn`, `allow`, `tip_bypass`, `approve_yes`, `cancel_no`, `cancel`, `replay`, `reprompt`, `estimate`, `expire`, `anti_loop_hit`, `pending_waiting`, `replay_race`, `rolling_cap_block`, `limit_unmeasurable`, `reservation_block`.
+Event types: `block`, `hard_block`, `warn`, `allow`, `tip_bypass`, `approve_yes`, `cancel_no`, `cancel`, `replay`, `reprompt`, `estimate`, `expire`, `anti_loop_hit`, `pending_waiting`, `replay_race`, `rolling_cap_block`, `limit_unmeasurable`, `reservation_block`, `reroute_pause`, `reroute_advice`.
+
+`reroute_pause` and `reroute_advice` are for sub-agents only: Session Reroute paused the request, or `reroute.subagents: advise` let it go. `extra_json` has the sub-agent and the estimated saving. See [Sub-agents in `enforce` mode](reroute.md#sub-agents-in-enforce-mode).
 
 `tip_bypass` is a request that went on with a directive that approves (`allow=`, `bypass` or `max=`). A directive that approves nothing, because it is invalid or has only a `reason=`, gives `allow` instead. That does not count as an approval.
 

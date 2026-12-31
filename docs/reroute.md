@@ -32,7 +32,7 @@ Prompt caching reduces repeated prefix reads by up to 90%, so continuing a warm 
 | Mode | Behavior |
 |------|----------|
 | `advise` *(default)* | Evaluates every proxied request locally with zero upstream calls, emits `X-TokenPak-Reroute*` response headers, and writes a ready-to-paste Handoff Pak when cold-starting wins. Never blocks traffic. |
-| `enforce` | A limit of TokenPakGuard that no approval can release (hard stop, rolling cap, session cap, reservation cap) answers first with its own refusal. Otherwise pauses before provider send with HTTP `402` (`error.type = "tokenpak_reroute_recommended"`) carrying exact continue-vs-cold-start costs, break-even turns, and the generated `seed_prompt`. Prepend `[TPK: reroute=skip]` or `[TPK: allow=once]` to continue the current session anyway. |
+| `enforce` | A limit of TokenPakGuard that no approval can release (hard stop, rolling cap, session cap, reservation cap) answers first with its own refusal. Otherwise pauses before provider send with HTTP `402` (`error.type = "tokenpak_reroute_recommended"`) carrying exact continue-vs-cold-start costs, break-even turns, and the generated `seed_prompt`. In the main conversation, prepend `[TPK: reroute=skip]` or `[TPK: allow=once]` to continue the current session anyway. For a sub-agent, see [Sub-agents in `enforce` mode](#sub-agents-in-enforce-mode). |
 | `off` | Disabled (`TOKENPAK_REROUTE_ENABLED=0` or `reroute.mode: off`). |
 
 ---
@@ -45,6 +45,7 @@ Add a `reroute:` block to your TokenPak `config.yaml` (or use `TOKENPAK_REROUTE_
 reroute:
   enabled: true
   mode: advise                 # off | advise | enforce
+  subagents: enforce           # enforce | advise, only with mode: enforce, see "Sub-agents in `enforce` mode"
   handoff_mode: confirm        # advise | confirm | auto, see "Handoff preference"
   horizon_turns: 6             # lookahead turns for break-even calculation
   min_history_tokens: 12000    # ignore short sessions below this history size
@@ -59,6 +60,7 @@ Environment variable overrides:
 
 - `TOKENPAK_REROUTE_ENABLED=1|0`
 - `TOKENPAK_REROUTE_MODE=off|advise|enforce`
+- `TOKENPAK_REROUTE_SUBAGENTS=enforce|advise`
 - `TOKENPAK_REROUTE_HANDOFF_MODE=advise|confirm|auto`
 - `TOKENPAK_REROUTE_HORIZON_TURNS=6`
 - `TOKENPAK_REROUTE_MIN_HISTORY_TOKENS=12000`
@@ -68,7 +70,7 @@ Environment variable overrides:
 - `TOKENPAK_REROUTE_CACHE_TTL_SECONDS=300`
 - `TOKENPAK_REROUTE_WRITE_HANDOFF=1|0`
 
-An unknown mode, for example `enforced`, counts as `advise`: no request is paused. The user then sees the setting, the value and the valid values:
+An unknown mode, for example `enforced`, counts as `advise`: no request is paused. An unknown value of `reroute.subagents` counts as `enforce`, the default: sub-agents are still paused. For both, the user then sees the setting, the value and the valid values:
 
 - for the variable and the file: in `tokenpak doctor`, `tokenpak config doctor`, `tokenpak start`, `tokenpak restart` and, for the one that applies, in one line of the proxy log at start.
 - for the file alone: in `tokenpak config validate`, `tokenpak validate-config FILE`, `tokenpak config-check FILE`, `tokenpak home validate` and `tokenpak diagnose`. These commands do not check variables.
@@ -85,11 +87,11 @@ A value that is not a short plain word is not shown. `off` can stand with or wit
 |-------|---------------------|
 | not set | Nothing. The answer is the same as in earlier versions. |
 | `advise` | The command that previews a handoff to a new session. |
-| `confirm` *(written by a new setup)* | The same. If the forecast for the held request says `reroute`, also the estimated saving, whether the handoff has a task, its size, and the command that confirms the transfer. |
+| `confirm` *(written by a new setup)* | The same. If the forecast for the held request says `reroute`, also the estimated saving, how many requests the handoff lists to choose from, its size, and the command that confirms the transfer. |
 | `auto` | Not available in this version. It works as `confirm` and says so. |
 
 - `reroute.mode: off` wins over each value: the `402` then adds nothing. `tokenpak reroute transfer` still works when you type it.
-- Each command that makes the first configuration file writes `confirm`: `tokenpak setup`, `init`, `config init`, `home init`, `config set` and `doctor --fix`. An existing file does not get it, also when one of these commands replaces the file. `setup` and `init` then keep the value that it has. Without a configuration file the `402` offers nothing: run `tokenpak config set reroute.handoff_mode confirm` if you want the offer.
+- Each command that makes the first configuration file writes `confirm`: `tokenpak setup`, `init`, `config init`, `home init`, `config set` and `doctor --fix`. An existing file does not get it, also when one of these commands replaces the file. `setup` and `init` then keep the value that it has. Without a configuration file the `402` offers nothing: run `tokenpak config set reroute.handoff_mode confirm` if you want the offer. `tokenpak doctor` names this command in one line while the setting is absent, with or without a file. It has no such line with `reroute.mode: off` or when the file cannot be read.
 - A value that is not known is an error in `tokenpak config validate`. The proxy then uses `advise`.
 - `tokenpak reroute status` shows which preference applies and why.
 - The `402` offers nothing for a request without a thread name while a request of a named agent thread of the same session is held. The guard refuses a reply to it until the named one is answered.
@@ -116,13 +118,22 @@ The aim of at most 100 ms for the forecast is not met above about 500 KB. On a s
 
 The preview (`tokenpak reroute pack`, the local endpoint and the `402` answer) and the saved file use the same selection:
 
-- **The request.** The first request of the current task, and up to three later requests that add to it. A reply such as `yes`, `no` or `[TPK: allow=once]` never takes its place, also when the client puts the reply into the message of an earlier request. A short request such as `Run pytest` is kept.
+- **Your requests.** The first one and the four newest ones, and up to three later messages that add to the newest one, the latest of them first. If there are more, the handoff says how many it leaves out. A reply such as `yes`, `no`, `stop` or `[TPK: allow=once]` is not listed, also when the client puts the reply into the message of an earlier request. If you wrote one after the first listed request, a notice says that some of your words are not listed. A short request such as `Run pytest` is kept.
 - **Progress.** The last statements of the assistant, marked as not verified, and the names of tool calls that have a recorded result.
 - **Limits, unfinished work and uncertain tool effects.** Limits that you wrote, open items of the last plan, and tool calls that have no result or returned an error. Check these calls before you repeat them.
 
-TokenPak omits the handoff when its credential check finds a credential and redacts personal contact details. It leaves out reasoning, tool output, tool arguments and earlier approvals. A tool call shows only its name with a file, a description or the names of the programs.
+TokenPak omits the handoff when its credential check finds a credential and replaces the e-mail addresses and US phone numbers that its rules find. The rules do not find each form, and with `TOKENPAK_DLP_PII_EMAIL=0` e-mail addresses stay. It leaves out reasoning, tool output, tool arguments and earlier approvals. A tool call shows only its name with a file, a description or the names of the programs.
 
-If two requests have no clear relation, or if no request is visible, the handoff does not choose one. It says `Not selected` and lists the requests, and `reroute_metadata.objective_status` is `needs_selection`. To start a new task clearly, begin with words such as `New task:` or `Switch gears to`. A request without a visible task does not replace a saved handoff of the same session that already holds a task or candidate requests (an older file that stored only a control reply such as `yes` is replaced).
+The handoff never chooses the task, also when there is only one request. Only you know whether a request is finished, stopped or replaced. The handoff says `Not selected`, lists the requests in their order and asks the reader to let you choose. You can also answer "none of these". If no request is visible, it says `Not selected. No request is visible.` and lists nothing.
+
+- **For programs.** `reroute_metadata.objective_status` is always `needs_selection`, `next_task` is empty, and the requests are in `candidates`. `objective_reason` says what the list looks like (`single_request`, `request_with_additions`, `several_requests` and others) or that an instruction changed. It never says that a task was selected. TokenPak holds back the portable Pak of each handoff and sets `authorization_required`. The text in `seed_prompt` needs no such check. For the Pak, give `tokenpak reroute pack` the files `--reader-capabilities` and `--authorization-record`, and the session with `--session`.
+- **Private instructions.** A handoff leaves out the instructions of your client and says so. Claude Code and Codex send such instructions with each request.
+- **Words at a tool call.** Claude Code marks what you type when you refuse a tool call or while the agent works. The handoff lists these words too. They take no earlier request out, and they give no permission. The same is true for such text of the client that you quote.
+- **Shell commands.** A command that you run with `!` in Claude Code or Codex is not listed. What it writes never counts as your words, so it takes no request out and gives no permission.
+- **A withdrawal or a new task.** A message of its own such as `Don't deploy.` takes the earlier requests out: the handoff then says `Instructions changed`. To start a new task clearly, begin with words such as `New task:` or `Switch gears to`. The handoff then does not list the earlier requests.
+- **Permissions.** Words that give a permission, such as `You can deploy build 42` or `I allow you to deploy`, are not listed. If the sentence also asks for something or holds a question, only the permission is left out: of `Run the tests, but you may deploy`, the handoff lists `Run the tests`. Of `Go ahead and fix the parser`, it lists the request without `Go ahead and`. The same notice says so. A limit such as `You can only edit files in src/` or `You may use nothing but pytest` is no permission, so it is listed as you typed it. A permission with the limit in a later part of the sentence, such as `You may deploy, but not to staging`, is left out. If a Responses request shows that you did not approve an MCP tool call, a notice says that too.
+
+If a later request of the same session shows no task, for example only `yes`, TokenPak normally keeps a saved handoff that already holds a task or candidate requests. It can still replace it, for example if the request has private instructions or withdraws a permission.
 
 ---
 
@@ -164,10 +175,10 @@ tokenpak reroute transfer --hold-id tpg_0123456789abcdef --retrieve
 
 The confirm closes the hold, so the old request can no longer be sent, and prints the handoff. Paste it into a **new session**, or ask the agent there to call `load_pak` with the hold ID. A new conversation in the old session is not enough, because an `allow=15m` or `allow=session` approval counts for the whole session. `--destination` is a name that you choose. TokenPak refuses the ID of the held session, but it cannot check where you paste the text.
 
-- **The digest binds the preview.** It covers the hold, its expiry, the handoff text and the destination. If one of them differs, the confirm is refused and the hold stays as it was.
+- **The digest binds the preview.** It covers the hold, its expiry, the handoff text and the destination. If one of these four differs, the confirm is refused and the hold stays as it was. The handoff has no estimate of the saving, because that depends on the time and your usage. Only the `402` shows one. The handoff says `savings not estimated`, or nothing about it after a change of topic.
 - **Decline or cancel.** Without a confirm the hold stays open, and `yes` still sends the request. `--cancel` ends the hold and the approvals of its session.
-- **No task.** If the handoff shows neither a task nor candidates for one, the confirm is refused and the hold stays open.
-- **A failed delivery.** If the file of `--out` cannot be written, the hold is closed, but the handoff is saved. The command prints it, and `--retrieve` shows it again. For a handoff that needs a check of the reader, for example because it leaves out private instructions, `--json` and `--out` need `--reader-capabilities` and `--authorization-record`. The plain output does not.
+- **No task.** If the handoff lists no request, the confirm is refused and the hold stays open.
+- **A failed delivery.** If the file of `--out` cannot be written, the hold is closed, but the handoff is saved. The command prints it, and `--retrieve` shows it again. `--json` and `--out` need `--reader-capabilities` and `--authorization-record`, because you have not chosen the task yet. The plain output does not.
 - **Approvals.** None move to the new session.
 - **Spending.** The preview shows the recorded cost of the held session. This total stays with the old session. A session limit (`session_block_cost_usd`) starts again in the new session. Rolling limits continue.
 - **The same request again.** If the old session sends the full request again after a transfer, it gets a new hold and a new question. A `yes` to it can repeat work that has moved.
@@ -180,6 +191,18 @@ A confirmed handoff stays in `transfers` in the folder of the checked handoffs u
 ## Cache lifetimes
 
 A cached prefix expires a certain time after its last use. Reroute takes the lifetime from the cache markers of the request, or else from the last cache write that the provider reported in this session. `tokenpak reroute status` has no request, so it uses only the report.
+
+The forecast for a request of the main conversation takes its size and model from the request itself. The history of the session counts only if the provider keeps it (`previous_response_id`, `conversation` or an `item_reference` in the input), or for a question without earlier messages. For the state of the cache, TokenPak uses the latest request of the same model in the session, whatever its size.
+
+The usage database keeps the sub-agents and the main conversation under one session. The column `is_subagent` says who sent a request:
+
+| Value | Sender |
+|-------|--------|
+| `1` | A sub-agent, as TokenPakGuard recognizes it from the headers |
+| `0` | The main conversation of Claude Code 2.1.139 or later, or of Codex |
+| empty | Not known: another client, an earlier Claude Code, or a request from before this column |
+
+A request with `1` counts for the size, idle time and cache of a session only if the session has no other request. This is also true for `tokenpak reroute status`, `tokenpak reroute check --session` and the [session economics](REST_API.md#session-economics). The totals of tokens and cost count each request. A sub-agent without the mark, from before this column or of a client that does not name its sub-agents, can still hide that the cache of the main conversation has expired.
 
 | Cache | Expires after | Price of a write |
 |-------|---------------|------------------|
@@ -220,7 +243,7 @@ Optional fields:
 | `session_id` | The session that the ledger looks up: at most 256 printable characters, another value gives HTTP 400. A header that names a session, such as `X-TokenPak-Session`, wins |
 | `horizon_turns`, `drift`, `history_tokens`, `system_tokens` | Numbers that replace the ones TokenPak finds |
 
-If you send both names of a field, the first one counts, unless it is `null`. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request replaces it, unless that request shows no task and the saved handoff of this session already holds a task or candidate requests.
+If you send both names of a field, the first one counts, unless it is `null`. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. The headers that mark a [sub-agent](#sub-agents-in-enforce-mode) count here too: the answer then comes from the question alone, and TokenPak writes no file for it. The companion tool and the SDK send no such header. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request replaces it, unless that request shows no task and the saved handoff of this session already holds a task or candidate requests.
 
 ### Credentials in a handoff
 
@@ -262,6 +285,19 @@ Reply `[TPK: allow=once reroute=skip] continue` to proceed once, or `no` to canc
 
 ### Inline Bypass in `enforce` Mode
 
-When `reroute.mode: enforce` pauses a request with HTTP `402`, either start a fresh session using the returned `seed_prompt`, or prepend `[TPK: reroute=skip]` (or `[TPK: allow=once]`) to the latest user message to continue the current session. This works the same for Messages, Chat Completions and Responses requests, including a Responses `input` string. TokenPak strips the `[TPK: ...]` prefix before forwarding upstream. Claude Code merges your next message into the one that was paused; the directive also works there, but the model then sees its text.
+This is for the main conversation. In a sub-agent these words do not skip the pause, see [Sub-agents in `enforce` mode](#sub-agents-in-enforce-mode).
 
-With `reroute.mode: enforce`, a sub-agent can be paused too, and nobody can answer there. Text of an agent can skip this pause. If you work with sub-agents, `advise` is the better choice for now. The limits of TokenPakGuard count in both modes.
+When `reroute.mode: enforce` pauses a request with HTTP `402`, either start a fresh session, or prepend `[TPK: reroute=skip]` (or `[TPK: allow=once]`) to the latest user message to continue the current session. The answer has a `seed_prompt` for the fresh session in its data, unless the [credential check](#credentials-in-a-handoff) found something or could not finish. Then there is no handoff, and the text says so. Claude Code and Codex show only the text, so write a short summary there. This works the same for Messages, Chat Completions and Responses requests, including a Responses `input` string. TokenPak strips the `[TPK: ...]` prefix before forwarding upstream. Claude Code merges your next message into the one that was paused; the directive also works there, but the model then sees its text.
+
+### Sub-agents in `enforce` mode
+
+With `reroute.mode: enforce`, a sub-agent can be paused too, and nobody can answer there. TokenPak recognizes a sub-agent as TokenPakGuard does: Codex sends `x-openai-subagent: collab_spawn` or `review`, and Claude Code sends `X-Claude-Code-Agent-Id`.
+
+- Text of an agent is no decision of yours. `[TPK: reroute=skip]`, `[TPK: allow=...]` and `[TPK: bypass]` in a request of a sub-agent do not skip the pause.
+- The HTTP `402` for a sub-agent has `retryable: false` and `bypass_directive: null`. The lead agent sees its text. It says what works: start a new sub-agent with a short summary of the work so far or with a smaller task. The `seed_prompt` is only in the data of the answer, which Claude Code and Codex do not show. To start the same task again unchanged does not help.
+- The forecast for a sub-agent takes its size, model and cache state only from its own request, in each mode. The expected length of an answer comes from the recent requests of all sessions with the same model. Without any, it is 500 tokens, or the output limit of the request if that is lower. The usage database does not say which sub-agent sent a request, so the session does not count for a sub-agent. For the same reason TokenPak cannot see that the cache of a sub-agent has expired. A request with cache markers counts as warm, also on its first turn. If the provider caches without markers, a request with an earlier turn counts as warm. Each other request counts as cold.
+- To let sub-agents go on, set `reroute.subagents: advise`. Their requests are then sent as with `mode: advise`, with the headers and the saved handoff, and the recommendation is only recorded. The main conversation is still paused. The setting changes nothing in the modes `advise` and `off`.
+- Each pause of a sub-agent is a `reroute_pause` row in the [audit log](tokenpak-guard.md#monitoring--audit) of TokenPakGuard, and each request that `reroute.subagents: advise` let go in place of a pause is a `reroute_advice` row. Codex repeats a paused request some times, and each repeat has its own row. The record is best effort: if the row cannot be written, the answer to the request stays the same.
+- A request without one of these headers, with an empty `X-Claude-Code-Agent-Id`, or with another value of the Codex header counts as the main conversation.
+
+The limits of TokenPakGuard count in each case.

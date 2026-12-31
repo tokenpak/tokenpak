@@ -28,7 +28,12 @@ from typing import Any, NamedTuple
 
 from tokenpak.core._dlp_mode import _DLP_MODES
 from tokenpak.core._handoff_mode import HANDOFF_MODES, HANDOFF_VARIABLE, resolve_handoff_mode
-from tokenpak.core._reroute_mode import REROUTE_VARIABLE, resolve_reroute_mode
+from tokenpak.core._reroute_mode import (
+    REROUTE_VARIABLE,
+    SUBAGENT_VARIABLE,
+    resolve_reroute_mode,
+    resolve_subagent_mode,
+)
 from tokenpak.core.config_loader import GUARD_SECTIONS, _deep_get, limit_number, plain_number
 
 #: Settings that a running proxy reads again for each use.
@@ -65,6 +70,7 @@ _MORE: dict[str, object] = {
     "reroute.min_savings_usd": 0.02,
     "reroute.mode": "advise",
     "reroute.pivot_handoff_tokens": 250,
+    "reroute.subagents": "enforce",
     "reroute.write_handoff_pak": True,
     "sdk.cache_markers": False,
     "sdk.policy_version": 2,
@@ -455,9 +461,12 @@ def check_variables(environ: Mapping[str, str], *, names: bool = True) -> list[P
     if not resolve_handoff_mode({}, environ).valid:
         words = ", ".join(HANDOFF_MODES)
         problems.append(Problem(True, HANDOFF_VARIABLE, f"must be one of: {words}."))
-    if REROUTE_VARIABLE in environ:
-        _, name, wrong_mode = resolve_reroute_mode(None, environ)
-        if wrong_mode:
+    for variable, resolve in (
+        (REROUTE_VARIABLE, resolve_reroute_mode),
+        (SUBAGENT_VARIABLE, resolve_subagent_mode),
+    ):
+        _, name, wrong_mode = resolve(None, environ)
+        if variable in environ and wrong_mode:
             problems.append(Problem(True, name, wrong_mode))
     settings = setting_variables() | _GUARD_VARIABLES
     try:
@@ -652,8 +661,13 @@ def check_settings(data: Mapping[str, Any]) -> list[Problem]:
             words = ", ".join(word for word in allowed if word != "false")
             add(True, name, f"must be one of: {words}.")
     reroute = data.get("reroute")
-    if isinstance(reroute, dict) and "reroute.mode" not in found:
-        add(True, "reroute.mode", resolve_reroute_mode(reroute.get("mode"), {})[2])
+    if isinstance(reroute, dict):
+        for name, resolve in (
+            ("reroute.mode", resolve_reroute_mode),
+            ("reroute.subagents", resolve_subagent_mode),
+        ):
+            if name not in found:
+                add(True, name, resolve(reroute.get(name.partition(".")[2]), {})[2])
     if not found.keys() & GUARD_SECTIONS:
         guard: dict[str, Any] = dict(data)
         wrong_names = {_flat(name) for name in found if name.startswith(GUARD_SECTIONS)}

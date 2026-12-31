@@ -42,7 +42,7 @@ TRACKED_STORES = [
     },
     {
         "path": "~/.tokenpak/spend_guard.db",
-        "purpose": "TIP Spend Guard audit and pending-request log",
+        "purpose": "TPK Spend Guard audit and pending-request log",
         "materializer": "spend_guard",
     },
     {

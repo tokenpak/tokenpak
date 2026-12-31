@@ -185,6 +185,10 @@ def _prompt(payload: dict[str, Any]) -> int:
     if tokens and os.environ.get("TOKENPAK_COMPANION_SHOW_COST", "1").strip().lower() not in _OFF:
         print(f"tokenpak: ~{tokens:,} tokens  est ${cost:.4f}{share}", file=sys.stderr)
     _answer(_title(session_id, prompt), _recall_hint(prompt), wrong)
+    if session_id and prompt and _text(payload, "hook_event_name") in ("", "UserPromptSubmit"):
+        from tokenpak.status._footer_state import record_last_sent
+
+        record_last_sent(session_id)
     return 0
 
 

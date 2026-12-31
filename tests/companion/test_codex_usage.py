@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -116,7 +117,7 @@ class Native:
 
 
 def rows(directory: Path, columns: str = "estimated_cost") -> list:
-    with sqlite3.connect(directory / "budget.db") as conn:
+    with closing(sqlite3.connect(directory / "budget.db")) as conn:
         return conn.execute(
             f"SELECT {columns} FROM companion_costs WHERE source IS NOT NULL ORDER BY date, model"
         ).fetchall()

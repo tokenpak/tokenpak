@@ -50,14 +50,15 @@ _MAX_BYTES = 64 * 1024
 _LOCK_SECONDS = 2.0
 
 PRESETS: dict[str, tuple[str, ...]] = {
-    "minimal": ("context", "connection", "cache-ttl", "session-cost", "guard", "proxy-status"),
+    "minimal": ("context", "cache-ttl", "connection", "session-cost", "guard", "proxy-status"),
     "balanced": (
         "brand",
         "session-id",
         "context",
         "cache-hit",
-        "connection",
         "cache-ttl",
+        "last-sent",
+        "connection",
         "session-cost",
         "guard",
         "daily-budget",

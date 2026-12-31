@@ -478,11 +478,11 @@ def test_what_the_proxy_knows_of_the_thread(tmp_path):
 @pytest.mark.parametrize(
     "cost,said",
     [
-        ({"total_cost_usd": 0.4213}, ["session API-equiv $0.4213"]),
-        ({"total_credits": 3.5}, ["session 3.50 credits"]),
+        ({"total_cost_usd": 0.4213}, ["Sub Session $0.42"]),
+        ({"total_credits": 3.5}, ["Sub Session 3.50 credits"]),
         (
             {"total_cost_usd": 0.4213, "total_credits": 3.5},
-            ["session API-equiv $0.4213, 3.50 credits"],
+            ["Sub Session $0.42, 3.50 credits"],
         ),
         ({"total_cost_usd": -1, "total_credits": "3"}, []),
         ({}, []),
@@ -628,7 +628,7 @@ def test_codex_knows_each_widget_in_each_tone(name, alert):
     segments = tuple(FooterSegment(name, "a", 1, tone, alert) for tone in TONES)
     tree = check_tree(_statusline._tree(FooterModel((segments,))))
     kinds = {child["type"] for child in tree["children"]}
-    badge = alert and name in _statusline._BADGES or name in _statusline._ALWAYS_BADGES
+    badge = alert and name in _statusline._BADGES
     assert kinds == {"badge" if badge else "text"}
 
 

@@ -6,7 +6,10 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import shutil
+import stat
+import subprocess
 import sys
 import threading
 import time
@@ -229,6 +232,94 @@ def test_an_empty_group_holds_the_place(windows, home):
     assert uninstall.clean_hooks_json(path)[0] is False
 
 
+@pytest.mark.parametrize(
+    "mine",
+    [
+        {"description": "mine"},
+        {"description": ["mine"]},
+        {"version": 1},
+        {"hooks": {"Stop": [{"matcher": "^mine$", "hooks": []}]}},
+        {"hooks": {"Stop": [{"hooks": []}]}},
+        {"hooks": {"Stop": []}},
+        {"hooks": {"Stop": {"hooks": "mine"}}},
+        {"hooks": {"Stop": ["mine", {"mine": 1}, {"hooks": ["mine", None]}]}},
+    ],
+    ids=lambda mine: json.dumps(mine)[:40],
+)
+def test_the_uninstall_keeps_each_part_of_the_user(home, mine):
+    """Also a part that Codex does not accept: this is not the task of an uninstall."""
+    own = {"hooks": [hooks._TOKENPAK_HOOK_EVENTS["PreToolUse"]["hooks"][0]]}
+    document = {"hooks": {}, **mine}
+    events = {**document["hooks"], "PreToolUse": [own]}
+    path = put(home, events)
+    path.write_text(json.dumps({**document, "hooks": events}), encoding="utf-8")
+    assert uninstall.clean_hooks_json(path)[0] is True
+    assert json.loads(path.read_text(encoding="utf-8")) == document
+
+
+def test_a_matcher_of_the_user_stays_without_our_handler(home):
+    own = hooks._TOKENPAK_HOOK_EVENTS["PreToolUse"]["hooks"][0]
+    path = put(home, {"PreToolUse": [{"matcher": "^shell$", "hooks": [own]}]})
+    assert uninstall.clean_hooks_json(path)[0] is True
+    after = json.loads(path.read_text(encoding="utf-8"))
+    assert after == {"hooks": {"PreToolUse": [{"matcher": "^shell$", "hooks": []}]}}
+
+
+@pytest.mark.parametrize("empty", [{"hooks": []}, {"matcher": "^x$", "hooks": []}])
+@pytest.mark.parametrize("number", [1, 2])
+@pytest.mark.parametrize("place", ["before", "between", "after", "other event"])
+def test_an_empty_group_that_was_there_before_stays(home, empty, number, place):
+    own = {"hooks": [hooks._TOKENPAK_HOOK_EVENTS["PreToolUse"]["hooks"][0]]}
+    mine = [empty] * number
+    events = {
+        "before": {"PreToolUse": [*mine, own]},
+        "between": {"PreToolUse": [own, *mine, own]},
+        "after": {"PreToolUse": [own, *mine]},
+        "other event": {"Stop": mine, "PreToolUse": [own]},
+    }[place]
+    path = put(home, events)
+    assert uninstall.clean_hooks_json(path)[0] is True
+    after = json.loads(path.read_text(encoding="utf-8"))
+    assert after == {"hooks": {"Stop" if place == "other event" else "PreToolUse": mine}}
+    # With a hook of the user after it, our place stays, because the trust is by position.
+    last = group("mine")
+    put(home, {**events, "PreToolUse": [*events["PreToolUse"], last]})
+    uninstall.clean_hooks_json(path)
+    after = json.loads(path.read_text(encoding="utf-8"))["hooks"]
+    assert after["PreToolUse"].index(last) == len(events["PreToolUse"])
+    assert after.get("Stop", mine) == mine
+
+
+def test_the_uninstall_deletes_a_file_with_only_our_handlers(home):
+    path = hooks._install_hooks(codex_home=home)
+    assert uninstall.clean_hooks_json(path)[0] is True
+    assert not path.exists()
+
+
+def test_the_uninstall_keeps_a_link(home):
+    path = hooks._install_hooks(codex_home=home)
+    real = path.replace(home / "mine.json")
+    try:
+        path.symlink_to(real)
+    except OSError:
+        pytest.skip("this user may not make links")
+    assert uninstall.clean_hooks_json(path)[0] is True
+    assert path.is_symlink() and json.loads(real.read_text(encoding="utf-8")) == {"hooks": {}}
+
+
+@pytest.mark.parametrize("first", ['"description": "mine", ', '"hooks": {"Stop": []}, ', ""])
+def test_the_uninstall_writes_nothing_if_a_value_would_get_lost(home, first):
+    """Of two equal keys, a program that writes the file again keeps only the last one."""
+    path = hooks._install_hooks(codex_home=home)
+    ours = path.read_text(encoding="utf-8").strip()
+    last = ', "description": "late"}' if "description" in first else ', "limit": 1e999}'
+    path.write_text("{" + first + ours[1:-1] + (last if "Stop" not in first else "}"), "utf-8")
+    content = path.read_bytes()
+    with pytest.raises(ValueError, match="with the TokenPak hooks"):
+        uninstall.clean_hooks_json(path)
+    assert path.read_bytes() == content
+
+
 def test_a_file_that_codex_refuses(home):
     """A byte order mark or an unknown key: Codex loads no hook of such a file."""
     path = hooks._install_hooks(codex_home=home)
@@ -322,6 +413,25 @@ def test_a_file_that_is_not_valid_stays_as_a_copy(home, content, capsys):
     assert (home / "hooks.json.invalid1").read_bytes() == b"again"
 
 
+@pytest.mark.parametrize(
+    "first", ['"hooks": {"Stop": [{"hooks": []}]}', '"description": "mine"', '"number": 1e999']
+)
+def test_a_file_that_cannot_stay_as_it_is_has_a_copy(home, first, capsys):
+    """Codex refuses a name that is there twice. JSON for Python keeps the last value."""
+    path = home / "hooks.json"
+    mine = json.dumps({"description": "last", "hooks": {"Stop": [group("mine")]}})
+    path.write_text(f"{{{first}, {mine[1:]}", encoding="utf-8")
+    content = path.read_bytes()
+    hooks._install_hooks(codex_home=home)
+    assert (home / "hooks.json.invalid").read_bytes() == content
+    assert "hooks.json.invalid" in capsys.readouterr().err
+    path.write_bytes(content.replace(first.encode() + b", ", b""))
+    for _ in range(2):
+        hooks._install_hooks(codex_home=home)
+        assert ["mine"] in commands(json.loads(path.read_text(encoding="utf-8")), "Stop")
+    assert not (home / "hooks.json.invalid1").exists() and not capsys.readouterr().err
+
+
 # ── The files ────────────────────────────────────────────────────────────────
 
 
@@ -357,6 +467,33 @@ def test_other_text_stays_as_it_is(code_page, home, text):
     assert (home / "AGENTS.md").read_bytes().split() == text.split()
 
 
+LINES = [
+    'model = "mine"\n[x]\ny = 1\n',
+    'model = "mine"\r\n\r\n[x]\r\ny = 1\r\n',
+    '# a\r\nmodel = "mine"\n[x]\r\ny = 1\n',
+    'model = "mine"\n[x]\ny = 1',
+    'model = "a\u2028b\u0085c"\r\n\r\n',
+    "\n\n# only a comment",
+]
+
+
+@pytest.mark.parametrize("mark", [b"", b"\xef\xbb\xbf"], ids=["plain", "byte order mark"])
+@pytest.mark.parametrize("text", LINES)
+def test_the_setting_changes_no_line_of_the_user(home, text, mark):
+    path = home / "config.toml"
+    path.write_bytes(mark + text.encode())
+    for _ in range(2):
+        hooks._suppress_unstable_warning(home)
+        rest, times = re.subn(
+            rb"suppress_unstable_features_warning = true\r?\n", b"", path.read_bytes()
+        )
+        assert times == 1 and rest == mark + text.encode()
+    left = f"left `suppress_unstable_features_warning = true` in {path}: you can have set it too"
+    assert left in uninstall._clean_selected_skills_config(path)[1]
+    path.write_bytes(text.encode())
+    assert "left" not in uninstall._clean_selected_skills_config(path)[1]
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -366,6 +503,8 @@ def test_other_text_stays_as_it_is(code_page, home, text):
         "#:schema https://example.com/schema.json\n[x]\ny = 1\n",
         "lists = [\n  [1],\n  [2],\n]\n[x]\ny = 1",
         'text = """\n[x]\n# no comment\n"""\n',
+        'text = """\nsuppress_unstable_features_warning = true\n"""\n',
+        "# suppress_unstable_features_warning = true\n[x]\nsuppress_unstable_features_warning = 1\n",
     ],
 )
 def test_the_setting_is_at_a_correct_place(home, text):
@@ -376,6 +515,23 @@ def test_the_setting_is_at_a_correct_place(home, text):
     expected = {**tomllib.loads(text), "suppress_unstable_features_warning": True}
     assert tomllib.loads(after) == expected
     assert after.split("\n")[0] == text.split("\n")[0] or not text.startswith("#")
+
+
+@pytest.mark.parametrize("value", ["false", "true # mine"])
+def test_a_setting_of_the_user_stays(home, value):
+    path = home / "config.toml"
+    text = f'"suppress_unstable_features_warning" = {value}\n'
+    path.write_text(text, encoding="utf-8")
+    hooks._suppress_unstable_warning(home)
+    assert path.read_text(encoding="utf-8") == text
+
+
+def test_an_example_of_the_setting_is_not_named(home):
+    path = home / "config.toml"
+    path.write_text(f'text = """\n{hooks._UNSTABLE_SETTING}\n"""\n', encoding="utf-8")
+    assert "left" not in uninstall._clean_selected_skills_config(path)[1]
+    path.write_bytes(f"{hooks._UNSTABLE_SETTING}\r\n".encode())
+    assert "left `suppress" in uninstall._clean_selected_skills_config(path)[1]
 
 
 def test_hooks_with_other_characters(code_page, home):
@@ -450,6 +606,292 @@ def test_a_hard_link_stays(tmp_path):
     os.link(path, other)
     _files.write_text(path, "new")
     assert other.read_bytes() == b"new"
+
+
+# The process ends at one step of a write into the file itself, without any cleanup.
+STOPPED = """
+import builtins, errno, io, os, sys
+from pathlib import Path
+from tokenpak.companion.codex import uninstall
+file, step, case = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+def is_file(name):
+    return not isinstance(name, int) and Path(os.fsdecode(name)) == file
+class Stream:
+    def __init__(self, stream):
+        self.stream = stream
+    def __enter__(self):
+        return self
+    def __exit__(self, *_):
+        self.stream.close()
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+    def write(self, data):
+        if step == "half":
+            self.stream.write(data[: len(data) // 2])
+        else:
+            self.stream.write(data)
+        self.stream.flush()
+        if step in ("half", "sync"):
+            os._exit(137)
+real_open, real_replace, real_unlink, real_rename = io.open, os.replace, os.unlink, os.rename
+def stop_open(name, mode="r", *args, **more):
+    stream = real_open(name, mode, *args, **more)
+    if mode != "wb" or not is_file(name):
+        return stream
+    if step == "open":
+        os._exit(137)
+    return Stream(stream)
+def busy(part, target):
+    if case == "busy" and is_file(target):
+        raise OSError(errno.EBUSY, "Device or resource busy")
+    real_replace(part, target)
+def stop_rename(old, new, **more):
+    if step == "copy":
+        os._exit(137)
+    real_rename(old, new, **more)
+def stop_unlink(name, **more):
+    if step == "delete" and str(name).endswith(".new"):
+        os._exit(137)
+    real_unlink(name, **more)
+builtins.open = io.open = stop_open
+os.replace, os.rename, os.unlink = busy, stop_rename, stop_unlink
+clean = uninstall.clean_agents_md if file.name == "AGENTS.md" else uninstall.clean_hooks_json
+clean(file)
+"""
+
+
+def _ours_and_mine(folder, name):
+    """A client file with text of the user, and the function that removes ours."""
+    file = folder / name
+    if name == "AGENTS.md":
+        file.write_text("# My rules\n" * 50, encoding="utf-8")
+        agents_md.install_agents_md(folder)
+        return file, uninstall.clean_agents_md
+    put(folder, {"Stop": [group("mine")]}, description="mine")
+    hooks._install_hooks(codex_home=folder)
+    return file, uninstall.clean_hooks_json
+
+
+@pytest.mark.parametrize("step", ["copy", "open", "half", "sync", "delete"])
+@pytest.mark.parametrize("case", ["hard link", "busy"])
+@pytest.mark.parametrize("name", ["AGENTS.md", "hooks.json"])
+def test_a_stopped_write_into_the_file_loses_nothing(tmp_path, monkeypatch, name, case, step):
+    monkeypatch.setattr("tokenpak.core._parts._REST_SECONDS", 0.0)
+    folder, other = tmp_path / "home", tmp_path / "other"
+    folder.mkdir()
+    file, clean = _ours_and_mine(folder, name)
+    before = file.read_bytes()
+    if case == "hard link":
+        os.link(file, other)
+    result = subprocess.run(
+        [sys.executable, "-c", STOPPED, str(file), step, case],
+        env={**os.environ, "PYTHONPATH": str(Path(uninstall.__file__).parents[3])},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 137, result.stderr
+    copies = [item for item in folder.iterdir() if ".tpk-" in item.name]
+    if step == "copy":
+        assert file.read_bytes() == before
+    else:
+        [copy] = copies
+        assert copy.suffix == ".new"
+        complete = copy.read_bytes()
+        assert file.read_bytes() == {"open": b"", "half": complete[: len(complete) // 2]}.get(
+            step, complete
+        )
+    # The next uninstall completes the file before it reads it.
+    lines = list(_files.report(file))
+    assert [deleted for deleted, _ in lines] == [True]
+    if step != "copy":
+        assert lines[0][1] == f"completed a change of {file} that was stopped"
+        assert file.read_bytes() == complete
+    clean(file)
+    if step != "copy":
+        assert file.read_bytes() == complete
+    text = file.read_text(encoding="utf-8")
+    assert "tokenpak" not in text.casefold()
+    assert text.count("# My rules") == 50 if name == "AGENTS.md" else "mine" in text
+    assert not [item for item in folder.iterdir() if ".tpk-" in item.name]
+    if case == "hard link":
+        assert other.read_bytes() == file.read_bytes()
+
+
+def test_a_copy_does_not_replace_a_later_change_of_the_user(tmp_path, monkeypatch):
+    monkeypatch.setattr("tokenpak.core._parts._REST_SECONDS", 0.0)
+    path = tmp_path / "hooks.json"
+    copy = tmp_path / ".hooks.json.tpk-2147483646-abcd1234.new"
+    copy.write_bytes(b"new text")
+    for text in (b"mine", b"new text and mine", b"NEW"):
+        path.write_bytes(text)
+        [(deleted, line)] = _files.report(path)
+        assert not deleted and line.startswith(f"left {copy}: a TokenPak command that was stopped")
+        assert path.read_bytes() == text and copy.read_bytes() == b"new text"
+    path.unlink()
+    assert [deleted for deleted, _ in _files.report(path)] == [False] and copy.exists()
+
+
+@pytest.mark.parametrize("case", ["later", "earlier", "at the time of the write"])
+@pytest.mark.parametrize("text", [b"", b"first\n", b"first\nsec"])
+def test_a_deletion_of_the_user_is_not_undone(tmp_path, monkeypatch, text, case):
+    """A shorter text can be a stopped write or a change of the user: only its time says it."""
+    monkeypatch.setattr("tokenpak.core._parts._REST_SECONDS", 0.0)
+    path = tmp_path / "AGENTS.md"
+    copy = tmp_path / ".AGENTS.md.tpk-2147483646-abcd1234.new"
+    path.write_bytes(text)
+    copy.write_bytes(b"first\nsecond\n")
+    now = time.time_ns()
+    os.utime(copy, ns=(now, now))
+    after = {"later": 11, "earlier": -1}.get(case, 1) * 1_000_000_000
+    os.utime(path, ns=(now + after, now + after))
+    [(done, line)] = _files.report(path)
+    if case == "at the time of the write":
+        assert done and path.read_bytes() == b"first\nsecond\n" and not copy.exists()
+    else:
+        assert not done and line.startswith(f"left {copy}: a TokenPak command that was stopped")
+        assert path.read_bytes() == text and copy.read_bytes() == b"first\nsecond\n"
+
+
+def test_the_copy_goes_directly_after_the_file_is_safe_on_the_disk(tmp_path, monkeypatch):
+    path = tmp_path / "hooks.json"
+    path.write_bytes(b"old")
+    streams, open_streams = [], []
+    real = _files._parts._fill
+    monkeypatch.setattr(
+        "tokenpak.core._parts._fill", lambda *args: (streams.append(args[0]), real(*args))
+    )
+    unlink = Path.unlink
+
+    def gone(self, **options):
+        if self.suffix == ".new":
+            open_streams.append(not streams[-1].closed)
+        unlink(self, **options)
+
+    monkeypatch.setattr(Path, "unlink", gone)
+    _files._parts.write_in_place(path, b"new")
+    assert open_streams == [True] and [item.name for item in tmp_path.iterdir()] == ["hooks.json"]
+
+
+def test_the_copy_is_safe_on_the_disk_before_the_file_changes(tmp_path, monkeypatch):
+    path = tmp_path / "hooks.json"
+    path.write_bytes(b"old")
+    steps = []
+
+    def sync(number):
+        folder = stat.S_ISDIR(os.fstat(number).st_mode)
+        steps.append(("folder" if folder else "file", path.read_bytes()))
+
+    monkeypatch.setattr("tokenpak.core._parts.os.fsync", sync)
+    _files._parts.write_in_place(path, b"new")
+    folder = [] if os.name == "nt" else [("folder", b"old")]
+    assert steps == [("file", b"old"), *folder, ("file", b"new")]
+
+
+@pytest.mark.parametrize("name", ["AGENTS.md", "hooks.json"])
+@pytest.mark.parametrize("refused", [False, True], ids=["replace", "in place"])
+def test_a_new_file_is_complete_or_has_a_complete_copy(tmp_path, monkeypatch, name, refused):
+    """Up to 1.40 a stop in the first write left a part of the file, and nothing completed it."""
+    monkeypatch.setattr("tokenpak.core._parts._REST_SECONDS", 0.0)
+    install = {
+        "AGENTS.md": lambda: agents_md._install_agents_md(codex_home=tmp_path),
+        "hooks.json": lambda: hooks._install_hooks(codex_home=tmp_path),
+    }[name]
+    real, replace, writes = _files._parts._fill, os.replace, []
+
+    class Stopped(BaseException):
+        pass
+
+    def stop(stream, data):
+        writes.append(stream)
+        if len(writes) == (3 if refused else 1):  # The two copies, and then the file itself.
+            stream.write(data[: len(data) // 2])
+            stream.flush()
+            raise Stopped
+        real(stream, data)
+
+    def busy(part, target):
+        if refused:
+            raise OSError(errno.EBUSY, "Device or resource busy")
+        replace(part, target)
+
+    path = tmp_path / name
+    with monkeypatch.context() as patch:
+        patch.setattr("tokenpak.core._parts._fill", stop)
+        patch.setattr(os, "replace", busy)
+        with pytest.raises(Stopped):
+            install()
+    copies = [item for item in tmp_path.iterdir() if ".tpk-" in item.name]
+    if refused:
+        [copy] = copies
+        assert copy.suffix == ".new" and copy.read_bytes().startswith(path.read_bytes())
+    else:
+        assert not path.exists() and not copies
+    install()
+    complete = path.read_bytes()
+    path.unlink()
+    install()
+    assert path.read_bytes() == complete
+    assert [item.name for item in tmp_path.iterdir()] == [name]
+    if os.name != "nt":
+        mask = os.umask(0)
+        os.umask(mask)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o666 & ~mask
+
+
+def test_a_new_file_needs_its_folder(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        _files.write_bytes(tmp_path / "none" / "hooks.json", b"new")
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("place", ["copy", "open", "file"])
+def test_an_error_in_a_write_into_the_file(tmp_path, monkeypatch, place):
+    """Without a complete copy, the file stays as it is."""
+    path = tmp_path / "hooks.json"
+    path.write_bytes(b"old")
+    os.link(path, tmp_path / "other.json")
+    calls = []
+
+    def fail(stream, data):
+        calls.append(data)
+        if len(calls) == (1 if place == "copy" else 2):
+            stream.write(data[:1])
+            raise OSError(errno.ENOSPC, "No space left on device")
+        stream.write(data)
+
+    def denied(name, mode):
+        if mode == "wb" and name == path:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return open(name, mode)
+
+    if place == "open":
+        monkeypatch.setattr("tokenpak.core._parts.open", denied, raising=False)
+    else:
+        monkeypatch.setattr("tokenpak.core._parts._fill", fail)
+    with pytest.raises(OSError) as error:
+        _files.write_bytes(path, b"new")
+    copies = [item for item in tmp_path.iterdir() if ".tpk-" in item.name]
+    if place == "file":
+        assert copies[0].read_bytes() == b"new" and str(copies[0]) in str(error.value)
+    else:
+        assert path.read_bytes() == b"old" and not copies
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or getattr(os, "geteuid", int)() == 0, reason="needs the rights of Linux"
+)
+def test_a_folder_that_takes_no_copy_keeps_the_file(tmp_path):
+    folder = tmp_path / "home"
+    folder.mkdir()
+    path = folder / "hooks.json"
+    path.write_bytes(b"old")
+    folder.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError):
+            _files.write_bytes(path, b"new")
+        assert path.read_bytes() == b"old"
+    finally:
+        folder.chmod(0o700)
 
 
 def test_a_folder_without_a_place_for_the_new_file(tmp_path, monkeypatch):

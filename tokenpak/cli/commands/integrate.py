@@ -2884,7 +2884,8 @@ def _run_default_off(client: str, *, as_json: bool) -> int:
     try:
         result = revert_adapter_state(client)
         complete = all(
-            o.status in {"restored_exact", "deleted", "already_absent"} for o in result.outcomes
+            o.status in {"restored_exact", "section_removed", "deleted", "already_absent"}
+            for o in result.outcomes
         )
         payload = {
             "ok": complete,

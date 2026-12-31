@@ -51,7 +51,6 @@ def build_protocol_parser(sub: Any) -> None:
     """Register the ``tokenpak protocol`` subcommand (with deprecated ``tip`` alias) on ``sub``."""
     p_proto = sub.add_parser(
         "protocol",
-        aliases=["tip"],
         help="TokenPak Protocol (TPK-1.0) — validate, inspect, conformance",
         description=(
             "TokenPak Protocol (TPK-1.0) is the protocol layer that adapter providers and "
@@ -60,7 +59,8 @@ def build_protocol_parser(sub: Any) -> None:
             "self-conformance surface."
         ),
     )
-    protosub = p_proto.add_subparsers(dest="tip_action", required=False)
+    sub.choices["tip"] = p_proto  # The earlier name works. ``aliases`` would show it in the help.
+    protosub = p_proto.add_subparsers(dest="protocol_action", required=False)
 
     p_inspect = protosub.add_parser(
         "inspect", help="List known TokenPak Protocol capability labels"

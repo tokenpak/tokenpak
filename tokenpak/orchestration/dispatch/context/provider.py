@@ -40,7 +40,7 @@ Budgets (filters): a per-station **size budget**
 (bytes) and a per-station **token budget**. The token budget *inherits the
 Spend Guard cap* — in v0.1-alpha it is an injected config value
 (:class:`ContextBudget`) with a sane default; the runtime wires the live cap
-from Spend Guard through TIP. Both budgets are enforced
+from Spend Guard through TPK. Both budgets are enforced
 greedily in source-precedence order: once adding a file would exceed either
 budget the file is **skipped** (not partially included) and recorded in
 :attr:`ContextBundle.skipped`, so the bundle always reports exactly what was

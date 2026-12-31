@@ -142,8 +142,9 @@ def test_both_writers_fill_the_new_columns(tmp_path, monkeypatch, kind, known):
     """A fresh ledger, one of an older version, and one that stopped in the middle."""
     path = tmp_path / "monitor.db"
     migrations = monitor._REQUEST_MIGRATIONS
+    first = [name for name, _ in migrations].index("proxy_overhead_ms")
     with monkeypatch.context() as patch:
-        patch.setattr(monitor, "_REQUEST_MIGRATIONS", migrations[: len(migrations) - 2 + known])
+        patch.setattr(monitor, "_REQUEST_MIGRATIONS", migrations[: first + known])
         kind(str(path))
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("INSERT INTO requests (timestamp, model) VALUES ('2026-12-01', 'old')")
@@ -175,5 +176,6 @@ def test_the_writer_without_a_queue_fills_them_too(tmp_path, monkeypatch):
 
 def test_the_columns_and_the_values_stay_in_step():
     names = list(inspect.signature(monitor.Monitor.log).parameters)
-    assert names[-2:] == ["proxy_overhead_ms", "proxy_compressed_tokens"]
-    assert monitor._REQUEST_INSERT_COLUMNS[-2:] == ("proxy_overhead_ms", "proxy_compressed_tokens")
+    last = ["proxy_overhead_ms", "proxy_compressed_tokens", "is_subagent"]
+    assert names[-3:] == last
+    assert list(monitor._REQUEST_INSERT_COLUMNS[-3:]) == last

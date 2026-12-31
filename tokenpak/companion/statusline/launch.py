@@ -218,9 +218,7 @@ def user_statusline(args: list[str]) -> bool:
 
 def preflight(surface: str) -> None:
     if surface == "native" and shutil.which("jq") is None:
-        print(
-            "tokenpak: jq is missing; the status line will show status unavailable", file=sys.stderr
-        )
+        print("tokenpak: jq is missing. Only the forecast fallback needs it.", file=sys.stderr)
 
 
 def start_writer(env: dict[str, str]) -> subprocess.Popen:

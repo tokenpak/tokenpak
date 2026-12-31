@@ -144,7 +144,7 @@ class OpenAIAdapter(TokenPakAdapter):
     # ── send ──────────────────────────────────────────────────────────────
 
     def _post_json(self, path: str, payload: dict[str, Any], *, op_name: str) -> dict[str, Any]:
-        """POST JSON to ``{base_url}{path}`` with TIP headers, header capture, and 402 decoding."""
+        """POST JSON to ``{base_url}{path}`` with TPK headers, header capture, and 402 decoding."""
         if not _REQUESTS_AVAILABLE:
             raise TokenPakAdapterError(
                 f"OpenAIAdapter.{op_name}: 'requests' package is required. "

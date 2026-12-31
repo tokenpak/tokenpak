@@ -24,7 +24,7 @@ class WorkerPermissionProfile(DispatchBaseModel):
 
 
 class DispatchWorker(DispatchBaseModel):
-    """A registry-loaded TIP worker profile.
+    """A registry-loaded TPK worker profile.
 
     ``capabilities`` is registry-bound: the loader rejects any string not in
     the capability registry at construction time (fail-loud, per the registry

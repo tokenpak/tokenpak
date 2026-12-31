@@ -31,7 +31,7 @@ What `tokenpak gemini` configures per client:
 |---|---|---|
 | MCP server | `~/.gemini/config/mcp_config.json` (`tokenpak-companion`) | `~/.gemini/settings.json` (`mcpServers.tokenpak-companion`) |
 | Lifecycle hooks | `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation` budget gate + prior-work recall hints, `Stop`) | `~/.gemini/settings.json` (`SessionStart`, `BeforeAgent` budget gate + prior-work recall hints, `AfterAgent`) |
-| Status footer | Per-session `--settings` overlay (`statusLine`, `stack_with_default: true`) on interactive TTY launches showing `context XX% \| Cache YY.Y% \| exp ~H:MMp` (or `Expired` past TTL), session spend + turn delta, daily budget, and degraded-proxy alerts; disable via `TOKENPAK_COMPANION_STATUSLINE=0` or `TOKENPAK_STATUS_SURFACE=off` | N/A |
+| Status footer | An interactive launch adds the shared TokenPak row above the built-in line with `statusLine` and `stack_with_default: true`. Disable it with `TOKENPAK_COMPANION_STATUSLINE=0` or `TOKENPAK_STATUS_SURFACE=off`. | Gemini CLI controls its own native footer. The TokenPak formatter supports previews. |
 | Window title | Per-session `--settings` overlay (`title`) formatting `📦 [Session Title]` (or `📦 TokenPak Gemini` before a title exists); disable via `TOKENPAK_COMPANION_TITLE=0` | Initial OSC-0 `📦 TokenPak Gemini` on interactive TTY launches |
 | Global rules | `~/.gemini/GEMINI.md` (TokenPak block between `tokenpak-companion:begin`/`end` markers) | `~/.gemini/GEMINI.md` (same shared block) |
 | Bundled skills | `~/.gemini/config/skills/` | `~/.gemini/skills/` |
@@ -85,7 +85,13 @@ The companion starts, prints a startup banner to stderr, then execs into the
 `claude` binary with MCP tools, a settings overlay, and a system prompt
 fragment already wired in.
 
-Interactive Claude and Codex launches include a session forecast footer by
+The first prompt that you write names the session, for example `📦 Fix the login page`.
+Until then the title is `📦 TokenPak Claude` (`Codex`, `Gemini`). A slash command, a short
+reply such as `ok` and text that the client writes by itself, such as the notification of
+a background task, name no session. A name from `--name` stays. With
+`TOKENPAK_COMPANION_TITLE=0`, no prompt names a session.
+
+Interactive Claude and Codex launches include a session footer by
 default. Claude and newer versions of Codex show it in their own footer. If Codex cannot
 do that, or if you chose another status line in Codex, TokenPak opens a tmux pane on Linux
 and macOS, in a private tmux session when needed. Use `--status-surface=off` to disable it. See the
@@ -150,21 +156,44 @@ subcommand accepts `--client claude|codex|antigravity|gemini-cli` (where `gemini
 session state. `tokenpak statusline show` previews per-client Subscription (`Sub`) and
 API (`API`) samples following each client's cache and money rules before saving.
 
-On Windows, the footer of `tokenpak claude` is one line that TokenPak draws
-itself. `tokenpak gemini` has the same line in Antigravity on every system. You
-can choose its fields in the file `footer.json` in your TokenPak home (`~/.tpk`, or
-the folder in `TOKENPAK_HOME`). The next redraw uses the change.
+Claude Code, the native Codex footer and Antigravity use the same default order.
+Two spaces separate the fields. Codex wraps whole fields. Text clients shorten
+the cache expiry before dropping lower priority fields when space runs out.
+Missing data stays hidden.
 
-On Linux and macOS, `tokenpak claude` draws the same line when you choose its
-fields: with `TOKENPAK_FOOTER_ITEMS` or `TOKENPAK_FOOTER_PRESET` (below), or with a
-`footer.json` that has `items`, `preset`, `rows` or `modes` at the top or in
-`clients.claude`. A file only for Codex or Antigravity, a file that TokenPak cannot
-read and an unknown preset choose nothing. Without a choice the footer is the
-forecast line of TokenPak (forecast, guard and runway), and a redraw starts no
-Python. The chosen line starts Python at each redraw, every 2 seconds; on a test
-Linux computer one redraw took about 0.2 to 0.3 seconds. If the chosen line cannot
-be drawn, the forecast line comes back. A session that started before this version
-keeps the forecast line until you start it again.
+```text
+TokenPak  a71b0000  context 82%  Cache 99.3%  Hot 51m59s (til 8:20a)  last-sent 7:20a  Sub Session $1498.84
+```
+
+`last-sent` shows the local time when TokenPak last allowed a prompt through
+its send hook. Antigravity reports each model invocation, including follow-ups
+after tools. Replies and redraws leave this time unchanged. A send does not
+guarantee a cache hit. The field stays hidden until a send is observed.
+
+The default row combines `connection` and `session-cost` into one field.
+`Sub Session $1498.84` estimates what the same usage would cost at API rates.
+Your subscription bill can differ. `API Session $1498.84` shows the total the
+client reports for API use. Only the display rounds to cents. Accounting
+retains the original precision.
+
+When a client supplies only the connection, the label is `Sub Session` or
+`API Session`. A narrow terminal first drops the total, then shortens the label
+to `Sub` or `API`. If a client does not say how it pays, the row shows `?` and
+`session $1.18`. That is so for Claude Code before its first answer and with an
+API key, until you set `TOKENPAK_CONNECTION=api`.
+To place the connection and total separately, choose different rows or
+put another field between them.
+
+Choose fields in `footer.json` in your TokenPak home (`~/.tpk` or the folder in
+`TOKENPAK_HOME`). The next redraw uses the change. On Linux and macOS, new
+Claude Code launches run the shared Python renderer on each redraw and fall
+back to the cached forecast if that command fails. Earlier launches keep
+their existing display until you restart them.
+
+`tokenpak gemini` uses the custom status command in Antigravity (`agy`).
+The standalone Gemini CLI controls its own native footer. Use
+`tokenpak statusline show --client gemini-cli` to preview the TokenPak layout
+for that client.
 
 ```json
 {
@@ -202,9 +231,10 @@ change the file.
 | `long-context` | the tokens of a long context window (only as a warning) |
 | `cache-hit` | the share of the last prompt from the cache |
 | `cache-ttl` | when the prompt cache expires |
-| `connection` | Sub / API badge: a plan or an API key |
+| `connection` | Sub / API identifies a plan or an API key |
+| `last-sent` | local time of the last send observed by TokenPak |
 | `cache-saved` | what the cache saved on the last request, at list prices |
-| `session-cost` | the session cost that the client reports |
+| `session-cost` | session total rounded to cents (Sub Session estimates equivalent API cost) |
 | `proxy-cost` | the session cost that the proxy recorded |
 | `burn-rate` | cost or tokens per turn |
 | `runway` | turns until a limit stops the session |
@@ -226,12 +256,12 @@ change the file.
 `?` if the client does not say it. `Sub·credits` is a Claude plan above its limit,
 where usage credits pay. `API·Bedrock`, `API·Vertex` and `API·Foundry` are Claude Code
 on the account of that cloud. `TOKENPAK_CONNECTION=subscription` or `api` sets it.
-No preset has `connection` yet: add it to `items`.
+All presets include `connection`.
 
-With `connection` in the footer, two more things change:
+The payment method also determines how the footer displays cost and cache time.
 
-- A dollar figure of a plan starts with `API-equiv`. It is what the same tokens would
-  cost with an API key, not what you pay.
+- Other subscription estimates such as the daily budget and cache savings
+  use `API-equiv` to identify values calculated at API rates.
 - `cache-ttl` follows the cache rules of that way to pay. `≥` marks a time that the
   provider keeps the cache at least, and `~` a guess from the settings:
   - Claude Code 2.1.251 and later gives the end of its cache, and that counts. Before
@@ -247,8 +277,9 @@ With `connection` in the footer, two more things change:
   - Antigravity gives no time either.
   - A change of the model or of the reasoning effort in Codex makes the cache cold.
 
-`TOKENPAK_CACHE_TTL` or a time that the proxy saw still counts before these rules.
-Only the end that Claude Code gives counts before them.
+When the client reports an expiry, TokenPak uses it. Otherwise, TokenPak can
+use proxy timings or `TOKENPAK_CACHE_TTL` on supported connections. A Codex
+ChatGPT sign-in and Antigravity never get a countdown from an override.
 
 `proxy-cost`, `burn-rate`, `runway`, `forecast`, `guard`, `advisory` and
 `request-health` read the status that TokenPak records for a session. No part of
@@ -277,8 +308,8 @@ The MCP server of the companion offers the same fields as a status line of Codex
 - A row that is too long for the terminal goes on in the next line. No field is left out.
 - If a thread worked while another one was on the screen, the footer shows no cache time
   for it when you come back. The time is there again after the next answer.
-- Codex names no lifetime for its prompt cache. The footer takes the usual one of the
-  model and marks the time with `~`.
+- With a ChatGPT sign-in, Codex shows `Cache no documented expiry`. An API
+  connection can show a minimum cache lifetime marked with `≥`.
 - `session-cost` shows dollars or credits if Codex reports them. `cache-saved` stays
   empty, because Codex reports no figures for a single request.
 - With `--no-alt-screen`, Codex shows only one line of the footer.

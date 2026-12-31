@@ -748,8 +748,9 @@ def _is_content(line: str) -> bool:
     return line not in ("", "...", "{}", "~", "null", "Null", "NULL") and line[0] != "%"
 
 
-def _holds_configuration(path: Path) -> bool:
-    """Whether the file can hide the configuration of a later home.
+def _holds_configuration(path: Path) -> Optional[bool]:
+    """Whether the file can hide the configuration of a later home. ``None``: it does not,
+    and nobody knows what is in it.
 
     A file that is empty or has only comments would otherwise shadow a populated
     one, and the user would silently run on defaults, without the limits in the
@@ -761,19 +762,40 @@ def _holds_configuration(path: Path) -> bool:
         text = path.read_text(encoding="utf-8-sig", errors="replace")
         if path.suffix != ".json":
             return any(map(_is_content, text.splitlines()))
-        data = json.loads(text)
+        data = json.loads(text) if text.strip() else None
     except OSError:
-        return path.suffix != ".json"
+        return None if path.suffix == ".json" else True
     except (ValueError, RecursionError):
-        return False
+        return None
     if not isinstance(data, dict):
-        return False
+        return False if data is None else None
     names = {
         name
         for key, value in data.items()
         for name in ([f"{key}.{inner}" for inner in value] if isinstance(value, dict) else [key])
     }
     return not names <= _SWITCHES
+
+
+def _config_files() -> tuple[Optional[Path], list[tuple[Path, bool]]]:
+    """The user config in effect, if there is one, and the files that it was preferred to,
+    each with whether it is damaged or cannot be read."""
+    override = _config_override()
+    if override is not None:
+        return (override if override.exists() else None), []
+    present = [
+        path
+        for base in read_candidates()
+        for name in (CONFIG_CANONICAL, *CONFIG_COMPAT)
+        if (path := base / name).exists()
+    ]
+    passed_over = []
+    for path in present:
+        holds = _holds_configuration(path)
+        if holds:
+            return path, passed_over
+        passed_over.append((path, holds is None))
+    return (present[0], passed_over[1:]) if present else (None, [])
 
 
 def config_read_path() -> Optional[Path]:
@@ -785,16 +807,7 @@ def config_read_path() -> Optional[Path]:
     ``config.json`` alone while ``setup`` wrote ``config.yaml``, so completing
     setup left doctor reporting "no config → Run: tokenpak setup".
     """
-    override = _config_override()
-    if override is not None:
-        return override if override.exists() else None
-    present = [
-        path
-        for base in read_candidates()
-        for name in (CONFIG_CANONICAL, *CONFIG_COMPAT)
-        if (path := base / name).exists()
-    ]
-    return next(filter(_holds_configuration, present), present[0] if present else None)
+    return _config_files()[0]
 
 
 def is_configured() -> bool:
@@ -1254,6 +1267,10 @@ def _is_rollback_mode_header(db_path: Path) -> bool:
     return len(head) == 20 and head[:16] == b"SQLite format 3\0" and head[18:20] == b"\x01\x01"
 
 
+class _NotLookedAt(OSError):
+    """Without a change of its files, nobody can say if the database is a good one."""
+
+
 @contextmanager
 def _open_monitor_readonly(
     resolved: Path, *, immutable: bool = False
@@ -1326,9 +1343,18 @@ def _open_monitor_readonly(
             with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
                 yield conn
             return
-        raise OSError("WAL-mode monitor DB exceeds safe staged-probe size limit")
-    with _staged_sqlite_readonly(resolved, wal, "-wal", prefix="tpk-ro-") as conn:
-        yield conn
+        reason = "WAL-mode monitor DB exceeds safe staged-probe size limit"
+        raise _NotLookedAt(reason) if has_shm else OSError(reason)
+    is_open = False
+    try:
+        with _staged_sqlite_readonly(resolved, wal, "-wal", prefix="tpk-ro-") as conn:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            is_open = True
+            yield conn
+    except (OSError, sqlite3.OperationalError) as exc:
+        if isinstance(exc, sqlite3.Error) and (is_open or "locked" in str(exc)):
+            raise
+        raise _NotLookedAt(str(exc)) from exc  # For example no space for the copy.
 
 
 def _probe_monitor_candidate(p: Path, *, immutable: bool = False) -> str:
@@ -1337,6 +1363,12 @@ def _probe_monitor_candidate(p: Path, *, immutable: bool = False) -> str:
     Missing-file handling applies strictly to the original database lookup; any
     staging or integrity failure is classified ``unreadable``.
     """
+    state = _look_at_monitor_candidate(p, immutable=immutable)
+    return "unreadable" if state == "not looked at" else state
+
+
+def _look_at_monitor_candidate(p: Path, *, immutable: bool = False) -> str:
+    """The state of *p*, or ``not looked at`` if the proxy can still find a good database there."""
     try:
         info = p.stat()
         if info.st_size < 100 and stat.S_ISREG(info.st_mode):
@@ -1364,6 +1396,8 @@ def _probe_monitor_candidate(p: Path, *, immutable: bool = False) -> str:
         if "locked" in str(exc):
             return "valid"
         return "unreadable"
+    except _NotLookedAt:
+        return "not looked at"
     except (OSError, sqlite3.Error):
         return "unreadable"
 

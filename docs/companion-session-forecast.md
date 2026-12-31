@@ -1,8 +1,9 @@
 # Session forecasts in your terminal
 
 The companion keeps a compact session display visible by default while you work.
-It shows the session identity, guard state, forecast availability or estimated
-remaining range, and spending or guard runway when space permits.
+The default footer shows the session ID, context use, cache hit rate, cache
+expiry, last send time and session type with the available total. Two spaces
+separate fields. The `economics` preset adds forecast and runway details.
 
 ## Claude Code
 
@@ -19,12 +20,13 @@ project status line instead:
 tokenpak claude --status-surface=auto
 ```
 
-Install `jq` for this adapter. Without it the footer says
-`TokenPak | status unavailable`; startup and `tokenpak doctor --claude-code`
-report the missing dependency. The reader does not inspect transcripts or
-make provider requests.
-The footer refreshes every two seconds, including while idle, using Claude's
-[status line refresh timer](https://code.claude.com/docs/en/statusline).
+The shared renderer reads client metrics and local session markers. On Linux
+and macOS, `jq` supports the forecast fallback if the renderer fails. A redraw
+does not inspect transcripts or make provider requests.
+The footer refreshes every five seconds, including while idle, using Claude's
+[status line refresh timer](https://code.claude.com/docs/en/statusline). Each
+redraw starts Python. `TOKENPAK_STATUS_REFRESH_SECONDS` sets another interval,
+from 1 to 300 seconds, for new launches.
 
 ## Codex
 
@@ -132,7 +134,7 @@ scriptable subcommands (`list`, `show`, `enable`, `disable`, `mode`, `order`,
 (where `gemini` and `agy` alias `antigravity`). Changes are written atomically
 to `footer.json` in your TokenPak home.
 
-- **Connection badge (`connection`):** Displays `Sub` for a subscription plan,
+- The `connection` field displays `Sub` for a subscription plan,
   `API` for an API key (with cloud suffixes such as `API·Bedrock` or
   `API·Vertex` where detected), `Sub·credits` for Claude usage credits past
   plan limits, or `?` when unknown.
@@ -144,10 +146,16 @@ to `footer.json` in your TokenPak home.
   - Gemini CLI API key: `best effort` before 2027-01-12; `≥5m (implied)`
     thereafter on Gemini 4 catalog models.
   - Antigravity and Gemini CLI Google sign-in: `unknown`.
-- **Money display:** Subscription sessions show plan usage percentages (`5h` /
-  `7d` when enabled in `always` mode or in alert) and label dollar estimates as
-  `API-equiv`. API sessions show the session cost reported by the client (with
-  catalog-rate estimates for cache savings).
+- `last-sent 7:20a` is the local time of the last observed send. An accepted
+  prompt sets it, and Antigravity also reports subsequent model invocations.
+  A reply or an idle redraw never resets it. With no send time the field stays hidden.
+- The default footer combines `connection` and `session-cost`. On a plan,
+  `Sub Session $1498.84` estimates the same usage at API prices. With an API
+  key, `API Session $1498.84` shows the client's session total. The label
+  stays visible when the price is unavailable. Only the displayed total
+  rounds to cents. Per-turn accounting keeps its original precision.
+- Subscription usage percentages (`5h` and `7d`) appear in `always` mode or
+  when an alert triggers.
 - Use `tokenpak statusline show` to preview both Subscription and API samples
   for the target client without writing to `footer.json` or mutating live
   session state.

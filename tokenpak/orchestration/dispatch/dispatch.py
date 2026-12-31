@@ -218,10 +218,10 @@ def _str_tuple(value: Any) -> tuple[str, ...]:
 
 @runtime_checkable
 class RouteSuggestClient(Protocol):
-    """LLM boundary for route suggestion — routes through TIP at runtime.
+    """LLM boundary for route suggestion — routes through TPK at runtime.
 
     Mirrors / extends the FrontDock :class:`TipClient` Protocol: the production
-    binding is the TIP client (Spend Guard enforced); in tests it is a
+    binding is the TPK client (Spend Guard enforced); in tests it is a
     deterministic mock. **No provider SDK is imported or called by this module.**
     A client returns a raw payload that :meth:`RouteSuggestion.from_payload`
     validates; the LLM only ever *suggests*.

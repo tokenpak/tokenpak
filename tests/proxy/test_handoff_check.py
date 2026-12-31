@@ -17,6 +17,7 @@ import pytest
 
 from tokenpak.cli.commands.reroute import cmd_reroute_pack
 from tokenpak.companion.mcp import tools
+from tokenpak.core.runtime import _running_proxy
 from tokenpak.proxy import _handoff_check, reroute, server
 from tokenpak.security import DLPScanner
 
@@ -94,12 +95,39 @@ def read(path: Path) -> bytes:
             time.sleep(0.02)
 
 
+#: Files that were locked in :func:`assert_no_secret`. They are read after the server stops.
+locked: list[Path] = []
+
+
+def assert_no_secrets_in(kept: bytes) -> None:
+    assert [secret for secret in SECRETS if secret.encode() in kept] == []
+
+
 def assert_no_secret(tmp_path: Path, *texts: object) -> None:
     kept = "\n".join(str(text) for text in texts).encode()
+    # On Windows a proxy locks this file as long as it listens, so to wait does not help.
+    marker = _running_proxy.path(tmp_path / "home")
     for path in tmp_path.rglob("*"):
         if path.is_file():
-            kept += read(path)
-    assert [secret for secret in SECRETS if secret.encode() in kept] == []
+            try:
+                kept += path.read_bytes() if path == marker else read(path)
+            except PermissionError:
+                locked.append(path)
+    assert_no_secrets_in(kept)
+
+
+def assert_no_secret_in_locked_files() -> None:
+    """A file that still cannot be read fails here."""
+    paths, locked[:] = list(locked), []
+    assert_no_secrets_in(b"\n".join(path.read_bytes() for path in paths))
+
+
+@pytest.fixture(autouse=True)
+def read_locked_files_after_the_stop():
+    """Set up before the proxy of the test, so this ends after the proxy has stopped."""
+    locked.clear()
+    yield
+    assert_no_secret_in_locked_files()
 
 
 @pytest.fixture(autouse=True)
@@ -129,7 +157,27 @@ def modes(monkeypatch):
 
 def assert_omitted(error: dict) -> None:
     assert error["seed_prompt"] is None and OMITTED in error["reasons"]
+    if "message" in error:  # The clients show only this text, not the other fields.
+        assert "seed_prompt" not in error["message"]
+        assert "No handoff was made, because a check found a possible cred" in error["message"]
+        assert "Start a new session with a short summary of your own, or" in error["message"]
     assert error["topic_drift"]["new_files"] == error["topic_drift"]["history_files"] == []
+
+
+def test_a_secret_in_the_locked_marker_of_a_proxy_is_found(recording_proxy, tmp_path):
+    marker = _running_proxy.path(tmp_path / "home")
+    fd = recording_proxy._home_sign._fd  # On Windows only the owner of the lock can write.
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, AWS.encode())
+    if os.name != "nt":  # The lock does not stop a reader.
+        with pytest.raises(AssertionError):
+            assert_no_secret(tmp_path)
+        return
+    assert_no_secret(tmp_path)
+    assert locked == [marker]
+    recording_proxy.stop()
+    with pytest.raises(AssertionError):
+        assert_no_secret_in_locked_files()
 
 
 @pytest.mark.parametrize("dlp", ["default", "warn", "redact", "block", "disabled"])
@@ -1104,12 +1152,14 @@ def test_an_error_about_a_number_names_the_field_only(recording_proxy, field):
 
 def test_a_directive_is_not_part_of_the_task():
     decision = decide(body('[TPK: reason="rotate it later" note=x] Switch gears: edit app.py'))
-    assert decision.tip_handoff_pak["reroute_metadata"]["next_task"] == "Switch gears: edit app.py"
+    listed = decision.tip_handoff_pak["reroute_metadata"]["candidates"]
+    assert listed == ["Switch gears: edit app.py"]
     # A trailing directive alone does not erase the substantive task of earlier turns.
     only_trailing = decide(body("[TPK: note=x]"))
     assert "[TPK:" not in only_trailing.seed_prompt
-    assert only_trailing.tip_handoff_pak["reroute_metadata"]["next_task"].startswith(WORK.strip())
-    # When the conversation contains only a directive and no visible task, next_task is empty.
+    listed = only_trailing.tip_handoff_pak["reroute_metadata"]["candidates"]
+    assert len(listed) == 1 and listed[0].startswith(WORK.strip())
+    # When the conversation contains only a directive and no visible task, nothing is listed.
     bare = decide(
         {
             "model": "claude-sonnet-4-6",
@@ -1118,7 +1168,7 @@ def test_a_directive_is_not_part_of_the_task():
         },
         history_tokens_override=80_000,
     )
-    assert bare.tip_handoff_pak["reroute_metadata"]["next_task"] == ""
+    assert bare.tip_handoff_pak["reroute_metadata"]["candidates"] == []
 
 
 def test_short_values_cost_no_scan_of_their_own(monkeypatch):

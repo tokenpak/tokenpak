@@ -178,7 +178,7 @@ def test_rows_place_the_widgets_that_are_on(home, rows, expected):
 
 def test_rows_become_lines(home):
     save(home, items=["context", "session-cost"], rows=[["context"], ["@default"]])
-    assert draw() == "context 50%\nsession $0.2500"
+    assert draw() == "context 50%\nsession $0.25"
 
 
 def test_modes(home):
@@ -198,9 +198,9 @@ def test_modes(home):
         "rate-other": "always",
     }
     limits = {"five_hour": {"used_percentage": 12}, "seven_day": {"used_percentage": 41.2}}
-    assert draw(claude(rate_limits=limits)) == "TokenPak | 5h 12% | 7d 41%"
+    assert draw(claude(rate_limits=limits)) == "TokenPak  5h 12%  7d 41%"
     full = claude(context_window={"used_percentage": 81})
-    assert draw(full, "antigravity") == "context 81% | TokenPak"
+    assert draw(full, "antigravity") == "context 81%  TokenPak"
 
 
 def test_a_change_of_the_file_counts_at_the_next_redraw(home, monkeypatch):
@@ -210,7 +210,7 @@ def test_a_change_of_the_file_counts_at_the_next_redraw(home, monkeypatch):
         patch.setattr(config, "_parse", lambda _path: pytest.fail("read again"))
         assert draw() == "context 50%"
     save(home, items=["session-cost"])
-    assert draw() == "session $0.2500"
+    assert draw() == "session $0.25"
 
 
 BROKEN = {
@@ -266,8 +266,8 @@ def test_a_change_of_the_same_size_counts(home):
 def test_the_small_presets():
     assert config.PRESETS["minimal"] == (
         "context",
-        "connection",
         "cache-ttl",
+        "connection",
         "session-cost",
         "guard",
         "proxy-status",
@@ -281,7 +281,7 @@ def test_the_small_presets():
 
 def test_a_folder_in_place_of_the_file(home):
     (home / "footer.json").mkdir()
-    assert draw().startswith("TokenPak | sess-123 | context 50%")
+    assert draw().startswith("TokenPak  sess-123  context 50%")
     with pytest.raises(config.FooterConfigError, match="not a regular file"):
         config.edit_config(lambda data: None)
 
@@ -474,12 +474,12 @@ def test_an_empty_footer_prints_no_line(monkeypatch, capsys):
 
 def test_a_narrow_footer_drops_whole_widgets(home):
     choice = {config.ITEMS_ENV: "session-cost,context,brand"}
-    wide = "session $0.2500 | context 50% | TokenPak"
-    expected = {40: wide, 39: "context 50% | TokenPak", 21: "TokenPak", 8: "TokenPak", 7: ""}
+    wide = "session $0.25  context 50%  TokenPak"
+    expected = {36: wide, 35: "context 50%  TokenPak", 20: "TokenPak", 8: "TokenPak", 7: ""}
     for columns, text in expected.items():
         assert draw(max_columns=columns, environ=choice) == text
     # Both have the same priority.
-    for pair, left in (("model,session-cost", "Sonnet"), ("session-cost,model", "session $0.2500")):
+    for pair, left in (("model,session-cost", "Sonnet"), ("session-cost,model", "session $0.25")):
         assert draw(max_columns=20, environ={config.ITEMS_ENV: pair}) == left
     # Without the name of the product there is nothing that always fits.
     assert draw(max_columns=8, environ={config.ITEMS_ENV: "session-cost,context"}) == ""
@@ -488,9 +488,9 @@ def test_a_narrow_footer_drops_whole_widgets(home):
 def test_the_width_counts_cells(home):
     payload = claude(model={"display_name": "東京モデル"})
     choice = {config.ITEMS_ENV: "model,brand"}
-    assert _cell_width("東京モデル | TokenPak") == 21
-    assert draw(payload, max_columns=21, environ=choice) == "東京モデル | TokenPak"
-    assert draw(payload, max_columns=20, environ=choice) == "TokenPak"
+    assert _cell_width("東京モデル  TokenPak") == 20
+    assert draw(payload, max_columns=20, environ=choice) == "東京モデル  TokenPak"
+    assert draw(payload, max_columns=19, environ=choice) == "TokenPak"
     assert (_cell_width("e\u0301"), _cell_width("…")) == (1, 1)
 
 
@@ -501,8 +501,8 @@ def test_the_width_from_the_variable(value, columns):
 
 def test_antigravity_gives_its_own_width(home):
     payload = claude(terminal_width=30)
-    assert len(draw(payload, "antigravity")) > 30  # As before, without a choice of the user.
     short = draw(payload, "antigravity", environ={config.PRESET_ENV: "balanced"})
+    assert draw(payload, "antigravity") == short
     assert 0 < len(short) <= 30
     for choice in (
         {"modes": {"guard": "always"}},
@@ -585,7 +585,7 @@ def test_wrong_numbers_show_nothing(home, tmp_path, wrong, client):
         text = draw(payload, client, environ=environ, session_dir=tmp_path)
         assert text.startswith("TokenPak"), path
         # The folder of the test has the name of the number in it.
-        shown = " ".join(part for part in text.split(" | ") if "wrong" not in part)
+        shown = " ".join(part for part in text.split("  ") if "wrong" not in part)
         assert not any(word in shown for word in ("nan", "inf", "-5")), path
 
 
@@ -730,10 +730,11 @@ SAID = {
         ({"cache_saved_usd": 0.0}, None, False),
         ({"cache_saved_usd": -0.5}, None, False),
     ],
+    "last-sent": [({"last_sent_at": T0}, f"last-sent {_footer.format_expiry_clock(T0)}", False)],
     "session-cost": [
-        ({"cost_usd": 0.25}, "session $0.2500", False),
-        ({"cost_usd": 0.25, "turn_cost_usd": 0.05}, "session $0.2500 (+$0.05)", False),
-        ({"cost_usd": 0.25, "turn_cost_usd": 0.00005}, "session $0.2500", False),
+        ({"cost_usd": 0.25}, "session $0.25", False),
+        ({"cost_usd": 0.25, "turn_cost_usd": 0.05}, "session $0.25", False),
+        ({"cost_usd": 0.25, "turn_cost_usd": 0.00005}, "session $0.25", False),
     ],
     "proxy-cost": [
         ({"economics": economics()}, "proxy ~$1.23", False),
@@ -893,7 +894,7 @@ def test_wrong_numbers_in_the_economics(value):
     data = economics(recorded_usage=usage(2), forecast=forecast(cost=True))
     layout = FooterLayout((("proxy-cost", "burn-rate", "runway", "forecast", "request-health"),))
     good = render_text(build_footer_model(FooterInput(economics=data), layout))
-    assert good.count("|") == 4
+    assert good.count("  ") == 4
     for path in [
         ("facts", "cost_usd", "value"),
         ("state", "burn_usd_per_turn", "value"),
@@ -916,24 +917,27 @@ def test_wrong_numbers_in_the_economics(value):
 # ── The order and the words around the cache ────────────────────────────────
 
 
-def test_the_default_footer_has_its_old_order(home, tmp_path):
+def test_the_default_footer_uses_the_same_order_with_a_send_time(home, tmp_path, monkeypatch):
     write_snapshot(tmp_path, economics(runway={"guard_state": "amber"}))
+    monkeypatch.setenv(state.SESSION_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(state.time, "time", lambda: T0 - 60)
+    state.record_last_sent(claude()["session_id"])
     state.record_budget_snapshot(tmp_path, daily_usd=4.2, budget_usd=5, now_epoch=T0)
     limits = {"five_hour": {"used_percentage": 85}, "seven_day": {"used_percentage": 99}}
     line = draw(
         claude(rate_limits=limits), session_dir=tmp_path, environ={"TOKENPAK_PROXY_OFFLINE": "1"}
     )
-    words = [part.split(" ")[0] for part in line.split(" | ")]
-    assert words[:10] == "TokenPak sess-123 context Cache Sub Cache session guard today 5h".split()
+    words = [part.split(" ")[0] for part in line.split("  ")]
+    assert words[:10] == "TokenPak sess-123 context Cache Hot last-sent Sub guard today 5h".split()
 
 
 @pytest.mark.parametrize(
     "choice,start",
     [
-        ("cache-hit,cache-ttl", "Cache 90.0% | Hot "),
+        ("cache-hit,cache-ttl", "Cache 90.0%  Hot "),
         ("cache-ttl", "Cache Hot "),
         ("cache-ttl,cache-hit", "Cache Hot "),
-        ("cache-hit,context,cache-ttl", "Cache 90.0% | context 50% | Cache Hot "),
+        ("cache-hit,context,cache-ttl", "Cache 90.0%  context 50%  Cache Hot "),
     ],
 )
 def test_the_expiry_says_what_expires(choice, start):
@@ -967,10 +971,10 @@ def test_a_session_that_goes_back_starts_a_new_turn(home, tmp_path):
         for cost in (1.0, 1.5, 0.5, 0.7)
     ]
     assert lines == [
-        "session $1.0000",
-        "session $1.5000 (+$0.50)",
-        "session $0.5000",
-        "session $0.7000 (+$0.20)",
+        "session $1.00",
+        "session $1.50",
+        "session $0.50",
+        "session $0.70",
     ]
 
 
@@ -1084,9 +1088,9 @@ def test_the_limits_of_claude_code(home):
         "spend_limit": {"used_percentage": 112.8, "period": "monthly"},
     }
     line = draw(claude(rate_limits=limits), environ=ALL_LIMITS)
-    assert line == "5h 24% (1h01m) | 7d 41% (3d00h) | monthly spend 113%"
+    assert line == "5h 24% (1h01m)  7d 41% (3d00h)  monthly spend 113%"
     del limits["spend_limit"]["period"]
-    assert draw(claude(rate_limits=limits), environ=ALL_LIMITS).endswith("| spend limit 113%")
+    assert draw(claude(rate_limits=limits), environ=ALL_LIMITS).endswith("  spend limit 113%")
     for wrong in (None, [], {"five_hour": 5, "seven_day": {}, "spend_limit": {"resets_at": 1}}):
         assert draw(claude(rate_limits=wrong), environ=ALL_LIMITS) == ""
 
@@ -1104,7 +1108,7 @@ def test_the_quota_of_antigravity(home):
         "text": "x",
     }
     line = draw(claude(quota=buckets), "antigravity", environ=ALL_LIMITS)
-    assert line == "other-weekly 50% (1h00m) | gemini-5h 60%"
+    assert line == "other-weekly 50% (1h00m)  gemini-5h 60%"
     del buckets["other-weekly"], buckets["gemini-5h"]
     line = draw(claude(quota=buckets), "antigravity", environ=ALL_LIMITS)
     assert line == "gemini-weekly 6% (6d11h)"
@@ -1310,7 +1314,7 @@ def test_notes_and_updates(home, tmp_path, monkeypatch):
     (home / "companion").mkdir()
     (home / "companion" / "journal.db.nonempty").touch()
     stage_update("9999.0.1")
-    assert draw(environ=choice) == "memory available | update 9999.0.1 pending"
+    assert draw(environ=choice) == "memory available  update 9999.0.1 pending"
 
 
 @pytest.mark.parametrize("base", [None, "", "relative"])

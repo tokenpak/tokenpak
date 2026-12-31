@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -491,6 +494,162 @@ def test_revoked_bytes_leave_a_file_that_is_open(store: ContextStore) -> None:
         store.revoke(digest, writer="A")
         for path in store.db_path.parent.iterdir():
             assert b"SECRET-SECRET" not in path.read_bytes(), path.name
+
+
+def files_with(store: ContextStore, word: bytes) -> list[str]:
+    return [p.name for p in store.db_path.parent.iterdir() if word in p.read_bytes()]
+
+
+SUMMARY = "private words of one summary " * 6
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("end", ["withdrawn", "expired"])
+def test_the_summary_goes_with_the_bytes(store: ContextStore, scoped: bool, end: str) -> None:
+    now = time.time()
+    options = {"grant_id": "g1"} if scoped else {}
+    lifetime = {"ttl_s": 60, "now": now - 120} if end == "expired" else {}
+    digest = store.put(
+        b"body", writer="A", recipients=["r"], summary=SUMMARY, **options, **lifetime
+    ).sha256
+    if scoped and end == "withdrawn":
+        store.claim_grant(digest, parent_grant_id="g1", recipient="r", claim_recipient="c")
+    # The first connection stays open, so nothing but the store itself empties the log.
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ctx_audit").fetchone()[0]
+        assert files_with(store, b"private words")
+        if end == "expired":
+            store.put(b"next", writer="B", recipients=["r"])
+        elif scoped:
+            assert store.revoke_grant("g1", writer="A") == 1
+        else:
+            store.revoke(digest, writer="A")
+        assert files_with(store, b"private words") == []
+    # What was withdrawn and when stays known.
+    table, key = ("ctx_scoped_grants", "digest") if scoped else ("ctx_objects", "sha256")
+    rows = sql(
+        store, f"SELECT writer, summary, revoked_at, expires_at FROM {table} WHERE {key}=?", digest
+    )
+    assert len(rows) == (2 if scoped and end == "withdrawn" else 1)
+    for writer, summary, revoked, expires in rows:
+        assert (writer, summary) == ("A", "")
+        assert (revoked or 0) >= now if end == "withdrawn" else expires < now
+    assert store.verify_audit_chain()
+    if not scoped:
+        store.put(b"body", writer="A", recipients=["r"], summary="again")
+        assert store.manifest([digest], recipient="r")[0].summary == "again"
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("call", ["read", "write", "withdraw", "open", "process"])
+def test_a_reader_only_delays_the_removal(store: ContextStore, scoped: bool, call: str) -> None:
+    options = {"grant_id": "g1"} if scoped else {}
+    digest = store.put(b"body", writer="A", recipients=["r"], summary=SUMMARY, **options).sha256
+    other = store.put(b"other", writer="A", recipients=["r"]).sha256
+    table = "ctx_scoped_grants" if scoped else "ctx_objects"
+    with closing(sqlite3.connect(store.db_path, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] > 0
+        started = time.monotonic()
+        if scoped:
+            assert store.revoke_grant("g1", writer="A") == 1
+        else:
+            store.revoke(digest, writer="A")
+        assert time.monotonic() - started < 10  # It does not wait for the reader.
+        assert store.manifest([other], recipient="r")  # Nor does a call in the meantime.
+        assert files_with(store, b"private words") == ["ctx.db"]
+        reader.execute("COMMIT")  # The connection stays open, so only a next call can do it.
+        if call == "read":
+            assert store.manifest([other], recipient="r")
+        elif call == "write":
+            store.put(b"next", writer="B", recipients=["r"])
+        elif call == "withdraw":
+            store.revoke(other, writer="A")
+        elif call == "open":
+            ContextStore(store.db_path)
+        else:
+            code = (
+                "import sys; from tokenpak.context.store import ContextStore as C; C(sys.argv[1])"
+            )
+            env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+            command = [sys.executable, "-c", code, str(store.db_path)]
+            subprocess.run(command, check=True, env=env, timeout=60)
+        assert files_with(store, b"private words") == []
+    assert store.verify_audit_chain()
+
+
+def test_the_summary_of_another_writer_stays(store: ContextStore) -> None:
+    digest = store.put(b"body", writer="A", recipients=["ra"], summary="private words").sha256
+    store.put(b"body", writer="B", recipients=["rb"], summary="words of B")
+    store.put(b"body", writer="C", recipients=["rc"], summary="words of C", ttl_s=0.2)
+    store.revoke(digest, writer="A")
+    assert files_with(store, b"private words") == []
+    assert store.manifest([digest], recipient="rb")[0].summary == "words of B"
+    time.sleep(0.25)
+    store.revoke(digest, writer="B")  # Now nobody can read it: also the words of C go.
+    assert files_with(store, b"words of") == []
+    store.revoke(digest, writer="C")
+
+
+def test_the_summaries_that_an_older_version_left_go(store: ContextStore) -> None:
+    now = time.time()
+    other = {"writer": "B", "recipients": ["rb"], "kind": "k", "summary": "private words B"}
+    other |= {"created_at": NOW, "expires_at": now - 9, "revoked_at": None}
+    names = json.dumps(["r", other])
+    for body, more in (
+        (b"withdrawn", {"recipients_json": '["r"]', "revoked_at": now, "expires_at": now + 9e6}),
+        (b"expired", {"recipients_json": '["r"]', "expires_at": now - 9}),
+        (b"expired for two", {"recipients_json": names, "expires_at": now - 9}),
+    ):
+        digest = legacy_row(store, body, **more, summary="private words A")
+        sql(store, "UPDATE ctx_objects SET body=x'' WHERE sha256=?", digest)
+    kept = legacy_row(store, b"valid", '["r"]', expires_at=now + 9e6, summary="valid words")
+    store.put(b"scoped", writer="A", recipients=["r"], summary="private words C", grant_id="g")
+    sql(store, "UPDATE ctx_scoped_grants SET revoked_at=?", now)
+    store.put(b"next", writer="A", recipients=["r"])
+    assert files_with(store, b"private words") == []
+    assert store.manifest([kept], recipient="r")[0].summary == "valid words"
+    assert sql(store, "SELECT COUNT(*) FROM ctx_objects") == [(5,)]
+
+
+@pytest.mark.parametrize("body", [b"", b"body"], ids=["no bytes", "bytes"])
+def test_the_summary_of_each_writer_goes_at_the_end(store: ContextStore, body: bytes) -> None:
+    past = time.time() - 100
+    digest = store.put(
+        body, writer="A", recipients=["ra"], summary="private words", ttl_s=60, now=past
+    ).sha256
+    store.put(body, writer="B", recipients=["rb"], ttl_s=90, now=past)
+    # The columns have the grant of B, which lasts longer and has no summary.
+    row = "SELECT writer, summary, recipients_json FROM ctx_objects WHERE sha256=?"
+    ((writer, summary, names),) = sql(store, row, digest)
+    assert (writer, summary, "private words" in names) == ("B", "", True)
+    store.put(b"next", writer="C", recipients=["r"])
+    assert files_with(store, b"private words") == []
+    ((writer, _, names),) = sql(store, row, digest)
+    assert (writer, json.loads(names)[1]["writer"]) == ("B", "A")  # Who wrote stays known.
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        '[{"summary": "private words"}, "\\\\"summary\\\\": \\\\"x"]',
+        '["r", {"more": {"summary": "private words"}}]',
+        '{"summary": "private words"}',
+        '["r", {"summary": "private words"',
+    ],
+    ids=["names", "inside", "no list", "cut"],
+)
+def test_an_ended_row_is_cleaned_once(store: ContextStore, monkeypatch, names: str) -> None:
+    """A row that is found again and again would keep the next ones from their turn."""
+    for number in range(40):
+        digest = legacy_row(store, b"%d" % number, names, summary="", expires_at=NOW - 1e9)
+        sql(store, "UPDATE ctx_objects SET body=x'' WHERE sha256=?", digest)
+    left = "SELECT COUNT(*) FROM ctx_objects WHERE recipients_json LIKE '%private words%'"
+    for number in (8, 0):  # A call takes 32 of them.
+        store.put(b"next", writer="A", recipients=["r"])
+        assert sql(store, left) == [(number,)]
+    monkeypatch.setattr(store, "_remove", lambda *_: pytest.fail("found again"))
+    store.put(b"more", writer="A", recipients=["r"])
 
 
 def test_the_audit_with_a_negative_zero(store: ContextStore) -> None:

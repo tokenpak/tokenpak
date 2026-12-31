@@ -13,7 +13,7 @@ for the runner contract.
 
 Notes:
     - Recall storage foundation is OSS Phase 1 (PakRecall architecture).
-    - TIP capabilities must land in OSS before the Pro daemon can use them
+    - TPK capabilities must land in OSS before the Pro daemon can use them
       (Pro tier architecture).
 """
 

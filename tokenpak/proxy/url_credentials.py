@@ -471,3 +471,15 @@ def without_credentials(url: str) -> str:
     ]
     query = "".join(redacted)
     return urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1], query=query))
+
+
+def stored_address(url: str) -> str:
+    """*url* for a row of a ledger: without credentials and without its query.
+
+    A query can hold words of a user. ``?beta=true`` stays, as the whole query: Claude Code
+    sends it, and ``tokenpak status`` knows the requests of Claude Code by it.
+    """
+    if not url:
+        return url
+    address = re.split(r"[?#]", without_credentials(url), maxsplit=1)[0]
+    return address + "?beta=true" if url.endswith("?beta=true") else address

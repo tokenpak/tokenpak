@@ -63,7 +63,7 @@ def test_claude_prompt_cache_warm_cold_and_not_observed(tmp_path: Path) -> None:
         now_epoch=t0,
     )
     assert "Sub" in warm
-    assert "API-equiv $0.4200" in warm
+    assert "Sub Session $0.42" in warm
     assert "Hot 58m20s" in warm
 
     cold = _footer.format_footer(

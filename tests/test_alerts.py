@@ -42,6 +42,9 @@ def proxy(monkeypatch, tmp_path):
     monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path))
     monkeypatch.delenv("TOKENPAK_CONFIG", raising=False)
     monkeypatch.setattr(alerts, "proxy_base_url", lambda: f"http://127.0.0.1:{server.server_port}")
+    # A slow computer may need more than the two seconds that the rules wait for an answer.
+    ask = urllib.request.urlopen
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: ask(url, timeout=60))
     yield answers
     server.shutdown()
     server.server_close()

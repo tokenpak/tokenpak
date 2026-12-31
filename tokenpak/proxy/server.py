@@ -107,7 +107,7 @@ from tokenpak import (
 )
 from tokenpak.cache.telemetry import CacheMetrics
 from tokenpak.cache.telemetry import get_collector as _get_cache_collector
-from tokenpak.core import shared_json
+from tokenpak.core import _machine_name, shared_json
 from tokenpak.core._dlp_mode import _INVALID_DLP_MODE
 from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core.config import debug_log, get_stats_footer_enabled
@@ -907,23 +907,13 @@ def _is_codex_credential_target(url: object) -> bool:
     return scheme == "https" and _host_in_domains(hostname, _CODEX_CREDENTIAL_DOMAINS)
 
 
-@functools.lru_cache(maxsize=1)
-def _machine_host_names() -> frozenset[str]:
-    """Return this machine's host name and FQDN, looked up once per process.
-
-    ``socket.getfqdn`` asks the resolver and can block for seconds where the
-    machine name does not resolve, so it never runs per request. A lookup
-    that fails only narrows the set.
-    """
-    names: set[str] = set()
-    for lookup in (socket.gethostname, socket.getfqdn):
-        try:
-            normalized = _normalize_policy_host(lookup())
-        except Exception:  # noqa: BLE001 - resolver failure only narrows the set
-            continue
-        if normalized:
-            names.add(normalized)
-    return frozenset(names)
+def _is_machine_name(host: str) -> bool:
+    """Return True for a name of this machine. Another name can wait for the resolver."""
+    names = _machine_name._names
+    return bool(host) and (
+        host == _normalize_policy_host(names.short())
+        or host == _normalize_policy_host(names.full(wait=True, asked=host))
+    )
 
 
 def _local_host_header_allowed(
@@ -962,9 +952,9 @@ def _local_host_header_allowed(
     env_exact, env_suffixes = _env_host_entries(_HOST_ALLOW_ENV)
     if host in env_exact or _host_in_domains(host, env_suffixes):
         return True
-    if host in _machine_host_names():
+    if not _is_metadata_target(host) and host in _forward_allowlist(intercept_hosts):
         return True
-    return not _is_metadata_target(host) and host in _forward_allowlist(intercept_hosts)
+    return _is_machine_name(host)  # Last, because only this can ask the resolver.
 
 
 # ---------------------------------------------------------------------------
@@ -1554,18 +1544,6 @@ def _is_session_name(value: object) -> bool:
 _DLP_MAX_OTHER_BODY = 8 * 1024 * 1024
 
 
-def _json_encoding(body: bytes) -> str:
-    """UTF-16 or UTF-32 when ``json.loads`` reads the body as that, else UTF-8."""
-    encoding = json.detect_encoding(body)
-    if not encoding.startswith("utf-8"):
-        try:
-            if isinstance(json.loads(body), (dict, list)):
-                return encoding
-        except (ValueError, RecursionError):
-            pass
-    return "utf-8"
-
-
 def _is_scanned_text(body: bytes) -> bool:
     """Whether the secret scan reads this body of a request that is not for a model.
 
@@ -1575,7 +1553,7 @@ def _is_scanned_text(body: bytes) -> bool:
     if len(body) > _DLP_MAX_OTHER_BODY:
         logger.warning("tokenpak.dlp: a body of %d bytes is too long to scan", len(body))
         return False
-    if _json_encoding(body) != "utf-8":
+    if not shared_json.encoding(body).startswith("utf-8"):
         return True
     try:
         return "\0" not in body.decode("utf-8")
@@ -1591,6 +1569,7 @@ class _DLPResult(NamedTuple):
     invalid_mode: bool = False  # True when configured scanner mode is unknown/malformed.
     refused: list[Any] = []  # The findings for which the mode refuses the request.
     hint: str = ""  # What ``block-keys`` adds to the warning of a request that it permits.
+    no_json: bool = False  # ``redact`` found something in a body that is not JSON.
 
     @property
     def only_warns(self) -> bool:
@@ -1601,6 +1580,13 @@ class _DLPResult(NamedTuple):
         from tokenpak.security.dlp import _key_refusal
 
         return _key_refusal(self.refused) if self.mode == "block-keys" else other
+
+
+#: Where a finding is that is still there after the redaction.
+_NOT_REDACTED = (
+    "in a place that redaction does not change, such as the name of a JSON field or a signed "
+    "thinking block"
+)
 
 
 def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
@@ -1617,18 +1603,22 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
     redacted: bytes | None = None
     error = ""
     invalid_mode = False
+    no_json = False
     try:
-        from tokenpak.security.dlp import DLPScanner, resolve_dlp_mode
+        from tokenpak.security.dlp import DLPScanner, _json_names, resolve_dlp_mode
 
         mode = resolve_dlp_mode(read_config_file=True)
         scanner = DLPScanner(mode)
         scanner._clean = clean
         mode = scanner.mode
-        text = body.decode(_json_encoding(body), errors="replace")
+        text = body.decode(shared_json.encoding(body), errors="replace")
         if mode == "redact" and may_redact:
-            new_text = scanner._redact_request_text(text)
-            if new_text != text:
-                redacted = new_text.encode("utf-8")
+            scanner._clean = set()  # An earlier scan in another mode had other rules.
+            new_text, findings = scanner._redact_and_check(text)
+            refused = findings
+            no_json = bool(findings) and _json_names(text) is None
+            if new_text != text and not findings:
+                redacted = new_text.encode("utf-8")  # Without a byte order mark.
         else:
             findings = scanner.scan_request_text(text)
             refused, hint = scanner._refusals(text, findings)
@@ -1636,18 +1626,27 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
         error = type(exc).__name__
         if error == "InvalidDLPModeError":
             invalid_mode = True
-    return _DLPResult(mode, findings, redacted, error, invalid_mode, refused, hint)
+    return _DLPResult(mode, findings, redacted, error, invalid_mode, refused, hint, no_json)
+
+
+def _settings_file_note() -> str:
+    """What each refusal of the scan adds while the settings file cannot be read."""
+    with suppress(Exception):  # The module of the scan can be what failed.
+        from tokenpak.security.dlp import _settings_file_note as note
+
+        return note()
+    return ""
 
 
 def _warn_of_unknown_reroute_mode() -> None:
-    """One line in the log at start. The proxy goes on with the mode ``advise``."""
+    """One line in the log at start for each. The proxy goes on with the default."""
     try:
-        from tokenpak.proxy.reroute import _unknown_mode_warning
+        from tokenpak.proxy.reroute import _unknown_mode_warnings
 
-        warning = _unknown_mode_warning()
+        warnings = _unknown_mode_warnings()
     except Exception:  # The mode is read again for each request.
         return
-    if warning:
+    for warning in warnings:
         logger.warning("tokenpak.reroute: %s", warning)
 
 
@@ -3100,6 +3099,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _resolve_agent_id,
             _resolve_cycle_id,
             _resolve_session_id,
+            _resolve_subagent_mark,
         )
         from .tokenpak_guard.estimator import estimate
 
@@ -3155,6 +3155,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     started_at=datetime.fromtimestamp(started_at, tz=timezone.utc).isoformat(),
                     admission_ticket=accounting.admission_ticket,
                     reservation_ref=accounting.ref,
+                    is_subagent=_resolve_subagent_mark(self._headers_for_hold()),
                 )
         except Exception:
             # The client has its answer. The holds then wait for their time limit.
@@ -3186,6 +3187,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def _refuse_for_dlp(self, error: dict[str, Any]) -> None:
         """Answer 403. Not for use in an ``except`` block, see :func:`_dlp_scan`."""
+        error = {**error, "message": error["message"] + _settings_file_note()}
         payload = json.dumps({"error": error}).encode()
         self.send_response(403)
         self.send_header("Content-Type", "application/json")
@@ -3232,7 +3234,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         """
         from tokenpak.proxy.reroute import OMITTED_REASON, checked_decision
 
-        text = body.decode("utf-8", errors="replace")
+        text = body.decode(shared_json.encoding(body), errors="replace")
         session = hash(decision.session_id)
         decision = checked_decision(
             decision,
@@ -3247,16 +3249,30 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         headers.update(decision.response_headers())
         return decision
 
+    def _reroute_subagent(self) -> str:
+        """The sub-agent that sends this request, as TokenPakGuard recognizes one, or ``""``."""
+        from tokenpak.proxy.tokenpak_guard.orchestrator import _subagent
+
+        return _subagent(self._headers_for_hold())
+
     def _write_reroute_pause(
         self, decision: Any, cfg: Any, headers: dict[str, str], *request: Any
     ) -> None:
         """Refuse the request with the enforced reroute recommendation."""
-        from tokenpak.proxy.reroute import HTTP_REROUTE, build_reroute_block_response
+        from tokenpak.proxy.reroute import (
+            HTTP_REROUTE,
+            _record_subagent,
+            _subagent_block_response,
+            build_reroute_block_response,
+        )
 
         # The client can retry at once, so nothing of this request stays held.
         self._release_request_holds()
+        agent = self._reroute_subagent()
+        if agent:
+            _record_subagent(decision, agent, paused=True)
         decision = self._save_reroute_handoff(decision, cfg, headers, *request)
-        raw = build_reroute_block_response(decision)
+        raw = (_subagent_block_response if agent else build_reroute_block_response)(decision)
         self.send_response(HTTP_REROUTE)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -3336,7 +3352,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 "guard evaluation contains a secret. Nothing was sent. Remove the secret "
                 "and send a new request."
             )
-            + ("" if evaluated else " No approval was used."),
+            + ("" if evaluated else " No approval was used.")
+            + _settings_file_note(),
             status=403,
             evaluated=evaluated,
             rule_ids=[f.rule_id for f in scan.refused],
@@ -3823,6 +3840,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Enforced reroute that waits for the check of the mandatory limits.
         _reroute_enforced: Any = None
         _reroute_pause = False
+        # The sub-agent that ``reroute.subagents: advise`` spares a pause.
+        _reroute_spared = ""
         _ci_record: Any = None  # Cache tracking that waits for guard & reroute pauses.
         _ci_was_replay = False
         # What the handoff needs. It is built when nothing can refuse the request any more.
@@ -4083,10 +4102,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     type(_sg_failure).__name__,
                 )
 
-        # ── TIP Session Reroute: continue-vs-cold-start advisor & circuit breaker ──
+        # ── TPK Session Reroute: continue-vs-cold-start advisor & circuit breaker ──
         # Evaluates whether continuing the active session (accounting for warm
         # cache reads, expired-cache TTL rewrite penalties, and topic
-        # drift) beats cold-starting with a compact TIP Handoff Pak.
+        # drift) beats cold-starting with a compact TPK Handoff Pak.
         # Default mode: "advise" (zero blocking; emits X-TokenPak-Reroute*
         # headers). Set reroute.mode=enforce (or TOKENPAK_REROUTE_MODE=enforce)
         # to pause before provider send with HTTP 402 + seed_prompt. The pause itself
@@ -4103,6 +4122,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _approved_once as _rr_approved_once,
                 )
                 from tokenpak.proxy.reroute import (
+                    _evaluate_subagent as _rr_evaluate_subagent,
+                )
+                from tokenpak.proxy.reroute import (
                     evaluate_reroute as _rr_evaluate,
                 )
                 from tokenpak.proxy.reroute import (
@@ -4117,6 +4139,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
 
                 _rr_cfg = _rr_load_cfg()
+                _rr_agent = self._reroute_subagent() if _rr_cfg.enabled else ""
+                # Text of an agent is no decision of the user, so it skips no pause.
+                _rr_no_skip = bool(_rr_agent) and _rr_cfg.mode == "enforce"
+                if _rr_no_skip and _rr_cfg.subagents == "advise":
+                    _rr_cfg = _rr_replace(_rr_cfg, mode="advise")
+                    _reroute_spared = _rr_agent
                 if _rr_cfg.enabled:
                     _rr_payload = shared_json.read(body, "replace")
                     if isinstance(_rr_payload, dict) and (
@@ -4186,7 +4214,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         )
                         if _rr_model and _rr_model != _rr_body_model:
                             _rr_payload = {**_rr_payload, "model": _rr_model}
-                        _rr_decision = _rr_evaluate(
+                        _rr_decision = (_rr_evaluate_subagent if _rr_agent else _rr_evaluate)(
                             _rr_payload,
                             db_path=_RR_DB,
                             session_id=_rr_session,
@@ -4195,7 +4223,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             live_request=True,
                             reply_start=_rr_start,
                         )
-                        _rr_bypassed = bool(
+                        _rr_bypassed = not _rr_no_skip and bool(
                             _rr_decision.bypassed or _rr_pre_bypass or _rr_body_has_skip
                         )
                         _reroute_response_headers = _rr_decision.response_headers()
@@ -4251,7 +4279,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _may_redact = _route_plan.permits(Transform.DLP_REDACT)
             _route_kind = "byte-exact route" if _is_byte_preserved else "no-redaction route"
             _dlp = _dlp_scan(body, _clean, may_redact=_may_redact)
-            if (
+            if _dlp.no_json or (
                 _dlp.redacted is not None
                 and not _is_unbounded_dlp_target
                 and _canonical_guard_model(_dlp.redacted, target_url, strict=True)[1]
@@ -4262,7 +4290,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _route_kind = "request that is not one JSON object"
                 _dlp = _dlp_scan(body, _clean, may_redact=False)
             if _reroute_handoff is not None and _dlp.mode != "redact":
-                _dlp_scanned = (body.decode("utf-8", errors="replace"), _dlp.findings)
+                _dlp_text = body.decode(shared_json.encoding(body), errors="replace")
+                _dlp_scanned = (_dlp_text, _dlp.findings)
             if _dlp.error:
                 if _dlp.invalid_mode:
                     log_safely(
@@ -4320,7 +4349,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         " or TOKENPAK_DLP_ENABLED=0 to disable)"
                     ),
                 )
-            elif _dlp.mode == "redact" and _may_redact:
+            elif _dlp.mode == "redact" and _may_redact and not _dlp.findings:
                 # Redacts JSON string values, so the body stays valid
                 # JSON and thinking blocks keep their signatures.
                 if _dlp.redacted is not None:
@@ -4331,24 +4360,31 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # In-place redaction is forbidden: on a byte-exact route
                 # re-serializing would break OAuth/cache/billing
                 # fidelity. Scan both raw and decoded JSON strings and
-                # block with HTTP 403 and recovery steps.
+                # block with HTTP 403 and recovery steps. The same for a
+                # finding that is still there after the redaction.
                 if _dlp.findings:
                     from tokenpak.security.dlp import _warn_findings
 
+                    _where = f"on a {_route_kind} where body redaction is prohibited"
+                    if _may_redact:
+                        _where = f"{_NOT_REDACTED}. Nothing was sent"
                     log_safely(
                         _warn_findings,
                         _dlp_log.getLogger(__name__),
                         _dlp.findings,
-                        action=f"detected on {_route_kind}; request blocked",
+                        action=(
+                            f"detected {_NOT_REDACTED}; request blocked"
+                            if _may_redact
+                            else f"detected on {_route_kind}; request blocked"
+                        ),
                     )
                     self._refuse_for_dlp(
                         {
                             "type": "dlp_block_byte_exact" if _is_byte_preserved else "dlp_block",
                             "message": (
                                 f"Request blocked by DLP scanner: "
-                                f"{len(_dlp.findings)} secret(s) detected on a "
-                                f"{_route_kind} where body redaction is "
-                                "prohibited. Rewind or edit your message to "
+                                f"{len(_dlp.findings)} secret(s) detected {_where}. "
+                                "Rewind or edit your message to "
                                 "remove secrets, start a new session, or change "
                                 "mode (TOKENPAK_DLP_MODE=warn)."
                             ),
@@ -4401,7 +4437,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-        # A replayed request, one without its TIP directive or a redacted one is another body.
+        # A replayed request, one without its TPK directive or a redacted one is another body.
         self._declare_length(body, _sg_client_body)
 
         # Run compression pipeline hook if registered
@@ -4992,7 +5028,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         {
                             "type": "dlp_block_byte_exact" if _is_byte_preserved else "dlp_block",
                             "message": (
-                                "Request blocked by post-transform DLP scanner "
+                                f"Request blocked by post-transform DLP scanner: a secret is "
+                                f"{_NOT_REDACTED}. Nothing was sent."
+                                if _route_plan.permits(Transform.DLP_REDACT)
+                                else "Request blocked by post-transform DLP scanner "
                                 "on a route where redaction is disallowed."
                             ),
                             "rule_ids": [f.rule_id for f in _post_dlp.findings],
@@ -5967,6 +6006,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # What a write of a finished answer raised, because the client is gone.
         _client_left: OSError | None = None
         try:
+            if _reroute_spared and _reroute_handoff is not None and not _is_guard_replay:
+                from tokenpak.proxy.reroute import _record_subagent
+
+                _record_subagent(_reroute_handoff[0], _reroute_spared, paused=False)
             if (
                 _reroute_handoff is not None
                 and _reroute_handoff[1].write_handoff_pak
@@ -6871,14 +6914,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     from tokenpak.proxy.request_pipeline import (
                         _resolve_session_id as _rsi_mon,
                     )
+                    from tokenpak.proxy.request_pipeline import (
+                        _resolve_subagent_mark as _rsm_mon,
+                    )
 
                     _mon_session_id = _rsi_mon(self.headers, "")
                     _mon_agent_id = _rai_mon(self.headers)
                     _mon_cycle_id = _rci_mon(self.headers)
+                    _mon_subagent = _rsm_mon(self._headers_for_hold())
                 except Exception:
                     _mon_session_id = ""
                     _mon_agent_id = ""
                     _mon_cycle_id = ""
+                    _mon_subagent = None
                 # Honest platform-origin attribution (Path C): non-empty ONLY when
                 # the origin is genuinely known (a recognized active-session file
                 # or platform User-Agent). '' sentinel otherwise — never
@@ -7000,6 +7048,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _provider_usage,
                                 response_complete=_guard_response_complete,
                             ),
+                            is_subagent=_mon_subagent,
                         )
                     except Exception:
                         pass  # DB errors must never break the request
@@ -7035,6 +7084,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     ps._record_execution_receipt(_exec_receipt)
                     if (
                         _mon_session_id
+                        # The status line shows the cache of the main conversation.
+                        and _mon_subagent != 1
                         and _resp_ok
                         and os.environ.get("TOKENPAK_COMPANION_SESSION_DIR", "").strip()
                     ):
@@ -7764,6 +7815,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         from tokenpak.proxy._request_text import has_request_content
         from tokenpak.proxy.request_pipeline import _resolve_session_id
         from tokenpak.proxy.reroute import (
+            _evaluate_subagent,
             checked_decision,
             evaluate_reroute,
             load_reroute_config,
@@ -7832,7 +7884,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             cache_override = _given("cache_state", "cache_warmth")
             if cache_override not in ("warm", "expired", "cold"):
                 cache_override = None
-            decision = evaluate_reroute(
+            agent = self._reroute_subagent()
+            decision = (_evaluate_subagent if agent else evaluate_reroute)(
                 payload,
                 db_path=MONITOR_DB,
                 session_id=session_id,
@@ -7842,12 +7895,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 drift_override=numbers["drift"],
                 history_tokens_override=numbers["history_tokens"],
                 system_tokens_override=numbers["system_tokens"],
-                include_handoff=include_handoff,
+                include_handoff=include_handoff and not agent,
                 request_text=request_text,
             )
-            if not include_handoff:
+            if agent or not include_handoff:
+                # A question of a sub-agent writes no file: the one of the session stays.
                 decision = checked_decision(
-                    decision, payload, build=False, request_text=request_text
+                    decision,
+                    payload,
+                    build=include_handoff and decision.action != "continue",
+                    request_text=request_text,
                 )
             result = decision.to_dict()
             pak_dict = result.get("tip_handoff_pak")
@@ -8793,6 +8850,9 @@ class ProxyServer:
     ) -> None:
         from .tokenpak_guard.serving_basis import capture_serving_basis
 
+        # Below warning, these write the address with its query and each header into the log.
+        for library in map(logging.getLogger, ("httpx", "httpcore", "hpack")):
+            library.setLevel(max(library.getEffectiveLevel(), logging.WARNING))
         # Capture new accounting-mode intent before a listener, pool or worker
         # can exist. File basis changes require a new serving generation.
         self._guard_serving_basis = capture_serving_basis()

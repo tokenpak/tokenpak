@@ -147,6 +147,7 @@ def test_status_line_reports_missing_jq():
     assert result["status"] == "warn"
     assert result["detail"] == "jq unavailable"
     assert "Install jq" in result["remediation"]
+    assert "optional forecast fallback" in result["remediation"]
 
 
 # ---------------------------------------------------------------------------

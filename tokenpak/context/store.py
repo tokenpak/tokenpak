@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import time
 from contextlib import closing, suppress
@@ -128,6 +129,12 @@ _PRIMARY_META_KEY = "__primary_meta__"
 _END = (
     "CASE WHEN revoked_at IS NULL OR instr(recipients_json, '{\"writer\"') "
     "THEN expires_at ELSE 0 END"
+)
+#: The same for a grant in ``ctx_scoped_grants``.
+_SCOPED_END = "CASE WHEN revoked_at IS NULL THEN expires_at ELSE 0 END"
+#: Whether a row still has a summary, also one of another writer in ``recipients_json``.
+_SUMMARIES = (
+    "(summary <> '' OR instr(replace(recipients_json, '\"summary\": \"\"', ''), '\"summary\": \"'))"
 )
 _SIZE = "CAST(bytes_len AS INTEGER)"  # Also if the row is damaged.
 _GRANT = "writer, recipients_json, kind, summary, created_at, expires_at, revoked_at"
@@ -252,7 +259,22 @@ def _serialize_other_grant(grant: _Grant) -> Dict[str, Any]:
     return out
 
 
-def _save_grants(conn: sqlite3.Connection, digest: str, grants: List[_Grant]) -> None:
+def _without_summaries(recipients_json: Any) -> str:
+    """``recipients_json`` of an object that nobody can read, without the text of its grants."""
+
+    def clean(entry: Dict[str, Any]) -> Dict[str, Any]:
+        return {**entry, "summary": ""} if entry.get("summary") else entry
+
+    try:
+        return json.dumps(json.loads(recipients_json, object_hook=clean))
+    except (TypeError, ValueError, RecursionError):
+        return "[]"  # A damaged list names no reader, but it can have words of a summary.
+
+
+def _save_grants(conn: sqlite3.Connection, digest: str, grants: List[_Grant], now: float) -> None:
+    for grant in grants:
+        if not _grant_active(grant, grants, now):
+            grant.summary = ""
     # The end of the first one tells when the bytes can go, see ``_END``.
     first, *others = sorted(
         grants, key=lambda g: (g.revoked_at is None, g.expires_at), reverse=True
@@ -334,6 +356,10 @@ class ContextStore:
     Each call opens the database, uses one transaction and closes it again. If the
     database is locked or damaged, a call raises ``HandoffCodecError`` with the code
     ``store_unavailable``.
+
+    A withdrawal or an end removes the bytes and the summary of an object from the file and
+    its log. If another process reads the store at that moment, they go when the last reader
+    has ended and any process calls the store again or closes it as the last one.
     """
 
     def __init__(self, db_path: Path) -> None:
@@ -363,6 +389,8 @@ class ContextStore:
                     conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.execute("PRAGMA secure_delete=ON")  # Removed bytes become zeros.
+                if self._log_has_pages():
+                    self._write_back(conn)
                 if write_at is not None:
                     self._purge(conn, _real(write_at))
                     conn.execute("BEGIN IMMEDIATE")
@@ -433,6 +461,14 @@ class ContextStore:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS ctx_objects_stored "
                     f"ON ctx_objects ({_END}) WHERE LENGTH(body) > 0"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS ctx_objects_summaries "
+                    f"ON ctx_objects ({_END}) WHERE {_SUMMARIES}"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS ctx_scoped_grants_summaries "
+                    f"ON ctx_scoped_grants ({_SCOPED_END}) WHERE summary <> ''"
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS ctx_scoped_grants_by_digest "
@@ -572,19 +608,32 @@ class ContextStore:
         )
 
     def _purge(self, conn: sqlite3.Connection, now: float) -> None:
-        """Remove the bytes of a few objects that nobody can read any more.
+        """Remove the bytes and the summary of a few objects that nobody can read any more.
 
         Each is a transaction of its own. All at once could take long and fill the disk, for
         example in the first call on an old store. A fault here must not stop the caller.
         """
-        over = f"LENGTH(body) > 0 AND {_END} <= ?"
         with _without_waiting(conn):
-            found = conn.execute(
-                f"SELECT sha256 FROM ctx_objects WHERE {over} LIMIT ?", (now, _PURGED)
-            ).fetchall()
+            # An older version left the summary, and an object without bytes can have one too.
+            found = {
+                digest
+                for text in ("LENGTH(body) > 0", _SUMMARIES)
+                for (digest,) in conn.execute(
+                    f"SELECT sha256 FROM ctx_objects WHERE {text} AND {_END} <= ? LIMIT ?",
+                    (now, _PURGED),
+                ).fetchall()
+            }
             purged_any = False
-            for (digest,) in found:
-                self._remove(conn, f"sha256=? AND {over}", digest, now)
+            for digest in found:
+                self._remove(conn, f"sha256=? AND {_END} <= ?", digest, now)
+                purged_any = True
+            ended = conn.execute(
+                "SELECT rowid FROM ctx_scoped_grants "
+                f"WHERE summary <> '' AND {_SCOPED_END} <= ? LIMIT ?",
+                (now, _PURGED),
+            ).fetchall()
+            for row in ended:
+                conn.execute("UPDATE ctx_scoped_grants SET summary='' WHERE rowid=?", row)
                 purged_any = True
             scoped_found = conn.execute(
                 "SELECT b.sha256 FROM ctx_scoped_blobs b "
@@ -615,21 +664,38 @@ class ContextStore:
                 self._write_back(conn)
 
     def _remove(self, conn: sqlite3.Connection, where: str, *values: object) -> None:
-        """Remove bytes. What the objects were stays known.
+        """Remove the bytes and each summary. What the objects were stays known.
 
         ``revoked_at`` is for older versions: their ``put`` gives a new end to an expired
         object, but does not store the bytes again. With this mark it stops with an error.
         """
+        conn.create_function("without_summaries", 1, _without_summaries)
         conn.execute(
-            "UPDATE ctx_objects SET body=x'', revoked_at=COALESCE(revoked_at, expires_at) "
-            f"WHERE {where}",
+            "UPDATE ctx_objects SET body=x'', summary='', "
+            "recipients_json=without_summaries(recipients_json), "
+            f"revoked_at=COALESCE(revoked_at, expires_at) WHERE {where}",
             values,
         )
 
     def _write_back(self, conn: sqlite3.Connection) -> None:
-        """Write the removal into the database file now, also if another process has it open."""
+        """Write the removal into the database file now, also if another process has it open.
+
+        A reader in a transaction still needs the old pages, and this does not wait for it.
+        The log then keeps its size, so the next call of any process tries again.
+        """
         with _without_waiting(conn):
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def _log_has_pages(self) -> bool:
+        """Whether the log is not empty at the start of a call.
+
+        Each call empties it at its end, unless another connection is open. So this is rare,
+        and it can be a removal that a reader or the end of a process stopped.
+        """
+        try:
+            return os.path.getsize(os.path.realpath(self.db_path) + "-wal") > 0
+        except OSError:
+            return False
 
     def _has_manifest(self, manifest_id: str) -> bool:
         """Whether a publication with this ID was ever finished in this store."""
@@ -740,7 +806,7 @@ class ContextStore:
         ]
         other_ended = [g for g in others if not _grant_active(g, others, _real(ts))]
         valid = [grant for grant in others if _grant_active(grant, others, _real(ts))]
-        _save_grants(conn, digest, [new, *valid, *other_ended[:_ENDED]])
+        _save_grants(conn, digest, [new, *valid, *other_ended[:_ENDED]], _real(ts))
         self._audit(conn, "put", new.writer, digest, "ok", ts)
         return ChunkManifestEntry(
             sha256=digest,
@@ -1326,7 +1392,6 @@ class ContextStore:
                     detail,
                 )
 
-            removed_any = False
             if digests is None and m_row is not None:
                 conn.execute(
                     "UPDATE ctx_manifests SET revoked_at = COALESCE(revoked_at, ?) "
@@ -1338,7 +1403,8 @@ class ContextStore:
 
             for digest in own_digests:
                 conn.execute(
-                    "UPDATE ctx_scoped_grants SET revoked_at = COALESCE(revoked_at, ?) "
+                    "UPDATE ctx_scoped_grants "
+                    "SET revoked_at = COALESCE(revoked_at, ?), summary = '' "
                     "WHERE digest=? AND writer=? AND ("
                     "(grant_id=? AND parent_grant_id='') OR parent_grant_id=?"
                     ")",
@@ -1346,12 +1412,11 @@ class ContextStore:
                 )
                 if not self._has_active_scoped_grant(conn, digest, _real(ts)):
                     conn.execute("DELETE FROM ctx_scoped_blobs WHERE sha256=?", (digest,))
-                    removed_any = True
                 self._audit(conn, "revoke_grant", writer, digest, f"revoked:{gid}", ts)
                 revoked_rows += 1
 
             conn.execute("COMMIT")
-            if removed_any:
+            if revoked_rows:
                 self._write_back(conn)
         return revoked_rows
 
@@ -1376,7 +1441,7 @@ class ContextStore:
             for grant in grants:
                 if grant.writer == writer:
                     grant.revoked_at = grant.revoked_at or ts
-            _save_grants(conn, digest, grants)
+            _save_grants(conn, digest, grants, _real(ts))
             if not any(_grant_active(grant, grants, _real(ts)) for grant in grants):
                 self._remove(conn, "sha256=?", digest)
             self._audit(conn, "revoke", writer, digest, "revoked", ts)

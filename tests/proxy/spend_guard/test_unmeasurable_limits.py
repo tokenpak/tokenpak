@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from tests.proxy.spend_guard.test_framed_like_plain import blocks
 from tests.proxy.spend_guard.test_reroute_limit_precedence import (  # noqa: F401
     _isolated,
     _record,
@@ -842,6 +843,34 @@ def test_guard_that_does_not_start_refuses(
     # The refusal points to the log. Only the text of a database error is in it.
     assert f"the limits that you set: {type(exc).__name__}" in caplog.text
     assert (str(exc) in caplog.text) == isinstance(exc, sqlite3.Error)
+
+
+@pytest.mark.parametrize("form", ["plain", "queued", "refused"])
+@pytest.mark.parametrize(
+    "texts,status",
+    [
+        (("[TPK: estimate] A", "B"), 402),
+        (("A", "[TPK: max=1_tokens] B", "C"), 402),
+        (("[TPK: cancel]",), 402),
+        (("A", "[TPK: cancel]"), 402),
+        (("[TPK: cancel] A", "B"), 402),
+        (("A", "B"), 200),
+        (("[TPK: allow=once] A", "[TPK: reroute=skip] B"), 200),
+        (("no",), 200),
+    ],
+    ids=["estimate", "max", "cancel", "cancel_last", "cancel_text", "none", "approval", "no"],
+)
+def test_guard_that_does_not_start_sends_no_directive_that_counts(
+    rig, monkeypatch: pytest.MonkeyPatch, form: str, texts: tuple[str, ...], status: int
+):
+    """Claude Code puts words of its own around what the user types while it works."""
+    monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
+    _break_start(monkeypatch, RuntimeError("bug"))
+    r = rig()
+    body = _request()
+    body["messages"][-1]["content"] = blocks(texts, form)
+    assert r.post(body).status_code == status
+    assert len(r.sent) == int(status == 200)
 
 
 @pytest.mark.parametrize(

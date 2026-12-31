@@ -77,7 +77,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from tokenpak.proxy.url_credentials import without_credentials
+from tokenpak.proxy.url_credentials import stored_address
 
 logger = logging.getLogger(__name__)
 
@@ -252,7 +252,7 @@ def begin_plan(
                     tip_plan_id,
                     request_id,
                     request_hash,
-                    without_credentials(target_url),
+                    stored_address(target_url),
                     1 if stream_started else 0,
                     now,
                     now,

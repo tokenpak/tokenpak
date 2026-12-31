@@ -140,6 +140,7 @@ def stage_vault_injection(
     try:
         from tokenpak.proxy.vault_bridge import (
             _inject_vault_context_with_text,
+            _VaultNumberChange,
             _VaultRetrievalBacklog,
             _VaultRetrievalTimeout,
         )
@@ -179,6 +180,10 @@ def stage_vault_injection(
     except _VaultRetrievalBacklog:
         result.skipped = True
         result.skip_reason = "retrieval_backlog"
+        return request, result
+    except _VaultNumberChange:
+        result.skipped = True
+        result.skip_reason = "number_would_change"
         return request, result
     finally:
         _VAULT_ALLOW_CACHE_MARKERS.reset(marker_tok)

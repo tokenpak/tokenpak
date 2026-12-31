@@ -10,7 +10,7 @@ All adapters share the ``TokenPakAdapter`` base contract:
 
 Quick start
 -----------
->>> from tokenpak.sdk import TokenPakClient, wrap_anthropic, tip_directive
+>>> from tokenpak.sdk import TokenPakClient, wrap_anthropic, tpk_directive
 >>> tp = TokenPakClient("http://127.0.0.1:8766")
 >>> forecast = tp.forecast(model="claude-sonnet-4-6", messages=[{"role": "user", "content": "Hi"}])
 >>> reroute = tp.reroute(model="claude-sonnet-4-6", messages=[{"role": "user", "content": "Hi"}])
@@ -24,7 +24,7 @@ Adapter usage
 
 See also
 --------
-- ``tokenpak.sdk.client``    — TIP control-plane client (forecast, reroute, cache_audit, handoffs)
+- ``tokenpak.sdk.client``    — TPK control-plane client (forecast, reroute, cache_audit, handoffs)
 - ``tokenpak.sdk.wrappers``  — 1-line ``wrap_anthropic`` / ``wrap_openai`` drop-in wrappers
 - ``tokenpak.sdk.base``      — abstract base + exception hierarchy
 - ``tokenpak.sdk.anthropic`` — Anthropic Messages API
@@ -52,7 +52,9 @@ from tokenpak.sdk.client import (
     parse_control_plane_error,
     parse_reroute_headers,
     prepend_tip_directive,
+    prepend_tpk_directive,
     tip_directive,
+    tpk_directive,
 )
 from tokenpak.sdk.langchain import LangChainAdapter
 from tokenpak.sdk.litellm import LiteLLMAdapter
@@ -70,6 +72,8 @@ __all__ = [
     "parse_reroute_headers",
     "tip_directive",
     "prepend_tip_directive",
+    "tpk_directive",
+    "prepend_tpk_directive",
     "wrap_anthropic",
     "wrap_openai",
     "TokenPakAdapter",

@@ -156,6 +156,10 @@ class _VaultRetrievalBacklog(RuntimeError):
     """Raised when every bounded retrieval worker is already occupied."""
 
 
+class _VaultNumberChange(ValueError):
+    """Raised when adding the text would change a number of the request."""
+
+
 class _BoundedDaemonExecutor:
     """Small lazy worker pool whose stuck tasks cannot delay interpreter exit.
 
@@ -218,7 +222,11 @@ class _BoundedDaemonExecutor:
 
 
 _RETRIEVAL_POOL = _BoundedDaemonExecutor(max_workers=2)
-_RETRIEVAL_SKIP_COUNTS = {"retrieval_timeout": 0, "retrieval_backlog": 0}
+_RETRIEVAL_SKIP_COUNTS = {
+    "retrieval_timeout": 0,
+    "retrieval_backlog": 0,
+    "number_would_change": 0,
+}
 _RETRIEVAL_SKIP_LOCK = threading.Lock()
 _RETRIEVAL_WARNING_EVERY = 10
 
@@ -1723,6 +1731,10 @@ def _retrieve_vault_context_with_text(
     except Exception:
         return body_bytes, 0, [], ""
     if new_body == body_bytes:
+        from tokenpak.proxy.tool_schema_registry import numbers_would_change
+
+        if numbers_would_change(body_bytes):
+            raise _VaultNumberChange
         return body_bytes, 0, [], ""
     _t_inject_ms = (time.perf_counter() - _t5) * 1000
 
@@ -1824,6 +1836,9 @@ def _inject_vault_context_with_text(
     except _FutureTimeout:
         _record_retrieval_skip("retrieval_timeout", timeout_ms=timeout_ms)
         raise _VaultRetrievalTimeout(timeout_ms) from None
+    except _VaultNumberChange:
+        _record_retrieval_skip("number_would_change")
+        raise
 
 
 def inject_vault_context(
@@ -1845,6 +1860,6 @@ def inject_vault_context(
             adapter=adapter,
             request=request,
         )
-    except (_VaultRetrievalTimeout, _VaultRetrievalBacklog):
+    except (_VaultRetrievalTimeout, _VaultRetrievalBacklog, _VaultNumberChange):
         return original_body, 0, []
     return new_body, injected_tokens, source_refs
