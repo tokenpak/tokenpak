@@ -107,7 +107,7 @@ from tokenpak import (
 )
 from tokenpak.cache.telemetry import CacheMetrics
 from tokenpak.cache.telemetry import get_collector as _get_cache_collector
-from tokenpak.core import shared_json
+from tokenpak.core import _machine_name, shared_json
 from tokenpak.core._dlp_mode import _INVALID_DLP_MODE
 from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core.config import debug_log, get_stats_footer_enabled
@@ -907,23 +907,13 @@ def _is_codex_credential_target(url: object) -> bool:
     return scheme == "https" and _host_in_domains(hostname, _CODEX_CREDENTIAL_DOMAINS)
 
 
-@functools.lru_cache(maxsize=1)
-def _machine_host_names() -> frozenset[str]:
-    """Return this machine's host name and FQDN, looked up once per process.
-
-    ``socket.getfqdn`` asks the resolver and can block for seconds where the
-    machine name does not resolve, so it never runs per request. A lookup
-    that fails only narrows the set.
-    """
-    names: set[str] = set()
-    for lookup in (socket.gethostname, socket.getfqdn):
-        try:
-            normalized = _normalize_policy_host(lookup())
-        except Exception:  # noqa: BLE001 - resolver failure only narrows the set
-            continue
-        if normalized:
-            names.add(normalized)
-    return frozenset(names)
+def _is_machine_name(host: str) -> bool:
+    """Return True for a name of this machine. Another name can wait for the resolver."""
+    names = _machine_name._names
+    return bool(host) and (
+        host == _normalize_policy_host(names.short())
+        or host == _normalize_policy_host(names.full(wait=True))
+    )
 
 
 def _local_host_header_allowed(
@@ -962,9 +952,9 @@ def _local_host_header_allowed(
     env_exact, env_suffixes = _env_host_entries(_HOST_ALLOW_ENV)
     if host in env_exact or _host_in_domains(host, env_suffixes):
         return True
-    if host in _machine_host_names():
+    if not _is_metadata_target(host) and host in _forward_allowlist(intercept_hosts):
         return True
-    return not _is_metadata_target(host) and host in _forward_allowlist(intercept_hosts)
+    return _is_machine_name(host)  # Last, because only this can ask the resolver.
 
 
 # ---------------------------------------------------------------------------

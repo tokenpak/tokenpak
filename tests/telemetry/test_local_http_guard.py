@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import socket
 import threading
@@ -19,6 +20,7 @@ from starlette.testclient import TestClient  # noqa: E402
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
 from tokenpak.core import _local_http_guard as guard  # noqa: E402
+from tokenpak.core import _machine_name  # noqa: E402
 
 REMOTE = "192.0.2.7"
 
@@ -27,7 +29,121 @@ REMOTE = "192.0.2.7"
 def settings(monkeypatch):
     for name in (guard._TOKEN_ENV, guard._LOCAL_ONLY_ENV, guard._HOSTS_ENV, guard._ORIGINS_ENV):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(guard, "_names_of_this_computer", lambda: frozenset({"desk", "desk.lan"}))
+    names = SimpleNamespace(short=lambda: "desk", full=lambda wait: "desk.lan")
+    monkeypatch.setattr(_machine_name, "_names", names)
+
+
+@pytest.fixture(params=["asgi", "monitor"])
+def status(request, monkeypatch):
+    """A function that gives the status of a request with this ``Host``."""
+    from tokenpak.telemetry.monitoring import server as monitor
+
+    monkeypatch.setattr(_machine_name, "_names", _machine_name._MachineNames())
+    monkeypatch.setattr(socket, "gethostname", lambda: "Desk")
+    early = []
+    monkeypatch.setattr(socket, "getfqdn", lambda *_: early.append(1) or "desk")
+    if request.param == "asgi":
+        protected = guard._LocalHttpGuard(echo())
+        ends = {"client": ("127.0.0.1", 1), "server": ("127.0.0.1", 80)}
+
+        def of(host):
+            return call(protected, headers=[(b"host", host.encode())], **ends).status
+
+        assert of("desk:8767") == of("localhost") == of("127.0.0.1") == 200
+        assert early == []  # Neither the start nor such a name asks the resolver.
+        yield of
+        return
+    servers = []
+
+    class Server(monitor.ThreadedHTTPServer):
+        def __init__(self, address, handler) -> None:
+            super().__init__((address[0], 0), handler)
+            servers.append(self)
+            ready.set()
+
+    ready = threading.Event()
+    monkeypatch.setattr(monitor, "ThreadedHTTPServer", Server)
+    thread = threading.Thread(target=monitor.run, daemon=True)
+    thread.start()
+    assert ready.wait(10)
+
+    def ask(host):
+        connection = http.client.HTTPConnection("127.0.0.1", servers[0].server_port, timeout=30)
+        try:
+            connection.request("GET", "/", headers={"Host": host})
+            return connection.getresponse().status
+        finally:
+            connection.close()
+
+    assert ask("desk:8767") == ask("localhost") == ask("127.0.0.1") == 200
+    assert early == []
+    yield ask
+    servers[0].shutdown()
+    thread.join(10)
+
+
+def test_a_request_waits_a_short_time_for_the_name_of_this_computer(monkeypatch, status):
+    """The lookup took 35 seconds on a Mac without name resolution."""
+    asked, answer = [], threading.Event()
+
+    def slow(*_):
+        asked.append(1)
+        answer.wait(30)
+        return "Desk.Corp.example."
+
+    monkeypatch.setattr(socket, "getfqdn", slow)
+    try:
+        started = time.monotonic()
+        hosts = ("desk.corp.example", "evil.test") * 5
+        assert [status(host) for host in hosts] == [403] * 10
+        assert 1 < time.monotonic() - started < 10  # All requests together wait once.
+        answer.set()
+        assert _machine_name._names._answered.wait(10)
+        assert [status(host) for host in hosts] == [200, 403] * 5
+    finally:
+        answer.set()
+    assert asked == [1]
+
+
+def test_the_request_that_asks_gets_a_quick_answer(monkeypatch, status):
+    monkeypatch.setattr(socket, "getfqdn", lambda *_: time.sleep(0.2) or "desk.corp.example")
+    assert [status(host) for host in ("desk.corp.example", "evil.test")] == [200, 403]
+
+
+def test_the_wait_for_the_name_stops_no_other_request(monkeypatch):
+    answer = threading.Event()
+    names = _machine_name._MachineNames()
+    monkeypatch.setattr(_machine_name, "_names", names)
+    monkeypatch.setattr(socket, "getfqdn", lambda *_: str(answer.wait(30)))
+    ended = []
+
+    async def app(_scope, _receive, _send):
+        ended.append("localhost")
+
+    async def one(host):
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                ended.append((host, message["status"], names._answered.is_set()))
+
+        scope = {"type": "http", "method": "GET", "headers": [(b"host", host.encode())]}
+        ends = {"client": ("127.0.0.1", 1), "server": ("127.0.0.1", 80)}
+        await guard._LocalHttpGuard(app)({**scope, **ends}, receive, send)
+
+    async def both():
+        first = asyncio.create_task(one("evil.test"))
+        while names._deadline is None:  # The first request waits now.
+            await asyncio.sleep(0)
+        await one("localhost")
+        await first
+
+    try:
+        asyncio.run(both())
+    finally:
+        answer.set()
+    assert ended == ["localhost", ("evil.test", 403, False)]
 
 
 def refusal(*headers, client="127.0.0.1"):

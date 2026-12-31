@@ -354,6 +354,7 @@ def main(args: list[str] | None = None) -> int:
             return subprocess.call([shutil.which("claude.exe") or "claude.exe", *args])
 
     from tokenpak.status.binding import ENV as session_dir_env
+    from tokenpak.status.binding import make_private_dir
 
     from .statusline import launch as display
 
@@ -411,7 +412,7 @@ def main(args: list[str] | None = None) -> int:
     # its own generated-file namespace. These files must outlive this process
     # because exec replaces it and the child reads them throughout the session.
     config.journal_dir.mkdir(parents=True, exist_ok=True)
-    config.run_dir.mkdir(parents=True, exist_ok=True)
+    make_private_dir(config.run_dir)
     launch_dir = Path(tempfile.mkdtemp(prefix="launch-", dir=config.run_dir))
     _launch_lease.hold(launch_dir)
 

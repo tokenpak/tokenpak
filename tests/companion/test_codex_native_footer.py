@@ -451,7 +451,7 @@ def windows(home, tmp_path, monkeypatch):
         (state / "windows-env.json").write_text(json.dumps(settings or {}), encoding="utf-8")
         monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: registered)
         monkeypatch.setattr(
-            windows_launcher.subprocess, "call", lambda args, env: calls.append((args, env)) or 0
+            windows_launcher, "_run_codex", lambda args, env, folder: calls.append((args, env)) or 0
         )
         assert windows_launcher.main(list(args)) == 0
         ((command, env),) = calls

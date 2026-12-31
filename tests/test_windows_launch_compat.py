@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -197,7 +198,7 @@ def test_windows_codex_launch_routes_without_bypass_and_propagates_exit(codex_pr
         calls.append((args, kwargs.get("env")))
         return 5
 
-    monkeypatch.setattr(windows_launcher.subprocess, "call", call)
+    monkeypatch.setattr(windows_launcher, "_run_codex", call)
     assert windows_launcher.main(["exec", "-c", "x=1", "--", "hello"]) == 5
     args, env = calls[0]
     assert args[0] == str(binary)
@@ -233,7 +234,7 @@ def test_windows_codex_gives_the_server_the_settings_of_today(
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher.subprocess, "run", ask)
     monkeypatch.setattr(
-        windows_launcher.subprocess, "call", lambda args, **kw: calls.append((args, kw)) or 0
+        windows_launcher, "_run_codex", lambda args, **kw: calls.append((args, kw)) or 0
     )
     for name, value in {
         "TOKENPAK_COMPANION_JOURNAL_DIR": str(tmp_path / "journal"),
@@ -290,7 +291,7 @@ def test_windows_codex_takes_the_budget_the_profile_and_the_journal_of_the_user(
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess, "call", lambda args, **kw: calls.append((args, kw)) or 0
+        windows_launcher, "_run_codex", lambda args, **kw: calls.append((args, kw)) or 0
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("TOKENPAK_COMPANION_BUDGET", "5")
@@ -306,6 +307,82 @@ def test_windows_codex_takes_the_budget_the_profile_and_the_journal_of_the_user(
         assert f"{table}{name}={json.dumps(value)}" in args
     parent = Path(chosen) if chosen else Path(options["env"]["TOKENPAK_HOME"]) / "companion"
     assert Path(options["env"][binding.ENV]).parent == parent / "run"
+
+
+@pytest.fixture
+def codex_and_uninstall(codex_profile, monkeypatch, tmp_path):
+    """A launch and an uninstall of the same Codex home. No real Codex is asked."""
+    from tokenpak.companion.codex import session_home, uninstall
+
+    state, _binary = codex_profile
+    codex_home = tmp_path / "codex home"
+    codex_home.mkdir()
+    monkeypatch.setenv("TOKENPAK_HOME", str(state))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("TOKENPAK_COMPANION_JOURNAL_DIR", raising=False)
+    monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
+    monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_: True)
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda _home: "absent")
+    monkeypatch.setattr(session_home, "_is_own_session", lambda _pid: False)
+    hooks._install_hooks(codex_home=codex_home)
+    paths = session_home.select_paths("shared", selected_home=codex_home)
+
+    def remove():
+        return uninstall._run_selected(paths=paths, remove_global_skills=False)
+
+    return SimpleNamespace(paths=paths, remove=remove, module=uninstall)
+
+
+def test_uninstall_refuses_beside_a_windows_codex_launch(codex_and_uninstall, monkeypatch, capsys):
+    results = []
+
+    def codex(_args, **_kwargs):
+        results.append(codex_and_uninstall.remove())
+        return 0
+
+    monkeypatch.setattr(windows_launcher, "_run_codex", codex)
+    assert windows_launcher.main(["exec", "hello"]) == 0
+    assert results == [1]
+    assert f"already claimed by PID {os.getpid()}" in capsys.readouterr().err
+    assert codex_and_uninstall.paths.hooks.exists()
+
+
+def test_a_windows_codex_launch_waits_for_an_uninstall(codex_and_uninstall, monkeypatch):
+    from tokenpak.companion.codex import session_home
+
+    # Set when the launch has seen the uninstall, or when Codex has started without that look.
+    started, results, came = [], [], threading.Event()
+    other = threading.Thread(target=lambda: results.append(windows_launcher.main(["exec", "hi"])))
+    is_live = session_home.sentinel_is_live
+
+    def look(record):
+        if threading.current_thread() is other:
+            came.set()
+        return is_live(record)
+
+    def start(args, **_kwargs):
+        started.append(args)
+        came.set()
+        return 0
+
+    def remove_mcp(_home):  # The uninstall has looked for notes. The hooks are still there.
+        other.start()
+        assert came.wait(30)
+        assert started == []
+        return "absent"
+
+    monkeypatch.setattr(session_home, "sentinel_is_live", look)
+    monkeypatch.setattr(windows_launcher, "_run_codex", start)
+    monkeypatch.setattr(codex_and_uninstall.module, "_remove_mcp_status", remove_mcp)
+    try:
+        assert codex_and_uninstall.remove() == 0
+    finally:
+        other.join(30)
+    assert results == [0]
+    assert not codex_and_uninstall.paths.hooks.exists()
+    ((*words,),) = started
+    for event in windows_launcher._HOOK_EVENTS:  # The launch declares each hook itself.
+        assert any(word.startswith(f"hooks.{event}=") for word in words)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="a .cmd file and its child program")
@@ -348,9 +425,7 @@ def test_windows_codex_launch_warns_without_mutating_stale_hooks(
         ),
     )
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
-    monkeypatch.setattr(
-        windows_launcher.subprocess, "call", lambda args, **kw: calls.append(args) or 0
-    )
+    monkeypatch.setattr(windows_launcher, "_run_codex", lambda args, **kw: calls.append(args) or 0)
 
     assert windows_launcher.main(["exec", "hello"]) == 0
     assert len(calls) == 1 and not BYPASS_FLAGS & set(calls[0])

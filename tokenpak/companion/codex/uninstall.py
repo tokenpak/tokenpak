@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Callable as _Callable
 from typing import cast as _cast
 
+from tokenpak.core.runtime import _launch_lease
+
 from . import _files
 from . import agents_md as _agents_md
 from . import hooks as _hooks
@@ -133,6 +135,20 @@ def clean_agents_md(path: Path | None = None) -> "tuple[bool, str]":
 
     _agents_md._write(path, remaining)
     return True, f"removed tokenpak section from {path}"
+
+
+def _launcher_beside(home: Path) -> int | None:
+    """The process of another running launch that uses *home* without ``codex.pid``.
+
+    Its Codex can use the hooks of an older install in *home*, and reads them again.
+    """
+    from tokenpak.companion.config import journal_read_dirs
+
+    from .session_home import _is_own_session
+
+    places = {default_snapshot_path().parent, *(d / "run" for d in journal_read_dirs())}
+    launchers = _launch_lease.codex_launchers(places, home)
+    return next((pid for pid in launchers if not _is_own_session(pid)), None)
 
 
 def clean_rates_snapshot() -> "tuple[bool, str]":
@@ -258,8 +274,16 @@ def _run_selected(
     lease: SessionLease | None = None
     if paths.home.exists():
         try:
-            lease = SessionLease.acquire(paths, join_unknown=False)
+            lease = SessionLease.acquire(
+                paths, session_id=_launch_lease.UNINSTALL, join_unknown=False
+            )
+            # Look only now. A launch writes its note first and then looks for this lease,
+            # so one of the two always sees the other.
+            if (pid := _launcher_beside(paths.home)) is not None:
+                raise HomeInUseError(f"{paths.home} is already claimed by PID {pid}")
         except (OSError, RuntimeError, HomeInUseError) as exc:
+            if lease is not None:
+                lease.release()
             print(
                 f"tokenpak codex uninstall: selected home is active or unsafe: {exc}",
                 file=sys.stderr,

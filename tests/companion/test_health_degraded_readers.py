@@ -102,6 +102,7 @@ def test_windows_launcher_health(health_server, native_launcher, monkeypatch, tm
 
     monkeypatch.setattr(native_launcher.subprocess, "call", call)
     if native_launcher is windows_launcher:
+        monkeypatch.setattr(windows_launcher, "_run_codex", call)
         monkeypatch.setattr(windows_launcher, "codex_binary", lambda env: "codex.exe")
         binary = "codex.exe"
     else:
@@ -160,6 +161,7 @@ def native_session(request, monkeypatch, tmp_path):
 
     monkeypatch.setattr(native.subprocess, "call", call)
     if native is windows_launcher:
+        monkeypatch.setattr(native, "_run_codex", call)
         monkeypatch.setattr(native, "codex_binary", lambda env: "codex.exe")
         binary = "codex.exe"
     else:

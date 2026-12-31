@@ -192,8 +192,8 @@ def test_r2_d2_b3_codex_attached_conflicting_and_table_overrides_fail_closed_bot
     monkeypatch.setattr(codex_win_launcher, "_repair_hooks", lambda *a, **kw: None)
     win_calls: list[list[str]] = []
     monkeypatch.setattr(
-        codex_win_launcher.subprocess,
-        "call",
+        codex_win_launcher,
+        "_run_codex",
         lambda cmd, **kw: win_calls.append(list(cmd)) or 0,
     )
     assert codex_win_launcher.main(cli_args) == 0

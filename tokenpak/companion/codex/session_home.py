@@ -49,6 +49,8 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 backport
     import tomli as tomllib  # type: ignore[no-redef]  # tomli backport stands in for the stdlib tomllib name on Python < 3.11
 
+from ._files import _patient
+
 # Launcher-internal implementation.  Keeping the module out of ``import *``
 # also keeps these lifecycle helpers out of the released API snapshot.
 __all__: list[str] = []
@@ -83,6 +85,9 @@ _PROCESS_LIVE = "live"
 _PROCESS_DEAD = "dead-or-reused"
 _PROCESS_UNKNOWN = "unknown"
 _PROCESS_OBSERVED = "observed"
+# Linux counts start times in clock ticks since the boot, which stay far below this.
+# The identities of the other systems are practically always above it.
+_LINUX_START_TICKS_LIMIT = 2**40
 _SAFE_TO_REMOVE = (
     "Remove that file only when no Codex uses this home, in no container and on no other computer."
 )
@@ -943,6 +948,19 @@ def read_pid_sentinel(path: Path, *, dir_fd: int | None = None) -> PidSentinel |
         return None
 
 
+def _process_is_absent(pid: int) -> bool:
+    """Whether a POSIX system says that no process has this PID."""
+    if os.name != "posix":  # On Windows, ``os.kill`` can end the process.
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return False
+
+
 def _process_identity_evidence(
     pid: int,
     *,
@@ -982,6 +1000,8 @@ def _process_identity_evidence(
         identity = _parse_proc_stat_identity(raw)
     else:
         identity = _proc_identity(pid, proc_root)
+        if identity is None and _process_is_absent(pid):
+            return _PROCESS_DEAD, None
     if identity is None:
         return _PROCESS_UNKNOWN, None
     return _PROCESS_OBSERVED, identity
@@ -1001,6 +1021,15 @@ def _sentinel_liveness(
         except OSError:
             return _PROCESS_UNKNOWN
     evidence, identity = _process_identity_evidence(sentinel.pid, proc_root=proc_root)
+    if (
+        proc_root == Path("/proc")
+        and not sys.platform.startswith("linux")
+        and sentinel.start_time_ticks < _LINUX_START_TICKS_LIMIT
+        and (identity is None or identity[1] != sentinel.start_time_ticks)
+    ):
+        # A Linux container wrote this record, and its processes are not visible here.
+        # A process with the same PID on this system says nothing about them.
+        return _PROCESS_UNKNOWN
     if evidence != _PROCESS_OBSERVED or identity is None:
         return evidence
     state, start_ticks = identity
@@ -2421,10 +2450,34 @@ def _sentinel_stat(path: Path, home_fd: int | None) -> os.stat_result | None:
 
 def _unlink_sentinel(path: Path, home_fd: int | None) -> None:
     if home_fd is None:
-        path.unlink()
+        # A launch that waits for an uninstall reads this file, and Windows refuses then.
+        _patient(path.unlink)
     else:
         os.unlink(PID_SENTINEL_NAME, dir_fd=home_fd)
         _fsync_directory(home_fd)
+
+
+def _is_own_session(pid: int) -> bool:
+    """Whether this process runs inside the session, such as in the shell of Codex."""
+    current = os.getpid()
+    if not sys.platform.startswith("linux"):
+        try:
+            import psutil
+
+            return pid == current or any(p.pid == pid for p in psutil.Process().parents())
+        except Exception:  # noqa: BLE001 - without proof, it is another session
+            return False
+    seen: set[int] = set()
+    while current > 0 and current not in seen:
+        if current == pid:
+            return True
+        seen.add(current)
+        try:
+            raw = Path(f"/proc/{current}/stat").read_text(encoding="utf-8", errors="replace")
+            current = int(raw.rpartition(")")[2].split()[1])
+        except (OSError, ValueError, IndexError):
+            return False
+    return False
 
 
 class SessionLease:
@@ -2508,8 +2561,10 @@ class SessionLease:
     ) -> "SessionLease":
         """Claim the home, or join the session that already uses the shared one.
 
-        ``join_unknown=False`` refuses when that session may only be a leftover.
+        ``join_unknown=False`` is for an uninstall. It refuses when another session
+        runs, and also when that session may only be a leftover.
         """
+        join_live = join_unknown
         # CODEX_HOME can also name a home that TokenPak made for one session.
         join_unknown = (
             join_unknown and paths.mode == MODE_SHARED and not _is_home_of_one_session(paths.home)
@@ -2579,7 +2634,9 @@ class SessionLease:
                         # is still fatal.  The user's own shared home is
                         # neither, and Codex coordinates concurrent sessions on
                         # it, so join instead of refusing.
-                        if paths.mode != MODE_SHARED:
+                        if paths.mode != MODE_SHARED or not (
+                            join_live or _is_own_session(existing.pid)
+                        ):
                             raise HomeInUseError(
                                 f"{paths.home} is already claimed by PID {existing.pid}"
                             )

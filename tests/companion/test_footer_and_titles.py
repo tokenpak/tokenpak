@@ -597,8 +597,8 @@ class TestCodexWindowTitle:
                 _titles, "write_osc_title", side_effect=lambda t, **kw: titles_written.append(t)
             ),
             patch.object(
-                codex_windows_launcher.subprocess,
-                "call",
+                codex_windows_launcher,
+                "_run_codex",
                 side_effect=lambda args, env=None, **kw: (
                     captured.append((list(args), dict(env))) or 0
                 ),
@@ -643,8 +643,8 @@ class TestCodexWindowTitle:
                 _titles, "write_osc_title", side_effect=lambda t, **kw: titles_written.append(t)
             ),
             patch.object(
-                codex_windows_launcher.subprocess,
-                "call",
+                codex_windows_launcher,
+                "_run_codex",
                 side_effect=lambda args, env=None, **kw: (
                     captured.append((list(args), dict(env))) or 0
                 ),

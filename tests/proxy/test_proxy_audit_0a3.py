@@ -19,11 +19,14 @@ import sqlite3
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Iterator
 
 import pytest
+
+from tokenpak.core import _machine_name
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -670,11 +673,10 @@ def test_local_endpoints_accept_local_host_names_and_refuse_others(tmp_path, mon
         assert "access-control-allow-origin" not in headers
 
 
-def test_localhost_requests_never_ask_the_resolver(tmp_path, monkeypatch, sink):
-    """``Host: localhost`` is decided without ``gethostname`` or ``getfqdn``.
+def test_the_proxy_asks_for_its_name_only_when_a_request_needs_it(tmp_path, monkeypatch, sink):
+    """Neither the start nor a ``Host`` that is known without it asks the resolver.
 
-    ``getfqdn`` can block for seconds where the machine name does not
-    resolve, so the machine names are looked up at most once per process.
+    Another name asks once per process, also when the lookup fails.
     """
     from tokenpak.proxy import server as server_module
 
@@ -683,31 +685,81 @@ def test_localhost_requests_never_ask_the_resolver(tmp_path, monkeypatch, sink):
     def refuse(name):
         def lookup(*_args):
             calls.append(name)
-            raise OSError(f"{name} must not run per request")
+            raise OSError(f"{name} failed")
 
         return lookup
 
+    names = _machine_name._MachineNames()
+    monkeypatch.setattr(_machine_name, "_names", names)
+    monkeypatch.setattr(server_module.socket, "getfqdn", refuse("getfqdn"))
+    monkeypatch.setattr(server_module.socket, "gethostbyaddr", refuse("gethostbyaddr"))
     with _running_proxy(tmp_path, monkeypatch, sink) as (port, _):
-        # The HTTP server looks up its own name when it binds; patch after.
-        monkeypatch.setattr(server_module.socket, "getfqdn", refuse("getfqdn"))
         monkeypatch.setattr(server_module.socket, "gethostname", refuse("gethostname"))
-        server_module._machine_host_names.cache_clear()
-        try:
-            local = [
-                _request(port, "GET", "/health", headers={"Host": host})[0]
-                for host in ("localhost", f"localhost:{port}", "app.localhost", "localhost")
-            ]
-            assert calls == []
-            # Another name consults the machine names once, then the cache.
-            other = [
-                _request(port, "GET", "/health", headers={"Host": "rebind.example"})[0]
-                for _ in range(3)
-            ]
-        finally:
-            server_module._machine_host_names.cache_clear()
+        local = [
+            _request(port, "GET", "/health", headers={"Host": host})[0]
+            for host in ("localhost", f"127.0.0.1:{port}", "app.localhost", "api.anthropic.com")
+        ]
+        assert calls == [] and names._deadline is None
+        other = [
+            _request(port, "GET", "/health", headers={"Host": "rebind.example"})[0]
+            for _ in range(4)
+        ]
     assert local == [200, 200, 200, 200]
-    assert other == [403, 403, 403]
+    assert other == [403, 403, 403, 403]
     assert calls == ["gethostname", "getfqdn"]
+
+
+def test_a_request_waits_a_short_time_for_the_name_of_this_machine(tmp_path, monkeypatch, sink):
+    """The lookup took 35 seconds on a Mac without name resolution."""
+    from tokenpak.proxy import server as server_module
+
+    answer, asked = threading.Event(), []
+
+    def slow(*_args):
+        asked.append(1)
+        answer.wait(30)
+        return "build-box.corp.example"
+
+    monkeypatch.setattr(server_module.socket, "gethostname", lambda: "Build-Box")
+    monkeypatch.setattr(server_module.socket, "getfqdn", slow)
+    names = _machine_name._MachineNames()
+    assert names._MAX_WAIT_SECONDS <= 2
+    monkeypatch.setattr(_machine_name, "_names", names)
+
+    def status(host):
+        return _request(port, "GET", "/health", headers={"Host": host})[0]
+
+    try:
+        with _running_proxy(tmp_path, monkeypatch, sink) as (port, _):
+            assert [status(host) for host in ("build-box", "localhost")] == [200, 200]
+            assert asked == []
+            started = time.monotonic()
+            hosts = ("rebind.example", "build-box.corp.example") * 5
+            assert [status(host) for host in hosts] == [403] * 10
+            # All requests together wait once.
+            assert 1 < time.monotonic() - started < 10
+            answer.set()
+            assert names._answered.wait(10)
+            assert [status(host) for host in hosts] == [403, 200] * 5
+    finally:
+        answer.set()
+    assert asked == [1]
+
+
+def test_the_request_that_asks_gets_a_quick_answer(tmp_path, monkeypatch, sink):
+    from tokenpak.proxy import server as server_module
+
+    def quick(*_args):
+        time.sleep(0.2)
+        return "build-box.corp.example"
+
+    monkeypatch.setattr(server_module.socket, "getfqdn", quick)
+    monkeypatch.setattr(_machine_name, "_names", _machine_name._MachineNames())
+    with _running_proxy(tmp_path, monkeypatch, sink) as (port, _):
+        assert [
+            _request(port, "GET", "/health", headers={"Host": host})[0]
+            for host in ("build-box.corp.example", "rebind.example")
+        ] == [200, 403]
 
 
 def test_bind_host_and_machine_names_are_local(monkeypatch):
@@ -716,17 +768,30 @@ def test_bind_host_and_machine_names_are_local(monkeypatch):
     monkeypatch.delenv("TOKENPAK_ALLOWED_HOSTS", raising=False)
     monkeypatch.setattr(server_module.socket, "gethostname", lambda: "Build-Box")
     monkeypatch.setattr(server_module.socket, "getfqdn", lambda *_a: "build-box.corp.example.")
-    server_module._machine_host_names.cache_clear()
-    try:
-        allowed = server_module._local_host_header_allowed
-        assert allowed("proxy.lan:8766", bind_host="Proxy.LAN")
-        assert allowed("build-box", bind_host="")
-        assert allowed("build-box.corp.example:8766", bind_host="")
-        assert not allowed("other.corp.example", bind_host="")
-        assert not allowed("proxy.lan", bind_host="")
-        assert not allowed("proxy.lan", bind_host=None)
-    finally:
-        server_module._machine_host_names.cache_clear()
+    monkeypatch.setattr(_machine_name, "_names", _machine_name._MachineNames())
+    allowed = server_module._local_host_header_allowed
+    assert allowed("proxy.lan:8766", bind_host="Proxy.LAN")
+    assert allowed("build-box", bind_host="")
+    assert allowed("build-box.corp.example:8766", bind_host="")
+    assert not allowed("other.corp.example", bind_host="")
+    assert not allowed("proxy.lan", bind_host="")
+    assert not allowed("proxy.lan", bind_host=None)
+
+
+def test_many_requests_ask_for_the_name_once(monkeypatch):
+    calls: list[int] = []
+
+    def lookup(*_args):
+        calls.append(1)
+        time.sleep(0.1)
+        return "build-box.corp.example"
+
+    monkeypatch.setattr(socket, "getfqdn", lookup)
+    names = _machine_name._MachineNames()
+    with ThreadPoolExecutor(8) as pool:
+        found = list(pool.map(lambda _: names.full(wait=True), range(16)))
+    assert found == ["build-box.corp.example"] * 16
+    assert calls == [1]
 
 
 @pytest.mark.parametrize(

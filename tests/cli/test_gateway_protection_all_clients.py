@@ -452,8 +452,8 @@ def test_codex_posix_and_windows_keep_existing_gateway_two_receivers(
         monkeypatch.setattr(codex_win_launcher, "_repair_hooks", lambda *a, **kw: None)
         win_calls: list[tuple[list[str], dict[str, str]]] = []
         monkeypatch.setattr(
-            codex_win_launcher.subprocess,
-            "call",
+            codex_win_launcher,
+            "_run_codex",
             lambda cmd, **kw: win_calls.append((list(cmd), dict(kw.get("env", {})))) or 0,
         )
         assert codex_win_launcher.main(["exec", "hi"]) == 0
@@ -591,8 +591,8 @@ def test_codex_per_launch_keeps_the_gateway_of_the_user(
         monkeypatch.setattr(codex_win_launcher, "_has_mcp_server", lambda *a, **kw: False)
         monkeypatch.setattr(codex_win_launcher._endpoint, "bounded_call", lambda *a: True)
         monkeypatch.setattr(
-            codex_win_launcher.subprocess,
-            "call",
+            codex_win_launcher,
+            "_run_codex",
             lambda cmd, env=None, **kw: launches.append((list(cmd), dict(env))) or 0,
         )
         assert codex_win_launcher.main(argv) == 0

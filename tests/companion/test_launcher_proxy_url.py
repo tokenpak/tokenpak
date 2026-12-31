@@ -97,9 +97,7 @@ def _windows_codex(monkeypatch) -> tuple[list[str], list[float], list[list[str]]
     timeouts: list[float] = []
     calls: list[list[str]] = []
     monkeypatch.setattr(windows_launcher, "urlopen", _answer(urls, timeouts))
-    monkeypatch.setattr(
-        windows_launcher.subprocess, "call", lambda argv, **kw: calls.append(argv) or 0
-    )
+    monkeypatch.setattr(windows_launcher, "_run_codex", lambda argv, **kw: calls.append(argv) or 0)
     assert windows_launcher.main([]) == 0
     return urls, timeouts, calls
 
@@ -160,6 +158,7 @@ def test_windows_codex_starts_the_proxy_on_the_configured_port(isolated, monkeyp
     monkeypatch.setattr(
         windows_launcher.subprocess, "call", lambda argv, **kw: calls.append(argv) or 0
     )
+    monkeypatch.setattr(windows_launcher, "_run_codex", lambda argv, **kw: calls.append(argv) or 0)
     assert windows_launcher.main([]) == 0
     start = calls[0]
     assert start[start.index("start") + 1 :][:2] == ["--port", "54321"]

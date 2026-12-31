@@ -378,6 +378,29 @@ def test_the_lease_ends_with_the_process(tmp_path):
     assert _launch_lease.use(place)[0] == _launch_lease.ENDED
 
 
+def test_a_client_that_outlives_its_launch_holds_the_folder(tmp_path, monkeypatch):
+    place = create_launch_dir(tmp_path)
+    note = place / ".lease.json"
+    ended = {**lease(), "pid": 2**31 - 1}
+    note.write_text(json.dumps(ended))
+    assert _launch_lease.use(place) == (_launch_lease.ENDED, 2**31 - 1)
+    _launch_lease.add_client(place, os.getpid())
+    assert _launch_lease.use(place) == (_launch_lease.RUNNING, os.getpid())
+    named = json.loads(note.read_text())
+    assert ended.items() <= named.items()  # An older TokenPak reads the same as before.
+    assert [path.name for path in place.iterdir()] == [".lease.json"]
+
+    # The system gave the number to another process, or it does not say when that one started.
+    note.write_text(json.dumps({**named, "client_start": "another"}))
+    assert _launch_lease.use(place)[0] == _launch_lease.ENDED
+    note.write_text(json.dumps(named))
+    monkeypatch.setattr(_launch_lease, "_start", lambda _pid: None)
+    assert _launch_lease.use(place)[0] == _launch_lease.ENDED
+    note.write_text(json.dumps(ended))
+    _launch_lease.add_client(place, os.getpid())
+    assert json.loads(note.read_text()) == ended
+
+
 @pytest.mark.parametrize("opens", [True, False])
 def test_the_folder_of_a_tmux_session_goes_at_its_end(tmp_path, monkeypatch, opens):
     """It has a lease now, so it is not empty."""

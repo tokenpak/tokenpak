@@ -7,6 +7,7 @@ import errno
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -14,6 +15,7 @@ import time
 import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,9 +37,14 @@ def homes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
     return source, tmp_path / "tokenpak"
 
 
+# Another start time than each running process has. A small one is from Linux: on
+# another system, such a record can come from a container and proves nothing.
+ENDED_START = 1 if sys.platform.startswith("linux") else 2**40
+
+
 @pytest.fixture(params=["absent", "reused"])
 def ended_pid(request: pytest.FixtureRequest) -> int:
-    """The number of an ended process, for a record with the start time 1."""
+    """The number of an ended process, for a record with the start time ``ENDED_START``."""
     if request.param == "reused":
         return os.getpid()
     if not sys.platform.startswith("linux"):
@@ -134,6 +141,29 @@ def test_workspace_inspection_ignores_inherited_codex_home(
     assert paths.home == sh.workspaces_root(tokenpak_home) / sh.workspace_hash(
         sh.project_root(tmp_path)
     )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such file modes")
+def test_an_isolated_home_starts_after_the_first_folder_of_another_launch(
+    homes: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """The first launch makes ``companion``, and another user must not read below it."""
+    from tokenpak.status.binding import create_launch_dir
+
+    source, tokenpak_home = homes
+    assert not (tokenpak_home / "companion").exists()
+    before = os.umask(0o022)
+    try:
+        folder = create_launch_dir(tokenpak_home / "companion" / "run")
+    finally:
+        os.umask(before)
+    assert stat.S_IMODE((tokenpak_home / "companion").stat().st_mode) == 0o700
+    assert folder.parent == tokenpak_home / "companion" / "run"
+    paths = sh.select_paths(
+        "isolated", workspace_dir=tmp_path, tokenpak_home=tokenpak_home, source_home=source
+    )
+    sh.provision(paths)
+    assert paths.home.is_dir()
 
 
 def test_isolated_sessions_always_receive_unique_homes(
@@ -681,10 +711,10 @@ def _run_beside(paths: sh.SessionPaths) -> None:
 
 
 def test_shared_start_after_a_kill(leftover) -> None:
-    """Only Linux can prove that the session has ended. macOS refused each start."""
+    """Windows cannot prove that the session has ended. macOS refused each start."""
     paths, record = leftover
     _write_private_sentinel(paths.pid_sentinel, record)
-    if not sys.platform.startswith("linux"):
+    if os.name == "nt":
         return _run_beside(paths)
     lease = sh.SessionLease.acquire(paths, session_id="next")
     assert lease.owns_sentinel is True
@@ -707,6 +737,165 @@ def test_shared_start_beside_a_session_in_an_unknown_state(
         sh.SessionLease.acquire(paths, session_id="uninstall", join_unknown=False)
     for text in (str(paths.pid_sentinel), f"PID {record.pid};", "only when no Codex uses"):
         assert text in str(refusal.value)
+    assert sh.read_pid_sentinel(paths.pid_sentinel) == record
+
+
+def _uninstall(paths: sh.SessionPaths, monkeypatch: pytest.MonkeyPatch) -> int | None:
+    """Remove nothing but the record: the other steps have their own tests."""
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda _home: "absent")
+    monkeypatch.setattr(uninstall, "clean_rates_snapshot", lambda: (False, "absent"))
+    return uninstall._run_selected(paths=paths, remove_global_skills=False)
+
+
+@pytest.mark.parametrize("absent", [True, False])
+def test_uninstall_after_a_kill_without_procfs(
+    leftover, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], absent: bool
+) -> None:
+    """macOS has no procfs, and the uninstall refused until the user deleted the file."""
+    paths, record = leftover
+    record = replace(record, start_time_ticks=2**60)
+    _write_private_sentinel(paths.pid_sentinel, record)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    own = sh._proc_identity(os.getpid())
+    monkeypatch.setattr(sh, "_proc_identity", lambda pid, *_: own if pid == os.getpid() else None)
+    monkeypatch.setattr(sh, "_process_is_absent", lambda _pid: absent, raising=False)
+    assert _uninstall(paths, monkeypatch) == (0 if absent else 1)
+    assert paths.pid_sentinel.exists() is not absent
+    assert ("active or unsafe" in capsys.readouterr().err) is not absent
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param(
+            "ended", marks=pytest.mark.skipif(os.name == "nt", reason="POSIX process check")
+        ),
+        "running",
+        "other-program",
+    ],
+)
+def test_uninstall_asks_the_system_for_the_process(
+    leftover, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    paths, record = leftover
+    record = replace(record, start_time_ticks=2**60)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    program = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        if state != "ended":
+            identity = sh._proc_identity(program.pid)
+            assert identity is not None
+            start = 2**60 if state == "other-program" else identity[1]
+            record = replace(record, pid=program.pid, start_time_ticks=start)
+        _write_private_sentinel(paths.pid_sentinel, record)
+        refused = state == "running"
+        if refused:
+            (paths.home / "state_5.sqlite").touch()  # Codex makes it at its first start.
+        assert _uninstall(paths, monkeypatch) == int(refused)
+        assert paths.pid_sentinel.exists() is refused
+        assert not refused or sh._sentinel_liveness(record) == sh._PROCESS_LIVE
+    finally:
+        program.kill()
+        program.communicate()
+
+
+@pytest.mark.parametrize("database", [False, True], ids=["no-database", "closed-database"])
+def test_uninstall_refuses_beside_another_live_session(
+    leftover, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], database: bool
+) -> None:
+    """The shared home lets a start go on beside it. An uninstall must not."""
+    paths, record = leftover
+    program = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        identity = sh._proc_identity(program.pid)
+        assert identity is not None
+        record = replace(record, pid=program.pid, start_time_ticks=identity[1])
+        _write_private_sentinel(paths.pid_sentinel, record)
+        if database:  # No process has it open.
+            sqlite3.connect(paths.home / "state_5.sqlite").close()
+        assert _uninstall(paths, monkeypatch) == 1
+        error = capsys.readouterr().err
+        if not database or sys.platform.startswith("linux"):
+            assert f"already claimed by PID {program.pid}" in error
+        assert sh.read_pid_sentinel(paths.pid_sentinel) == record
+        _run_beside(paths)
+    finally:
+        program.kill()
+        program.communicate()
+
+
+def test_uninstall_goes_on_inside_its_own_session(leftover, monkeypatch) -> None:
+    paths, _record = leftover
+    with sh.SessionLease.acquire(paths) as own:
+        assert _uninstall(paths, monkeypatch) == 0
+        assert sh.read_pid_sentinel(paths.pid_sentinel) == own.sentinel
+
+
+def test_the_shell_of_a_session_belongs_to_it(leftover) -> None:
+    _paths, ended = leftover
+    script = (
+        "import sys; from tokenpak.companion.codex.session_home import _is_own_session as own; "
+        "print(own(int(sys.argv[1])), own(int(sys.argv[2])))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(os.getpid()), str(ended.pid)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.split() == ["True", "False"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "absent"),
+    [(None, False), (ProcessLookupError, True), (PermissionError, False), (OverflowError, False)],
+)
+def test_only_a_missing_process_is_absent(
+    monkeypatch: pytest.MonkeyPatch, answer: type[Exception] | None, absent: bool
+) -> None:
+    signals: list[tuple[int, int]] = []
+
+    def kill(pid: int, number: int) -> None:
+        signals.append((pid, number))
+        if answer is not None:
+            raise answer
+
+    monkeypatch.setattr(sh, "os", SimpleNamespace(name="posix", kill=kill))
+    assert sh._process_is_absent(123) is absent
+    assert signals == [(123, 0)]
+    monkeypatch.setattr(sh, "os", SimpleNamespace(name="nt", kill=kill))
+    assert sh._process_is_absent(123) is False
+    assert signals == [(123, 0)]
+
+
+def test_absence_does_not_end_a_session_of_a_linux_container(
+    leftover, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another system cannot see the processes of a container that shares the home."""
+    paths, record = leftover
+    dead = (sh._PROCESS_DEAD, None)
+    monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: dead)
+    linux = replace(record, start_time_ticks=8_000_000)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert sh._sentinel_liveness(linux) == sh._PROCESS_UNKNOWN
+    assert sh._sentinel_liveness(replace(record, start_time_ticks=2**60)) == sh._PROCESS_DEAD
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert sh._sentinel_liveness(linux) == sh._PROCESS_DEAD
+
+
+def test_a_local_process_with_the_pid_of_a_container_session_proves_nothing(
+    leftover, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths, record = leftover
+    record = replace(record, start_time_ticks=8_000_000)
+    _write_private_sentinel(paths.pid_sentinel, record)
+    local = (sh._PROCESS_OBSERVED, ("S", 2**60))
+    monkeypatch.setattr(sh, "_process_identity_evidence", lambda *_a, **_k: local)
+    own = sh._proc_identity(os.getpid())
+    monkeypatch.setattr(sh, "_proc_identity", lambda *_: own)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert _uninstall(paths, monkeypatch) == 1
+    assert "active or unsafe" in capsys.readouterr().err
     assert sh.read_pid_sentinel(paths.pid_sentinel) == record
 
 
@@ -939,7 +1128,7 @@ def test_stale_valid_sentinel_is_reclaimed_without_signalling(
     stale = sh.PidSentinel(
         schema="tokenpak.codex.pid.v1",
         pid=ended_pid,
-        start_time_ticks=1,
+        start_time_ticks=ENDED_START,
         session_id="stale",
         mode="isolated",
         home=str(paths.home.resolve()),
@@ -1127,7 +1316,7 @@ def test_complete_stale_acquire_temp_is_reclaimed(
     stale = sh.PidSentinel(
         schema="tokenpak.codex.pid.v1",
         pid=ended_pid,
-        start_time_ticks=1,
+        start_time_ticks=ENDED_START,
         session_id="crashed-acquire",
         mode="workspace",
         home=str(paths.home.resolve()),
@@ -1835,7 +2024,7 @@ def test_retention_complete_dead_transfer_remains_protected_handoff(
     handoff = sh.PidSentinel(
         schema="tokenpak.codex.pid.v1",
         pid=ended_pid,
-        start_time_ticks=1,
+        start_time_ticks=ENDED_START,
         session_id="dead-handoff",
         mode="isolated",
         home=str(candidate.home.resolve()),

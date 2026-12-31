@@ -807,8 +807,8 @@ def test_windows_launcher_per_launch_hooks_zero_writes_and_refusals(
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: False)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda argv, env=None, **kw: calls.append((list(argv), dict(env or {}))) or 0,
     )
 
@@ -1196,8 +1196,8 @@ def test_preaudit_fix6_launcher_hooks_disabled_and_windows_ignore_user_config_se
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: False)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda argv, env=None, **kw: win_calls.append((list(argv), dict(env or {}))) or 0,
     )
 
@@ -1348,8 +1348,8 @@ def test_r2_require_guard_refuses_disabled_hooks_and_missing_proxy_route(
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: False)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda argv, env=None, **kw: calls.append((list(argv), dict(env or {}))) or 0,
     )
 
@@ -1546,8 +1546,8 @@ def test_r2_unicode_run_id_and_single_route_parser_and_windows_url_secret_guard(
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: False)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda argv, env=None, **kw: win_calls.append((list(argv), dict(env or {}))) or 0,
     )
 
@@ -1660,8 +1660,8 @@ def test_mod15_windows_session_dir_alias_and_packaged_cli_usage_parity(
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: False)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda argv, env=None, **kw: captured.append((list(argv), dict(env or {}))) or 0,
     )
     assert windows_launcher.main(["exec", "hi"]) == 0
@@ -1899,8 +1899,8 @@ def test_dr2_claude_b1_broken_global_tokenpak_hook_not_reused_and_repaired_by_do
         monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
         monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: True)
         monkeypatch.setattr(
-            windows_launcher.subprocess,
-            "call",
+            windows_launcher,
+            "_run_codex",
             lambda argv, env=None, **kw: captured.append(list(argv)) or 0,
         )
         assert windows_launcher.main(["exec", "hi"]) == 0
@@ -2048,8 +2048,8 @@ def test_dr2_claude_b2_require_guard_refuses_hook_disabling_user_argv_on_both_la
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda argv, env=None, **kw: spawned.append(list(argv)) or 0,
     )
     capsys.readouterr()
@@ -2349,8 +2349,8 @@ def test_dr2_hardening_env_on_parity_launch_id_validation_empty_env_and_uninstal
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda argv, env=None, **kw: spawned.append(list(argv)) or 0,
     )
     assert windows_launcher.main(["exec", "hi"]) == 1
@@ -2546,8 +2546,8 @@ def test_dr2_r2_claude_b1_profile_and_config_guard_refusal_on_both_launchers(
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda argv, env=None, **kw: spawned.append(list(argv)) or 0,
     )
     capsys.readouterr()
@@ -3209,8 +3209,8 @@ def test_dr2_r3_claude_b3_multi_profile_precedence_quoted_keys_strict_true_and_s
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda argv, env=None, **kw: spawned.append(list(argv)) or 0,
     )
 
@@ -3842,8 +3842,8 @@ def test_dr2_r4_codex_b2_async_hooks_rejected_from_reuse_and_guard_both_launcher
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *a: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda argv, env=None, **kw: spawned.append(list(argv)) or 0,
     )
 
@@ -4241,8 +4241,8 @@ def test_dr2_r5_b1_complete_json_mcp_input_and_toml_schema_validation_both_launc
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_a, **_kw: True)
     monkeypatch.setattr(windows_launcher._endpoint, "bounded_call", lambda *_a, **_kw: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda cmd, **_kw: (spawned.append(list(cmd)), 0)[1],
     )
     win_env = {**env, "TOKENPAK_CODEX_REQUIRE_GUARD": "1"}
@@ -4778,8 +4778,8 @@ def test_dr2_r5_b5_exact_matcher_identity_hash_and_doctor_mixed_and_posix_bash_w
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_a, **_kw: True)
     monkeypatch.setattr(windows_launcher._endpoint, "bounded_call", lambda *_a, **_kw: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda cmd, **_kw: (spawned.append(list(cmd)), 0)[1],
     )
     win_env = {**env, "TOKENPAK_CODEX_REQUIRE_GUARD": "1"}
@@ -4854,8 +4854,8 @@ def test_dr2_r6_b1_all_14_codex_0180_toml_events_reject_malformed_siblings_both_
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_a, **_kw: True)
     monkeypatch.setattr(windows_launcher._endpoint, "bounded_call", lambda *_a, **_kw: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda cmd, **_kw: (spawned.append(list(cmd)), 0)[1],
     )
     win_env = {**env, "TOKENPAK_CODEX_REQUIRE_GUARD": "1"}
@@ -4964,8 +4964,8 @@ def test_dr2_r6_b2_malformed_hooks_state_entries_rejected_both_launchers(
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_a, **_kw: True)
     monkeypatch.setattr(windows_launcher._endpoint, "bounded_call", lambda *_a, **_kw: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda cmd, **_kw: (spawned.append(list(cmd)), 0)[1],
     )
     win_env = {**env, "TOKENPAK_CODEX_REQUIRE_GUARD": "1"}
@@ -5308,8 +5308,8 @@ def test_dr2_r6_b5_b6_b7_b8_b9_unicode_quotes_doctor_empty_path_int_max_and_non_
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_a, **_kw: True)
     monkeypatch.setattr(windows_launcher._endpoint, "bounded_call", lambda *_a, **_kw: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda cmd, **_kw: (spawned_nm.append(list(cmd)), 0)[1],
     )
     win_env_nm = {**env, "TOKENPAK_CODEX_REQUIRE_GUARD": "1"}
@@ -5370,8 +5370,8 @@ def test_dr2_r7_b1_native_hooks_state_authoritative_over_legacy_json_both_launch
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_a, **_kw: True)
     monkeypatch.setattr(windows_launcher._endpoint, "bounded_call", lambda *_a, **_kw: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda cmd, **_kw: (spawned.append(list(cmd)), 0)[1],
     )
     win_env = {**env, "TOKENPAK_CODEX_REQUIRE_GUARD": "1"}
@@ -5570,8 +5570,8 @@ def test_dr2_r7_b2_b4_powershell_doubled_double_quotes_and_inline_import_sys_req
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_a, **_kw: True)
     monkeypatch.setattr(windows_launcher._endpoint, "bounded_call", lambda *_a, **_kw: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda cmd, **_kw: (spawned.append(list(cmd)), 0)[1],
     )
     win_env = {**env, "TOKENPAK_CODEX_REQUIRE_GUARD": "1"}
@@ -5902,8 +5902,8 @@ def test_dr2_r8_b1_inline_python_ast_parse_rejects_indentation_error_both_launch
     monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_a, **_kw: True)
     monkeypatch.setattr(windows_launcher._endpoint, "bounded_call", lambda *_a, **_kw: True)
     monkeypatch.setattr(
-        windows_launcher.subprocess,
-        "call",
+        windows_launcher,
+        "_run_codex",
         lambda cmd, **_kw: (spawned.append(list(cmd)), 0)[1],
     )
     win_env = {**env, "TOKENPAK_CODEX_REQUIRE_GUARD": "1"}
