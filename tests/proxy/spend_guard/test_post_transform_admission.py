@@ -1517,24 +1517,13 @@ def test_cross_model_cancel_principal_isolation_expiry_atomicity_lost_claim_and_
             "UPDATE pending_requests SET expires_at = ? WHERE pending_id = ?",
             (time.time() - 5.0, hold_cm2.pending_id),
         )
-    merged_cm_transformed = json.dumps(
-        {
-            "model": "claude-opus-5-5",
-            "max_tokens": 64,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": block0_text},
-                        {"type": "text", "text": "[TPK: allow=once] proceed"},
-                    ],
-                }
-            ],
-        }
-    ).encode()
     prep_cm = prepare_inbound(merged_cm_in, "gpt-4o-mini", "sess-cross-late", hdr_cm, config=cfg)
     assert prep_cm.context is not None and prep_cm.context.spent is True
-    assert b"[TPK: allow=once]" in prep_cm.context.forward_body
+    # The used directive does not go out, and the step for the final model reads it again.
+    assert b"[TPK: allow=once]" not in prep_cm.context.forward_body
+    merged_cm_transformed = prep_cm.context.forward_body.replace(
+        b'"gpt-4o-mini"', b'"claude-opus-5-5"'
+    )
     cross_cm = resolve_cross_model_hold(prep_cm.context, "claude-opus-5-5", merged_cm_transformed)
     assert cross_cm.context is not None and cross_cm.context.late_pending is not None
     assert cross_cm.context.reply_at == 1

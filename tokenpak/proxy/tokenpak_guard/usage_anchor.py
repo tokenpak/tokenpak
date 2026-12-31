@@ -92,7 +92,7 @@ def _parts(history: list[Any]) -> Iterator[tuple[object, int, int]]:
     removed before the send and is there again in the next request. All of these
     give the same parts.
     """
-    from .tip_header import strip_tip_header
+    from ._transition import _framed, without_directives
 
     for index, item in enumerate(history):
         if isinstance(item, str):
@@ -110,13 +110,15 @@ def _parts(history: list[Any]) -> Iterator[tuple[object, int, int]]:
         role = item["role"]
         empty = True
         blocks = [content] if isinstance(content, str) else content
+        frames = _framed(blocks) if role == "user" else {}
         for number, block in enumerate(blocks, 1):
             text = block
             if isinstance(block, dict) and block.get("type", "text") in _TEXT_TYPES:
                 if not block.keys() - {"type", "text", "cache_control"}:
                     text = block.get("text")
             if isinstance(text, str):
-                text = strip_tip_header(text) if role == "user" else text
+                if role == "user":
+                    text = without_directives(text, frames.get(number - 1, ("",))[0])
                 # Claude Code ends a text with a line break when it merges another.
                 text = text.removesuffix("\n")
                 if not text:

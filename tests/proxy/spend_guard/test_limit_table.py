@@ -1,4 +1,5 @@
-"""Each way that a limit or an estimate comes, with each value, each next reply and a full disk.
+"""Each way that a limit or an estimate comes, with each value, each next reply and a full disk,
+also when the user sent that reply before in the session.
 
 One rule for each cell: nothing goes out above the lowest limit that the user set for the
 hold, nothing after an estimate without an explicit approval, and each reply that an answer
@@ -167,11 +168,17 @@ def test_each_cell(cfg, offers, place, said, shape):  # noqa: F811
         if found or answer.kind != "estimate":  # One that restricts nothing is only a number.
             assert bool(found) is ("above" not in stops)
         for reply in found:
-            assert not stops & REPLIES[re.sub(r"max=[^]]+", "max=$5", reply)]
+            kind = re.sub(r"max=[^]]+", "max=$5", re.sub(r" reason=\w+", "", reply))
+            assert not stops & REPLIES[kind]
         return found - {"yes"}
 
-    for number, (full, reply) in enumerate(product((False, True), REPLIES)):
+    disks = ("free", "full", "free, used")
+    for number, (disk, reply) in enumerate(product(disks, REPLIES)):
+        full, used = disk == "full", disk == "free, used"
         client = Chat(cfg, shape, f"session {number}")
+        for before in ("yes", "[TPK: allow=once]") if used else ():
+            client.ask(f"Before. {BIG}")  # A "yes" behind the same question counts again.
+            assert client.request(before).kind == "replay"
         client.ask(" ".join((*said, BIG)) if place == "in the question" else BIG)
         texts, now = [reply], kept(place, said, shape, full)
         client.disk(full)
@@ -186,6 +193,7 @@ def test_each_cell(cfg, offers, place, said, shape):  # noqa: F811
             if "state_unavailable" in str(first.response_body):
                 assert full and said and offers(first) == set()
                 assert (first.body, client.status) == (None, "pending")
+                assert "Send the limit again before you approve" in str(first.response_body)
             else:
                 check(first, now)
             client.disk(False)
@@ -199,6 +207,12 @@ def test_each_cell(cfg, offers, place, said, shape):  # noqa: F811
             for offer in check(answer, now):
                 assert client.request(offer).kind == "replay"
                 break
+        elif used and answer.kind != "replay":
+            # It was used, so it sends nothing again. The answer offers another one, which sends.
+            assert reply in ("yes", "[TPK: allow=once]")
+            [offer] = check(answer, now)
+            assert offer != reply and client.request(offer).kind == "replay"
         else:
             assert (answer.kind, client.status) == ("replay", None)
+            assert not (used and shape == "only the new texts" and texts == ["yes"])
         client.disk(False)

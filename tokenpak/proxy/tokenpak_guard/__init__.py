@@ -93,6 +93,12 @@ _LOCK_RETRY_BACKOFF_SEC = (0.5, 1.5)
 _STATE_BUSY_RETRY_AFTER_SEC = 5
 
 
+_LIMIT_NOT_STORED = (
+    "If this message sets a limit for a held request, TokenPak possibly did not store it. "
+    "Send the limit again before you approve that request."
+)
+
+
 def _is_transient_lock_error(exc: BaseException) -> bool:
     """True for SQLite lock/busy contention, false for corruption or bugs."""
     if not isinstance(exc, sqlite3.OperationalError):
@@ -115,7 +121,7 @@ def _state_busy_outcome(exc: Exception, retries: int) -> "GuardOutcome":
                 "block — no spend threshold was evaluated or exceeded. "
                 "Nothing was sent. The "
                 "request was blocked before provider send and is safe to "
-                "retry as-is in a few seconds."
+                f"retry as-is in a few seconds. {_LIMIT_NOT_STORED}"
             ),
             "reason": "guard_state_busy",
             "failure_kind": "spend_guard_state_busy",
@@ -239,7 +245,7 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
                 "closed). This is a local guard-state fault, NOT a spend or "
                 "budget block — no spend threshold was evaluated or "
                 "exceeded. Nothing was sent. No allow/stop prompt is available "
-                "because no pending request could be recorded."
+                f"because no pending request could be recorded. {_LIMIT_NOT_STORED}"
             ),
             "reason": "spend_guard_state_unavailable",
             "failure_kind": "spend_guard_internal_error",

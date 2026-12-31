@@ -160,6 +160,8 @@ class PendingRequest:
     _set_since: Optional[tuple[TIPDirective, Optional[PreflightDecision]]] = field(
         default=None, init=False, repr=False, compare=False
     )
+    #: The replies that the user sent before, so they do not count for this hold.
+    _used: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------

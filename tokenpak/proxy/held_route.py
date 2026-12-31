@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from tokenpak.proxy.circuit_breaker import provider_from_url
 from tokenpak.proxy.tokenpak_guard import _explain
+from tokenpak.proxy.tokenpak_guard.block_response import reply_to_continue_here
 from tokenpak.proxy.tokenpak_guard.contracts import GuardOutcome, PendingRequest
 from tokenpak.proxy.tokenpak_guard.contracts import TIPDirective as _TIPDirective
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore, peek_hold
@@ -155,6 +156,13 @@ def _replay_pause(
     ):
         return None
 
+    # Above a limit of the user no approval sends the held request.
+    reply = reply_to_continue_here(held)
+    directive = reply.removesuffix(" continue") or None
+    choices = "Reply 'no' to cancel."
+    if reply:
+        choices = f"Reply '{reply}' to continue here once, or 'no' to cancel."
+
     def forecast():
         return _forecast(held, shared_json.read(body, "replace"), cfg)
 
@@ -177,11 +185,10 @@ def _replay_pause(
             "message": (
                 "Session Reroute could not forecast the held request in enforce mode. "
                 "TokenPakGuard still holds the original request. Nothing was sent. "
-                "Reply '[TPK: allow=once reroute=skip] continue' to continue here once, "
-                "or 'no' to cancel."
+                f"{choices}"
             ),
             "pending_id": held.pending_id,
-            "bypass_directive": "[TPK: allow=once reroute=skip]",
+            "bypass_directive": directive,
             "retryable": True,
         }
         return GuardOutcome(
@@ -205,10 +212,9 @@ def _replay_pause(
         pending_id=held.pending_id,
         message=(
             "Session Reroute recommends a fresh session. TokenPakGuard still holds "
-            "the original request. Nothing was sent. Reply '[TPK: allow=once reroute=skip] "
-            "continue' to continue here once, or 'no' to cancel."
+            f"the original request. Nothing was sent. {choices}"
         ),
-        bypass_directive="[TPK: allow=once reroute=skip]",
+        bypass_directive=directive,
     )
     return GuardOutcome(
         kind="block",

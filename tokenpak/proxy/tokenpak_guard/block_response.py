@@ -173,7 +173,7 @@ def _describe_encrypted(encrypted: int, response: dict, decision: PreflightDecis
     return text
 
 
-_ONCE = "[TPK: allow=once]"
+ONCE = "[TPK: allow=once]"
 
 
 def _set_since(
@@ -183,11 +183,38 @@ def _set_since(
     return getattr(hold, "_set_since", None) or (None, None)
 
 
+def _used(hold: PendingRequest | None) -> frozenset[str]:
+    """The replies that the user sent before. Each one counts once."""
+    return getattr(hold, "_used", None) or frozenset()
+
+
+def new_reply(hold: PendingRequest | None, reply: str, always: bool = False) -> str:
+    """The directive ``reply``, with a part of the hold ID as its reason when it was used before."""
+    if hold is None or not (always or reply in _used(hold)):
+        return reply
+    return reply.replace("]", f" reason={hold.pending_id[-8:]}]", 1)
+
+
+def offers_used(answer: bytes, hold: PendingRequest) -> bool:
+    """Whether the first answer of a hold offers a reply that the user sent before."""
+    offers = (f"eply {name}" for text in _used(hold) for name in (text, f"'{text}'"))
+    return any(offer.encode() in answer for offer in offers)
+
+
 def yes_sends(hold: PendingRequest | None) -> bool:
-    """Whether a "yes" releases a hold. After an estimate, or with a limit since the question
-    that stops the request, it does not."""
+    """Whether a "yes" releases a hold. After an estimate, with a limit since the question
+    that stops the request, or when the user sent the same one before, it does not."""
     said, refusal = _set_since(hold)
-    return refusal is None and not (said is not None and said.estimate_only)
+    asked = said is not None and said.estimate_only
+    return refusal is None and not asked and "yes" not in _used(hold)
+
+
+def _no_yes(hold: PendingRequest | None) -> str:
+    """Why a "yes" does not release a hold."""
+    said, _ = _set_since(hold)
+    if said is not None and said.estimate_only:
+        return "After an estimate, a 'yes' does not send the held request."
+    return "You already used 'yes' in this session. It can count only once."
 
 
 def reply_that_sends(
@@ -203,8 +230,20 @@ def reply_that_sends(
     if refusal is not None and refusal.reason != "tip_limit_unreadable":
         return "", other or _explain.HIGHER  # The lowest limit counts, so no approval lifts it.
     if other:  # A "yes" has no limit, so it is not named.
-        return f"[TPK: allow=once {enough}]", other
-    return "yes" if yes_sends(hold) else _ONCE, ""
+        return new_reply(hold, f"[TPK: allow=once {enough}]"), other
+    return "yes" if yes_sends(hold) else new_reply(hold, ONCE), ""
+
+
+def continue_here(reply: str) -> str:
+    """The approval ``reply`` that also stays in a session that Session Reroute wants to end."""
+    directive = reply if reply.startswith("[") else ONCE
+    return directive.replace("]", " reroute=skip] continue", 1)
+
+
+def reply_to_continue_here(hold: PendingRequest) -> str:
+    """``reply_that_sends`` for the pause of Session Reroute."""
+    reply, _ = reply_that_sends(hold)
+    return new_reply(hold, continue_here(reply)) if reply else ""
 
 
 def _own_limit_replies(reply: str, other: str) -> str:
@@ -226,12 +265,13 @@ def block(
     repeats = decision.reason == "anti_loop_cache" and pending is not None
     said, refusal = _set_since(pending)
     reply, other = reply_that_sends(pending, None if repeats else decision)
-    first = "Reply 'yes' to send it once." if yes_sends(pending) else _NO_YES
+    once = new_reply(pending, ONCE)
+    first = "Reply 'yes' to send it once." if yes_sends(pending) else _no_yes(pending)
     message = (
         "TokenPakGuard blocked this request before provider send.\n"
         f"{first}\n"
         "Reply 'no' to cancel it.\n"
-        f"Reply '{_ONCE}' to send it once.\n"
+        f"Reply '{once}' to send it once.\n"
         "While the hold is open, words after the directive are not sent."
         if decision.requires_approval
         else "TokenPakGuard blocked this request before provider send. "
@@ -247,7 +287,7 @@ def block(
             "TokenPakGuard blocked this request before provider send, because the same request "
             "was held and closed a moment ago.\n"
             "Send the request again in 30 seconds to get a new question.\n"
-            "Or put '[TPK: allow=once]' in front of it to send it once."
+            f"Or put '{new_reply(pending, ONCE, always=True)}' in front of it to send it once."
         )
     if (
         decision.reason == "earlier_hold_expired"
@@ -264,7 +304,12 @@ def block(
                 if grew
                 else ""
             )
-            + ". Review this new estimate and reply yes to approve this request."
+            + ". Review this new estimate"
+            + (
+                " and reply yes to approve this request."
+                if yes_sends(pending)
+                else f".\n{first}\nReply '{once}' to send it once."
+            )
         )
     if decision.requires_approval and other:
         message = (
@@ -569,7 +614,9 @@ def reprompt(pending: PendingRequest, *, not_approved: bool = False) -> bytes:
     if other:
         replies = _own_limit_replies(reply, other)
     else:
-        first = "Reply 'yes' to send the held request once." if yes_sends(pending) else _AFTER
+        first = "Reply 'yes' to send the held request once."
+        if not yes_sends(pending):
+            first = f"{_no_yes(pending)}\nReply '{reply}' to send it once."
         replies = (
             f"{first}\nReply 'no' to cancel it.\n"
             "If you changed the question, cancel first and send it again."
@@ -588,10 +635,6 @@ def reprompt(pending: PendingRequest, *, not_approved: bool = False) -> bytes:
     return _json_output.dumps(payload).encode()
 
 
-_NO_YES = "After an estimate, a 'yes' does not send the held request."
-_AFTER = f"{_NO_YES}\nReply '{_ONCE}' to send it once."
-
-
 def estimate_only(
     risk: RiskEstimate, *, prior_count: int | None = None, held: PendingRequest | None = None
 ) -> bytes:
@@ -602,7 +645,7 @@ def estimate_only(
     after = ""
     if held is not None:
         reply, other = reply_that_sends(held)
-        after = f"\n{_AFTER}"
+        after = f"\n{_no_yes(held)}\nReply '{reply}' to send it once."
         if other:
             after = (
                 "\nThe held request will not be sent with the limit that you set.\n"

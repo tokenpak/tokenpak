@@ -4186,8 +4186,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             # TokenPakGuard was disabled or did not strip the leading
                             # [TPK: reroute=skip] directive; strip it before upstream send.
                             try:
-                                from tokenpak.proxy.tokenpak_guard.tip_header import (
-                                    parse_and_strip_tip_header as _rr_strip_tip,
+                                from tokenpak.proxy.tokenpak_guard._transition import (
+                                    strip_directives as _rr_strip_tips,
                                 )
 
                                 # A merged reply lookup can start after the first
@@ -4196,7 +4196,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     _rr_stripped = _sg_first.stripped
                                     _sg_reroute_only = True
                                 else:
-                                    _, _rr_stripped = _rr_strip_tip(body)
+                                    _rr_stripped = _rr_strip_tips(body)
                                 if _rr_stripped != body:
                                     _directive_stripped = True
                                     if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):

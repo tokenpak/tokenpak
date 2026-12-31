@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 from tokenpak.core import shared_json
 
-from ._gemini import guard_view
+from ._gemini import _items, guard_view
 from .contracts import TIPDirective
 from .directive import _characters, _load, _object, _parse_all, _Place, _remove
 from .intent import _NEGATIVE, _POSITIVE, _normalize, _typed, human_start
@@ -322,11 +322,44 @@ def published_turns(body: bytes, turn: Turn) -> list[str]:
     return found
 
 
+def next_turns(body: bytes, text: str) -> tuple[str, str]:
+    """``intent.approval_turn`` of the next request with the reply ``text``.
+
+    The first one is for a client that sends only its newest text, the second one for a client
+    that sends its history again.
+    """
+    view = guard_view(shared_json.read(body, "replace"))
+    earlier = json.dumps([view.get("previous_response_id"), view.get("conversation")])
+    said = [json.dumps(text)]
+    alone = hashlib.sha256(f"[{earlier}, [{said[0]}]]".encode()).hexdigest()
+    for item in reversed(_history(view)):
+        if isinstance(item, dict) and item.get("role") == "user":
+            content = item.get("content")
+            for block in reversed(content) if isinstance(content, list) else [content]:
+                if typed := _typed(block):
+                    said.append(json.dumps(typed))
+    whole = ", ".join(reversed(said))
+    return alone, hashlib.sha256(f"[{earlier}, [{whole}]]".encode()).hexdigest()
+
+
+def _place_of(text: str, words: str = "") -> tuple[int, int]:
+    """The position and the length of the directives in front of what the user typed."""
+    start = text.index(words) if words else human_start(text)
+    words = words or text[start:]
+    return start, len(words) - len(_directives(words)[1])
+
+
+def without_directives(text: str, words: str = "") -> str:
+    """A text as ``strip_turn`` sends it. ``words`` is what the user typed in a text of the client."""
+    start, count = _place_of(text, words)
+    return text[:start] + text[start + count :]
+
+
 def strip_turn(body: bytes, turn: Turn) -> bytes:
     """The request without the control directives in its newest user turn.
 
-    A text that was only a directive goes away with its block, or with its
-    message, because providers refuse an empty text. The last one stays.
+    A text that was only a directive goes away with its block, or with its message, because
+    providers refuse an empty text. Without another text or file in the turn, the last one stays.
     """
     marked = [part for part in turn.parts if part.tip is not None]
     if not marked:
@@ -339,16 +372,15 @@ def strip_turn(body: bytes, turn: Turn) -> bytes:
 
     def strip(holder: dict[str, Any], name: str, words: str = "") -> None:
         old = holder[name]
-        start = old.index(words) if words else human_start(old)
-        words = words or old[start:]
-        count = len(words) - len(_directives(words)[1])
-        holder[name] = old[:start] + old[start + count :]
+        start, count = _place_of(old, words)
+        holder[name] = without_directives(old, words)
         places.extend(_characters(request, old, start, count))
 
     if isinstance(view.get("input"), str) and not view.get("messages"):
         strip(own, "input")
         return _remove(request, own, places)
-    drop: list[tuple[int, int]] = []
+    left = any(part.text is None or part.text for part in turn.parts)
+    drop: list[tuple[int, dict[str, Any]]] = []
     for part in marked:
         message = history[part.message]
         holder = message if part.block < 0 else message["content"][part.block]
@@ -358,15 +390,23 @@ def strip_turn(body: bytes, turn: Turn) -> bytes:
         strip(holder, name, part.framed or "")
         for number in part.refusals:
             strip(message["content"][number], "content", (part.framed or "").strip())
-        if not holder[name].strip() and part is not turn.parts[-1]:
-            drop.append((part.message, part.block))
-    if view is own:  # A Gemini view only shares its text parts with the request.
-        for index, number in reversed(drop):
-            if number >= 0:
-                places += _object(history[index]["content"].pop(number))
-            if number < 0 or not history[index]["content"]:
-                places += _object(history.pop(index))
+        if not holder[name].strip() and (left or part is not turn.parts[-1]):
+            drop.append((part.message, holder))
+    # A Gemini view only shares its text parts with the request.
+    messages, field = (history, "content") if view is own else (_items(own["contents"]), "parts")
+    for index, holder in reversed(drop):
+        blocks = messages[index][field]
+        if isinstance(blocks, list):
+            number = next(n for n, block in enumerate(blocks) if block is holder)
+            places += _object(blocks.pop(number))
+        if not isinstance(blocks, list) or not blocks:
+            places += _object(messages.pop(index))
     return _remove(request, own, places)
+
+
+def strip_directives(body: bytes) -> bytes:
+    """The request without the control directives in its newest user turn."""
+    return strip_turn(body, read_turn(body))
 
 
 def limits_of(tip: Optional[TIPDirective], *, estimate: bool = False) -> Optional[TIPDirective]:

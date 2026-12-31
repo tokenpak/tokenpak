@@ -300,7 +300,8 @@ numbers. The text offers only what can release such a request. When the reservat
 the limit and does not depend on the request, that is only a higher limit.
 
 A request that you repeat within 30 seconds after you cancelled it is refused without a question,
-because a `yes` could not send it. The text says what works: wait 30 seconds, or use `[TPK: allow=once]`.
+because a `yes` could not send it. The text says what works: wait 30 seconds, or put the `[TPK: allow=once ...]`
+that it names in front of the request.
 
 ### Warning
 
@@ -322,7 +323,9 @@ The summary does not show the directive.
 ### Guard state unavailable (operator repair)
 
 If TokenPakGuard cannot read or maintain its local guard state, it still blocks
-before provider send, but no held request exists to release. The response keeps
+before provider send, but no held request exists to release. A request that was held before
+stays held, and a limit in the refused message possibly does not count for it: send the limit
+again before you approve. The response keeps
 `error.type=tokenpak_spend_guard_blocked` for client compatibility and carries
 `reason=spend_guard_state_unavailable`, `pending_id=null`,
 `approval_prompt=null`, `approval_prompt_available=false`, and
@@ -409,7 +412,7 @@ field `actions`, for clients that show only `error.message`:
 
 `command` is there only with `confirm`, a recommendation and a task. The `reply` of `continue_once` is the one that
 the text offers: after an estimate it is `[TPK: allow=once]`, and above a `max` of your directive it has a `max` that
-is enough. When only a new request can get another limit, there is no `continue_once`. A pause of Session Reroute
+is enough. A reply that you used before in the session has another text, see [Each reply counts once](#each-reply-counts-once). When only a new request can get another limit, there is no `continue_once`. A pause of Session Reroute
 (`mode: enforce`), hard stops of a setting, caps and blocks of a subagent have no `actions`. See [Handoff preference](reroute.md#handoff-preference).
 
 #### Implementation notes
@@ -439,14 +442,31 @@ it, nothing is sent and the request stays held. For a higher limit, reply `no` a
 After `[TPK: estimate]` alone, a `yes` sends nothing. Reply `[TPK: allow=once]` to send the held request.
 TokenPak stores such a limit or estimate before it answers. If it cannot, the answer is the one of an
 [unavailable guard state](#guard-state-unavailable-operator-repair). Then send the limit again.
+A limit or an estimate can also arrive while TokenPak processes your approval. Then nothing is sent, the request
+stays held, and the answer names what works now.
 
 A request above the `max` in its own directive is held too, and it is not sent with that limit. The answer
 names an approval with a `max` that is enough, for example `[TPK: allow=once max=$6]`. A plain `yes` is an
 approval without a limit, so it sends that request once.
 
+#### Each reply counts once
+
+A repeated request must not approve something new, so each reply releases one held request. Most clients send the
+conversation with each message, so the next `yes` is a new reply. A client that sends only your newest text sends
+the same request for each `yes`. The answer then does not offer a `yes` that you used for another question, or the
+same `[TPK: allow=once]`. It offers an approval with a part of the hold ID, for example
+`[TPK: allow=once reason=1a2b3c4d]`. Copy it as it is. You can also write a `reason` of your own that you did not
+use before.
+
 ### Programmatic (`[TPK: ...]` directive)
 
-Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the first user-text segment (after optional whitespace). The directive is parsed, applied, and **stripped** before forwarding — the model never sees it.
+Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the first user-text segment (after optional whitespace). The directive is parsed, applied, and **stripped** before forwarding.
+
+TokenPak removes each directive at the front of a text in your newest message, also a second one, one that
+counts for nothing, and one in a request that is not held. A text that was only a directive goes away with it.
+The rest of the request keeps its bytes, also on a route that TokenPak does not change otherwise. TokenPak does
+not change the earlier messages. So when your client sends the conversation again, the model can see a directive
+of an earlier message there. Do not write a secret in a `reason`.
 
 ```text
 [TPK: allow=once max=$15 reason="planned deep refactor"]
@@ -620,7 +640,7 @@ fixed token stop or an opt-in dollar stop, check
 stop cannot be bypassed at request time.
 
 **"I get re-prompts even when I reply 'yes'."**
-Your reply isn't matching the strict-whole-string vocab. Check `~/tokenpak/tokenpak/proxy/spend_guard/intent.py:_POSITIVE` for the exact accepted set. Anything with extra words around the keyword (e.g. `"yes please"`) is AMBIGUOUS by design.
+Your reply isn't matching the strict-whole-string vocab. Check `~/tokenpak/tokenpak/proxy/spend_guard/intent.py:_POSITIVE` for the exact accepted set. Anything with extra words around the keyword (e.g. `"yes please"`) is AMBIGUOUS by design. If the answer says that you already used `yes`, copy the reply that it offers: [each reply counts once](#each-reply-counts-once).
 
 **"The guard isn't firing — I see big requests going through."**
 Check `tokenpak status`, then resolve the audit database using Python from the TokenPak installation and the same configuration, environment, and working directory as the proxy:
