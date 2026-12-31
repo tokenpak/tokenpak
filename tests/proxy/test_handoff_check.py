@@ -97,7 +97,7 @@ def read(path: Path) -> bytes:
 def assert_no_secret(tmp_path: Path, *texts: object) -> None:
     kept = "\n".join(str(text) for text in texts).encode()
     for path in tmp_path.rglob("*"):
-        if path.is_file():
+        if path.is_file() and path.stat().st_size:  # Windows refuses to read an empty lock file.
             kept += read(path)
     assert [secret for secret in SECRETS if secret.encode() in kept] == []
 
@@ -129,6 +129,10 @@ def modes(monkeypatch):
 
 def assert_omitted(error: dict) -> None:
     assert error["seed_prompt"] is None and OMITTED in error["reasons"]
+    if "message" in error:  # The clients show only this text, not the other fields.
+        assert "seed_prompt" not in error["message"]
+        assert "No handoff was made, because a check found a possible cred" in error["message"]
+        assert "Start a new session with a short summary of your own, or" in error["message"]
     assert error["topic_drift"]["new_files"] == error["topic_drift"]["history_files"] == []
 
 
@@ -1104,12 +1108,14 @@ def test_an_error_about_a_number_names_the_field_only(recording_proxy, field):
 
 def test_a_directive_is_not_part_of_the_task():
     decision = decide(body('[TPK: reason="rotate it later" note=x] Switch gears: edit app.py'))
-    assert decision.tip_handoff_pak["reroute_metadata"]["next_task"] == "Switch gears: edit app.py"
+    listed = decision.tip_handoff_pak["reroute_metadata"]["candidates"]
+    assert listed == ["Switch gears: edit app.py"]
     # A trailing directive alone does not erase the substantive task of earlier turns.
     only_trailing = decide(body("[TPK: note=x]"))
     assert "[TPK:" not in only_trailing.seed_prompt
-    assert only_trailing.tip_handoff_pak["reroute_metadata"]["next_task"].startswith(WORK.strip())
-    # When the conversation contains only a directive and no visible task, next_task is empty.
+    listed = only_trailing.tip_handoff_pak["reroute_metadata"]["candidates"]
+    assert len(listed) == 1 and listed[0].startswith(WORK.strip())
+    # When the conversation contains only a directive and no visible task, nothing is listed.
     bare = decide(
         {
             "model": "claude-sonnet-4-6",
@@ -1118,7 +1124,7 @@ def test_a_directive_is_not_part_of_the_task():
         },
         history_tokens_override=80_000,
     )
-    assert bare.tip_handoff_pak["reroute_metadata"]["next_task"] == ""
+    assert bare.tip_handoff_pak["reroute_metadata"]["candidates"] == []
 
 
 def test_short_values_cost_no_scan_of_their_own(monkeypatch):

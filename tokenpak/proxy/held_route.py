@@ -342,10 +342,9 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
                 "characters": size,
                 "savings_usd": round(decision.savings_usd, 6),
             }
-            meta = preview.pak["reroute_metadata"]
-            listed = len(meta["candidates"])
-            content = "has a task" if preview.has_task else "has no task"
-            if preview.has_task and meta["objective_status"] != "selected":
+            listed = len(preview.pak["reroute_metadata"]["candidates"])
+            content = "has no task"
+            if preview.has_task:
                 content = f"lists {listed} request{'s' * (listed != 1)} to choose from"
             text = (
                 "\nSession Reroute recommends a new session (estimated saving"
@@ -359,6 +358,9 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
                 text += f"\nStart fresh, which closes this hold:\n{fresh['command']}"
     if cfg.handoff.configured == "auto" or not cfg.handoff.valid:
         text += f"\n(Handoff preference: {cfg.handoff.reason}.)"
+    if text.endswith((look, fresh.get("command", look))):
+        # Codex writes ", url: ..." right behind the text. Behind a command, it breaks a copy.
+        text += "\nNothing is sent before you choose."
 
     if not any(word in error["message"] for word in ("'no'", "yes or no")):
         text = "\nReply 'no' to cancel." + text

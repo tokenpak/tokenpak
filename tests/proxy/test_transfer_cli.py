@@ -25,6 +25,7 @@ from tests.proxy.test_handoff_transfer import (
     _seed_prior_spend,
     _store_hold,
     guarded_loopback_proxy,  # noqa: F401
+    reader_files,
 )
 from tokenpak import _cli_core
 from tokenpak._cli_core import build_parser
@@ -292,7 +293,8 @@ def test_the_command_keeps_the_other_store_and_folder(home, cli):
 def test_a_failed_file_still_shows_the_seed(home, cli):
     _store, held = _store_hold(home.db)
     command = printed(previewed(cli, held.pending_id).out)
-    done = cli(*command, "--out", str(home.root / "missing" / "seed.json"))
+    files = reader_files(home.root, held.session_id, "new-session")
+    done = cli(*command, "--out", str(home.root / "missing" / "seed.json"), *files)
     assert done.code == 1 and "delivery_failed" in done.out and TASK in done.out
     assert TASK in cli("--hold-id", held.pending_id, "--retrieve").out
 
@@ -685,7 +687,8 @@ def test_a_stop_after_the_commit_keeps_the_seed(home, cli, monkeypatch, where):
     assert cli(*command).code == 1
     assert TASK in ask(held.pending_id)
     assert PendingStore(str(home.db)).consume(held.pending_id) is None
-    data = json.loads(cli("--hold-id", held.pending_id, "--retrieve", "--json").out)
+    files = reader_files(home.root, "one", "new-session")
+    data = json.loads(cli("--hold-id", held.pending_id, "--retrieve", "--json", *files).out)
     assert data["delivery_status"] == "pending_delivery"
 
 

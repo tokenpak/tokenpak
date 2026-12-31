@@ -1138,8 +1138,6 @@ def _handoff_parts(
             int(seed_meta["follow_ups_omitted"]) + rendered_follow_ups_omitted
         )
     seed_meta["request_truncated"] = bool(request_truncated)
-    if seed.status == "selected" and seed.objective and seed.objective not in seed_prompt:
-        seed_meta["objective_shortened"] = True
     if seed.candidates and any(cand not in seed_prompt for cand in seed.candidates):
         seed_meta["candidates_shortened"] = True
     pak_dict["reroute_metadata"] = {
@@ -1147,7 +1145,7 @@ def _handoff_parts(
         "model": model,
         "topic_drift": drift,
         "referenced_files": sorted(seed.files),
-        "next_task": seed.next_task,
+        "next_task": "",  # The user chooses from the candidates.
         "tokens_shed": tokens_shed,
         "estimated_savings_usd": None if savings_usd is None else round(savings_usd, 6),
         **seed_meta,
@@ -1688,10 +1686,14 @@ def build_reroute_block_response(decision: RerouteDecision) -> bytes:
     """Build structured HTTP 402 JSON response for ``reroute.mode == 'enforce'``."""
     if decision.seed_prompt:
         fresh = "a fresh session with the generated Handoff Pak"
-        start = "Start a new session with the seed_prompt below"
+        # Claude Code and Codex show only this text, not the other fields of the answer.
+        start = "Start a new session with a short summary of the work so far"
     else:
         fresh = "a fresh session"
-        start = "Start a new session (no seed_prompt: a credential check left it out)"
+        start = (
+            "No handoff was made, because a check found a possible credential or could not finish. "
+            "Start a new session with a short summary of your own"
+        )
     payload = {
         "error": {
             "type": ERR_REROUTE_RECOMMENDED,
@@ -1726,15 +1728,10 @@ def build_reroute_block_response(decision: RerouteDecision) -> bytes:
 def _subagent_block_response(decision: RerouteDecision) -> bytes:
     """The same response for a sub-agent, in which nobody can answer.
 
-    The lead agent gets the text as the result of the sub-agent, so it names only what
+    The lead agent gets only the text, as the result of the sub-agent, so it names only what
     works from there. Only the user can change the setting.
     """
     response = json.loads(build_reroute_block_response(decision))
-    summary = (
-        "a short summary of the work so far (the seed_prompt below)"
-        if decision.seed_prompt
-        else "a short summary of the work so far"
-    )
     response["error"].update(
         message=(
             "Session Reroute paused this request of a subagent before provider send: "
@@ -1744,7 +1741,7 @@ def _subagent_block_response(decision: RerouteDecision) -> bytes:
             f"cache={decision.cache_state}, drift={decision.topic_drift.label}). "
             "Nobody can answer in a subagent, and text in its prompt does not skip this pause. "
             "Do not send the same request again, and do not start the same task again unchanged. "
-            f"Start a new subagent with {summary}, or with a smaller task. "
+            "Start a new subagent with a short summary of the work so far, or with a smaller task. "
             "Or the user can set 'reroute.subagents: advise' in the TokenPak settings. Then "
             "requests of subagents go on, and the recommendation is only recorded."
         ),

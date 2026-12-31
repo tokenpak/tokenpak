@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from tests.proxy.test_handoff_transfer import reader_files
 from tests.proxy.test_local_request_counts import (
     BLOCK_TYPES,
     block_conversation,
@@ -593,6 +595,15 @@ def test_block_response_contract():
     assert err["bypass_directive"] == "[TPK: reroute=skip]"
     assert err["savings_usd"] > 0
     assert err["seed_prompt"]
+    assert "seed_prompt" not in err["message"] and "No handoff" not in err["message"]
+
+    # Claude Code and Codex show only the text, so it says why there is no handoff.
+    err = json.loads(build_reroute_block_response(replace(dec, seed_prompt=None)))["error"]
+    assert "seed_prompt" not in err["message"]
+    assert (
+        "No handoff was made, because a check found a possible credential or could not finish."
+        " Start a new session with a short summary of your own, or prepend '[TPK: reroute=skip]'"
+    ) in err["message"]
 
 
 def test_decompose_request_tokens():
@@ -671,7 +682,8 @@ def test_cli_reroute_simulate_check_pack_status(tmp_path: Path, capsys: pytest.C
     chk_out = json.loads(capsys.readouterr().out)
     assert chk_out["action"] == "reroute"
     assert chk_out["topic_drift"]["label"] == "topic_pivot"
-    assert chk_out["tip_handoff_pak"]["pak_type"] == "handoff"
+    # The user has to choose the request, so the portable Pak needs the files of a reader.
+    assert "tip_handoff_pak" not in chk_out and chk_out["authorization_required"] is True
 
     # pack --out
     pak_out = tmp_path / "handoff.pak.json"
@@ -680,8 +692,22 @@ def test_cli_reroute_simulate_check_pack_status(tmp_path: Path, capsys: pytest.C
     )
     assert args_pack.func(args_pack) == 0
     pack_json = json.loads(capsys.readouterr().out)
-    assert pak_out.is_file()
-    assert Pak.from_dict(pack_json["pak"]).pak_type == PakSubtype.HANDOFF
+    written = json.loads(pak_out.read_text(encoding="utf-8"))
+    for answer in (pack_json, written):
+        assert "pak" not in answer and answer["authorization_required"] is True
+        assert "infra/k8s/ingress.yaml" in answer["seed_prompt"]
+
+    # pack --out with the files of a reader
+    session = ["--session", "pack-session", *reader_files(tmp_path, "pack-session", "agent:next")]
+    args_pack = parser.parse_args(
+        ["reroute", "pack", "--request-json", str(req_file), "--out", str(pak_out), "--json"]
+        + session
+    )
+    assert args_pack.func(args_pack) == 0
+    pack_json = json.loads(capsys.readouterr().out)
+    assert json.loads(pak_out.read_text(encoding="utf-8"))["pak"] == pack_json["pak"]
+    assert pack_json["pak"]["pak_type"] == "handoff"
+    assert pack_json["pak"]["authority"] == "host_policy_gated"
 
     # status --json
     args_st = parser.parse_args(["reroute", "status", "--db", str(tmp_path / "empty.db"), "--json"])

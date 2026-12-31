@@ -21,6 +21,8 @@ import httpx
 import pytest
 
 from tokenpak._cli_core import build_parser
+from tokenpak.cli.commands.reroute import _load_cli_export_gate_args
+from tokenpak.protocol import _handoff_limits
 from tokenpak.proxy import circuit_breaker, monitor
 from tokenpak.proxy._handoff_transfer import (
     TransferBinding,
@@ -84,6 +86,45 @@ def _store_hold(
             )
             conn.commit()
     return store, store.get_by_id(pending.pending_id)
+
+
+def reader_files(folder: Path, session_id: str, destination: str) -> list[str]:
+    """The options that let a reader take a Pak whose request the user has not chosen yet."""
+    reader = {
+        "reader_id": destination,
+        "protocol_version": _handoff_limits.MIN_ENFORCING_PROTOCOL,
+        "capabilities": [_handoff_limits.AUTHORIZATION_RECORD_CAPABILITY],
+        "enforces_restrictions": True,
+        "max_authorization_schema": _handoff_limits.AUTHORIZATION_RECORD_SCHEMA_VERSION,
+    }
+    scope = {"project": "proj", "workspace": "ws:1", "recipient": destination, "revision": "rev1"}
+    row = {
+        "role": "user",
+        "turn": 1,
+        "authority": "u1",
+        "effect": {"action": "deploy", "target": "prod"},
+        "state": "withdrawn",
+        "expires": "2027-01-01T00:00:00Z",
+        "conditions": [],
+        "supersedes": None,
+    }
+    record = {"scope": {**scope, "source_session": session_id}, "complete": True, "history": [row]}
+    files = folder / "reader.json", folder / "record.json"
+    for file, data in zip(files, (reader, record)):
+        file.write_text(json.dumps(data), encoding="utf-8")
+    return ["--reader-capabilities", str(files[0]), "--authorization-record", str(files[1])]
+
+
+def reader_rights(folder: Path, preview) -> dict:
+    """The same for a delivery of ``confirm_held_transfer``."""
+    options = reader_files(folder, preview.session_id, preview.binding.destination)
+    target, scope, history, complete = _load_cli_export_gate_args(options[1], options[3])
+    return {
+        "target_reader": target,
+        "authorization_scope": scope,
+        "authorization_history": history,
+        "authorization_complete": complete,
+    }
 
 
 def _hold_row(db_path: Path, pending_id: str) -> dict:
@@ -319,6 +360,7 @@ def test_failed_delivery_closes_replay_and_keeps_seed_retrievable(tmp_path):
         audit_db_path=str(db),
         transfer_dir=transfers,
         deliver=broken_delivery,
+        **reader_rights(tmp_path, preview),
     )
     assert res.status == "delivery_failed"
     assert res.delivery_status == "delivery_failed"
@@ -470,6 +512,7 @@ def test_cli_reroute_transfer_preview_decline_confirm_retrieve_and_cancel(tmp_pa
         str(transfers),
         "--out",
         str(out_file),
+        *reader_files(tmp_path, "cli-s1", b["destination"]),
     )
     assert code == 0 and conf["status"] == "transferred" and out_file.is_file()
 
@@ -481,6 +524,7 @@ def test_cli_reroute_transfer_preview_decline_confirm_retrieve_and_cancel(tmp_pa
         str(db),
         "--transfer-dir",
         str(transfers),
+        *reader_files(tmp_path, "cli-s1", b["destination"]),
     )
     assert code == 0 and ret["seed_digest"] == b["seed_digest"] and TASK in ret["seed_prompt"]
 
@@ -584,6 +628,7 @@ def test_loopback_transfer_closes_replay_preserves_spend_and_transfers_zero_appr
         audit_db_path=str(proxy.audit_db),
         transfer_dir=proxy.transfer_dir,
         deliver=fail_delivery,
+        **reader_rights(proxy.audit_db.parent, preview),
     )
     assert result.status == "delivery_failed" and result.seed_retrievable is True
     assert delivered_calls == [hold_id]
@@ -889,6 +934,7 @@ def test_b6_interrupted_commit_recovery_orphan_cleanup_and_honest_status_write_f
         audit_db_path=str(db),
         transfer_dir=transfers,
         deliver=lambda _c: True,
+        **reader_rights(tmp_path, prev2),
     )
     monkeypatch.setattr(ht, "_write_delivery_status", real_write_status)
 
@@ -935,6 +981,7 @@ def test_b7_delivery_callback_mutating_pak_cannot_corrupt_persisted_seed(tmp_pat
         audit_db_path=str(db),
         transfer_dir=transfers,
         deliver=mutating_delivery,
+        **reader_rights(tmp_path, preview),
     )
     assert res.status == "transferred" and res.seed_retrievable is True
 
@@ -947,7 +994,7 @@ def test_b7_delivery_callback_mutating_pak_cannot_corrupt_persisted_seed(tmp_pat
     assert recovered.pak["reroute_metadata"]["next_task"] != "HIJACKED"
     assert "injected" not in recovered.pak
     assert TASK in recovered.seed_prompt
-    assert TASK in recovered.pak["reroute_metadata"]["next_task"]
+    assert recovered.pak["reroute_metadata"]["candidates"] == ["Switch gears: " + TASK]
 
 
 def test_b8_cancellation_and_approval_revocation_are_atomic_and_idempotently_resumable(tmp_path):
@@ -997,7 +1044,8 @@ def test_defensive_gzipped_raw_request_blob_is_handled_cleanly(tmp_path):
     _, held = _store_hold(db, session_id="gz-sess")
     gzipped_held = replace(held, raw_request_blob=gzip.compress(held.raw_request_blob))
     pak, prompt, _ = _build_checked_seed_for_hold(gzipped_held)
-    assert TASK in prompt and TASK in pak["reroute_metadata"]["next_task"]
+    assert TASK in prompt
+    assert pak["reroute_metadata"]["candidates"] == ["Switch gears: " + TASK]
 
 
 def test_b4_transfer_export_gates_older_readers(tmp_path):
@@ -3283,6 +3331,7 @@ def test_r5_b3_commit_exception_validates_full_recovered_binding_before_delivery
         audit_db_path=str(db),
         transfer_dir=transfers,
         deliver=lambda c: delivered.append(c),
+        **reader_rights(tmp_path, prev),
     )
     monkeypatch.setattr(PendingStore, "_commit_transfer", real_commit)
 
@@ -3902,6 +3951,7 @@ def test_r6_b3_commit_exception_rejects_bad_committed_at_or_live_request_hash(
         audit_db_path=str(db),
         transfer_dir=transfers,
         deliver=lambda c: delivered.append(c.hold_id) or True,
+        **reader_rights(tmp_path, prev),
     )
     monkeypatch.setattr(PendingStore, "_commit_transfer", real_commit)
 
@@ -4783,6 +4833,7 @@ def test_r7_b3_commit_exception_contradictory_status_preserves_staging(
         audit_db_path=str(db),
         transfer_dir=transfers,
         deliver=lambda c: delivered.append(c.hold_id) or True,
+        **reader_rights(tmp_path, prev),
     )
     monkeypatch.setattr(PendingStore, "_commit_transfer", real_commit)
 
@@ -4846,6 +4897,7 @@ def test_r7_b3_commit_exception_malformed_live_expires_at_fails_closed(
         audit_db_path=str(db),
         transfer_dir=transfers,
         deliver=lambda c: delivered.append(c.hold_id) or True,
+        **reader_rights(tmp_path, prev),
     )
     monkeypatch.setattr(PendingStore, "_commit_transfer", real_commit)
     monkeypatch.setattr(PendingStore, "_get_with_generation", real_get_gen)
@@ -5120,6 +5172,7 @@ def test_r8_b2_repeated_confirm_blocked_atomically_when_commit_record_exists(tmp
         audit_db_path=str(db),
         transfer_dir=transfers,
         deliver=lambda c: delivered.append(c.hold_id) or True,
+        **reader_rights(tmp_path, prev),
     )
     assert second.status == "rejected"
     assert second.reason == "commit_record_conflict"
@@ -6221,6 +6274,7 @@ def test_r10_b3_cancel_hold_rejects_when_transfer_commit_record_exists(tmp_path,
         audit_db_path=str(db),
         transfer_dir=tdir,
         deliver=lambda _c: None,
+        **reader_rights(tmp_path, preview),
     )
     assert res.status == "transferred"
 
@@ -6458,6 +6512,7 @@ def test_r11_b2_discard_expired_and_admission_preserve_transfer_commit_rows(tmp_
         audit_db_path=str(db),
         transfer_dir=tdir,
         deliver=lambda _c: None,
+        **reader_rights(tmp_path, preview),
     )
     assert res.status == "transferred"
 

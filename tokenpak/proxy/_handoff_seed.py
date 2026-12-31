@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Select what a fresh session needs to continue the work of a request.
+"""Collect what a fresh session needs to continue the work of a request.
 
 ``select_handoff_seed`` is the one place that decides this. A preview and a handoff
 file that TokenPak writes by itself use the same result.
@@ -8,8 +8,9 @@ It reads the text that the user typed, the statements of the assistant, and whic
 calls have a recorded result. It never copies reasoning, tool output or tool arguments,
 apart from the file, the plan items or the program names that a call has.
 
-An objective is a guess when several requests can be meant, or when none is visible.
-The seed then has the status ``needs_selection`` and the requests to choose from.
+No request is ever named as the current task: only the user knows whether it is finished,
+stopped or replaced. The seed lists the requests, and the user chooses. What a sentence
+means is read only for the list, the limits and the notices.
 """
 
 from __future__ import annotations
@@ -18,17 +19,15 @@ import json
 import re
 import shlex
 import unicodedata
-from collections.abc import Iterator, Mapping
+from collections import Counter, deque
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from tokenpak.proxy._request_text import request_messages
-from tokenpak.proxy.tokenpak_guard.directive import _DIRECTIVE_RE
 from tokenpak.proxy.tokenpak_guard.intent import _NEGATIVE, _POSITIVE, _normalize
 
-SeedStatus = Literal["selected", "needs_selection"]
-
-#: Longest objective in the handoff metadata.
+#: Longest request in the handoff metadata.
 OBJECTIVE_CHARS = 1_200
 _FOLLOW_UP_CHARS = 600
 _LINE_CHARS = 320
@@ -42,13 +41,36 @@ _MOST_FOLLOW_UPS = 3
 _CLIENT_TAGS = (
     "task-notification|system-reminder|local-command-caveat|local-command-stdout"
     "|local-command-stderr|command-message|ide_opened_file|ide_selection|environment_context"
-    "|user_instructions|turn_aborted"
+    "|user_instructions|turn_aborted|bash-stdout|bash-stderr|user_shell_command"
 )
+# A shell command that the user ran in Claude Code (``!``) or Codex, and its output.
+_SHELL_TAGS = ("bash-input", "bash-stdout", "bash-stderr", "user_shell_command")
+_SHELL_START = tuple(f"<{tag}>" for tag in _SHELL_TAGS)
+_SHELL_END = tuple(f"</{tag}>" for tag in _SHELL_TAGS)
 _CLIENT_TAG = re.compile(rf"<({_CLIENT_TAGS})\b[^<>]*>", re.I)
-_PROJECT_RULES = re.compile(r"\s*# AGENTS\.md instructions[^\n]*\s*<(INSTRUCTIONS)>", re.I)
+_PROJECT_RULES = re.compile(r"\s*# AGENTS\.md instructions[^\n]*(?:\n\s*)?<(INSTRUCTIONS)>", re.I)
 _INTERRUPTED = re.compile(r"\[Request interrupted by user[^\]\n]{0,40}\]", re.I)
+# Claude Code puts words of its own around what the user types at a refused tool call, and
+# around a message that the user sends while the agent works. The exact text counts here.
+_REFUSED_CALL = "The user doesn't want to proceed with this tool use."
+_REFUSED_WITH_WORDS = (
+    f"{_REFUSED_CALL} The tool use was rejected (eg. if it was a file edit, the new_string was"
+    " NOT written to the file). To tell you how to proceed, the user said:\n"
+)
+_REFUSAL_WORDS = "[Tool call refused by user] "
+_SENT_DURING_WORK = "The user sent a new message while you were working:\n"
+_SENT_DURING_WORK_END = (
+    "\n\nThis is how Claude Code surfaces messages the user sends mid-turn \u2014 within the"
+    " running turn, often alongside the next tool result, rather than as a separate conversation"
+    " turn. Address the message above as you continue this turn."
+)
+# In any other place these texts are a quotation, for example from a log.
+_CLIENT_TEXT = re.compile(
+    "|".join(re.escape(t.strip()) for t in (_REFUSED_CALL, _REFUSAL_WORDS, _SENT_DURING_WORK))
+)
 _COMMAND = re.compile(r"<command-name>\s{0,20}(/?[\w:.-]{1,200})\s{0,20}</command-name>", re.I)
 _COMMAND_ARGS = re.compile(r"<command-args>", re.I)
+_OTHER_TAG = re.compile(r"<(?!command-)([\w-]{1,80})>[^<]*</\1>", re.I)
 # Commands that control the client. They ask the model for nothing.
 _CLIENT_COMMANDS = frozenset(
     "/clear /compact /config /context /cost /effort /exit /fast /help /login /logout /memory "
@@ -60,6 +82,7 @@ _SUMMARY = re.compile(
     r"|Another language model started to solve this problem)",
     re.I,
 )
+_LEADING_DIRECTIVES = re.compile(r"\s*(?:\[(?:TPK|TIP):[^\]]*\]\s*)+", re.I)
 _LINE_DIRECTIVE = re.compile(r"^[ \t]*\[(?:TPK|TIP):[^\]\n]*\][ \t]*", re.I | re.M)
 
 # Replies that let the work go on or end it, beside the words that TokenPakGuard knows.
@@ -86,6 +109,7 @@ _CONTROL = (
         }
     )
 )
+_GO_ON = _CONTROL - _NEGATIVE
 _MOST_CONTROL_WORDS = 12
 
 # The approval in front of a request: "Yes, ..." or "go ahead and ...".
@@ -94,24 +118,60 @@ _LEADING_APPROVAL = re.compile(
     r"\s*(?:[,.!;]|\s[-\u2013\u2014])\s+|go ahead (?:and|with)\s+)+",
     re.I,
 )
-_GRANT = re.compile(
+_GRANT_STRONG = (
     r"\b(?:I (?:hereby |fully )?(?:approve|authori[sz]e|permit you|give you permission)"
-    r"|you(?: have|'ve(?: got)?) (?:my |full )?(?:approval|permission|authori[sz]ation|go-ahead)"
-    r"|(?:permission|approval) (?:is )?granted"
-    r"|(?:puedes|te (?:permito|autorizo) a|tienes permiso (?:para|de))"
+    r"|you(?: have|['’]ve(?: got)?) (?:my |full )?(?:approval|permission|authori[sz]ation|go-ahead)"
+    r"|(?:permission|approval) (?:is )?granted)\b"
+)
+_YOU_MAY = (
+    r"\b(?<!if )you(?: (?:may|can)|(?: are|['’]re) (?:now )?(?:allowed|authori[sz]ed) to)"
+    r"(?! (?:not|no longer|never)\b)\b"
+)
+# In these languages the same words are a request or a question as well.
+_GRANT_OTHER = (
+    r"\b(?:(?:puedes|te (?:permito|autorizo) a|tienes permiso (?:para|de))"
     r"(?: (?:borrar|eliminar|enviar|publicar|desplegar|modificar|editar))"
     r"|(?:tu peux|je t['’]autorise à|tu as (?:ma |l['’])?(?:permission|autorisation) (?:de|pour))"
     r"(?: (?:déployer|supprimer|modifier|publier|envoyer))"
     r"|(?:du darfst|ich erlaube dir|du hast (?:meine )?erlaubnis)"
     r"|(?:você pode|te autorizo a|tem permissão para)"
-    r"(?: (?:fazer deploy|deletar|apagar|modificar|publicar|enviar))"
-    r"|(?<!if )you(?: (?:may|can)|(?: are|['’]re) (?:now )?(?:allowed|authori[sz]ed) to)"
-    r"(?! (?:not|no longer|never)\b))\b"
+    r"(?: (?:fazer deploy|deletar|apagar|modificar|publicar|enviar)))\b"
     r"|(?:デプロイ|削除|変更|送信|公開)して(?:いい|よい|も(?:いい|よい))"
     r"|(?:你可以|允许你|授权你)(?:部署|删除|修改|发送|发布)"
-    r"|(?:배포|삭제|수정|전송|게시)해도\s*(?:됩니다|돼요|좋아요)",
-    re.I,
+    r"|(?:배포|삭제|수정|전송|게시)해도\s*(?:됩니다|돼요|좋아요)"
 )
+_GRANT = re.compile(f"{_GRANT_STRONG}|{_YOU_MAY}|{_GRANT_OTHER}", re.I)
+# A sign that ends a clause. A closing bracket belongs to the words in front of it.
+_BREAK = (
+    r"(?:[,，、:：;(（\[{|>\u2013\u2014\u2022\u00b7\u2026\u2192]|\.{3}|(?<=\w)--(?=\w)|(?<=[)）\]])\s"
+    r"|\s(?:[-=]>|[-/+&=~*]{1,3}|\(?(?:\d{1,2}|[a-h])\))\s)"
+)
+# The rest of a clause, up to a break or to words that start another one.
+_REST = (
+    rf"(?:(?!{_BREAK}|\b(?:but|so|then|and (?:i|you|we|it|they|the|this|that|there|also|please|do"
+    r"|don['’]?t|never))\b)[^\n])"
+)
+# Words that start a clause without a sign: "you can deploy because nothing else is open".
+_SUBCLAUSE = (
+    r"\b(?:because|since|as|if|when|while|once|until|before|after|unless|(?:al)?though|which|who"
+    r"|that)\b"
+)
+# With these words in its clause, "you can" only limits the work or gives a hint: "you can only
+# edit src/", "you may use nothing but pytest", "you can find it in docs/", "do it when you can".
+# A limit in a later clause does not take the permission back: "you can deploy, but only to
+# staging". One at the end does: "you may change docs, but nothing else".
+_GRANT_MODAL = (
+    r"\b(?=you)"
+    + "".join(rf"(?<!\b{word} )" for word in "when whenever as how what where whether".split())
+    + _YOU_MAY
+    + r"(?! (?:also )?(?:need|want|have to|find|see|tell|notice|expect|assume|imagine|guess)\b)"
+    rf"(?!(?:(?!{_SUBCLAUSE}){_REST}){{0,80}}?\b"
+    r"(?:(?<!-)(?<!\bthe )only|nothing (?:but|else)|nowhere else|no other|except"
+    r"|not(?: \S{1,20}){0,3} outside)\b)"
+    r"(?![^\n]{0,200}?(?:[,\u2013\u2014-]\s?(?:(?:but|and)\s)?|\s(?:but|and)\s)"
+    r"(?:nothing (?:else|more)|nowhere else|no others?)\W{0,9}$)"
+)
+_GIVES = re.compile(f"{_GRANT_STRONG}|{_GRANT_MODAL}|{_GRANT_OTHER}", re.I)
 
 # --- How a request relates to the ones before it ----------------------------------
 
@@ -206,19 +266,31 @@ _CJK_QUESTION_END = re.compile(
     r"|나요|까요|니까|[가-힣](?:까|나|니|냐))$"
 )
 _CJK_QUESTION_MARKER = re.compile(r"(?:可不可以|能不能|行不行|是否)")
+_POLITE_WORDS = (
+    r"(?:please|kindly|(?:could|can|would|will) you|por favor|bitte|s['’]il (?:vous|te) pla[îi]t)\b"
+)
 _POLITE_PREFIX = re.compile(
-    r"^(?:(?:por favor|please|s['’]il vous pla[îi]t|s['’]il te pla[îi]t|bitte)\b"
+    rf"^(?:{_POLITE_WORDS}"
     r"|お願(?:いします|い)|请|請|부탁)",
     re.I,
 )
 _POLITE_SUFFIX = re.compile(
-    r"(?:(?:,\s*|\s+)(?:por favor|please|s['’]il vous pla[îi]t|s['’]il te pla[îi]t|bitte)"
+    # No run of white space here: a search would read it again from each of its places.
+    r"(?:(?<=[\s,])(?:por favor|please|s['’]il vous pla[îi]t|s['’]il te pla[îi]t|bitte)"
     r"|てください|て下さい|ていただけますか|てもらえますか|お願いします|お願いいたします"
     r"|해\s*주세요|부탁드립니다|부탁해요|부탁합니다)$",
     re.I,
 )
+# Words behind the start of a sentence.
+_JOINED = re.compile(r"[,，、]|\b(?:but|pero|mais|aber|mas)\b", re.I)
 _REQUEST_PERMISSION_WORDING = re.compile(r"\bgo ahead (?:and|with)\b", re.I)
 _PERMISSION_WORDING_NOTICE = "Permission wording appeared in a request. Ask before acting."
+_LEFT_OUT_NOTICE = (
+    "Some words of the user are not listed, such as yes, no, stop or a permission."
+    " Ask before you continue."
+)
+_DENIED_NOTICE = "The user did not approve a tool call. Ask before acting."
+_NOTICES = frozenset({_PERMISSION_WORDING_NOTICE, _LEFT_OUT_NOTICE, _DENIED_NOTICE})
 _WIN_BACKSLASH = re.compile(r"(?:[A-Za-z]:\\|\.\\|\.\.\\)")
 
 
@@ -244,6 +316,12 @@ def _strip_question_wrappers(text: str) -> tuple[str, str]:
     return s[start:], s[start:end]
 
 
+def _without_polite_end(text: str) -> str:
+    text = text.rstrip(" .!。！")
+    end = _POLITE_SUFFIX.search(text, max(0, len(text) - 80))
+    return text[: end.start()].rstrip(" ,") if end else text
+
+
 def _is_question(text: str) -> bool:
     """Whether *text* is phrased as a question rather than an affirmative permission grant."""
     head, tail = _strip_question_wrappers(text)
@@ -265,14 +343,255 @@ def _is_polite_request(text: str) -> bool:
     return bool(_POLITE_PREFIX.match(head)) or bool(_POLITE_SUFFIX.search(tail[-80:]))
 
 
-def _is_grant(text: str) -> bool:
-    """Whether *text* is an affirmative permission grant rather than an interrogative/polite request."""
-    if _is_question(text) or _is_polite_request(text):
+_ACTIONS = r"(?:deploy|releas|merg|push|publi|delet|remov|install)\w*"
+# More words that give a permission when a clause starts with them.
+_GRANT_CLAUSE = (
+    r"\b(?:I (?:(?:hereby|fully|also|now|do) ){0,2}(?:(?:permit|consent)(?! no)"
+    rf"|allow (?:you|it|this|that|(?:the |an? )?{_ACTIONS}|\w{{1,40}}ing)"
+    r"|agree (?:to|(?:that )?you(?! (?:should|need|are right|were))"
+    rf"|with (?:the |an? |your )?{_ACTIONS}))\b"
+    rf"|my permission to\b(?!{_REST}{{0,100}}?\b(?:missing|withdrawn|revoked|denied|refused|not?|never"
+    r"|needs?|required?|must|should)\b)"
+    rf"|(?:my )?permission to\b(?={_REST}{{1,80}}? is (?:now )?(?:yours|given|granted|there|okay|ok|fine)\b)"
+    rf"|\Apermission to\b(?!{_REST}{{0,100}}?\b(?:is|are|was|were|withdrawn|revoked|denied|refused|not?"
+    r"|never|has|have|needs?|requires?|must|should|can|may)\b)"
+    r"|\Aapproved(?=\s*(?:$|[.,:!)\u2013\u2014-]|(?:to|for)\b))"
+    # "[allow=15m] Approved: yes" only copies an approval, and stays complete.
+    rf"|(?<!\] )approved(?=\s*(?::|(?:to|for) (?:the |an? )?{_ACTIONS}))"
+    rf"|(?P<done>(?:the |an? |your |my )?(?:it|this|that|everything|staging|production|{_ACTIONS})"
+    r"(?: (?:to|of|on|in|for)(?: [\w./-]{1,40}){1,2})?(?: is| are|['’]s) (?:now )?"
+    r"approved\b(?! by (?!me\b))))"
+)
+_PERMISSION_WORDS = re.compile(
+    rf"{_GRANT.pattern}|\bI [\w ]{{0,20}}(?:allow|agree|permit|consent)\b"
+    r"|\b(?:permission to|approved|go ahead)\b",
+    re.I,
+)
+# One of these forms anywhere in a listed text.
+_NAMES_PERMISSION = re.compile(
+    rf"{_GRANT.pattern}|{_GRANT_CLAUSE.replace('?P<done>', '?:')}|\bapproved:|\bgo ahead (?:and|with)\b",
+    re.I,
+)
+_ASKS_POLITELY = re.compile(rf"\b{_POLITE_WORDS}(?=,?\s+\w)", re.I)
+# What people and clients put before a line: "- ", "2) ", "(a) ", "[x] ", "> ", "**", an emoji,
+# "[Sam T] ", a name, or several of them. Not "(you can deploy)" and not "[please draw it]".
+_MARKS = re.compile(
+    rf"(?:{re.escape(_REFUSAL_WORDS)}|</?[a-z]\w{{0,20}}(?:\s[^<>\n]{{0,60}})?/?>|@[\w./\\-]{{1,60}}"
+    rf"|\[(?!(?:you|i|we|my|approved|permission)\b|{_POLITE_WORDS})[\w:.,/ +-]{{0,24}}\](?=\W{{0,9}}\w)"
+    r"|[\[(（](?!approved)[\w:.+-]{0,12}[\])）]|[^\w¿]|_|\d{1,4}[a-z]?\b"
+    r"|(?:[a-z]|[ivx]{2,5})(?=[*_]{0,3}[.):\]}）])|[\u2150-\u218f\u2460-\u24ff\u2776-\u2793]"
+    r"|(?:step|item|point|todo|note|p\.?s|n\.?b)\b(?=\.?\s?(?:\d|[.):\]])))*",
+    re.I,
+)
+# The start of a clause: the start of the sentence, or what joins two clauses.
+_CLAUSE_START = (
+    rf"(?:^|(?:{_BREAK}|{re.escape(_REFUSAL_WORDS)}"
+    r"|\b(?:and|but|then|yet|plus|note|know|remember|(?:so|because|since)(?! (?:that )?you can\b)"
+    r"|pero|y|mais|et|aber|und|mas|e)\s|但是?|不过|而且)"
+    r"(?:[\s,*_|>\u2013\u2014\u2022-]"
+    r"|(?:and|but|then|now|also|so(?! (?:that )?you can\b)|yes|okay|ok|however|that"
+    r"|well|sure|hey|hi|hello|fyi|btw|by the way|anyway|actually|again|finally|first|next"
+    r"|therefore|good|great|fine|right|alright|yeah|yep|no|pero|y|mais|et|aber|und|mas|e)\b){0,5})"
+)
+# "once the tests pass you can deploy".
+_CONDITION = r"(?:(?:when|once|if|after|as soon as)\s[^,;]{1,60}?\s)?"
+# In Japanese or Korean the object stands before the verb.
+_OBJECT = r"(?:[^\x00-\x7f，、][^\x00-\x1f!-~，、]{0,39}?)?"
+# A question behind a permission: "I approve the deploy, how long will it take?"
+_ASKS = (
+    r"(?:how|what|why|who|where|when)(?:['’]s| (?:is|are|was|were|do|does|did|has|have|can|could|will"
+    r"|would|should|long|many|much|about))\b|¿"
+)
+# These words start a question only in a sentence with a question mark.
+_ASKS_WITH_MARK = (
+    r"(?:how|what|why|who|whose|which|where|any|is|are|am|was|were|does|did|do(?! not)|has|have|had"
+    r"|will|would|can|could|should|shall|must|(?:isn|aren|doesn|didn|won|can|couldn|shouldn)['’]t"
+    r"|may (?:i|we))(?! you (?:can|may)\b)\b(?=\s\w)"
+)
+# A limit behind a permission: "you may deploy, but do not touch production".
+_FORBIDS = (
+    r"(?:do not|don['’]?t|never)(?= (?!(?:hesitate|worry|wait|ask|bother|mind|hold|be|need|have|to"
+    r"|on|in|for|at|after|before|until|with)\b)\w)"
+)
+# Each clause that asks for something or gives a permission:
+# "please leave production alone, but you may deploy to staging".
+_CLAUSE = re.compile(
+    rf"{_CLAUSE_START}(?:(?P<asks>{_ASKS}|{_FORBIDS}"
+    rf"|{_POLITE_WORDS}(?=,?\s+\w)|now(?= (?!you|that|i|it|the|we)\w))"
+    rf"|{_CONDITION}(?:{_GRANT_STRONG}"
+    rf"|(?P<can_ask>{_GRANT_MODAL}|(?P<order>go ahead\b|{_OBJECT}(?:{_GRANT_OTHER}))))"
+    rf"|{_GRANT_CLAUSE}|(?P<question>{_ASKS_WITH_MARK}))",
+    re.I,
+)
+_QUESTION = re.compile(f"{_ASKS}|{_ASKS_WITH_MARK}", re.I)
+# "Everything is approved, ship it": the comma ends this permission.
+_NEXT_REQUEST = re.compile(
+    r"[,，]\s+(?!(?:but|and|or|only|just|not|to|on|in|for|with|by|as|so|if|when|once|after|before"
+    r"|until|unless|since|because)\b)",
+    re.I,
+)
+_BY_USER = re.compile(r"\bI\s", re.I)
+# "... , ok?" behind a permission.
+_TAG = re.compile(rf"{_BREAK}|\b(?:and|but|so|then|also)\b", re.I)
+# White space, and the signs around bold words or code.
+_GAP = re.compile(r"\s+|(?<![^\W_])[_*~`]{1,3}(?=\S)|(?<=\S)[_*~`]{1,3}(?![^\W_])")
+_GO_AHEAD = re.compile(rf"({_CLAUSE_START}{_CONDITION})go ahead (?:and|with)\s+", re.I)
+_CONDITIONAL = re.compile(
+    r"\b(?:when(?! (?:is|are|was|were|do|does|did|will|would|can|could|should)\b)|once|until|till|if"
+    r"|after|before|whether|unless|which)\b(?! you (?:can|may)\b)",
+    re.I,
+)
+# How a sentence starts that tells something and asks for nothing: "The tests pass, you may ...".
+_STATEMENT = re.compile(
+    r"\W*(?:actually|well|wait|oh|hey|hi|hello|sorry|fyi|btw|by the way|anyway|as|in|on|at|if|when"
+    r"|once|since|because|after|before|until|for|from|given|with|now that|while|although|though"
+    r"|good|great|nice|cool|awesome|excellent|perfect|thanks?|looks?|sounds?|seems|the|an?|my|your"
+    r"|our|it|it['’]s|that|that['’]s|this|these|those|there|here|all|everything|i|i['’]m|i['’]ve|we"
+    r"|you|they|yes|ok|okay|sure|fine|right|maybe|perhaps|done|finished)\b",
+    re.I,
+)
+
+
+def _without_marks(text: str) -> str:
+    marks = _MARKS.match(text)
+    return text[marks.end() :] if marks else text
+
+
+def _plain(text: str) -> str:
+    """*text* with one space for each gap: "you  have **my permission**"."""
+    if any(sign in text for sign in "_*~`"):
+        text = _GAP.sub(" ", text)
+    return " ".join(text.split())
+
+
+def _places(text: str) -> list[tuple[int, int]]:
+    """Where each word of ``_plain(text)`` starts there, and where it starts in *text*."""
+    places: list[tuple[int, int]] = []
+    at = size = 0
+    for start, end in (*(gap.span() for gap in _GAP.finditer(text)), (len(text), len(text))):
+        if start > at:
+            places.append((size, at))
+            size += start - at + 1
+        at = end
+    return places
+
+
+def _drop_marks(kept: list[str]) -> None:
+    """Take the mark of a permission off the end: "2." in front of "I allow you to deploy"."""
+    while kept and len(kept[-1]) <= 40 and not _without_marks(kept[-1]):
+        kept.pop()
+
+
+def _is_request(part: str) -> bool:
+    """Whether the words beside a permission can ask for something, or hold a limit."""
+    if _GIVES.search(_plain(part)) or not _CLIENT_TEXT.sub("", part).strip():
         return False
-    return _GRANT.search(text) is not None
+    if _CONSTRAINT.search(part) or _QUESTION.match(part):
+        return True
+    return len(part.split()) > 1 and not _STATEMENT.match(part) and not is_control_reply(part)
 
 
-_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[。！？；])\s*|\n+|;\s*")
+def _asked_beside_grant(
+    text: str, *, courteous: bool = False, joined: bool = False
+) -> list[str] | None:
+    """What the sentence *text* asks for beside a permission. ``None``: it gives no permission.
+
+    The list is empty for a permission alone. A polite word or a question mark makes a request
+    of its own clause, and not of a permission in the same sentence. The words behind a
+    permission can belong to it, so only a polite clause, a question or a limit ends it.
+    *courteous*: the message asks for something politely. *joined*: only a semicolon stands in
+    front of *text*, so its question mark can belong to the words before.
+    """
+    if _PERMISSION_WORDS.search(_plain(text)) is None:
+        return None
+    typed, text = text, _without_marks(text)
+    marks = typed[: len(typed) - len(text)]
+    words, places = _plain(text), _places(text)
+
+    here = 0  # The word that ``typed_at`` found last. The clauses come in their order.
+
+    def typed_at(place: int) -> int:
+        """Where the sign at *place* of *words* stands in *text*."""
+        nonlocal here
+        while here and places[here][0] > place:
+            here -= 1
+        while here + 1 < len(places) and places[here + 1][0] <= place:
+            here += 1
+        first, at = places[here]
+        return at + place - first
+
+    def cut(start: int, end: int) -> str:
+        """The words from *start* to *end* as the user typed them, with the signs around them."""
+        at, to = typed_at(start), typed_at(end)
+        while at and text[at - 1] in "_*~`":
+            at -= 1
+        while to < len(text) and text[to] in "_*~`":
+            to += 1
+        return text[at:to]
+
+    is_question = _is_question(text)
+    found: list[tuple[str, bool]] = []
+    first = None
+    at, asks = 0, False  # where the present request starts, -1 in a permission
+    condition = _CONDITIONAL.search(words)
+    last_mark = max(map(words.rfind, "?？"))
+    for clause in _CLAUSE.finditer(words):
+        kind = "asks" if clause["asks"] else "question"
+        if clause[kind]:
+            if kind == "question" and clause.start() > last_mark:
+                continue
+            if at < 0 or at > clause.start(kind):
+                bracket = max(map(clause[0].rfind, "([（"))
+                at = clause.start(kind) if bracket < 0 else clause.start() + bracket
+            asks = True
+            continue
+        if clause["done"] and condition and condition.start() < clause.start():
+            if clause[0][:4].lower() == "and ":
+                continue  # "Wait until the tests pass and the release is approved."
+        if at >= 0:
+            part = cut(at, clause.start()).strip(" \t,，、")
+            if asks and not _POLITE_PREFIX.sub("", part).strip(" ,([（"):
+                if clause["order"]:
+                    continue  # "Please, go ahead and fix it" asks for this work.
+                part = ""
+            found.append((part, asks))
+        first = first or clause
+        behind = clause["done"] and _NEXT_REQUEST.search(words, clause.end(), clause.end() + 200)
+        at, asks = (behind.end() if behind else -1), False
+    if first is None:
+        plain = not is_question and not _is_polite_request(text)
+        return [] if plain and _GIVES.search(words) else None
+    if at >= 0:
+        found.append((cut(at, len(words)), asks))
+    asked = [part for part, asks in found if part and (asks or _is_request(part))]
+    if asked:
+        if text.startswith(asked[0]):
+            asked[0] = marks + asked[0]
+        return asked
+    if is_question and not joined:
+        # "You can deploy, right?" asks. "I approve the deploy, ok?" does not.
+        if first["can_ask"] or not (_BY_USER.search(first[0]) or _TAG.search(words, first.end())):
+            return None
+    if first["can_ask"] and not (courteous or joined) and _is_polite_request(text):
+        # "You can start with the tests, please." is a request.
+        return [] if _JOINED.search(_without_polite_end(text)) else None
+    return []
+
+
+_SENTENCE_END = re.compile(
+    r"(?<=[.!?])\s+|(?<=[.!?][)\]\"”’»*_`~])\s+|(?<=[.!?]\*\*)\s+|(?<=[。！？；])\s*|\n+|;\s*"
+)
+
+
+def _sentences(text: str) -> Iterator[tuple[str, bool]]:
+    """The sentences of *text*, and whether only a semicolon stands in front of each."""
+    at, joined = 0, False
+    for end in _SENTENCE_END.finditer(text):
+        yield text[at : end.start()], joined
+        at, joined = end.end(), end[0].startswith(";")
+    yield text[at:], joined
+
+
 _INLINE_REASONING = re.compile(r"<(think|thinking|reasoning)>.*?(?:</\1>|\Z)", re.S | re.I)
 
 # --- Tool calls -------------------------------------------------------------------
@@ -296,10 +615,8 @@ _SUBCOMMANDS = frozenset(
 class HandoffSeed:
     """What a fresh session gets. Each text is redacted."""
 
-    status: SeedStatus
+    #: What the requests look like, or that an instruction changed. It never names a task.
     reason: str
-    objective: str = ""
-    objective_shortened: bool = False
     follow_ups: tuple[str, ...] = ()
     follow_ups_omitted: int = 0
     candidates: tuple[str, ...] = ()
@@ -314,21 +631,15 @@ class HandoffSeed:
     uncertain_effects: tuple[str, ...] = ()
     files: tuple[str, ...] = ()
     attachments_omitted: int = 0
-    #: Why nothing is selected although no instruction changed. Empty after a change.
+    #: What to confirm first although no instruction changed. Empty after a change.
     to_confirm: tuple[str, ...] = ()
-
-    @property
-    def next_task(self) -> str:
-        """The objective and the requests that add to it, empty until one is selected."""
-        if self.status != "selected":
-            return ""
-        return "\n\n".join((self.objective, *self.follow_ups))
 
     def metadata(self) -> dict[str, Any]:
         return {
-            "objective_status": self.status,
+            # Handoffs of earlier versions can have "selected" and an objective here.
+            "objective_status": "needs_selection",
             "objective_reason": self.reason,
-            "objective_shortened": self.objective_shortened,
+            "objective_shortened": False,
             "request_truncated": None,
             "follow_ups_omitted": self.follow_ups_omitted,
             "candidates": list(self.candidates),
@@ -348,8 +659,11 @@ class HandoffSeed:
 class _Reply:
     at: int  # position of the message
     text: str
-    approved: bool  # an approval stood in front of it
+    approval: str  # the approval that stood in front of it
     attachments: int = 0
+    #: Typed at a refused tool call or while the agent worked. It is listed, and takes
+    #: nothing out of the handoff.
+    framed: bool = False
 
 
 @dataclass
@@ -357,11 +671,9 @@ class _Thread:
     """A request and the ones that add to it."""
 
     replies: list[_Reply]
-    clear: bool  # nothing before it can be the objective instead
-    # The words, files and identifiers of the first ``read`` requests.
-    terms: tuple[set[str], set[str], set[str]] = field(
-        default_factory=lambda: (set(), set(), set())
-    )
+    clear: bool  # it needs no earlier message to have a meaning
+    # The words, files, identifiers and file names of the first ``read`` requests.
+    terms: tuple[set[str], ...] = field(default_factory=lambda: (set(), set(), set(), set()))
     read: int = 0
 
 
@@ -380,6 +692,10 @@ class _Conversation:
     calls: list[_Call] = field(default_factory=list)
     attachments: list[tuple[int, int]] = field(default_factory=list)
     hidden: bool = False  # the request does not hold its earlier messages
+    #: What the user said that is not in the list of requests, in neutral words.
+    notices: dict[str, None] = field(default_factory=dict)
+    #: Position of the last words behind a request that are not listed as one.
+    unlisted_at: int = -1
 
 
 def redact_handoff_text(text: str) -> str:
@@ -389,15 +705,14 @@ def redact_handoff_text(text: str) -> str:
     return DLPScanner("redact").redact(text)
 
 
-def is_control_reply(text: str) -> bool:
+def is_control_reply(text: str, known: frozenset[str] = _CONTROL) -> bool:
     """Whether *text* only answers a question of TokenPak or the client, and asks for nothing.
 
     "Yes", "ok, go ahead" and a ``[TPK: ...]`` directive are control replies. "Run pytest" is not.
     """
-    while (directive := _DIRECTIVE_RE.match(text)) is not None:
-        text = text[directive.end() :]
-    normal = _normalize(text)
-    if not normal or normal in _CONTROL or normal.split()[0] in _CLIENT_COMMANDS:
+    directives = _LEADING_DIRECTIVES.match(text)
+    normal = _normalize(text[directives.end() :] if directives else text)
+    if not normal or normal in known or normal.split()[0] in _CLIENT_COMMANDS:
         return True
     words = re.split(r"[\s,.!;:]+", normal)
     if len(words) > _MOST_CONTROL_WORDS:
@@ -405,7 +720,7 @@ def is_control_reply(text: str) -> bool:
     at = 0
     while at < len(words):
         # The longest known phrase first: "go ahead" is one phrase, not "go" and a word.
-        size = next((n for n in (3, 2, 1) if " ".join(words[at : at + n]) in _CONTROL), 0)
+        size = next((n for n in (3, 2, 1) if " ".join(words[at : at + n]) in known), 0)
         if not size:
             return False
         at += size
@@ -434,25 +749,63 @@ def _without_client_text(text: str) -> str:
     return _INTERRUPTED.sub("", "".join([*kept, text[at:]]))
 
 
-def _typed_text(text: str) -> tuple[str, bool]:
-    """The request in a text of the user, and whether an approval stood in front of it."""
-    text = _without_client_text(text)
+def _is_shell_record(text: str) -> bool:
+    """Whether *text* is only a shell command that the user ran, or what it wrote.
+
+    The output can hold the same tags, so the end of the text counts, not the first end tag.
+    """
+    text = text.strip()
+    return text.startswith(_SHELL_START) and (
+        text.endswith(_SHELL_END) or not any(end in text for end in _SHELL_END)
+    )
+
+
+def _typed_text(text: str, known: frozenset[str] = _CONTROL) -> tuple[str, str]:
+    """The request in a text of the user, and the approval that stood in front of it."""
+    if _is_shell_record(text) or _is_shell_record(text := _without_client_text(text)):
+        return "", ""
     command = _COMMAND.search(text)
     if command is not None:
-        arguments = _COMMAND_ARGS.split(text, maxsplit=1)[1:]
-        given = arguments[0].partition("</command-args>")[0] if arguments else ""
-        text = f"/{command[1].lstrip('/')} {given}"
+        between, *behind = _COMMAND_ARGS.split(text[command.end() :], maxsplit=1)
+        given, _, rest = "".join(behind).partition("</command-args>")
+        # Other words beside a command show a quotation, for example of a transcript.
+        if not _OTHER_TAG.sub("", text[: command.start()] + between + rest).strip():
+            text = f"/{command[1].lstrip('/')} {given}"
     text = _LINE_DIRECTIVE.sub("", text).strip()
-    if is_control_reply(text):
-        return "", False
+    if is_control_reply(text, known):
+        return "", ""
     approval = _LEADING_APPROVAL.match(text)
     if approval is not None and not _is_question(text) and not _is_polite_request(text):
-        text = text[approval.end() :]
-        approved = True
+        text, stood = text[approval.end() :], approval[0]
     else:
-        approved = False
+        stood = ""
     text = text.strip()
-    return ("" if is_control_reply(text) else text), approved
+    return ("" if is_control_reply(text, known) else text), stood
+
+
+def _result_text(content: object) -> str:
+    """The text at the start of a tool result."""
+    return next((_text_of(b, "text", "input_text", "output_text") for b in _blocks(content)), "")
+
+
+def _framed_words(text: str, refusals: Counter[str], after_result: bool) -> str | None:
+    """What the user typed in a text of a Messages turn that Claude Code framed, or ``None``.
+
+    Only the client writes a text block behind a tool result. A tool can write the same
+    words into its result, so a result alone never gives words of the user. *refusals* are
+    the words in the refused calls of the same message: both places must agree, and each
+    refusal answers one text.
+    """
+    if text.startswith(_REFUSAL_WORDS):
+        words = text[len(_REFUSAL_WORDS) :]
+        if refusals[words.strip()]:
+            refusals[words.strip()] -= 1
+            return words
+    elif text.startswith(_SENT_DURING_WORK) and after_result:
+        framed = text.rstrip("\n")
+        if framed.endswith(_SENT_DURING_WORK_END):
+            return framed[len(_SENT_DURING_WORK) : -len(_SENT_DURING_WORK_END)]
+    return None
 
 
 def _blocks(content: object) -> Iterator[Mapping[str, Any]]:
@@ -476,7 +829,7 @@ class _Calls:
 
     def __init__(self) -> None:
         self.calls: list[_Call] = []
-        self._open: dict[str, list[_Call]] = {}
+        self._open: dict[str, deque[_Call]] = {}
 
     def start(self, at: int, name: object, arguments: Any, key: object) -> _Call:
         clean = _TOOL_NAME.sub("_", name)[:64] if isinstance(name, str) else ""
@@ -484,13 +837,13 @@ class _Calls:
         self.calls.append(call)
         if isinstance(key, str) and key:
             # Some providers use an ID again in a later turn.
-            self._open.setdefault(key, []).append(call)
+            self._open.setdefault(key, deque()).append(call)
         return call
 
     def finish(self, key: object, failed: bool) -> None:
         waiting = self._open.get(key) if isinstance(key, str) else None
         if waiting:
-            waiting.pop(0).outcome = "error" if failed else "recorded"
+            waiting.popleft().outcome = "error" if failed else "recorded"
 
 
 def _read_block_call(at: int, block: Mapping[str, Any], calls: _Calls) -> None:
@@ -563,19 +916,42 @@ def _read(body: Mapping[str, Any]) -> _Conversation:
             kind = str(message.get("type") or "")
             found.hidden |= kind == "item_reference" or kind.startswith("compaction")
             _read_item(at, message, calls)
+            if kind == "mcp_approval_response" and message.get("approve") is not True:
+                found.notices[_DENIED_NOTICE] = None
         elif role == "user":
-            texts: list[tuple[str, bool]] = []
+            replies: list[_Reply] = []
+            refusals: Counter[str] = Counter()
+            after_result = False
             attachments = 0
             for block in _blocks(message.get("content")):
                 _read_block_call(at, block, calls)
+                kind = str(block.get("type") or "text")
+                if kind.endswith("tool_result"):
+                    after_result = True
+                    result = _result_text(block.get("content"))
+                    if block.get("is_error") is True and result.startswith(_REFUSED_WITH_WORDS):
+                        refusals[result[len(_REFUSED_WITH_WORDS) :].strip()] += 1
                 raw = _text_of(block, "text", "input_text")
                 if raw and _SUMMARY.match(raw):
                     found.hidden = True
                 elif raw:
-                    texts.append(_typed_text(raw))
-                elif str(block.get("type")).endswith(("image", "file", "document", "image_url")):
-                    attachments += 1
-            replies = [_Reply(at, text, approved) for text, approved in texts if text]
+                    words = _framed_words(raw, refusals, after_result)
+                    framed, words = words is not None, raw if words is None else words
+                    earlier = replies or found.replies
+                    # "No" at a tool call can stop the work. Elsewhere it answers a question.
+                    known = _GO_ON if framed and earlier else _CONTROL
+                    text, approval = _typed_text(words, known)
+                    if text:
+                        replies.append(_Reply(at, text, approval, framed=framed))
+                    elif earlier and (
+                        "<user_shell_command>" in words or _without_client_text(words).strip()
+                    ):
+                        found.unlisted_at = at
+                elif kind not in ("text", "input_text") and not kind.endswith("tool_result"):
+                    attachments += 1  # Each other kind of content is left out, and counted.
+            # At two refused calls, Claude Code puts the words of the user only in the results.
+            if any(+refusals) and (replies or found.replies):
+                found.unlisted_at = at
             if attachments:
                 found.attachments.append((at, attachments))
                 if replies:
@@ -620,41 +996,44 @@ def _is_reference(text: str) -> bool:
     return not files and not identifiers
 
 
-def _names_same_file(files: set[str], others: set[str]) -> bool:
-    """Whether a file is in both sets. A name without a folder can mean any folder."""
-    if files & others:
-        return True
-    names = {name.rsplit("/", 1)[-1] for name in files}
-    other_names = {name.rsplit("/", 1)[-1] for name in others}
-    return bool(files & other_names or names & others)
-
-
-def _adds_to(reply: _Reply, thread: _Thread, statement: str) -> bool:
-    """Whether there is evidence that *reply* continues the request of *thread*.
-
-    *statement* is what the assistant said last before it.
-    """
+def _terms(text: str) -> tuple[set[str], ...]:
+    """The words, files, identifiers and file names without a folder in *text*."""
     from tokenpak.proxy.reroute import _extract_terms_and_files
 
-    if reply.approved or _ADDITION.match(reply.text) or _is_reference(reply.text):
+    words, files, identifiers = _extract_terms_and_files(text)
+    return words, files, identifiers, {name.rsplit("/", 1)[-1] for name in files}
+
+
+def _said(statement: str) -> tuple[bool, tuple[set[str], ...]]:
+    """Whether a statement of the assistant ends with a question, and the terms at its end."""
+    return "?" in statement.rstrip().rsplit("\n", 1)[-1], _terms(statement[-4_000:])
+
+
+def _adds_to(reply: _Reply, thread: _Thread, said: tuple[bool, tuple[set[str], ...]]) -> bool:
+    """Whether there is evidence that *reply* continues the request of *thread*.
+
+    *said* is what the assistant said last before it. Many replies can follow one statement.
+    """
+    if reply.approval or _ADDITION.match(reply.text) or _is_reference(reply.text):
         return True
-    last_line = statement.rstrip().rsplit("\n", 1)[-1]
-    if "?" in last_line and len(reply.text.split()) <= _SHORT_WORDS:
+    asks, stated = said
+    if asks and len(reply.text.split()) <= _SHORT_WORDS:
         return True
-    words, files, identifiers = _extract_terms_and_files(reply.text)
-    # Read each request once: a long conversation has many of them.
+    words, files, identifiers, names = _terms(reply.text)
+    # Read each request once, and never copy what is known: a long conversation has many of them.
     for earlier in thread.replies[thread.read :]:
-        for known, new in zip(thread.terms, _extract_terms_and_files(earlier.text)):
+        for known, new in zip(thread.terms, _terms(earlier.text)):
             known |= new
     thread.read = len(thread.replies)
-    old_words, old_files, old_identifiers = (
-        known | new
-        for known, new in zip(thread.terms, _extract_terms_and_files(statement[-4_000:]))
-    )
-    if identifiers & old_identifiers or _names_same_file(files, old_files):
-        return True
-    shared = len(words & old_words)
-    return shared >= 2 and shared >= 0.3 * len(words)
+    shared: set[str] = set()
+    for old_words, old_files, old_identifiers, old_names in (thread.terms, stated):
+        # A name without a folder can mean any folder.
+        if identifiers & old_identifiers or files & old_files:
+            return True
+        if files & old_names or names & old_files:
+            return True
+        shared |= words & old_words
+    return len(shared) >= 2 and len(shared) >= 0.3 * len(words)
 
 
 def _threads(found: _Conversation) -> list[_Thread]:
@@ -662,16 +1041,21 @@ def _threads(found: _Conversation) -> list[_Thread]:
     threads: list[_Thread] = []
     statements = iter(found.statements)
     upcoming = next(statements, None)
-    statement = ""
+    said = _said("")
     for reply in found.replies:
+        statement = None
         while upcoming is not None and upcoming[0] < reply.at:
             statement = upcoming[1]
             upcoming = next(statements, None)
-        if _NEW_TASK.match(reply.text):
+        if statement is not None:
+            said = _said(statement)
+        if _NEW_TASK.match(reply.text) and not reply.framed:
             threads.append(_Thread([reply], clear=True))
         elif not threads:
             threads.append(_Thread([reply], not found.hidden and not _is_reference(reply.text)))
-        elif threads[-1].replies[-1].at == reply.at or _adds_to(reply, threads[-1], statement):
+        elif reply.framed:
+            threads.append(_Thread([reply], clear=False))
+        elif threads[-1].replies[-1].at == reply.at or _adds_to(reply, threads[-1], said):
             # The provider reads the texts of one message together, so the seed does too.
             threads[-1].replies.append(reply)
         else:
@@ -828,12 +1212,19 @@ def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int, 
     for reply in found.replies:
         keep: list[str] = []
         changed = False
-        for part in _SENTENCE_END.split(reply.text):
+        # A quotation of the client is listed and has no authority. Nobody knows its end.
+        quote = _CLIENT_TEXT.search(reply.text)
+        at = quote.start() if quote else len(reply.text)
+        courteous = _ASKS_POLITELY.search(reply.text) is not None
+        named = _PERMISSION_WORDS.search(_plain(reply.text)) is not None
+        if _PERMISSION_WORDS.search(reply.approval):
+            found.notices[_LEFT_OUT_NOTICE] = None
+        for part, joined in _sentences(reply.text[:at]):
             text = part.strip()
             if not text:
                 continue
             edit = _EDIT_LIMIT.fullmatch(text)
-            if (
+            withdraws = (
                 _WITHDRAWAL.search(text)
                 or _REVISION.match(text)
                 or (
@@ -842,19 +1233,48 @@ def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int, 
                     and not edit
                     and _DIRECT_RESTRICTION.match(text)
                 )
+            )
+            if (
+                _REQUEST_PERMISSION_WORDING.search(text)
+                and not (courteous or withdraws or reply.framed)
+                and not (_is_question(text) or _is_polite_request(_without_marks(text)))
             ):
+                # Nobody can tell this permission from the request. List it without these words.
+                body = _without_marks(text)
+                rest, cut = _GO_AHEAD.subn(r"\1", body)
+                text = text[: len(text) - len(body)] + rest
+                if cut:
+                    part, changed = text, True
+                    found.notices[_LEFT_OUT_NOTICE] = None
+            asked = None
+            if named:
+                asked = _asked_beside_grant(
+                    text, courteous=courteous or bool(withdraws), joined=joined
+                )
+            if withdraws and not reply.framed:
+                stop = " ".join(asked or ())
+                polite = courteous or _is_question(text) or _is_polite_request(text)
+                if (polite or not _GIVES.search(text)) and (
+                    _WITHDRAWAL.search(stop) or _DIRECT_RESTRICTION.match(stop)
+                ):
+                    found.notices[_LEFT_OUT_NOTICE] = None
+                    text, asked = stop, None
                 if keep and keep[-1].strip().lower() in {"stop.", "stop!"}:
                     text = keep[-1].strip() + " " + text
-                if _is_grant(text):
+                if asked is not None:
                     changes.append("Conflicting permission statements. Ask before acting.")
                 else:
                     notice, was_shortened = _change_notice(text)
                     changes.append(notice)
                     if was_shortened:
                         shortened_items.add(notice)
-            elif _is_grant(text):
+            elif asked == []:
                 saw_grant = True
                 changed = True
+                _drop_marks(keep)
+                if reply.framed:
+                    found.notices[_LEFT_OUT_NOTICE] = None
+                    continue
                 deadline = _GRANT_DEADLINE.search(text)
                 if deadline:
                     changes.append(
@@ -866,6 +1286,7 @@ def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int, 
                     continue
                 lift = _EDIT_LIFT.fullmatch(text)
                 if not lift and "after all" not in text.lower():
+                    found.notices[_LEFT_OUT_NOTICE] = None
                     continue
                 target = lift[1] if lift else ""
                 if target.lower() == "it" and len(edit_limits) == 1:
@@ -877,36 +1298,60 @@ def _current_requests(found: _Conversation) -> tuple[list[str], list[str], int, 
                 else:
                     changes.append("A limit may have changed. Confirm the applicable limits.")
             else:
-                if (
-                    _GRANT.search(text) is not None
-                    or _REQUEST_PERMISSION_WORDING.search(text) is not None
-                ):
-                    limits[_PERMISSION_WORDING_NOTICE] = None
-                if _CONSTRAINT.search(text):
-                    limit, was_shortened = _limit_notice(text)
-                    limits[limit] = None
-                    if was_shortened:
-                        shortened_items.add(limit)
-                    if edit and not was_shortened:
-                        normalized_text = " ".join(redact_handoff_text(text).split())
-                        if limit == normalized_text:
-                            edit_limits.setdefault(edit[1], set()).add(limit)
-                keep.append(part)
+                if asked is not None:
+                    saw_grant = changed = True
+                    found.notices[_LEFT_OUT_NOTICE] = None
+                for part in [part] if asked is None else asked:
+                    text = part.strip()
+                    if named and _NAMES_PERMISSION.search(text):
+                        found.notices[_PERMISSION_WORDING_NOTICE] = None
+                    if _CONSTRAINT.search(text):
+                        limit, was_shortened = _limit_notice(text)
+                        limits[limit] = None
+                        if was_shortened:
+                            shortened_items.add(limit)
+                        if edit and not was_shortened:
+                            normalized_text = " ".join(redact_handoff_text(text).split())
+                            if limit == normalized_text:
+                                edit_limits.setdefault(edit[1], set()).add(limit)
+                    keep.append(part)
                 continue
             changed = True
             requests.clear()
             keep.clear()
             since = reply.at
+        if quote:
+            quoted = [reply.text[at:]]
+            if named:
+                parts = [(part, joined) for part, joined in _sentences(quoted[0]) if part]
+                listed: list[str] = []
+                for part, joined in parts:
+                    asked = _asked_beside_grant(part, courteous=courteous, joined=joined)
+                    if asked == []:
+                        _drop_marks(listed)
+                    listed += [part] if asked is None else asked
+                if listed != [part for part, _ in parts]:
+                    quoted, changed = listed, True
+                    found.notices[_LEFT_OUT_NOTICE] = None
+            keep += quoted
+        if changed:
+            _drop_marks(keep)
+            if keep and is_control_reply(" ".join(keep)):
+                keep = []  # "Thanks!" behind a permission.
+                found.notices[_LEFT_OUT_NOTICE] = None
         if keep:
             if changed:
                 reply.text = " ".join(keep)
             requests.append(reply)
+            # A form over two lines, or with a sign in it. Never list one without a notice.
+            if named and _NAMES_PERMISSION.search(_plain(reply.text)):
+                found.notices[_PERMISSION_WORDING_NOTICE] = None
     found.replies = requests
     return list(limits), changes, since, shortened_items
 
 
 def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
-    """Select the objective, the progress, the limits and the open work of *body*.
+    """Collect the requests, the progress, the limits and the open work of *body*.
 
     Reads the ``messages`` of Anthropic Messages and OpenAI Chat, and the ``input`` of
     OpenAI Responses. Sends nothing, writes nothing, and leaves *body* as it is.
@@ -916,6 +1361,7 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     found = _read(body)
     limits, changes, changed_at, shortened_items = _current_requests(found)
     changed = bool(changes)
+    latest = changes[-1:]  # What the user changed last. The two below are always the same.
     # The next client may have different private instructions. Do not export
     # them, or present an incomplete task as ready for execution.
     if (
@@ -941,35 +1387,39 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     threads = _threads(found)
     start = max((n for n, thread in enumerate(threads) if thread.clear), default=0)
     choices = threads[start:]
-    selected = not changes and len(choices) == 1 and choices[0].clear
+    if found.unlisted_at >= (choices[0].replies[0].at if choices else 0):
+        found.notices[_LEFT_OUT_NOTICE] = None
     # A clear new task leaves the progress of the earlier ones behind.
     since = max(changed_at, choices[0].replies[0].at if start else 0)
 
-    objective = redact_handoff_text(choices[0].replies[0].text) if selected else ""
+    # Only the last request shows its additions, the latest ones. The others are counted.
     added = choices[-1].replies[1:] if choices else []
-    # The latest one counts most, and the first one is the objective or a candidate.
     follow_ups = tuple(
         _shorten(redact_handoff_text(r.text), _FOLLOW_UP_CHARS) for r in added[-_MOST_FOLLOW_UPS:]
     )
-    openers = [] if selected else [thread.replies[0].text for thread in choices]
-    redacted_openers = [redact_handoff_text(text) for text in openers[-_MOST_CANDIDATES:]]
+    openers = [thread.replies[0].text for thread in choices]
+    listed = openers[-_MOST_CANDIDATES:]
+    if len(openers) > len(listed):  # The first request can be the main task.
+        listed.insert(0, openers[0])
+    redacted_openers = [redact_handoff_text(text) for text in listed]
     candidates = tuple(_shorten(text, OBJECTIVE_CHARS) for text in redacted_openers)
     candidates_shortened = any(len(text) > OBJECTIVE_CHARS for text in redacted_openers)
     if changes:
         reason = "instructions_changed"
-    elif selected:
-        reason = "single_request" if not added else "request_with_additions"
     elif not choices:
         reason = "no_request"
     elif len(choices) > 1:
         reason = "several_requests"
+    elif choices[0].clear:
+        reason = "single_request" if not added else "request_with_additions"
     else:
         reason = "earlier_messages_missing" if found.hidden else "request_refers_to_something_else"
 
     # Keep the most recent change ahead of ordinary limits, even when the
     # conversation has outgrown the handoff, and explicitly account for any
-    # omitted or shortened restrictions.
-    all_constraints = _unique([*reversed(changes), *limits])
+    # omitted or shortened restrictions. A notice never gives its place to an
+    # earlier change or a limit: without it, a permission would read like a request.
+    all_constraints = _unique([*latest, *found.notices, *reversed(changes), *limits])
     constraints = all_constraints[:12]
     constraints_omitted = max(0, len(all_constraints) - len(constraints))
     constraints_shortened = any(item in shortened_items for item in constraints)
@@ -982,7 +1432,7 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     )
     current = [call for call in found.calls if call.at >= since]
     open_items, completed = ([], []) if changes else _plan(current)
-    # An effect outlives its task, so the calls before the objective count here as well.
+    # An effect outlives its task, so the calls before the first request count here as well.
     uncertain = [
         f"{_label(call)}: "
         + ("the result is an error" if call.outcome == "error" else "no result is recorded")
@@ -994,16 +1444,13 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
         for call in current
         if call.outcome == "recorded" and call.name not in _READ_ONLY and call.name not in _PLANS
     ]
-    texts = [objective, *candidates, *follow_ups, *statements, *recorded, *uncertain]
+    texts = [*candidates, *follow_ups, *statements, *recorded, *uncertain]
     return HandoffSeed(
-        status="selected" if selected else "needs_selection",
         reason=reason,
-        objective=_shorten(objective, OBJECTIVE_CHARS),
-        objective_shortened=len(objective) > OBJECTIVE_CHARS,
         follow_ups=follow_ups,
-        follow_ups_omitted=max(0, len(added) - _MOST_FOLLOW_UPS),
+        follow_ups_omitted=sum(len(t.replies) - 1 for t in choices) - len(follow_ups),
         candidates=candidates,
-        candidates_omitted=max(0, len(openers) - _MOST_CANDIDATES),
+        candidates_omitted=len(openers) - len(listed),
         candidates_shortened=candidates_shortened,
         constraints=constraints,
         constraints_omitted=constraints_omitted,
@@ -1023,6 +1470,41 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     )
 
 
+# This part of the heading goes first when there is little room.
+_LIST_NOTE = (
+    "A later message can stop or replace an earlier one, and work in this list can be finished"
+    ' already. The user can also answer "none of these". '
+)
+
+
+_LIMITS_HEADING = "Limits and changes from the user:"
+#: A request that is cut below this says nothing.
+_SHORTEST_REQUEST = 24
+
+
+def _request_list(texts: Sequence[str], room: int, left_out: int, note: str = "") -> str:
+    """The requests to choose from, each with about *room* characters."""
+    lines = [f"{number}. {_shorten(text, room)}" for number, text in enumerate(texts, 1)]
+    if left_out:
+        place = "between 1 and 2" if len(texts) > 1 else "after 1"
+        lines.insert(1, f"(Requests left out {place}: {left_out})")
+    return "\n".join([f"Not selected. {note}Ask the user which request to continue:", *lines])
+
+
+def _tight_request_list(seed: HandoffSeed, limit: int) -> str:
+    """The first request and the newest ones that fit in *limit*, empty if none does."""
+    total = len(seed.candidates)
+    for kept in range(total, 0, -1):
+        texts = [seed.candidates[0], *seed.candidates[total - kept + 1 :]]
+        left_out = seed.candidates_omitted + total - kept
+        free = limit - len(_request_list([""] * kept, 0, left_out))
+        room = max(_SHORTEST_REQUEST, free // kept - len(" [shortened]"))
+        text = _request_list(texts, room, left_out)
+        if len(text) <= limit:
+            return text
+    return ""
+
+
 def _render_seed_with_stats(
     seed: HandoffSeed, header: list[str], *, established: bool, limit: int, request_heading: str
 ) -> tuple[str, int, int, bool]:
@@ -1033,14 +1515,20 @@ def _render_seed_with_stats(
        user request, mandatory closing, and minimum safety notices for constraints
        (section 3) and uncertain tool effects (section 5).
     2. Optional non-safety header lines (``header[1:]``, e.g. savings/file stats)
-       are trimmed BEFORE compacting framing or shortening the user request.
+       are trimmed BEFORE compacting framing or shortening the user request, and
+       BEFORE a notice (``_NOTICES``) or the latest change is left out.
     3. If combined safety flags still exceed *limit*, mandatory framing switches to
        compact wording (keeping ``Earlier approvals are not part of this handoff.``
        verbatim). If even the compact mandatory frame exceeds *limit*, raises
        ``ValueError`` explicitly rather than silently exceeding *limit*.
     4. Safety sections (constraints, uncertain tool effects) fill remaining budget
        BEFORE optional sections (follow-ups, unfinished work, assistant state,
-       recorded steps), which never overflow *limit*.
+       recorded steps), which never overflow *limit*. They leave room for the
+       number of follow-ups that are not listed.
+    5. Each request is in the text, at least with its beginning, or it is counted there.
+       With little room the requests are cut, then fewer are listed, then one number counts
+       them all. Only a *limit* below 270 with all safety notices can be too small for that
+       number. The list is then cut at any place.
 
     Returns ``(rendered_text, rendered_constraints_omitted, rendered_follow_ups_omitted, request_truncated)``.
     """
@@ -1050,21 +1538,11 @@ def _render_seed_with_stats(
         else "".join(f"{notice}\n" for notice in seed.to_confirm)
     )
     active_heading = request_heading
-    objective_shortened_at_render = False
     candidate_shortened_at_render = False
-    if seed.status == "selected":
-        request_body = _shorten(seed.objective, 1_000)
-        if len(seed.objective) > 1_000:
-            objective_shortened_at_render = True
-    elif seed.candidates:
-        request_body = "Not selected. Ask the user which request to continue:"
+    if seed.candidates:
         room = max(120, 1_000 // len(seed.candidates))
-        for number, text in enumerate(seed.candidates, 1):
-            if len(text) > room:
-                candidate_shortened_at_render = True
-            request_body += f"\n{number}. {_shorten(text, room)}"
-        if seed.candidates_omitted:
-            request_body += f"\n({seed.candidates_omitted} earlier requests are not listed)"
+        candidate_shortened_at_render = any(len(text) > room for text in seed.candidates)
+        request_body = _request_list(seed.candidates, room, seed.candidates_omitted, _LIST_NOTE)
     else:
         request_body = "Not selected. No request is visible. Ask the user what to continue."
 
@@ -1080,6 +1558,9 @@ def _render_seed_with_stats(
 
     has_constraints = bool(seed.constraints or seed.constraints_omitted)
     has_uncertain = bool(seed.uncertain_effects)
+    all_follow_ups = len(seed.follow_ups) + seed.follow_ups_omitted
+    min_s2_block = f"\nFollow-up requests: {all_follow_ups} more not listed"
+    min_s2_reserve = (1 + len(min_s2_block)) if all_follow_ups else 0
     max_s3_omitted = len(seed.constraints) + seed.constraints_omitted
     min_s3_block = f"\nLimits: {max_s3_omitted} more not listed" if has_constraints else ""
     min_s5_label = "Uncertain tool effects"
@@ -1088,6 +1569,10 @@ def _render_seed_with_stats(
     )
     min_s3_reserve = (1 + len(min_s3_block)) if min_s3_block else 0
     min_s5_reserve = (1 + len(min_s5_block)) if min_s5_block else 0
+    # The room of the latest change and the notices behind it, with the check of section 3.
+    last = max((at for at, text in enumerate(seed.constraints, 1) if text in _NOTICES), default=0)
+    notices = sum(len(f"\n- {text}") for text in seed.constraints[:last])
+    notices_reserve = len(f"\n\n{_LIMITS_HEADING}") + notices + 30 if last else min_s3_reserve
 
     def _frame_len(
         mand_hdr: list[str],
@@ -1105,7 +1590,8 @@ def _render_seed_with_stats(
         _frame_len(
             mandatory_header, optional_header, active_heading, safety_prefix, request_body, closing
         )
-        + min_s3_reserve
+        + min_s2_reserve
+        + notices_reserve
         + min_s5_reserve
         > limit
     ):
@@ -1117,6 +1603,7 @@ def _render_seed_with_stats(
         _frame_len(
             mandatory_header, optional_header, active_heading, safety_prefix, request_body, closing
         )
+        + min_s2_reserve
         + min_s3_reserve
         + min_s5_reserve
         > limit
@@ -1125,6 +1612,7 @@ def _render_seed_with_stats(
             mandatory_header = ["# TIP Handoff"]
         if len(active_heading) > 5:
             active_heading = "Task:"
+        request_body = request_body.replace(_LIST_NOTE, "", 1)
         if safety_prefix:
             safety_prefix = (
                 "Confirm restrictions and recipients before acting.\n"
@@ -1149,11 +1637,20 @@ def _render_seed_with_stats(
         )
 
     # Step 3: If request_body still exceeds remaining budget, shorten it explicitly and set flag.
+    # What is not listed is counted. Without room for one request, one number counts them all.
     body_tightened = False
+    all_counted = False
     avail_body = limit - fixed_without_body
-    if avail_body < len(request_body):
+    if avail_body - min_s2_reserve < len(request_body):
         body_tightened = True
-        if avail_body >= 16:
+        tight = _tight_request_list(seed, avail_body - min_s2_reserve)
+        if seed.candidates and not tight:
+            total = len(seed.candidates) + seed.candidates_omitted + all_follow_ups
+            tight = f"Not selected. Ask the user. Requests not listed: {total}."
+            all_counted = len(tight) <= avail_body
+        if tight and len(tight) <= avail_body:
+            request_body = tight
+        elif avail_body >= 16:
             request_body = _shorten(request_body, avail_body - 12)
             if len(request_body) > avail_body:
                 request_body = request_body[: max(0, avail_body - 12)].rstrip() + " [shortened]"
@@ -1165,6 +1662,8 @@ def _render_seed_with_stats(
     request = safety_prefix + request_body
     rendered_header = [*mandatory_header, *optional_header]
     follow_ups = [f"- {_shorten(text, 400)}" for text in reversed(seed.follow_ups)]
+    if all_counted:
+        follow_ups, min_s2_reserve = [], 0
     follow_up_shortened_at_render = any(len(text) > 400 for text in seed.follow_ups)
     # Deduplicate limits strictly against the rendered request text in parts[1].
     shown = request
@@ -1172,7 +1671,7 @@ def _render_seed_with_stats(
     sections: list[tuple[int, str, list[str]]] = [
         (
             3,
-            "Limits and changes from the user:",
+            _LIMITS_HEADING,
             [f"- {text}" for text in seed.constraints if text not in shown],
         ),
         (
@@ -1196,13 +1695,15 @@ def _render_seed_with_stats(
     parts: dict[int, str] = {1: f"\n{active_heading}\n{request}", 7: closing}
     used = len("\n".join([*rendered_header, *parts.values()]))
     rendered_constraints_omitted = 0
-    rendered_follow_ups_omitted = 0
+    rendered_follow_ups_omitted = len(seed.follow_ups) if all_counted else 0
     for place, heading, entries in sections:
-        extra_omitted = seed.constraints_omitted if place == 3 else 0
+        if place == 2 and all_counted:
+            continue
+        extra_omitted = {2: seed.follow_ups_omitted, 3: seed.constraints_omitted}.get(place, 0)
         if not entries and not extra_omitted:
             continue
         if place == 3:
-            reserved = min_s5_reserve
+            reserved = min_s5_reserve + min_s2_reserve
         elif place == 5 and follow_ups:
             fu_all = 68 + sum(1 + len(entry) for entry in follow_ups)
             fu_one = 80 + len(follow_ups[0])
@@ -1211,9 +1712,9 @@ def _render_seed_with_stats(
             elif limit - used - fu_one >= min_s5_reserve:
                 reserved = fu_one
             else:
-                reserved = 0
+                reserved = min_s2_reserve
         else:
-            reserved = 0
+            reserved = min_s2_reserve if place == 5 else 0
 
         block = f"\n{heading}"
         kept = 0
@@ -1228,7 +1729,7 @@ def _render_seed_with_stats(
             block += f"\n- {total_omitted} more not listed"
 
         if place in (3, 5):
-            section_budget = limit - (min_s5_reserve if place == 3 else 0)
+            section_budget = limit - min_s2_reserve - (min_s5_reserve if place == 3 else 0)
             if used + 1 + len(block) > section_budget:
                 kept = 0
                 dropped_here = len(entries)
@@ -1240,33 +1741,25 @@ def _render_seed_with_stats(
             parts[place] = block
             used += 1 + len(block)
         else:
-            if used + 1 + len(block) > limit:
-                if place == 2:
-                    rendered_follow_ups_omitted = len(entries)
-                continue
             if place == 2:
+                if used + 1 + len(block) > limit:
+                    dropped_here, block = len(entries), min_s2_block
                 rendered_follow_ups_omitted = dropped_here
+            if used + 1 + len(block) > limit:
+                continue
             parts[place] = block
             used += 1 + len(block)
 
     rendered = "\n".join([*rendered_header, *(parts[place] for place in sorted(parts))])
     request_truncated = bool(
-        objective_shortened_at_render
-        or candidate_shortened_at_render
+        candidate_shortened_at_render
         or body_tightened
         or seed.candidates_shortened
         or seed.candidates_omitted > 0
-        or any("[shortened]" in c for c in seed.candidates)
-        or (
-            seed.status == "selected"
-            and (
-                seed.objective_shortened
-                or seed.follow_ups_omitted > 0
-                or follow_up_shortened_at_render
-                or rendered_follow_ups_omitted > 0
-                or "[shortened]" in seed.next_task
-            )
-        )
+        or seed.follow_ups_omitted > 0
+        or follow_up_shortened_at_render
+        or rendered_follow_ups_omitted > 0
+        or any("[shortened]" in text for text in (*seed.candidates, *seed.follow_ups))
     )
     return rendered, rendered_constraints_omitted, rendered_follow_ups_omitted, request_truncated
 
@@ -1278,7 +1771,7 @@ def render_seed(
 
     Raises ``ValueError`` if *limit* is smaller than the mandatory safety framing.
     When it is too long, optional sections and optional header lines go first. The
-    objective, constraints, and uncertain effects stay longest. With *established*,
+    requests, constraints, and uncertain effects stay longest. With *established*,
     the statements of the assistant are included. Only they stand under
     ``Recent established state:``, before the request, because the evidence check of
     a handoff reads them there.

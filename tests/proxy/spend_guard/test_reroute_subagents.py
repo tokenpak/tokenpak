@@ -88,7 +88,9 @@ def test_no_text_of_a_sub_agent_skips_the_pause(client, monkeypatch, kind, mark,
     for part in ("Nobody can answer", "new subagent", "smaller task", "reroute.subagents: advise"):
         assert part in error["message"], part
     assert (error["bypass_directive"], error["retryable"]) == (None, False)
-    assert error["seed_prompt"] and "seed_prompt" in error["message"]
+    # The lead agent sees only the message, so it names no other field of the answer.
+    assert error["seed_prompt"] and "seed_prompt" not in error["message"]
+    assert "with a short summary of the work so far" in error["message"]
     (row,) = _rows(c)
     assert (row["event_type"], row["decision"]) == ("reroute_pause", "block")
     assert row["session_id"] == LEAD and row["projected_tokens"] > 10_000
@@ -129,6 +131,7 @@ def test_a_request_without_a_known_marker_is_the_main_conversation(
     assert error["type"] == ERR_REROUTE_RECOMMENDED
     assert "'[TPK: reroute=skip]' / '[TPK: allow=once]'" in error["message"]
     assert (error["bypass_directive"], error["retryable"]) == ("[TPK: reroute=skip]", True)
+    assert error["seed_prompt"] and "seed_prompt" not in error["message"]
     assert paused.headers[MODE] == "enforce"
     for number, words in enumerate(WORDS, 1):
         response = c.post(c.body(f"{words} {number} {SMALL}", large="ledger"), headers)

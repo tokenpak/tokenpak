@@ -570,6 +570,8 @@ REPLIES = [
     "While the hold is open, words after the directive are not sent.",
 ]
 LOOK = "To continue in a new session instead, look at the handoff in a terminal:"
+# Codex writes ", url: ..." right behind the text, so a command is never the end of it.
+END = "Nothing is sent before you choose."
 
 
 @pytest.mark.parametrize("task", [True, False])
@@ -585,8 +587,9 @@ def test_the_whole_text_has_each_command_on_its_own_line(proxy, value, task):
         found = re.search(r" over (\d+) turns", error["message"])
         lines = [
             "Session Reroute recommends a new session (estimated saving"
-            f" ${handoff['savings_usd']:.2f} over {found[1]} turns). The handoff has"
-            f" {'a task' if task else 'no task'}, {handoff['characters']:,} characters from"
+            f" ${handoff['savings_usd']:.2f} over {found[1]} turns). The handoff"
+            f" {'lists 1 request to choose from' if task else 'has no task'},"
+            f" {handoff['characters']:,} characters from"
             " 3 messages. Look at it in a terminal:",
             look,
         ]
@@ -594,6 +597,8 @@ def test_the_whole_text_has_each_command_on_its_own_line(proxy, value, task):
             lines += ["Start fresh, which closes this hold:", fresh["command"]]
     if value in ("auto", "always"):
         lines.append(f"(Handoff preference: {handoff['reason']}.)")
+    else:
+        lines.append(END)
     assert error["message"].split("\n") == REPLIES + lines
     assert ("command" in fresh) is (task and value in ("confirm", "auto"))
 
@@ -618,7 +623,7 @@ def test_the_answer_and_the_handoff_agree_about_the_task(proxy, monkeypatch, cap
     assert f" The handoff lists {count} to choose from, " in error["message"]
     assert "a task" not in error["message"] and error["handoff"]["has_task"] is True
     shown = run_command(error["actions"][2]["preview_command"], capsys)
-    assert shown.code == 0 and "Not selected. Ask the user which request" in shown.out
+    assert shown.code == 0 and "Ask the user which request to continue:\n1. " in shown.out
     assert f"\n{len(requests)}. {requests[-1]}" in shown.out
     assert f"\n{len(requests) + 1}. " not in shown.out
     assert "Instructions changed" not in shown.out

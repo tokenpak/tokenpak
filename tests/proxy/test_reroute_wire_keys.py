@@ -45,7 +45,9 @@ def handoffs(tmp_path: Path) -> list[str]:
 def test_the_default_writes_a_handoff(ask, tmp_path):
     status, answer = ask()
     assert (status, answer["action"]) == (200, "reroute")
-    assert answer["tip_handoff_pak"] and handoffs(tmp_path) == [handoff_name("")]
+    assert answer["seed_prompt"] and handoffs(tmp_path) == [handoff_name("")]
+    # The user has to choose the request, so the portable Pak is held back.
+    assert answer["authorization_required"] is True and "tip_handoff_pak" not in answer
 
 
 @pytest.mark.parametrize(
@@ -68,7 +70,9 @@ def test_the_default_writes_a_handoff(ask, tmp_path):
 def test_both_names_decide_about_the_file(ask, tmp_path, more, written):
     status, answer = ask(more)
     assert (status, answer["action"]) == (200, "reroute")
-    assert bool(answer["tip_handoff_pak"]) == bool(handoffs(tmp_path)) == written
+    assert bool(answer["seed_prompt"]) == bool(handoffs(tmp_path)) == written
+    assert not answer.get("tip_handoff_pak")
+    assert (answer.get("pak_omitted_reason") is not None) is written
 
 
 @pytest.mark.parametrize("name", ["include_handoff", "emit_handoff_pak"])
@@ -253,7 +257,7 @@ def test_a_merged_reply_and_tool_output_keep_the_task_in_the_handoff(live):
             ]
         )
         saved = json.loads(path.read_text(encoding="utf-8"))
-        assert saved["pak"]["reroute_metadata"]["next_task"].startswith(task)
+        assert saved["pak"]["reroute_metadata"]["candidates"] == [task]
         assert task in saved["seed_prompt"] and "Bash (git push)" in saved["seed_prompt"]
         assert "RAW-OUTPUT" not in path.read_text(encoding="utf-8")
 
@@ -314,11 +318,11 @@ def test_responses_handoff_preserves_task_across_merged_replies_and_tool_output(
         assert answer.status == 200
         data = json.loads(answer.body)
         assert data["action"] == "reroute"
-        assert data["tip_handoff_pak"]["reroute_metadata"]["objective_status"] == "selected"
-        assert data["tip_handoff_pak"]["reroute_metadata"]["next_task"].startswith(task)
+        assert data["authorization_required"] is True and "tip_handoff_pak" not in data
+        assert data["reroute_metadata"]["objective_status"] == "needs_selection"
+        assert data["reroute_metadata"]["candidates"] == [task]
         assert task in data["seed_prompt"]
-        assert "RESPONSES-RAW-TOOL-OUTPUT" not in data["seed_prompt"]
-        assert "RESPONSES-RAW-TOOL-OUTPUT" not in json.dumps(data["tip_handoff_pak"])
+        assert "RESPONSES-RAW-TOOL-OUTPUT" not in json.dumps(data)
         saved = json.loads(Path(data["handoff_pak_path"]).read_text(encoding="utf-8"))
         assert task in saved["seed_prompt"]
         assert "RESPONSES-RAW-TOOL-OUTPUT" not in json.dumps(saved)
@@ -430,5 +434,6 @@ def test_the_mcp_tool_gets_what_it_asks_for(ask_tool, tmp_path, emit):
     asked = {"session_id": "mine", "cache_warmth": "expired", "emit_handoff_pak": emit}
     answer = ask_tool(**asked, messages=LONG)
     assert (answer["session_id"], answer["cache_state"]) == ("mine", "expired"), answer
-    assert answer["action"] == "reroute" and bool(answer["tip_handoff_pak"]) == emit
+    assert answer["action"] == "reroute" and bool(answer["seed_prompt"]) == emit
+    assert not answer.get("tip_handoff_pak")
     assert handoffs(tmp_path) == ([handoff_name("mine")] if emit else [])
