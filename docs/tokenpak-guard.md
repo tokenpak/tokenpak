@@ -30,7 +30,7 @@ tokenpak_guard:  # legacy alias: spend_guard:
  default_basis: context_window_percent
  default_context_window_percent: 90 # hold at or above this point
  hard_stop_context_window_percent: 100 # terminal block at or above this point
- warn_tokens: 100000 # advisory only — no UX surface yet
+ warn_tokens: 100000 # advisory only: the request is sent, and the dashboard shows why
  warn_cost_usd: 2.0
  block_tokens: 500000 # hold when the context window is unavailable (see "Fixed token limits")
  hard_block_tokens: 1000000 # hard stop when the context window is unavailable
@@ -205,7 +205,7 @@ bands when the window is unavailable.
 {
  "error": {
  "type": "tokenpak_spend_guard_blocked",
- "message": "TokenPakGuard blocked this request before provider send.\nReply 'yes' to send it once.\nReply 'no' to cancel it.\nReply '[TPK: allow=once]' to send it once.\nWhile the hold is open, words after the directive are not sent.",
+ "message": "TokenPakGuard blocked this request before provider send.\n184,000 estimated input + 4,000 reserved output = 188,000 projected total tokens.\nThe built-in limit of 90% of the context window (180,000 input tokens) requires approval.\nNothing was sent.\nLast measured input: 171,500 tokens. Uncertain part of the input: none.\nReply 'yes' to send it once.\nReply 'no' to cancel it.\nReply '[TPK: allow=once]' to send it once.\nWhile the hold is open, words after the directive are not sent.",
  "reason": "projected_exceeds_context_window_percent",
  "threshold_hit": "default_context_window_percent>=90 max_context=200000 projected_input=184000",
  "projected_input_tokens": 184000,
@@ -216,12 +216,81 @@ bands when the window is unavailable.
  "expires_at": 1715126400.0,
  "approval_prompt": "Proceed? Yes / No",
  "retryable": true,
- "recovery_status": "user_action_required"
+ "recovery_status": "user_action_required",
+ "explanation": {
+ "state": "approval_required",
+ "sent": "no",
+ "last_measured_input_tokens": 171500,
+ "estimated_input_tokens": 184000,
+ "uncertain_input_tokens": 0,
+ "output_allowance_tokens": 4000,
+ "projected_total_tokens": 188000,
+ "limit": {
+ "kind": "context_window_percent",
+ "counts": "input_tokens",
+ "source": "built_in",
+ "value": 180000,
+ "compared": 184000,
+ "setting": "default_context_window_percent",
+ "scope": "request",
+ "leaves_out": null,
+ "already_used": null,
+ "percent": 90,
+ "window_tokens": 200000,
+ "window_seconds": null
+ }
+ }
  }
 }
 ```
 
 HTTP status: **402 Payment Required**. Your client must surface the prompt to the operator (or pre-declare via `[TPK: ...]` if running headless; the proxy accepts both `[TPK: ...]` and the earlier prefix `TIP:`, which messages before 1.40 show) and **must not auto-retry** the same request body. The proxy enforces anti-loop dedup on the request hash for 30 seconds.
+
+### Why, and whether something was sent
+
+Each refusal of the guard has the field `explanation` for programs, and its `message` says the same
+in short lines. An answer to `[TPK: estimate=on]` has both too, in `spend_guard`; a streamed answer
+has only the text.
+
+| Field | Meaning |
+|---|---|
+| `state` | `warning`, `approval_required`, `hard_stop` (no approval releases the request), `blocked` (nobody can answer here, or a check was not possible) or `estimate` |
+| `sent` | `no`, `yes` or `unknown`: whether the provider got the request |
+| `last_measured_input_tokens` | what the provider counted for the matching earlier request of this session |
+| `estimated_input_tokens` | the estimate for the next input, with its uncertain part |
+| `uncertain_input_tokens` | the part of that estimate whose size the request does not show: files, images and encrypted reasoning |
+| `output_allowance_tokens` | the output that the guard reserves, from the output limit in the request |
+| `projected_total_tokens` | estimated input plus reserved output |
+| `limit` | the limit that applied: its `value`, what it `counts`, the number that reached it (`compared`), its `setting` and its `source`: `user_setting`, `built_in`, `directive` or `unknown` |
+
+`null` means that the number is not known. The text then says "unknown". A 0 is a real 0. A hard stop
+leaves out the uncertain part; `limit.leaves_out` says so. For a batch, `limit.scope` is
+`largest_request_of_batch` when the limit counts for each request in it.
+
+Examples of the lines about the limit:
+
+```text
+499,274 estimated input + 4,096 reserved output = 503,370 projected total tokens.
+Your 500,000-token limit (block_tokens) requires approval.
+Nothing was sent.
+```
+
+```text
+Your $5.00 limit for one session (session_block_cost_usd) stops this request.
+$4.20 already counted + $1.10 for this request = $5.30.
+Nothing was sent.
+```
+
+A request that you repeat within 30 seconds after you cancelled it is refused without a question,
+because a `yes` could not send it. The text says what works: wait 30 seconds, or use `[TPK: allow=once]`.
+
+### Warning
+
+A request that reaches only `warn_tokens` or `warn_cost_usd` is sent. The answer of the provider then
+has the header `X-TokenPak-Guard-Notice` with the same record as JSON. The dashboard and the
+`recent_events` of `GET /v1/guard/summary` show the record (`explanation`) and its text (`text`) for
+warnings, pauses and stops. The row of a warning is written before the request is sent. So there
+`sent` is `unknown`, unless durable reservations (`reservations_enabled`) recorded the send.
 
 ### Guard state unavailable (operator repair)
 
