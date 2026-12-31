@@ -16,6 +16,7 @@ import sys
 import tempfile
 import tokenize
 from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 from typing import NamedTuple
 
@@ -150,10 +151,10 @@ def type_only(statement: ast.stmt) -> bool:
     return False
 
 
-def constant_guards(module: ast.Module) -> set[str]:
-    """Guard names that this module always takes from typing and from nowhere else."""
+def constant_guards(module: ast.Module) -> dict[str, int]:
+    """Guard names that come from typing and from nowhere else, with their import line."""
     standard = {("", "typing"): "typing", ("typing", "TYPE_CHECKING"): "TYPE_CHECKING"}
-    taken: set[str] = set()
+    taken: dict[str, int] = {}
     other: set[str | None] = set()
     exported: list[ast.expr] = []
     for node in ast.walk(module):  # A parent always comes before its children
@@ -170,8 +171,10 @@ def constant_guards(module: ast.Module) -> set[str]:
                 for item in node.names:
                     local = item.asname or item.name.split(".")[0]
                     # An import in a function or under a condition may not have run.
-                    known = node in module.body and standard.get((origin, item.name)) == local
-                    (taken if known else other).add(local)
+                    if node in module.body and standard.get((origin, item.name)) == local:
+                        taken.setdefault(local, node.lineno)
+                    else:
+                        other.add(local)
             case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
                 other.add(name)
             case ast.Attribute(attr=name, ctx=ast.Store() | ast.Del()):
@@ -187,7 +190,9 @@ def constant_guards(module: ast.Module) -> set[str]:
             case _:  # Functions, classes, arguments, handlers and match patterns
                 other.update(getattr(node, field, None) for field in ("name", "arg", "rest"))
     # A star import or a new value for the constant leaves nothing proven.
-    return set() if other & {"*", "TYPE_CHECKING"} else taken - other
+    if other & {"*", "TYPE_CHECKING"}:
+        return {}
+    return {name: line for name, line in taken.items() if name not in other}
 
 
 def type_checking_lines(source: bytes) -> set[int]:
@@ -213,7 +218,7 @@ def type_checking_lines(source: bytes) -> set[int]:
                 continue
         lines = range(node.lineno, (node.body[-1].end_lineno or 0) + 1)
         if (
-            guard in guards
+            guards.get(guard, node.lineno) < node.lineno  # Code above the import can run first
             and text[node.lineno - 1][node.col_offset :].startswith(b"if")  # Not elif
             and all(type_only(statement) for statement in node.body)
             and not any(PRAGMA.search(text[line - 1]) for line in lines)
@@ -247,6 +252,11 @@ def check_coverage(changes: Changes, report: Path) -> bool:
             raise ValueError("Git and Python count these lines differently")
         first = first_lines(source)
         lines = lines | {first.get(line, line) for line in lines}
+        # Coverage has no result for some headers, such as else. Use their body.
+        for header, body in pairwise(statements(source)):
+            line = header.lines.start
+            if header.words[-1] == ":" and line in lines - executed - missing - excluded:
+                lines.add(body.lines.start)
         measured += len(lines & (executed | missing))
         flagged = lines & (missing | excluded | shared_lines(source, first))
         if flagged:

@@ -219,6 +219,11 @@ GUARDED = STANDARD + "if TYPE_CHECKING:\n    from a import B\n"
             id="import-under-a-condition",
         ),
         pytest.param(
+            "def f():\n    if TYPE_CHECKING:\n        import a\n" + STANDARD,
+            set(),
+            id="import-below-the-block",
+        ),
+        pytest.param(
             "import typing\ntyping.TYPE_CHECKING = True\nif typing.TYPE_CHECKING:\n    import a\n",
             set(),
             id="new-attribute-value",
@@ -283,6 +288,25 @@ def measure(monkeypatch, tmp_path, source):
 
     monkeypatch.setattr(gates, "git", blob)
     return report
+
+
+@pytest.mark.parametrize("ran", [True, False], ids=["ran", "missing"])
+@pytest.mark.parametrize(
+    "body,line",
+    [
+        ("if a:\n    b()\nelse:\n    c()\n", 3),
+        ("for b in a:\n    b()\nelse:\n    c()\n", 3),
+        ("try:\n    b()\nexcept OSError:\n    pass\nelse:\n    c()\n", 5),
+        ("try:\n    b()\nfinally:\n    c()\n", 3),
+        ("if a:\n    b()\nelse:\n    try:\n        c()\n    finally:\n        b()\n", 3),
+    ],
+    ids=["if-else", "for-else", "try-else", "finally", "nested"],
+)
+def test_a_header_without_a_result_uses_its_body(monkeypatch, tmp_path, body, line, ran):
+    body = "".join(f"    {text}\n" for text in body.splitlines())
+    source = f"def f(a, b, c):\n{body}" + "f((), bool, bool)\n" * ran
+    report = measure(monkeypatch, tmp_path, source)
+    assert gates.check_coverage({NAME: {line + 1}}, report) is ran
 
 
 @pytest.mark.parametrize(
