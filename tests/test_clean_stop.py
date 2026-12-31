@@ -147,6 +147,7 @@ def _rows(proxy: ProxyProc) -> list[tuple[int, int]]:
         connection.close()
 
 
+@pytest.mark.timeout(120)  # Without the message, the proxy ends at its own limit of 30 s.
 def test_stop_lets_a_running_answer_finish(proxy, provider, monkeypatch):
     request = _Request(proxy.port)
     assert provider.began.wait(30)
