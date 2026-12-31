@@ -133,10 +133,21 @@ def _rows(proxy: ProxyProc) -> list[tuple[int, int]]:
         connection.close()
 
 
-def test_stop_lets_a_running_answer_finish(proxy, provider, capsys):
+def test_stop_lets_a_running_answer_finish(proxy, provider, capsys, monkeypatch):
+    # Keep the answer in flight until the real wait loop reports progress.
+    # A timer started before the CLI runs can expire during argument parsing.
+    stop_proxy = lifecycle.stop_proxy
+
+    def stop_with_pending_answer(pid, record, *, force, waiting):
+        def release_after_notice(seconds):
+            waiting(seconds)
+            provider.go_on.set()
+
+        return stop_proxy(pid, record, force=force, waiting=release_after_notice)
+
+    monkeypatch.setattr(lifecycle, "stop_proxy", stop_with_pending_answer)
     request = _Request(proxy.port)
     assert provider.began.wait(30)
-    threading.Timer(1.5, provider.go_on.set).start()
 
     assert _tokenpak("stop") == 0
 
