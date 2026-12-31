@@ -175,6 +175,13 @@ place in the file, so you do not have to trust them again.
 | `vault_search` | BM25 search over your indexed vault, top-K with scores. |
 | `vault_retrieve` | Fetch the full content of one vault block by id or path. |
 
+**What `verified` means in an answer of `load_pak`.** For a signed handoff, `"verified": true`
+says that TokenPak checked the signed manifest: its signature, its end, its scope, and that this
+session may claim it. It says nothing about the bytes of the artifacts. `claimed_artifacts` is a
+list of references that this session may read now. `resolve_ctx` compares the bytes of a reference
+with its SHA-256 when it reads them, and refuses them if they differ. Do not use `verified` as a
+proof that an artifact is complete or unchanged.
+
 Cost estimation, budget enforcement, and per-prompt journaling all happen
 automatically in the hook pipeline, and every tool call re-sends the
 conversation — so the injected guidance tells the model **not** to call tools

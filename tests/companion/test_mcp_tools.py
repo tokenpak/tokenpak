@@ -211,6 +211,21 @@ def test_load_capsule_is_deprecated_alias_of_load_pak():
     assert "eprecated" in legacy.description and "load_pak" in legacy.description
 
 
+def test_each_text_on_load_pak_limits_what_verified_means():
+    """A model reads the description, a person the guides: "verified" is no proof of the bytes."""
+    import tokenpak.companion
+
+    package, root = Path(tokenpak.companion.__file__).parent, Path(__file__).parents[2]
+    texts = {
+        "description": next(t.description for t in TOOLS if t.name == "load_pak"),
+        "GUIDE.md": (package / "GUIDE.md").read_text(encoding="utf-8"),
+        "companion-mcp.md": (root / "docs" / "companion-mcp.md").read_text(encoding="utf-8"),
+    }
+    for name, text in texts.items():
+        (part,) = [p for p in text.split("\n\n") if "verified" in p and "claimed_artifacts" in p]
+        assert "manifest" in part and "not" in part and "resolve_ctx" in part, name
+
+
 def test_active_tools_lean_advertises_core_only():
     """Lean drops accounting/diagnostic tools and the deprecated alias from
     the advertised list; recall, compression, and journal tools survive."""

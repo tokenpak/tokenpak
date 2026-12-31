@@ -1313,7 +1313,12 @@ TOOLS: list[ToolDef] = [
     ),
     ToolDef(
         name="load_pak",
-        description="Load prior work from one or more Paks. Pass session_ids and include_journal to retrieve what you need together; omit IDs to list available Paks.",
+        description=(
+            "Load prior work from one or more Paks. Pass session_ids and include_journal to "
+            "retrieve what you need together; omit IDs to list available Paks. For a signed "
+            "handoff, 'verified' covers the signed manifest, its scope and the authorization, "
+            "not the bytes behind 'claimed_artifacts': resolve_ctx checks those when it reads them."
+        ),
         input_schema={
             "type": "object",
             "properties": {

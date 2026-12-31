@@ -524,6 +524,10 @@ over indexed vault blocks. They are not structured Pak or PakRecall recall.
 ```json
 { "session_ids": ["abc123", "def456"], "include_journal": true }
 ```
+For a signed handoff, `"verified": true` in the answer covers the signed manifest, its scope and
+the authorization of this session. It does not cover the bytes behind `claimed_artifacts`.
+`resolve_ctx` compares those with their SHA-256 when it reads them, and refuses them if they
+differ.
 
 **`prune_context`**
 ```json
