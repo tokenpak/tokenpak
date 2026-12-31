@@ -466,8 +466,8 @@ conversation with each message, so the next `yes` is a new reply. A client that 
 the same request for each `yes`. The answer then does not offer a `yes` that you used for another question, or the
 same `[TPK: allow=once]`. It offers an approval with a part of the hold ID, for example
 `[TPK: allow=once reason=1a2b3c4d]`. Copy it as it is. You can also write a `reason` of your own that you did not
-use before. Behind the same question a `yes` counts again. TokenPak compares the words of the question for this,
-not the other fields of the request, such as `max_tokens`.
+use before. Behind the same question a `yes` counts again. For this, TokenPak compares what you typed, and not
+fields of the request such as `max_tokens`.
 
 ### Programmatic (`[TPK: ...]` directive)
 
@@ -513,9 +513,10 @@ what you approve in your other messages. An approval (`allow`, `bypass`, `yes`) 
 do not count: send them as a message of their own.
 
 An approval with a `max` that TokenPak cannot read, such as `max=5$` or `max=100k`, sends nothing, also when
-there is a second, correct `max` beside it. The answer names that value, and an approval with only a correct
-`max` sends the request. Without an approval, such a `max` has no effect on a new request: only your other
-limits count.
+there is a second, correct `max` beside it. The answer names that value, or another limit that already stops the
+request. An approval with only a correct `max` sends the request within that limit. In a new request, a correct
+`max` in front of your question is an approval too. Without an approval, a `max` that TokenPak cannot read has no
+effect on a new request: only your other limits count.
 
 Of more than one `[TPK: ...]` at the front, only the first one counts, with one exception: the `max` in each of
 them counts, and the lowest one is the limit.
