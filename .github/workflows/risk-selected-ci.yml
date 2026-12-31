@@ -128,6 +128,10 @@ jobs:
           classifier_args=()
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             classifier_args+=(--force-full-conservative)
+          elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            classifier_args+=(--pull-request)
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            classifier_args+=(--push)
           fi
           python3 scripts/ci/classify_changes.py \
             --base "${{ steps.range.outputs.base }}" \
@@ -169,6 +173,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ needs.changes.outputs.head || github.sha }}
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -238,20 +243,32 @@ jobs:
           gitleaks version
 
       - name: Scan incoming commits for secrets
+        env:
+          PR_RULES_REF: refs/remotes/origin/${{ github.base_ref }}
         # --remerge-diff also scans what each merge commit itself changed, as in
         # secret-scan.yml. Git cannot do that for more than two parents.
         run: |
+          set -euo pipefail
           range="${{ needs.changes.outputs.base }}..${{ needs.changes.outputs.head }}"
           octopus="$(git rev-list --min-parents=3 --max-count=1 "$range")"
           if [ -n "$octopus" ]; then
             echo "::error::Merge $octopus has more than two parents and cannot be scanned. Merge the branches one at a time." >&2
             exit 1
           fi
+          workspace="$PWD"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            # The event can retain an older base. Use the fetched target for rules.
+            revision="${PR_RULES_REF:-${{ github.event.pull_request.base.sha }}}"
+            rules="$(mktemp -d)"
+            git worktree add --quiet --detach "$rules" "$revision"
+            trap 'cd "$workspace" && git worktree remove -- "$rules"' EXIT
+            cd "$rules"
+          fi
           gitleaks detect \
             --source . \
             --log-opts="$range --remerge-diff" \
             --redact --no-banner --exit-code 1 \
-            --report-format sarif --report-path gitleaks-report.sarif
+            --report-format sarif --report-path "$workspace/gitleaks-report.sarif"
 
       - name: Upload trust evidence
         if: always()
@@ -335,10 +352,30 @@ jobs:
             --continue-on-collection-errors \
             -m "not integration and not chaos and not slow and not needs_fast_host"
 
+  # Include the coverage and JUnit outputs in the required PR result.
+  pr_python:
+    name: Pull request Python
+    if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/python-unit.yml
+
+  # A push needs one matrix for the union of CI paths and risk selections.
+  push_python:
+    name: Push Python
+    needs: changes
+    if: ${{ always() && github.event_name == 'push' && needs.changes.outputs.run_full_python == 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/python-unit.yml
+
+  # Keep the explicit risk-selection rehearsal independent of coverage uploads.
   full_python:
     name: Full Python matrix (${{ matrix.python-version }})
     needs: changes
-    if: ${{ always() && needs.changes.outputs.run_full_python == 'true' }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && needs.changes.outputs.run_full_python == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
@@ -673,6 +710,47 @@ jobs:
         run: npm test -- --runInBand
       - name: Audit production and development dependencies
         run: npm audit --include=dev --audit-level=high
+      # The SDK build and test tools need a later Node than the SDK itself, so
+      # they run above. Below, install and use only what a consumer gets.
+      - name: Use minimum Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "18.0.0"
+          package-manager-cache: false
+      - name: Install SDK runtime dependencies on minimum Node
+        if: ${{ matrix.package-directory == 'sdk' }}
+        # npm 8.6.0 from Node 18.0.0 cannot read the overrides in this lockfile.
+        # npm 9 is the last major version that runs on Node 18.0.0.
+        run: npx --yes npm@9.9.4 ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Use the built SDK on minimum Node
+        if: ${{ matrix.package-directory == 'sdk' }}
+        timeout-minutes: 5
+        run: |
+          node -e '
+            const assert = require("assert");
+            const sdk = require("./dist/index.js");
+            assert.equal(process.version, "v18.0.0");
+            assert(!require("fs").existsSync("node_modules/jest"));
+            const server = require("http").createServer((request, response) => {
+              response.setHeader("Connection", "close");
+              response.setHeader("Content-Type", "application/json");
+              response.end(JSON.stringify({ path: request.url }));
+            });
+            server.listen(0, "127.0.0.1", async () => {
+              const baseUrl = `http://127.0.0.1:${server.address().port}`;
+              for (const Client of [sdk.TokenPakControlClient, sdk.TokenPakHttpClient]) {
+                assert.equal((await new Client({ baseUrl }).health()).path, "/health");
+              }
+              server.close();
+              console.log("Both clients answered on", process.version);
+            });
+          '
+      - name: Verify package tooling on minimum Node
+        if: ${{ matrix.package-directory == 'packages/tokenpak-js' }}
+        run: |
+          npm ci --ignore-scripts --engine-strict --no-audit --no-fund
+          npm run build
+          npm test -- --runInBand
 
   workflow_release:
     name: Workflow and release self-tests
@@ -759,6 +837,8 @@ jobs:
       - trust_baseline
       - python_proxy
       - full_python
+      - pr_python
+      - push_python
       - integration_chaos
       - determinism_benchmarks
       - packaging_dependencies
@@ -813,7 +893,7 @@ jobs:
           SELECTED_PYTHON_PROXY: ${{ needs.changes.outputs.run_python_proxy }}
           RESULT_PYTHON_PROXY: ${{ needs.python_proxy.result }}
           SELECTED_FULL_PYTHON: ${{ needs.changes.outputs.run_full_python }}
-          RESULT_FULL_PYTHON: ${{ needs.full_python.result }}
+          RESULT_FULL_PYTHON: ${{ github.event_name == 'pull_request' && needs.pr_python.result || github.event_name == 'push' && needs.push_python.result || needs.full_python.result }}
           SELECTED_INTEGRATION_CHAOS: ${{ needs.changes.outputs.run_integration_chaos }}
           RESULT_INTEGRATION_CHAOS: ${{ needs.integration_chaos.result }}
           SELECTED_DETERMINISM_BENCHMARKS: ${{ needs.changes.outputs.run_determinism_benchmarks }}

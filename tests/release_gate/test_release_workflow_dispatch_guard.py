@@ -24,6 +24,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.ci._bash import workflow_bash
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _RELEASE_YML = _REPO_ROOT / ".github" / "workflows" / "release.yml"
 _SNAPSHOT = _REPO_ROOT / "tokenpak" / "_snapshots" / "workflow-steps.json"
@@ -50,6 +52,8 @@ def _run_site_sync_step(
     tmp_path: Path, *, token: str
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     """Execute the workflow shell with an inert fake ``gh`` executable."""
+    bash = workflow_bash()
+    assert bash
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     call_log = tmp_path / "gh-calls.bin"
@@ -62,6 +66,7 @@ def _run_site_sync_step(
         "  printf '%s\\0' \"$@\"\n"
         '} >> "$GH_CALL_LOG"\n',
         encoding="utf-8",
+        newline="\n",
     )
     fake_gh.chmod(0o755)
 
@@ -77,7 +82,7 @@ def _run_site_sync_step(
         }
     )
     result = subprocess.run(
-        ["bash", "-c", step["run"]],
+        [bash, "-c", step["run"]],
         cwd=tmp_path,
         env=env,
         text=True,

@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
+from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Iterable
 
@@ -45,6 +46,22 @@ JOB_NAMES = (
 
 DEFAULT_LARGE_DIFF_LINES = 500
 DEFAULT_LARGE_DIFF_FILES = 50
+
+# Preserve the CI workflow's unit selection when deduplicating push jobs.
+# The paths are checked against ci.yml. Only literal paths and /** are used.
+PUSH_UNIT_PATHS = (
+    "tokenpak/**",
+    "tests/**",
+    ".github/workflows/ci.yml",
+    ".github/workflows/python-unit.yml",
+    "pyproject.toml",
+    "docs/cli-reference.md",
+    "scripts/generate-cli-docs.py",
+    "scripts/ci_ruff.py",
+    "scripts/slim-install-smoke.sh",
+    ".importlinter",
+    "docs/import-debt-ledger.md",
+)
 
 
 @dataclass(frozen=True)
@@ -265,6 +282,8 @@ def classify_changes(
     base: str = "",
     head: str = "",
     force_full_conservative: bool = False,
+    pull_request: bool = False,
+    push: bool = False,
 ) -> dict[str, object]:
     """Build the stable classifier summary for a change set."""
 
@@ -321,6 +340,15 @@ def classify_changes(
 
     full_conservative = bool(reasons)
     selections = _job_selections(categories, full_conservative)
+    # Every proposed merge exercises the supported interpreters. On push,
+    # include both sides of renames and leave other selections unchanged.
+    if pull_request or (
+        push
+        and any(
+            fnmatchcase(path, pattern) for path in classified_paths for pattern in PUSH_UNIT_PATHS
+        )
+    ):
+        selections["full_python"] = True
     return {
         "schema": "tokenpak-ci-selection/v1",
         "classifier_ok": True,
@@ -490,6 +518,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--head", default="")
     parser.add_argument("--output-json", default="ci-selection.json")
     parser.add_argument("--github-output")
+    parser.add_argument("--pull-request", action="store_true", help="require the Python matrix")
+    parser.add_argument("--push", action="store_true", help="include CI unit paths in the matrix")
     parser.add_argument(
         "--large-diff-lines",
         type=int,
@@ -532,6 +562,8 @@ def main(argv: list[str] | None = None) -> int:
             base=args.base,
             head=args.head,
             force_full_conservative=args.force_full_conservative,
+            pull_request=args.pull_request,
+            push=args.push,
         )
     except Exception as exc:
         summary = conservative_error_summary(

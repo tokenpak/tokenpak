@@ -7,7 +7,7 @@ runners (noisy, no guaranteed capacity):
 * ``tests/benchmarks/test_load_100rps.py`` — sustained-throughput SLA targets
 
 They are intentionally excluded from the always-on correctness matrix
-(``.github/workflows/ci.yml`` runs ``pytest -m "... and not needs_fast_host"``)
+(``.github/workflows/python-unit.yml`` runs ``pytest -m "... and not needs_fast_host"``)
 and instead run + report in the dedicated "Performance Benchmarks" workflow
 (``.github/workflows/benchmarks.yml``: per-PR + nightly schedule).
 
@@ -46,7 +46,7 @@ def test_perf_sla_tests_are_quarantined(module_path):
     module = importlib.import_module(module_path)
     assert "needs_fast_host" in _module_marker_names(module), (
         f"{module_path} must carry the module-level `needs_fast_host` marker so "
-        f"the always-on CI matrix (.github/workflows/ci.yml) excludes its "
+        f"the always-on CI matrix (.github/workflows/python-unit.yml) excludes its "
         f"timing-sensitive perf/SLA assertions. Removing it re-introduces "
         f"shared-runner flakiness into unrelated PRs. Drop it only via a "
         f"deliberate CI-policy change (see .github/workflows/benchmarks.yml and "
