@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import tempfile
 import time
@@ -22,7 +23,7 @@ from bisect import bisect_right
 from datetime import datetime
 from itertools import accumulate, chain
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Iterator, Optional
 
 #: The entry in the reasons of a decision that has no handoff because of this check.
 OMITTED_REASON = "handoff_omitted_by_credential_check"
@@ -31,7 +32,10 @@ OMITTED_REASON = "handoff_omitted_by_credential_check"
 _PERSONAL = frozenset({"email", "phone"})
 _ESCAPE = re.compile(r"(?<!\\)\\{1,64}(?:u([0-9A-Fa-f]{4})|/)")
 
-_AUTOMATIC_NAME = re.compile(r"reroute_[0-9a-f]{64}\.pak\.json")  # As handoff_name makes it.
+_ASIDE = re.compile(r"\.[0-9a-f]{8}(?=\.pak\.json$)")  # What remove_unchanged puts into a name.
+_AUTOMATIC_NAME = re.compile(
+    r"reroute_[0-9a-f]{64}(\.[0-9a-f]{8})?\.pak\.json"
+)  # See handoff_name.
 _TEMPORARY = ".tpk-handoff-"
 _TEMPORARY_NAME = re.compile(rf"{re.escape(_TEMPORARY)}[a-z0-9_]{{8}}\.tmp")  # As mkstemp makes it.
 
@@ -116,10 +120,10 @@ def written_at(path: Path, content: Optional[bytes]) -> Optional[float]:
     record without text. The later one counts of the time in it and the time of the file.
     """
     try:
-        saved = json.loads(content or b"")
-        pak = saved["pak"]
-        if not _is_omission(saved):
-            if handoff_name(pak["reroute_metadata"]["source_session_id"]) != path.name:
+        pak = json.loads(content or b"")["pak"]
+        if not _is_omission(content or b"", pak["source"]["created_at"]):
+            name = handoff_name(pak["reroute_metadata"]["source_session_id"])
+            if name != _ASIDE.sub("", path.name):
                 return None
         when = datetime.fromisoformat(pak["source"]["created_at"].replace("Z", "+00:00"))
         return max(when.timestamp(), path.lstat().st_mtime) if when.tzinfo else None
@@ -139,11 +143,14 @@ def omission_record(*, live_request: bool) -> dict[str, Any]:
     }
 
 
-def _is_omission(saved: Mapping[str, Any]) -> bool:
-    """Whether a file has only what ``omission_record`` gives, with any time."""
-    made = {"created_at": saved["pak"]["source"]["created_at"]}
-    records = ({**omission_record(live_request=live), "source": made} for live in (False, True))
-    return any(saved == {"pak": record, "seed_prompt": ""} for record in records)
+def _is_omission(content: bytes, created_at: Any) -> bool:
+    """Whether a file has exactly the text that ``omission_record`` gives, with this time."""
+    for live in (False, True):
+        record = {**omission_record(live_request=live), "source": {"created_at": created_at}}
+        text = json.dumps({"pak": record, "seed_prompt": ""}, indent=2)
+        if content.replace(b"\r\n", b"\n") == text.encode():  # 1.38.0 wrote both on Windows.
+            return True
+    return False
 
 
 def saved_bytes(path: Path) -> Optional[bytes]:
@@ -158,32 +165,37 @@ def saved_bytes(path: Path) -> Optional[bytes]:
 
 
 def remove_unchanged(path: Path, before: Optional[bytes]) -> bool:
-    """Remove *path* if it still has the content *before*. Another process can be faster."""
+    """Remove *path* if it still has the content *before*. Another process can be faster.
+
+    It is read again under another name, so what a writer puts there meanwhile stays. If the
+    process stops in between, the file is still a saved handoff, and the next cleanup sees it.
+    """
     if before is None or saved_bytes(path) != before:
         return False
+    name = _ASIDE.sub("", path.name).removesuffix(".pak.json")
+    aside = path.with_name(f"{name}.{secrets.token_hex(4)}.pak.json")
     try:
-        path.unlink(missing_ok=True)
+        os.rename(path, aside)
+    except FileNotFoundError:
+        return True
     except (OSError, ValueError):
         return False
-    return True
-
-
-@contextlib.contextmanager
-def handoffs_locked(folder: Path) -> Iterator[bool]:
-    """Whether this process alone writes and deletes the automatic handoffs in *folder* now.
-
-    A writer goes on without the lock, as before 1.42. ``tokenpak cleanup`` then deletes nothing.
-    The empty file of the lock stays in *folder*, which only the owner can read on POSIX.
-    """
-    from tokenpak.core.atomic_config_io import locked
-
-    with contextlib.ExitStack() as stack:
-        held = False
-        with contextlib.suppress(OSError, ValueError):
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-            stack.enter_context(locked(folder / "handoffs", timeout=1.0, state_dir=folder))
-            held = True
-        yield held
+    if saved_bytes(aside) == before:
+        with contextlib.suppress(OSError):
+            aside.unlink()
+            return True
+    try:  # Back, but not over a file that is newer still: both calls refuse that.
+        if os.name == "nt":
+            os.rename(aside, path)
+        else:
+            os.link(aside, path)
+    except FileExistsError:
+        pass
+    except OSError:
+        return False  # It keeps the other name.
+    with contextlib.suppress(OSError):
+        aside.unlink(missing_ok=True)
+    return False
 
 
 def _load(path: Path) -> dict[str, Any]:
