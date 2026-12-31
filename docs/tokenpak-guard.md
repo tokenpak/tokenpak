@@ -243,7 +243,8 @@ is used, and the response carries `reason=limit_unmeasurable`. This includes
 spend that could not be recorded: a session cap or a rolling cap that you set
 then refuses the next request until the proxy has written every such row. A
 stream that the provider breaks off records no cost, so a cap does not count it. The rolling caps
-answer with `cap_dimension=rolling_cap_unmeasurable`. In most cases the usage
+answer with `cap_dimension=rolling_cap_unmeasurable`. When the guard cannot start, a message
+with `estimate` or `cancel` is not sent either. In most cases the usage
 database (`monitor.db`) is the cause; the message and the proxy log name it:
 
 | Cause | What to do |
@@ -354,6 +355,13 @@ Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the firs
 | `reason` | `"text"` | Annotation written to the audit log. |
 
 Mid-sentence `[TPK: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
+
+Claude Code puts words of its own around what you type when you refuse a tool call, and around a
+message that you send while it works. There `max`, `estimate`, `cancel` and a plain `no` at the
+start of your words count, in each of these messages. When you send an `estimate` and a `cancel` and
+then more text, nothing is sent and the hold ends. A `max` there approves nothing. It only lowers
+what you approve in your other messages. An approval (`allow`, `bypass`, `yes`) and `reroute=skip`
+do not count: send them as a message of their own.
 
 Unknown directives are gracefully ignored (warning row in the audit log) so future TokenPak Protocol revisions remain backwards-compatible.
 

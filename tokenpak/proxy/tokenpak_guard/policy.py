@@ -1282,13 +1282,15 @@ def decide(
                     or (priced and cost_without <= _micros(tip.max_cost_usd))
                 ),
             )
-        context_scope = not tip.limit_only
+        context_scope = tip.bypass or not tip.limit_only
 
     request_soft_approved = request_soft_approved or (
         tip is not None
         and context_scope
         and tip.allow_scope not in ("15m", "session")
-        and not (tip.bypass and tip.max_cost_usd is None and tip.max_tokens is None)
+        and not (
+            tip.bypass and (tip.limit_only or (tip.max_cost_usd is None and tip.max_tokens is None))
+        )
     )
 
     # 4. Context-window-% soft block (canonical). An operator can set it above

@@ -448,12 +448,18 @@ def cancelled(pending: PendingRequest | None) -> bytes:
     return _json_output.dumps(payload).encode()
 
 
-def reprompt(pending: PendingRequest) -> bytes:
+def reprompt(pending: PendingRequest, *, not_approved: bool = False) -> bytes:
     """Ambiguous reply — re-prompt user."""
+    unread = "Could not parse approval intent.\n"
+    if not_approved:
+        unread = (
+            "An approval at a refused tool call, or while the agent works, does not count. "
+            "Send it as a message of its own.\n"
+        )
     payload = {
         "error": {
             "type": ERR_REPROMPT,
-            "message": "Could not parse approval intent.\n"
+            "message": f"{unread}"
             "Reply 'yes' to send the held request once.\n"
             "Reply 'no' to cancel it.\n"
             "If you changed the question, cancel first and send it again.",

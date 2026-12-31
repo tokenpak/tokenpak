@@ -276,8 +276,8 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
 def _unchecked_outcome(exc: Exception, headers: Any, body: bytes) -> "GuardOutcome | None":
     """The refusal of a request whose guard check could not start, or None to go on.
 
-    A request goes on only when the user set no limit that applies to it, in the
-    config or in its own directive.
+    A request goes on only when the user set no limit that applies to it, and no
+    text of its turn has a directive that limits, asks or stops something.
     """
     from .policy import load_config
 
@@ -288,21 +288,25 @@ def _unchecked_outcome(exc: Exception, headers: Any, body: bytes) -> "GuardOutco
     if not cfg.enabled:
         return None
     tip = None
+    stops = False
     try:
+        from ._transition import limits_of, read_turn, stricter
         from .orchestrator import _agent
         from .tip_header import parse_and_strip_tip_header
 
         tagged = bool(_agent({str(k): str(v) for k, v in dict(headers).items()}))
-        tip, _ = parse_and_strip_tip_header(body)
-        own_limit = tip is not None and (
-            tip.max_cost_usd is not None or tip.max_tokens is not None or tip.estimate_only
-        )
+        tips = [parse_and_strip_tip_header(body)[0], *(part.tip for part in read_turn(body).parts)]
+        limited = [one for one in tips if limits_of(one, estimate=True)]
+        stopping = [one for one in tips if stricter(one)]
+        tip = (limited or stopping or tips)[0]
+        own_limit, stops = bool(limited), bool(stopping)
     except Exception:
         # The fault is in the guard itself. A directive in the text can be a limit.
         tagged, own_limit = True, bool(_DIRECTIVE_TAG.search(body))
-    if not own_limit and not cfg.has_user_limit(tagged=tagged):
+    own_limit = own_limit or cfg.has_user_limit(tagged=tagged)
+    if not own_limit and not stops:
         return None
-    outcome = _unmeasured_outcome("the limits that you set", exc)
+    outcome = _unmeasured_outcome("the limits that you set" if own_limit else "what to cancel", exc)
     try:
         from .audit import write_audit
 

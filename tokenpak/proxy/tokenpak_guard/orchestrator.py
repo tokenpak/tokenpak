@@ -46,12 +46,22 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Optional
 
 from tokenpak import _json_output
 from tokenpak.proxy.safe_log import log_safely
 
-from ._transition import limits_of, newest_item, read_turn, strip_turn, with_limits
+from ._transition import (
+    as_typed,
+    limits_of,
+    newest_item,
+    newest_stop,
+    read_turn,
+    stricter,
+    strip_turn,
+    with_limits,
+)
 from .approvals import (
     THREAD_HEADER,
     ContextApprovals,
@@ -184,11 +194,11 @@ def _held_response(pending: PendingRequest) -> GuardOutcome:
     )
 
 
-def _ask_again(pending: PendingRequest) -> GuardOutcome:
+def _ask_again(pending: PendingRequest, not_approved: bool = False) -> GuardOutcome:
     """The answer to a text that says neither yes nor no to the hold."""
     return GuardOutcome(
         kind="reprompt",
-        response_body=build_reprompt(pending),
+        response_body=build_reprompt(pending, not_approved=not_approved),
         http_status=402,
         pending_id=pending.pending_id,
         audit_event="reprompt",
@@ -388,6 +398,8 @@ class _Reply:
     #: The holds that asked the last earlier question of the turn, if there is one.
     asked_by: dict[str, bool]
     uncertain: bool
+    #: An approval at a refused tool call, or while the client works, does not count.
+    not_approved: bool
 
 
 #: Reasons of ``PendingStore._cancel_hold`` for a hold that it did stop.
@@ -472,6 +484,7 @@ def _inbound_hold(
     # The limits and estimates in the text of a subagent count too.
     turn = read_turn(body)
     parts = turn.parts
+    plain = as_typed(body, turn)
     question_key = ""
     if session_id and (turn.keys or turn.conversation):
         # Without a text of the user, only the conversation tells a reply from another one.
@@ -491,11 +504,15 @@ def _inbound_hold(
     last = max((n for n, part in enumerate(parts) if part.text is not None), default=len(parts) - 1)
     # With only a file behind it, it is the question again and not a reply to it.
     answered = any(part.text is not None for part in parts[count:]) if count else False
-    # A directive alone changes no identity, so a stop can sit at the end of a match.
+    # An ordinary directive alone changes no identity, so a stop can sit at the end of a match.
     asked_to = count
     while asked_to > 1 and turn.keys[asked_to - 2] == turn.keys[count - 1]:
         asked_to -= 1
     stopped = any(part.withdraws for part in parts[asked_to:last]) if count else False
+    # When one of the texts behind the last question stands in words of the client and
+    # counts, each of them counts, also one between two others. That is only stricter.
+    newer = parts[min(asked_to, last) :]
+    strict = turn.newest and any(part.counts for part in newer)
     # The first block behind the last question, when it is in the last message.
     history = 0
     if answered and parts[count].message == parts[count - 1].message == parts[-1].message:
@@ -503,29 +520,62 @@ def _inbound_hold(
     resent = hold is not None and approvals.reply_used(key, _question(hold, body))
     reply_at = 0
     if hold is not None and not resent:
-        reply_at = reply_start(body, hold._expired_question or hold.raw_request_blob)
+        reply_at = reply_start(plain, hold._expired_question or hold.raw_request_blob)
         if not reply_at and hold.pending_id in asked_by:
             reply_at = history
-    tip, stripped, tip_at = _strip_inbound(body, hold, reply_at)
+    tip, stripped, tip_at = _strip_inbound(plain, hold, reply_at)
     said = parts[last].tip if parts and turn.newest else None  # What the newest text says.
     asks = said is not None and said.estimate_only
+    if asks and parts[last].framed:
+        # An estimate in words of the client takes away no cancel that counts without it.
+        ordinary, _, _ = _strip_inbound(body, hold, reply_at)
+        asks = ordinary is None or not ordinary.cancel
+    # The reader sees only the last message. With no words of the user in it, a "no" or a cancel
+    # in the newest text in front of it still counts. An approval there does not.
+    unseen = turn.newest and bool(parts) and parts[last].withdraws and not has_human_text(plain)
+    # The first text of the newest message, the other one that ``_strip_inbound`` reads.
+    front = next(
+        (
+            n
+            for n, part in enumerate(parts)
+            if part.message == parts[-1].message and part.text is not None
+        ),
+        len(parts) - 1,
+    )
+    if plain is not body and tip is not None:
+        if tip.cancel or parts[last if tip_at else front].framed:
+            tip = stricter(tip)  # What stands in words of the client approves nothing.
+    stop = None
+    if strict and not asks:
+        stop = newest_stop(newer, tip)
+    if stop is not None:
+        tip = with_limits(stop, limits_of(tip))
     if asks:
         tip = with_limits(said, limits_of(tip))  # It wins over everything in front of it.
+    elif unseen and tip is None and said is not None and said.cancel:
+        tip, stripped = said, strip_turn(body, turn)
     if tip is not None and tip.estimate_only:
         # It asks for a number, so it stops and approves nothing. Its limits still count.
         tip = replace(_without_approval(tip), cancel=False)
-    if hold is None and not subagent and _approves(tip, parse_intent(stripped)):
+    intent = parse_intent(stripped, tip_at)
+    if intent == Intent.POSITIVE and plain is not body:
+        # What stands in a text of the client only limits or stops. So a reply approves only
+        # when it also does with the words of the client around that text.
+        _, sent, sent_at = _strip_inbound(body, hold, reply_at)
+        intent = parse_intent(sent, sent_at)
+    if hold is None and not subagent and _approves(tip, intent):
         hold = store.earlier_hold(session_id, headers)
 
     active = hold is not None and hold.expires_at > time.time()
-    intent = parse_intent(stripped, tip_at)
     if tip is not None and tip.estimate_only and intent == Intent.NEGATIVE:
         intent = Intent.AMBIGUOUS
     if active and not asks and parse_intent(stripped, 1) == Intent.NEGATIVE:
         intent = Intent.NEGATIVE
+    if unseen or strict and not asks and any(part.withdraws for part in newer):
+        intent = Intent.NEGATIVE
     if hold is None and not subagent and intent == Intent.NEGATIVE:
         hold = store.latest_hold(session_id, model=model, headers=_unscoped(headers))
-    typed = has_human_text(stripped)
+    typed = intent == Intent.NEGATIVE or has_human_text(stripped)
     if intent == Intent.NEGATIVE and tip is not None and not tip.cancel:
         tip = limits_of(tip, estimate=True)  # A "no" with an approval approves nothing.
     if not turn.newest:
@@ -536,15 +586,12 @@ def _inbound_hold(
     limits = None
     if count:
         own = last
-        if not tip_at and not (tip is not None and tip.cancel and parts[last].withdraws):
-            own = next(
-                (
-                    n
-                    for n, part in enumerate(parts)
-                    if part.message == parts[-1].message and part.text is not None
-                ),
-                len(parts) - 1,
-            )
+        if (
+            stop is None
+            and not tip_at
+            and not (tip is not None and tip.cancel and parts[last].withdraws)
+        ):
+            own = front
         if own < count and tip is not None and answered:
             # In front of the question of the open hold it is new, or it was refused.
             # When two holds have that question, it is for neither of them. A hold that
@@ -574,16 +621,16 @@ def _inbound_hold(
         for number, part in enumerate(parts[first:], first):
             # An earlier approval of the question had its limit for itself only.
             earlier = answers and approves and part.approves and number < last
-            if number != own and not earlier:
+            if (number != own or plain is not body) and not earlier:
                 limits = with_limits(limits, limits_of(part.tip, estimate=number == last))
-        tip = with_limits(tip, limits)
+        tip = with_limits(tip, limits, framed=plain is not body)
         stripped = strip_turn(body, turn)
-    elif subagent and turn.newest:
+    elif subagent and turn.newest or plain is not body:
         # It has no question that tells an old text from a new one, so each limit counts.
         for number, part in enumerate(parts):
             limits = with_limits(limits, limits_of(part.tip, estimate=number == last))
-        if limits is not None:
-            tip = with_limits(tip, limits)
+        if limits is not None or plain is not body:
+            tip = with_limits(tip, limits, framed=plain is not body)
             stripped = strip_turn(body, turn)
     elif (limits := limits_of(said, estimate=True)) is not None:
         # The newest text always limits the request, whichever text the directive is from
@@ -635,6 +682,7 @@ def _inbound_hold(
         question_key=question_key,
         asked_by=asked_by,
         uncertain=uncertain,
+        not_approved=turn.newest and any(part.not_approved for part in newer),
     )
 
 
@@ -1277,7 +1325,7 @@ def _resolve_inbound(
         write()
     else:
         later.append(write)
-    return InboundGuardResult(outcome=_ask_again(hold))
+    return InboundGuardResult(outcome=_ask_again(hold, reply.not_approved))
 
 
 def _final_without_directives(
@@ -1295,18 +1343,21 @@ def _final_without_directives(
         return final_body
     left = [part.tip for part in read_turn(handed).parts if part.tip is not None]
 
-    def copies(body: bytes, tip: TIPDirective) -> int:
-        raw = json.dumps(tip.raw.strip())[1:-1].lower()
-        return body.decode("utf-8", errors="replace").lower().count(raw)
+    def spelled(body: bytes) -> str:
+        """The request as JSON output spells it, with both of two equal keys."""
+        text = body.decode("utf-8", errors="replace")
+        return json.dumps(json.loads(text, object_pairs_hook=lambda own: [*chain(*own)])).lower()
 
     try:
         json.dumps(json.loads(final_body), allow_nan=False)
+        kept, found = spelled(clean), spelled(final_body)
     except ValueError:
         return None
     for tip in tips:
-        if copies(final_body, tip) > copies(clean, tip):
+        raw = json.dumps(tip.raw.strip())[1:-1].lower()
+        if found.count(raw) > kept.count(raw):
             stripped = _strip_expected_merged_directive(final_body, tip) if tip in left else None
-            if stripped is None or copies(stripped, tip) > copies(clean, tip):
+            if stripped is None or (found := spelled(stripped)).count(raw) > kept.count(raw):
                 return None
             final_body = stripped
     return final_body

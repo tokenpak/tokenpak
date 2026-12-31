@@ -7,6 +7,8 @@ import copy
 import json
 from typing import Any, Dict, Mapping, Optional
 
+from tokenpak.proxy.tool_schema_registry import _not_json, _same_value
+
 from .base import FormatAdapter
 from .canonical import CanonicalRequest
 
@@ -99,9 +101,15 @@ class AnthropicAdapter(FormatAdapter):
             can_mark = bool(allow_cache_markers)
         # Reject ambiguous duplicate JSON keys before normalization/injection
         # so an earlier duplicate `system` block carrying caller cache markers
-        # can never be silently dropped or replaced.
+        # can never be silently dropped or replaced. A number that would get
+        # another value also leaves the request as it came.
         try:
-            parsed_strict = json.loads(body, object_pairs_hook=_reject_duplicate_keys)
+            parsed_strict = json.loads(
+                body,
+                object_pairs_hook=_reject_duplicate_keys,
+                parse_float=_same_value,
+                parse_constant=_not_json,
+            )
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
             return body
         if not isinstance(parsed_strict, dict):

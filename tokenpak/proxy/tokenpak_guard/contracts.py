@@ -169,7 +169,7 @@ class TIPDirective:
 
     raw: str = ""
     bare: bool = False  # the user typed nothing behind it
-    limit_only: bool = False  # it approves nothing here, but its limits still count
+    limit_only: bool = False  # its limits approve nothing here, but they still count
     allow_scope: Optional[Literal["once", "15m", "session"]] = None
     bypass: bool = False
     max_cost_usd: Optional[float] = None

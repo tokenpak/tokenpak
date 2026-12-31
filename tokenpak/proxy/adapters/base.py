@@ -6,6 +6,8 @@ import json
 from abc import ABC, abstractmethod
 from typing import Any, Callable, FrozenSet, Mapping, Optional, Tuple
 
+from tokenpak.proxy.tool_schema_registry import numbers_would_change
+
 from .canonical import CanonicalRequest
 
 TokenCounter = Callable[[str], int]
@@ -102,6 +104,8 @@ class FormatAdapter(ABC):
         return last_user
 
     def inject_system_context(self, body: bytes, injection_text: str) -> bytes:
+        if numbers_would_change(body):
+            return body
         canonical = self.normalize(body)
         system = canonical.system
 

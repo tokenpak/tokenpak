@@ -6,6 +6,8 @@ import copy
 import json
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional
 
+from tokenpak.proxy.tool_schema_registry import _not_json, _same_value
+
 from .base import FormatAdapter
 from .canonical import CanonicalRequest
 
@@ -136,11 +138,16 @@ class GoogleGenerativeAIAdapter(FormatAdapter):
         Preserves every other field in the Gemini request verbatim — unlike
         ``normalize`` + ``denormalize``, this never adds ``stream`` or
         ``model`` keys that ``generativelanguage.googleapis.com`` rejects.
+        A request with a number that would get another value stays as it came.
         """
         if not injection_text:
             return body
         try:
-            data = json.loads(body)
+            data = json.loads(
+                body,
+                parse_float=_same_value,
+                parse_constant=_not_json,
+            )
         except (ValueError, UnicodeDecodeError):
             return body
         if not isinstance(data, dict):
