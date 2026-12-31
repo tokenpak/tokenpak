@@ -7,12 +7,14 @@ merge. The historical error list is computed on demand, never checked in.
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import tokenize
 from collections import Counter
 from pathlib import Path
 
@@ -60,6 +62,26 @@ def location(name: str, line: int) -> str:
     if not re.fullmatch(r"tokenpak/[\w./-]+\.py", name, re.ASCII):
         return "package file"
     return f"{name}:{line}"
+
+
+def first_lines(source: bytes) -> dict[int, int]:
+    """The line that coverage reports for each line of a statement or header.
+
+    Coverage names code that spans several lines by its first line alone.
+    """
+    result: dict[int, int] = {}
+    layout = {tokenize.COMMENT, tokenize.DEDENT, tokenize.INDENT, tokenize.NL}
+    first = 0
+    for token in tokenize.tokenize(io.BytesIO(source).readline):
+        if token.type == tokenize.ENCODING:
+            if token.string != "utf-8":  # Another codec can hide a line end from Git
+                raise ValueError("Unsupported source encoding")
+        elif token.type == tokenize.NEWLINE:
+            result.update(dict.fromkeys(range(first, token.end[0] + 1), first))
+            first = 0
+        elif not first and token.type not in layout:
+            first = token.start[0]
+    return result
 
 
 def type_only(statement: ast.stmt) -> bool:
@@ -165,6 +187,8 @@ def check_coverage(changes: Changes, report: Path) -> bool:
         source = git("cat-file", "blob", f"HEAD:{path}")
         if b"\r" in source.replace(b"\r\n", b""):
             raise ValueError("Git and Python count these lines differently")
+        first = first_lines(source)
+        lines = lines | {first.get(line, line) for line in lines}
         measured += len(lines & (executed | missing))
         flagged = lines & (missing | excluded)
         if flagged:
@@ -249,6 +273,7 @@ def main() -> int:
         TypeError,
         ValueError,
         subprocess.SubprocessError,
+        tokenize.TokenError,
     ):
         print("::error::Cannot verify the merge, type checker or coverage report.", file=sys.stderr)
         return 1

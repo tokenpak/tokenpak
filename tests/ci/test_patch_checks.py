@@ -167,26 +167,8 @@ def test_only_a_proven_type_checking_block_needs_no_run(source, expected):
     assert gates.type_checking_lines(source.replace("\n", "\r\n").encode()) == expected
 
 
-@pytest.mark.parametrize(
-    "tail,line",
-    [
-        ("else:\n    B = None  # pragma: no cover\n", 6),
-        ("if not TYPE_CHECKING:  # pragma: no cover\n    import json\n", 5),
-        ("if len(STATE) > 1:\n    pass\nelif TYPE_CHECKING:\n    import json\n", 8),
-        ("def f():  # pragma: no cover\n    return 1\n", 6),
-        ("if STATE:\n    STATE.clear()\n", 6),
-    ],
-    ids=["else", "inverted", "elif", "pragma", "missing"],
-)
-def test_a_real_report_exempts_the_block_and_nothing_else(monkeypatch, tmp_path, tail, line):
-    # Use the coverage tool itself. Its own exclusions are what the gate must judge.
-    pytest.importorskip("coverage")
-    source = STANDARD + "STATE = []\nif TYPE_CHECKING:\n    from a import B\n"
-    if tail.startswith("else"):
-        source = source.replace("STATE = []\n", "") + tail
-        line -= 1
-    else:
-        source += tail
+def measure(monkeypatch, tmp_path, source):
+    """Run the source as a package file and keep the report of the coverage tool."""
     module = tmp_path / NAME
     module.parent.mkdir()
     module.write_bytes(source.encode())
@@ -207,9 +189,70 @@ def test_a_real_report_exempts_the_block_and_nothing_else(monkeypatch, tmp_path,
         return source.encode()
 
     monkeypatch.setattr(gates, "git", blob)
+    return report
+
+
+@pytest.mark.parametrize(
+    "tail,line",
+    [
+        ("else:\n    B = None  # pragma: no cover\n", 6),
+        ("if not TYPE_CHECKING:  # pragma: no cover\n    import json\n", 5),
+        ("if len(STATE) > 1:\n    pass\nelif TYPE_CHECKING:\n    import json\n", 8),
+        ("def f():  # pragma: no cover\n    return 1\n", 6),
+        ("if STATE:\n    STATE.clear()\n", 6),
+    ],
+    ids=["else", "inverted", "elif", "pragma", "missing"],
+)
+def test_a_real_report_exempts_the_block_and_nothing_else(monkeypatch, tmp_path, tail, line):
+    # Use the coverage tool itself. Its own exclusions are what the gate must judge.
+    pytest.importorskip("coverage")
+    source = STANDARD + "STATE = []\nif TYPE_CHECKING:\n    from a import B\n"
+    if tail.startswith("else"):
+        source = source.replace("STATE = []\n", "") + tail
+        line -= 1
+    else:
+        source += tail
+    report = measure(monkeypatch, tmp_path, source)
     block = source.splitlines().index("if TYPE_CHECKING:") + 1
     assert gates.check_coverage({NAME: {block, block + 1}}, report)
     assert not gates.check_coverage({NAME: {line}}, report)
+
+
+@pytest.mark.parametrize(
+    "source,line,passes",
+    [
+        ("def f():\n    return dict(\n        a=1,\n    )\n", 3, False),
+        ("def f():\n    return dict(\n        a=1,  # pragma: no cover\n    )\n", 3, False),
+        ("def f():\n    return dict(\n        a=1,\n    )\n\n\nf()\n", 3, True),
+        ("def f(\n    a=1,\n):\n    return a\n", 2, True),
+        ("def f(a):\n    if (\n        a\n        or 1\n    ):\n        return a\n", 4, False),
+        (
+            "def f():\n    try:\n        g()\n    except (\n        OSError,\n    ):\n        pass\n",
+            5,
+            False,
+        ),
+        ("def f():\n    @g(\n        1,\n    )\n    def h():\n        pass\n", 3, False),
+        (
+            "def f(a):\n    match a:\n        case (\n            1\n            | 2\n        ):\n            pass\n",
+            5,
+            False,
+        ),
+        ('def f():\n    return """\n    text\n    """\n', 3, False),
+    ],
+    ids=["unrun", "excluded", "run", "signature", "if", "except", "decorator", "case", "string"],
+)
+def test_every_line_of_a_statement_counts(monkeypatch, tmp_path, source, line, passes):
+    # Coverage names a statement by its first line. A change can be on any other line.
+    pytest.importorskip("coverage")
+    report = measure(monkeypatch, tmp_path, source)
+    assert gates.check_coverage({NAME: {line}}, report) is passes
+
+
+def test_an_encoding_that_can_hide_a_line_end_holds_the_gate():
+    assert gates.first_lines(b"# coding: utf-8\nf(\n    1,\n)\n") == {2: 2, 3: 2, 4: 2}
+    assert gates.first_lines(b"\xef\xbb\xbff(\n    1)\n") == {1: 1, 2: 1}
+    with pytest.raises(ValueError, match="encoding"):
+        gates.first_lines(b"# coding: utf-7\nx = 1  # +AAo-run()\n")
 
 
 def test_line_ends_that_git_does_not_count_hold_the_gate(monkeypatch, tmp_path):
