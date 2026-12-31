@@ -4,6 +4,7 @@ that must not be published, says only where it is, and stops when it cannot chec
 """
 
 import io
+import json
 import shutil
 import sys
 import tarfile
@@ -13,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from scripts.release_gate import check_release_files as check
-from scripts.release_gate.public_safety_scan import scan_text
+from scripts.release_gate import public_safety_scan as safety
 
 INFO = "tokenpak-1.0.0.dist-info"
 SOURCE = "tokenpak-1.0.0"
@@ -128,6 +129,7 @@ def test_expected_files_pass(tmp_path, capsys) -> None:
             "team.md:2: e-mail",
         ),
         ("tokenpak/team.md", f"{PERSON}@corp-one.co.uk\n".encode(), "team.md:1: e-mail"),
+        ("tokenpak/team.py", f'BY = "{PERSON}@corp-one.pt"\n'.encode(), "team.py:1: e-mail"),
         ("tokenpak/key.py", b"a\nb\nleaked-marker\n", "key.py:3: key: marker"),
     ],
 )
@@ -230,6 +232,7 @@ def test_files_that_cannot_be_checked_stop_the_release(tmp_path, capsys, change)
         STAND_IN + "raise SystemExit(1)",
         STAND_IN.replace("json.dumps(found)", "''"),
         STAND_IN.replace("json.dumps(found)", "'null'"),
+        STAND_IN.replace("json.dumps(found)", "'{}'"),
         STAND_IN.replace("json.dumps(found)", "'[{}]'"),
     ],
 )
@@ -253,10 +256,145 @@ def test_gitleaks_reads_each_file_of_the_archives(tmp_path, capsys) -> None:
     assert value not in output
 
 
-@pytest.mark.parametrize("separator", ["\\", "\\\\", "/"])
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="needs gitleaks")
+def test_gitleaks_reports_a_clean_package_as_clean(tmp_path, capsys) -> None:
+    """With the real program: its report without a finding is a list, and it is read as one."""
+    assert check.main([str(_dist(tmp_path))]) == 0
+    assert "no finding" in capsys.readouterr().out
+
+
+def _has_address(text: str) -> bool:
+    findings, _ = check.check_entries([("wheel", "tokenpak/x.py", text.encode())])
+    assert findings in ([], [("wheel", "tokenpak/x.py", 1, "e-mail address")])
+    return bool(findings)
+
+
 @pytest.mark.parametrize(
-    ("name", "found"), [("jroe", True), ("user", False), ("<user>", False), ("%USERNAME%", False)]
+    "domain",
+    ["corp-one.pt", "corp.fm", "corp.xyz", "corp.technology", "corp.museum", "163.com"]
+    + ["mail.eu.corp.pt", "CORP.PT", "m\u00fcnchen.de", "corp.xn--p1ai", "corp.local"]
+    # Almost an exception, but not one.
+    + ["my-example.com", "example.com.pt", "example.pt", "tokenpak.ai", "tokenpak.ai.pt"]
+    + ["2x.corp.pt", "2x.png.corp.pt", "v1.corp.pt", "1.0.corp.pt"],
 )
-def test_the_path_scan_knows_windows(separator, name, found) -> None:
-    text = separator.join(["see C:", "Users", name, "project"])
-    assert bool(scan_text("tokenpak/x.py", text)) is found
+def test_an_address_at_any_domain_is_found(domain) -> None:
+    address = f"{PERSON}@{domain}"
+    for text in (
+        "{}",
+        '"{}"',
+        "<{}>",
+        "mailto:{}?subject=x",
+        "Ask {}.",
+        "({}),",
+        "a;{}|b",
+        "\\t{}",
+    ):
+        assert _has_address(text.format(address)), text
+    assert _has_address(f"{PERSON}+x@{domain}") and _has_address(f"?to={PERSON}%40{domain}")
+    # An exception in the same line does not hide it.
+    assert _has_address(f"{ALLOWED[0]} {address}") and _has_address(f"{address},{ALLOWED[1]}")
+
+
+def test_only_the_whole_address_of_the_project_is_an_exception() -> None:
+    for name in (f"{PERSON}.hello", "xhello", "hello+x"):
+        assert _has_address(f"{name}@tokenpak.ai")
+    assert _has_address("git" + "@corp.pt")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [*ALLOWED, *(f'("{address}").' for address in ALLOWED)]
+    + ["you" + "@mail.example.org", "you" + "@corp.test", "ssh://git" + "@corp.pt/project"]
+    + [f"icon@{name}" for name in ("2x.png", "1.5x-dark.min.svg", "3x.jpeg")]
+    + [f"tool@{version}" for version in ("1.0.0-beta.rc.1", "v2.1.0+build.x", "3.12", "4.4.0/a.js")]
+    + ["@app.route", "+@pytest.fixture", "'\\n@property.setter'", "x = 1; @app.get", "a@b", "a@b.c"]
+    + [
+        "swagger-ui-dist@5/swagger-ui.css",
+        "BLOCK_ID" + "@vN.tpkb",
+        "{name}@{host}.com",
+        "@@ -1 +1 @@",
+    ],
+)
+def test_no_address_of_a_person(text) -> None:
+    assert not _has_address(text)
+
+
+HOME, USERS = "home", "Users"
+ROOTS = [
+    f"/{HOME}/",
+    f"/{USERS}/",
+    f"//{HOME}//",
+    "/mnt/c" + f"/{USERS}/",
+    f"\\/{HOME}\\/",
+    f"c:/{USERS.lower()}/",
+]
+ROOTS += [
+    "\\".join(["C:", USERS, ""]),
+    "\\\\".join(["C:", USERS, ""]),
+    "\\" * 2 + f"host\\{USERS}\\",
+]
+ROOTS += [("\\" * 4).join(["D:", USERS, ""])]
+AFTER = [
+    "",
+    '"',
+    "'",
+    "`",
+    ",",
+    ";",
+    ":",
+    ".",
+    "]",
+    ")",
+    "}",
+    ">",
+    "|",
+    " x",
+    "/x",
+    "\\x",
+    '\\"',
+    "\t",
+]
+
+
+@pytest.mark.parametrize("root", ROOTS)
+def test_a_private_home_folder_is_found(root) -> None:
+    names = [
+        "jroe",
+        "jane.roe",
+        "j",
+        "j\u00fcrgen",
+        "_jroe",
+        "user1",
+        "user.roe",
+        "alice-roe",
+        "foobar",
+    ]
+    for text in [f'HOME = "{root}{name}{after}' for name in names for after in AFTER]:
+        assert safety.scan_text("tokenpak/x.py", text), text
+
+
+@pytest.mark.parametrize("root", ROOTS)
+def test_a_neutral_home_folder_is_none(root) -> None:
+    names = ["user", "you", "me", "Alice", "foo", "O'Neil", "runner", "tmp", "Public"]
+    for text in [f'HOME = "{root}{name}{after}' for name in names for after in AFTER]:
+        assert not safety.scan_text("tokenpak/x.py", text), text
+    for name in ("<user>", "{name}", "$USER", "%USERNAME%", "...", "*", "(.+)", "[^/]+", '"'):
+        assert not safety.scan_text("tokenpak/x.py", f"{root}{name}/x"), name
+
+
+@pytest.mark.parametrize("root", [ROOTS[0], ROOTS[1], ROOTS[6]])
+def test_a_private_home_folder_in_json_is_found(root) -> None:
+    text = json.dumps({"home": f"{root}jroe"})
+    assert safety.scan_text("tokenpak/x.json", text)
+    assert safety.scan_text("tokenpak/x.json", json.dumps({"inner": text}))
+
+
+@pytest.mark.parametrize("archive", ["wheel", "source"])
+@pytest.mark.parametrize("root", [ROOTS[0], ROOTS[1], ROOTS[6]])
+def test_a_private_home_folder_stops_the_release(tmp_path, capsys, archive, root) -> None:
+    place = "tokenpak/x.py" if archive == "wheel" else f"{SOURCE}/tokenpak/x.py"
+    dist = _dist(tmp_path, **{archive: {place: f'A = 1\nHOME = r"{root}jroe"\n'.encode()}})
+    assert safety.main(["--dist", str(dist), "--profile", "release"]) == 1
+    output = capsys.readouterr().out
+    assert "tokenpak/x.py,line=2::public-safety[private-path]" in output
+    assert "jroe" not in output

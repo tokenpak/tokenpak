@@ -53,13 +53,24 @@ REFUSED = re.compile(
     r")"
 )
 
-# An address at a public domain. Addresses of the project, of Git remotes and at
-# the domains that are reserved for examples are not addresses of a person.
+# An address at any domain. A decorator is none: nothing stands before its @, or only
+# the letter of an escape such as \n, which is why a name does not start after a backslash.
 MAIL = re.compile(
-    r"(?i)[a-z0-9_%+-][a-z0-9._%+-]*(?<!\bgit)@"
-    r"(?!(?:[a-z0-9-]+\.)*(?:tokenpak\.ai|example\.(?:com|net|org))\b)"
-    r"(?:[a-z0-9-]+\.)+(?:com|net|org|edu|gov|int|io|ai|dev|app|co|me|info|biz|cloud|tech|email"
-    r"|us|uk|ca|de|fr|es|it|eu|nl|be|ch|at|se|no|dk|fi|pl|ie|au|nz|in|jp|kr|cn|hk|tw|sg|ru|br|mx)\b"
+    r"(?<!\\)\w[\w.%+-]{0,63}@(?:[^\W_][\w-]{0,62}\.)+(?:xn--[\w-]+|[^\W\d_]{2,})(?![^\W_])"
+)
+
+# The only exceptions. Each one is a whole word: the addresses of the project, a Git
+# remote, the domains that are reserved for examples, the name of an image with its
+# pixel ratio, a package with its version, and the name of a block in a comment.
+NOT_OF_A_PERSON = re.compile(
+    r"(?i)(?<![\w.%+-])(?:"
+    r"(?:hello|security)@tokenpak\.ai"
+    r"|git@[\w.-]+(?=[:/]\w)"
+    r"|[\w.%+-]+@(?:(?:[\w-]+\.)*example\.(?:com|net|org)|(?:[\w-]+\.)+(?:example|invalid|test))"
+    r"|[\w.%+-]+@(?:\d+\.)?\d+x(?:[.-][\w-]+)*\.(?:png|jpe?g|gif|svg|webp|avif)"
+    r"|[\w.%+-]+@v?\d+(?:\.\d+)+[+-][\w.+-]*\w"
+    r"|BLOCK_ID@vN\.tpkb"
+    r")(?![\w-]|\.\w)"
 )
 
 
@@ -126,7 +137,8 @@ def check_entries(entries: list) -> tuple[list[tuple[str, str, int, str]], list]
             continue
         texts.append((kind, name, text))
         for number, line in enumerate(text.split("\n"), 1):
-            if MAIL.search(line):
+            line = line.replace("%40", "@")  # the @ in a link
+            if "@" in line and MAIL.search(NOT_OF_A_PERSON.sub(" ", line)):
                 findings.append((kind, name, number, "e-mail address"))
     return findings, texts
 
@@ -145,6 +157,8 @@ def find_keys(texts: list, program: list[str]) -> list[tuple[str, str, int, str]
         try:
             subprocess.run(command, check=True, capture_output=True)
             found = json.loads(report.read_text(encoding="utf-8"))
+            if not isinstance(found, list):
+                raise TypeError
             return [
                 (*texts[int(Path(hit["File"]).stem)][:2], hit["StartLine"], f"key: {hit['RuleID']}")
                 for hit in found

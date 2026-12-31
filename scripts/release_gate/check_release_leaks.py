@@ -623,6 +623,7 @@ def scan_files(files: list[ScanFile]) -> list[Finding]:
             with open(sf.abspath, encoding="utf-8") as fh:
                 content = fh.read()
         except UnicodeDecodeError:
+            print(f"::warning file={sf.relpath}::Not scanned: this file cannot be read as text.")
             continue
         orig_lines = content.split("\n")
         for idx, line in enumerate(orig_lines):

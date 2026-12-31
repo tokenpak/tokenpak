@@ -1,3 +1,9 @@
+# How an exception gets in: the scan of a pull request reads this file and
+# .gitleaks.toml from its base commit, so an entry in the same pull request does
+# not count. Merge the entry first, in a pull request of its own. Then merge the
+# main branch into the other pull request. Do not rebase that one: an entry names
+# a commit, and a rebase gives the commit a new name.
+
 # Historical branch commit c2cdefae6b carries a synthetic redaction test
 # fixture (a self-describing fake key used to test the secret scanner).
 # Its direct child 8c4f13e8 marked the fixture with gitleaks:allow the

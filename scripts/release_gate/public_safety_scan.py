@@ -43,6 +43,14 @@ class Finding:
     text: str
 
 
+# A home folder of a person, with anything or nothing after the name. The name of
+# a placeholder such as <user>, {name}, $USER or ... does not start with a letter.
+# The names here belong to nobody: examples, accounts of CI and folders of a system.
+_HOME_NAME = (
+    r"(?!(?i:user|you|name|me|alice|foo|O['\u2019]Neil|runner|runneradmin|workspace|actions"
+    r"|tmp|public|default|shared)(?![\w-]|\.\w))\w"
+)
+
 RELEASE_PATTERN_SPECS: tuple[PatternSpec, ...] = (
     PatternSpec(
         "bot-fleet-alias",
@@ -54,16 +62,13 @@ RELEASE_PATTERN_SPECS: tuple[PatternSpec, ...] = (
     PatternSpec(
         "private-path",
         "private-home-path",
-        r"/(?:home|Users)/(?!<user>(?:/|$)|user(?:/|$)|runner(?:/|$)|workspace(?:/|$)|actions(?:/|$)|tmp(?:/|$))"
-        r"[A-Za-z0-9._-]+(?:/|$)",
+        r"/(?:home|Users)(?:\\*/)+" + _HOME_NAME,
     ),
     PatternSpec(
         "private-path",
         "private-windows-home-path",
         # Also with doubled backslashes, as in JSON and in source code.
-        r"(?<![a-z0-9])[a-z]:(?:\\{1,4}|/)Users(?:\\{1,4}|/)"
-        r"(?!(?:<user>|user|you|name|me|alice|O'Neil|runner|runneradmin|public|default)(?![a-z0-9._-]))"
-        r"[a-z0-9._-]+",
+        r"(?:(?<![a-z0-9])[a-z]:/+|\\+)Users[\\/]+" + _HOME_NAME,
         re.IGNORECASE,
     ),
     PatternSpec(
@@ -506,6 +511,7 @@ def scan_files(files: list[ScanFile], patterns=None, profile: str = "release") -
             with open(sf.abspath, encoding="utf-8") as fh:
                 content = fh.read()
         except (UnicodeDecodeError, OSError):
+            print(f"::warning file={sf.relpath}::Not scanned: this file cannot be read as text.")
             continue
         findings.extend(scan_text(sf.relpath, content, compiled))
     return findings

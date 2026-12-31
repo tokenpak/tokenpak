@@ -50,6 +50,25 @@ def test_a_readable_file_is_scanned(tmp_path, monkeypatch, capsys, collector, ca
     assert output == ""
 
 
+@pytest.mark.parametrize("scanner", [leaks, safety])
+def test_a_file_that_changes_before_the_scan_is_named(tmp_path, capsys, scanner) -> None:
+    (tmp_path / "notes.md").write_text("text\n")
+    files = scanner.collect_tree(str(tmp_path))
+    (tmp_path / "notes.md").write_bytes(b"text \xff\n")
+    assert scanner.scan_files(files) == []
+    assert "::warning file=notes.md::Not scanned" in capsys.readouterr().out
+
+
+def test_a_file_that_goes_away_before_the_scan_is_not_silent(tmp_path, capsys) -> None:
+    (tmp_path / "notes.md").write_text("text\n")
+    files = safety.collect_tree(str(tmp_path))
+    (tmp_path / "notes.md").unlink()
+    assert safety.scan_files(files) == []
+    assert "::warning file=notes.md::Not scanned" in capsys.readouterr().out
+    with pytest.raises(FileNotFoundError):
+        leaks.scan_files([leaks.ScanFile("notes.md", str(tmp_path / "notes.md"))])
+
+
 @pytest.mark.parametrize("collector", ["leaks, tree", "safety, tree", "safety, tracked"])
 def test_an_image_gives_no_warning(tmp_path, monkeypatch, capsys, collector) -> None:
     assert _collect(collector, tmp_path, monkeypatch, capsys, "logo.png", b"\xff\0") == ([], "")
