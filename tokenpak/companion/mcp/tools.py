@@ -380,9 +380,18 @@ def _mcp_caller_source_tool() -> str:
     ident_re = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
     for var in ("TOKENPAK_HARNESS", "TOKENPAK_CLIENT", "TOKENPAK_TOOL"):
         raw = _os.environ.get(var) or ""
-        if raw and ident_re.fullmatch(raw):
+        if raw and ident_re.fullmatch(raw) and _can_name_a_client(raw):
             return raw
     return ""
+
+
+def _can_name_a_client(name: str) -> bool:
+    """Whether the proxy stores a note with this name. It refuses one with a key."""
+    if len(name) < 16 and not any(letter.isdigit() for letter in name):
+        return True  # It can hold no key, and the check takes a second to load.
+    from tokenpak.proxy.app_endpoints import _label_can_be_stored
+
+    return _label_can_be_stored(name)
 
 
 def _verified_mailbox_list() -> list[dict[str, Any]]:

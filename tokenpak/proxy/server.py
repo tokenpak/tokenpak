@@ -8812,6 +8812,9 @@ class ProxyServer:
     ) -> None:
         from .tokenpak_guard.serving_basis import capture_serving_basis
 
+        # Below warning, these write the address with its query and each header into the log.
+        for library in map(logging.getLogger, ("httpx", "httpcore", "hpack")):
+            library.setLevel(max(library.getEffectiveLevel(), logging.WARNING))
         # Capture new accounting-mode intent before a listener, pool or worker
         # can exist. File basis changes require a new serving generation.
         self._guard_serving_basis = capture_serving_basis()

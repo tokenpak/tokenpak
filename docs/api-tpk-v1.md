@@ -266,6 +266,23 @@ A session ID is 1 to 200 ASCII letters, digits, `.`, `_` or `-`, starts with
 a letter or digit and does not contain `..`. Other IDs, including
 percent-encoded ones, return `400` with `invalid_session_id` and write nothing.
 
+The scan mode of the proxy (`TOKENPAK_DLP_MODE`, `security.dlp_mode`) also applies
+to notes. By default, a note with a complete provider key or a private key block is
+not stored as it is:
+
+- A handoff note (`entry_type` `handoff`, or a text with `HANDOFF_MARKER`) with one
+  returns `400` with `credential_in_note` and writes nothing. The answer names the
+  rule, not the text.
+- In each other entry, `[REDACTED:<rule>]` takes the place of the key, and of a
+  password beside it. The answer names the rules in `redacted`.
+
+A password alone stays in the note. `block` treats it like a key, and `redact`
+replaces it. With `warn` or `TOKENPAK_DLP_ENABLED=0`, each note is stored as it is.
+
+The name of the client in a handoff (`X-TokenPak-Client`, `X-TokenPak-Tool` or
+`TOKENPAK_TOOL`) follows the same rule. A name with a credential is left out, and the
+note is stored. The next name counts, or `unknown`.
+
 ### `GET /tpk/v1/capsules?limit=<N>` / `GET /tpk/v1/capsules/{session_id}`
 
 List available memory capsules / fetch a specific capsule's content. When

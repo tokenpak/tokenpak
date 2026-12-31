@@ -22,10 +22,12 @@ __all__: list[str] = []
 import json
 import os
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
+from string import punctuation
 from typing import Any, Optional
 
 from tokenpak import _paths
@@ -33,6 +35,8 @@ from tokenpak.core._guard_path import (
     resolve_configured_guard_db_path as resolve_configured_guard_db_path,
 )
 from tokenpak.security.dlp import (
+    _FIXED_KEY_RULES,
+    _NOT_WORDS,
     _RULES,
     _START,
     DEFAULT_DLP_MODE,
@@ -751,7 +755,22 @@ def _without_escapes(text: str) -> str:
 #: with the escapes of JSON inside JSON, or with a list that is a text itself. A
 #: placeholder after a name is no list. Also ``name: "``, for a value with escapes.
 _SECRET_NAME = re.compile(
-    r"(?ai)(?:key|secret(?:_base)?|pass(?:word|wd|phrase)?|pwd|token|authorization)\Z"
+    r"(?ai)(?:key|secret(?:_base)?|pass(?:word|wd|phrase)?|pwd|token|authorization)(?: /)?\Z"
+)
+#: Of these, the names of a key that has no start of its own, so that only they tell.
+_KEY_NAMES = r"(?ai)(?:aws[_-]?secret(?:[_-]?access)?[_-]?key|secret[_-]?access[_-]?key)"
+_KEY_NAME = re.compile(rf"{_KEY_NAMES}(?<!REDACTED:aws-secret-key)")
+#: Behind the name of an AWS secret key: the value stands in a list or an object of that name.
+_NOT_RIGHT_AFTER = " /"
+_NAME_OF_KEY = re.compile(_KEY_NAMES + r"\W*\Z")
+#: The form of its value, and how far behind the name it counts.
+_KEY_SHAPE = re.compile(r"(?<![\w/+])[0-9A-Za-z/+]{40}(?![\w/+=]|\.\w)")
+_FAR_FROM_A_NAME = 1000
+#: A path of whole words can have this form: ``src/services/v2/AuthenticationController``.
+#: Of a million random keys, seven read like this.
+_PATH_OF_WORDS = re.compile(
+    r"(?:(?>[A-Z][a-z]{2,}|[a-z]{3,}|(?<![0-9A-Za-z])[a-z]{2}(?![0-9A-Za-z])|[A-Z]{2,}"
+    r"|v?[0-9]{1,4})+(?:/|\Z))+\Z"
 )
 _LIST_START = (
     r"(?<![\w.\-])(?P<name>[\w.\-]{1,128})(?:\\{0,31}['\"])?\s{0,32}(?:=>|:=|[=:])"
@@ -766,6 +785,9 @@ _LIST_PART = re.compile(
 )
 #: No rule finds a shorter value.
 _SHORTEST_SECRET = 8
+#: The end of a name says what its value is. Each item of a list is read with its name, so a
+#: long name would take quadratic time.
+_NAME_END = 200
 _PLAIN_NUMBER = re.compile(r"[+\-]?[0-9.]+(?:[eE][+\-]?[0-9]+)?")
 
 
@@ -784,20 +806,26 @@ def _end_of_text(text: str, start: int, quote: str) -> int:
 
 def _redact_named(scanner: DLPScanner, name: str, text: str) -> str:
     """*text* without what is a secret because it is the value of *name*."""
+    is_far, name = name.endswith(_NOT_RIGHT_AFTER), name.removesuffix(_NOT_RIGHT_AFTER)
+
+    def places(value: str) -> Iterator[tuple[int, int, str]]:
+        for before, after in ((f"{name}: ", ""), (f'"{name}": "', '"')):
+            whole = before + value + after
+            found = _places(scanner, whole)
+            if is_far:
+                found = [place for place in found if place[2] != "aws-secret-key"]
+            for first, last, rule_id in found + _hidden_keys(scanner, whole):
+                if last > len(before):
+                    first, last = first - len(before), last - len(before)
+                    yield max(first, 0), min(last, len(value)), rule_id
+
     if "\\" in text and _SECRET_NAME.search(name):
         plain = _without_escapes(text)
-        for before, after in ((f"{name}: ", ""), (f'"{name}": "', '"')):
-            for found in scanner.scan(before + plain + after):
-                if plain != text and found.end > len(before):
-                    return f"[REDACTED:{found.rule_id}]"  # Its place in *text* is not known.
-    spans = []
-    for before, after in ((f"{name}: ", ""), (f'"{name}": "', '"')):
-        for found in scanner.scan(before + text + after):
-            first, last = found.start - len(before), found.end - len(before)
-            if last > 0:
-                spans.append((max(first, 0), min(last, len(text)), found.rule_id))
+        if plain != text:
+            for _, _, rule_id in places(plain):
+                return f"[REDACTED:{rule_id}]"  # Its place in *text* is not known.
     parts, done = [], 0
-    for first, last, rule in sorted(spans, key=lambda span: span[0]):
+    for first, last, rule in sorted(places(text), key=lambda place: place[0]):
         if last > done:
             if first >= done:
                 parts += [text[done:first], f"[REDACTED:{rule}]"]
@@ -805,14 +833,33 @@ def _redact_named(scanner: DLPScanner, name: str, text: str) -> str:
     return "".join([*parts, text[done:]])
 
 
-def _redact_lists(scanner: DLPScanner, text: str, name: str = "") -> str:
-    """*text* without a secret in a list after its name: ``"x-api-key": ["..."]``.
+def _key_name(name: str, outer: str = "") -> str:
+    """*name* if it says that its value is such a key, else *outer*, the last one that did.
 
-    It goes through the text once and does not need complete JSON. *name* is the name of
-    the whole text.
+    ``{"aws_secret_access_key": {"value": "<key>"}}``: only the outer name tells it.
     """
-    whole = name if _SECRET_NAME.search(name) else ""
-    parts, done, at = [], 0, 0
+    return name[-128:] if _NAME_OF_KEY.search(name[-128:]) else _above(outer)
+
+
+def _above(name: str) -> str:
+    """*name* for a value that does not stand right after it, but in a list or an object.
+
+    The rule of the scanner takes the first 40 characters right after such a name for a key.
+    At any other place only the exact form counts (``_keys_after_a_name``).
+    """
+    if name.endswith(_NOT_RIGHT_AFTER) or not _NAME_OF_KEY.search(name[-128:]):
+        return name
+    return name[-128:] + _NOT_RIGHT_AFTER
+
+
+def _list_values(text: str, name: str = "") -> Iterator[tuple[int, int, str, bool]]:
+    """Each value in a list after its name in *text*: ``"x-api-key": ["..."]``.
+
+    As its start, its end, the name, and whether it is a text right after the name, in no
+    list. This goes through the text once and does not need complete JSON. *name* is the
+    name of the whole text.
+    """
+    whole, at = name if _SECRET_NAME.search(name) else "", 0
     around: list[tuple[str, str]] = []  # Each open bracket, with the name of its values.
     not_closed: set[str] = set()
     while at < len(text):
@@ -829,7 +876,8 @@ def _redact_lists(scanner: DLPScanner, text: str, name: str = "") -> str:
         part = found.groupdict()
         current = around[-1][1] if around else whole
         if part["single"]:
-            current = part["name"] if _SECRET_NAME.search(part["name"]) else ""
+            named = _SECRET_NAME.search(part["name"])
+            current = part["name"] if named else _above(_key_name(current))
             if not (around or whole or current):
                 continue
         if part["name"] and not part["single"]:
@@ -838,7 +886,7 @@ def _redact_lists(scanner: DLPScanner, text: str, name: str = "") -> str:
                 around.clear()  # Not in a list with the name of a secret.
         elif bracket := part.get("bracket"):
             if bracket in "[{":
-                around.append((bracket, current if bracket == "[" else ""))
+                around.append((bracket, current if bracket == "[" else _above(_key_name(current))))
             elif around and around[-1][0] == {"]": "[", "}": "{"}[bracket]:
                 around.pop()
         elif part["single"] or part.get("quote") or part.get("plain"):
@@ -852,17 +900,56 @@ def _redact_lists(scanner: DLPScanner, text: str, name: str = "") -> str:
                 at = last + len(quote)
             elif _PLAIN_NUMBER.fullmatch(part["plain"]):
                 continue
-            if last - first < _SHORTEST_SECRET:
-                continue
-            value = new = text[first:last]
-            if current and ("\\" in value or not part["single"]):
-                new = _redact_named(scanner, current, value)
-            if "[" in value or "\\" in value:
-                new = _redact_lists(scanner, new, current if "[" in value else "")
-            if new != value:
-                parts += [text[done:first], new]
-                done = last
+            if last - first >= _SHORTEST_SECRET:
+                single = bool(part["single"])
+                yield first, last, current if single else _above(current), single
+
+
+def _redact_lists(scanner: DLPScanner, text: str, name: str = "") -> str:
+    """*text* without a secret in a list after its name. *name* is that of the whole text."""
+    parts, done = [], 0
+    for first, last, current, single in _list_values(text, name):
+        value = new = text[first:last]
+        if current and ("\\" in value or not single):
+            new = _redact_named(scanner, current, value)
+        if "[" in value or "\\" in value:
+            new = _redact_lists(scanner, new, current if "[" in value else "")
+        if new != value:
+            parts += [text[done:first], new]
+            done = last
     return "".join([*parts, text[done:]])
+
+
+#: Data in a text: ``{"raw": "{\\"token\\": ...}"}``. More levels than this are not read.
+_DATA_START = re.compile(r"[\ufeff\s]*[\[{\"]")
+_MOST_LEVELS = 8
+
+
+def _each_value(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """An object of JSON. A name that stands there twice has a list of its values."""
+    values: dict[str, list[Any]] = {}
+    for key, value in pairs:
+        values.setdefault(key, []).append(value)
+    return {key: found[0] if len(found) == 1 else found for key, found in values.items()}
+
+
+def _data_in(text: str, level: int) -> Any:
+    """The object, the list or the text that *text* is in JSON, or ``None``.
+
+    The check of a note and the replacement both read a text with this. *level* counts how
+    often a text was read out of another one.
+    """
+    if level >= _MOST_LEVELS or not _DATA_START.match(text):
+        return None
+    try:
+        return json.loads(
+            text.lstrip("\ufeff"),
+            strict=False,
+            object_pairs_hook=_each_value,
+            parse_int=lambda digits: int(digits) if len(digits) < 4000 else digits,
+        )
+    except (ValueError, RecursionError):
+        return None
 
 
 #: What joins a key to the words of a name. The scanner takes it as a part of a word: in a
@@ -883,6 +970,9 @@ _KEY_STARTS = [
     if rule.pattern.pattern.startswith(_START) and rule.severity in HIGH_CONFIDENCE_SEVERITIES
     for needle in rule.needles
 ]
+
+
+_FIXED_STARTS = {rule.rule_id for _, rule, _ in _KEY_STARTS}
 
 
 #: The starts that have a capital letter, for a name that was stored in lower case.
@@ -952,20 +1042,21 @@ def _redact_lowered_in(found: re.Match[str]) -> str:
     return text if clean == value else json.dumps(clean)
 
 
-def _joined_keys(text: str) -> list[tuple[int, int, str]]:
+def _joined_keys(text: str, *, by_chance: bool = True) -> list[tuple[int, int, str]]:
     """The keys with a fixed start that are joined to a name: ``model_<key>``, ``<key>_x``.
 
-    Each as its start, its end and its rule. The scan of a request does not find them.
+    Each as its start, its end and its rule. The scan of a request does not find them. After
+    a "-", a pattern can refuse a key inside a long random text. *by_chance* takes that too.
     """
     found: list[tuple[int, int, str]] = []
     for word, rule, length in _KEY_STARTS:
         if word not in text:
             continue
-        at, done = text.find(word), 0
+        at, done, refused = text.find(word), 0, 0
         while at >= 0:
             match, offset = None, 0
             ends = length and text.startswith(_JOINTS, at + length)
-            if at < done:
+            if at < done or (at < refused and text[at - 1] == "-"):
                 pass
             elif at and text.startswith(_JOINTS, at - 1):
                 # Nothing stands before the key in its own text.
@@ -978,6 +1069,9 @@ def _joined_keys(text: str) -> list[tuple[int, int, str]]:
                     done = end if end < at + _LONGEST_JOINED else end - _LONGEST_JOINED
             elif ends:
                 match = rule.pattern.match(text, at, at + length)
+            if match and not by_chance and not length and text[at - 1 : at] == "-":
+                refused = offset + match.end()  # Or this one and each that it holds.
+                match = rule.pattern.match(text, at) and match
             if match is not None and (rule.accept is None or rule.accept(match)):
                 first, last = (offset + place for place in _span(rule, match))
                 if last >= at + _LONGEST_JOINED - 2:  # A pattern can leave out a last dot.
@@ -988,14 +1082,209 @@ def _joined_keys(text: str) -> list[tuple[int, int, str]]:
     return found
 
 
+#: The marks of Markdown before and after a word. Those inside it, or in ``a.-b``, can belong to
+#: it. One "-" joins words, and marks alone are a masked value.
+_MARK = r"(?:[_*~`]|-(?=-)|(?<=-)-(?!-))"
+_MARKDOWN = re.compile(
+    rf"(?<![\w\-*~`])(?<![\w\-*~`]\.){_MARK}+(?!{_MARK}|\s|\Z)"
+    rf"|(?<=[^\w\s\-*~`:=]){_MARK}+(?=\s|\Z)|(?<=[:=])[_*~`]{{1,2}}(?=[ \t])"
+    rf"|(?<=[A-Za-z0-9]){_MARK}+(?!\.?[\w\-*~`])",
+    re.ASCII,
+)
+#: All other signs count too for the rules of a key. For the rule of a password, quotes and
+#: brackets tell what is an example.
+_SIGNS = re.compile(
+    r"(?<![^/+=:\s])(?<![^/+=:\s]\.)[^A-Za-z0-9/+=:\s]+"
+    r"|(?<=[A-Za-z0-9])[^A-Za-z0-9/+=:\s]+(?!\.?[^/+=:\s])",
+    re.ASCII,
+)
+#: The rules of a key, with the words that a text needs for them, in lower case.
+_KEY_RULES = [
+    (rule, [word.decode("ascii").lower() for word in rule.needles])
+    for rule in _RULES
+    # ``_keys_after_a_name`` finds the other one, with the end of the key.
+    if rule.rule_id in _FIXED_KEY_RULES - {"aws-secret-key"}
+]
+
+
+def _without_marks(marks: re.Pattern[str], text: str) -> str:
+    return marks.sub(lambda around: " " * len(around[0]), text)
+
+
+def _places(scanner: DLPScanner, text: str) -> list[tuple[int, int, str]]:
+    """The start, the end and the rule of each secret that *scanner* finds in *text*."""
+    return [(match.start, match.end, match.rule_id) for match in scanner.scan(text)]
+
+
+def _keys_after_a_name(text: str) -> Iterator[tuple[int, int, str]]:
+    """Each text with the form of an AWS secret key not far behind the name of one.
+
+    No matter what stands between them: brackets, YAML with comments, the code of any language
+    or a sentence. Such a key has no start of its own, so nothing else tells what it is.
+    """
+    done = 0
+    for name in _KEY_NAME.finditer(text):
+        start, end = max(name.end(), done), name.end() + _FAR_FROM_A_NAME
+        for key in _KEY_SHAPE.finditer(text, start, end + 42):
+            if key.end() <= end and not _PATH_OF_WORDS.match(key[0]):
+                yield *key.span(), "aws-secret-key"
+                done = key.end()
+        done = max(done, end - 41)
+
+
+def _hidden_keys(
+    scanner: DLPScanner, text: str, *, by_chance: bool = True
+) -> list[tuple[int, int, str]]:
+    """The secrets that *scanner* does not find for what stands around them.
+
+    This is a name (``_joined_keys``), a level between the name and the key, or marks:
+    ``aws_secret_access_key: **<key>**``.
+    """
+    found, lowered = _joined_keys(text, by_chance=by_chance), text.lower()
+    plain = _without_marks(_MARKDOWN, text)
+    found += [key for key in _keys_after_a_name(plain) if _is_complete_key(key[2], plain, *key[:2])]
+    if plain != text:
+        found += [place for place in _places(scanner, plain) if place[2] != "aws-secret-key"]
+    rules = [rule for rule, words in _KEY_RULES if any(word in lowered for word in words)]
+    if rules:
+        keys = DLPScanner(mode="redact", pii_email=False)
+        keys._rules = rules
+        # Only a complete key: after ``aws_secret_access_key: ""`` a checksum can follow.
+        found += [
+            place
+            for place in _places(keys, _without_marks(_SIGNS, text))
+            if _is_complete_key(place[2], text, *place[:2])
+        ]
+    return found
+
+
+#: A text after the start of a key that does not read like the words of a file name.
+_NO_WORDS = re.compile(_NOT_WORDS)
+
+
+def _is_complete_key(rule_id: str, text: str, first: int, last: int) -> bool:
+    """``_is_fixed_key`` for a place in *text*, also with marks or a name joined after the key.
+
+    A pattern takes those as a part of the key, and a key can end in ``_`` or ``-`` itself.
+    """
+    if _is_fixed_key(rule_id, text[first:last], text[last : last + 1]):
+        return True
+    if rule_id.startswith("aws-"):  # Its pattern has the length. This one is an example.
+        return False
+    value = text[first : last + text.startswith(_JOINTS, last)]
+    # A joint inside the fixed start, as in ``xapp-``, is no end of a key.
+    start = next((len(word) for word, rule, _ in _KEY_STARTS if value.startswith(word)), 0)
+    joints = islice(re.compile("[_-]").finditer(value, start), 16)
+    return any(
+        _is_fixed_key(rule_id, value[:end]) and _NO_WORDS.match(value[start:end].rpartition(".")[2])
+        for end in (*(joint.start() for joint in joints), len(value))
+    )
+
+
+def _secrets(scanner: DLPScanner, text: str, *, by_chance: bool = True) -> set[tuple[str, bool]]:
+    """The rule of each secret in *text*, and whether it is a complete key."""
+    return {
+        (rule_id, _is_complete_key(rule_id, text, first, last))
+        for first, last, rule_id in _places(scanner, text)
+        + _hidden_keys(scanner, text, by_chance=by_chance)
+    }
+
+
+def _keys_in(value: Any) -> set[tuple[str, bool]]:
+    """Each secret with a start or a form of its own in the names and texts of *value*.
+
+    As its rule, and whether it is a complete key, at any level. For a password, only the
+    JSON of all tells what is an example (``_secrets_in``).
+
+    A text that is data itself is read like data, in JSON and as a list after a name. A text
+    counts with the end of its name: ``{"aws_secret_access_key": ["<key>"]}``.
+    """
+    texts: list[str] = []
+    # Each value with its name, and with the last name above it that says what it is.
+    rest: list[tuple[str, str, Any, int]] = [("", "", value, 0)]
+    while rest:
+        name, outer, item, level = rest.pop()
+        if isinstance(item, dict):
+            rest += [("", "", key, level) for key in item]
+            named = [(str(key)[-128:], entry) for key, entry in item.items()]
+            rest += [(key, _key_name(key, outer), entry, level) for key, entry in named]
+        elif isinstance(item, (list, tuple)):
+            rest += [(_above(name), _above(outer), entry, level) for entry in item]
+        elif isinstance(item, str):
+            names = {name, outer or name} if len(item) >= _SHORTEST_SECRET else {""}
+            texts += [f"{of}: {item}" if of else item for of in names]
+            data = _data_in(item, level)
+            if data is not None:
+                rest.append((name, outer, data, level + 1))
+            elif level < _MOST_LEVELS and ("[" in item or "\\" in item):
+                values = [(of, item[at:end]) for at, end, of, _ in _list_values(item, name)]
+                rest += [
+                    (of, _key_name(of, outer), part, level + 1)
+                    for of, part in values
+                    if part != item
+                ]
+    # One scan for all. No rule finds a secret across this line.
+    text, scanner = "\n/\n".join(texts), _high_confidence_scanner()
+    secrets = _secrets(scanner, text, by_chance=False)
+    if "\\" in text:
+        secrets |= _secrets(scanner, _without_escapes(text), by_chance=False)
+    return {(rule, is_key) for rule, is_key in secrets if is_key or rule in _FIXED_STARTS}
+
+
+def _secrets_in(value: Any) -> set[tuple[str, bool]]:
+    """The rule of each secret in *value*, and whether it is a complete key.
+
+    A password counts as the scanner finds it in the JSON of *value*, because there the
+    quotes tell what is an example. A key counts at each place.
+    """
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    found = _secrets(_high_confidence_scanner(), text, by_chance=False)
+    return found | _keys_in(value)
+
+
+def _holds_credential(text: str) -> bool:
+    """Whether *text* has a credential: a complete key, a password and so on.
+
+    An ordinary name that only starts like a key is none, nor is a reference or a
+    placeholder between marks: ``**DB_PASSWORD=${DB_PASSWORD}**``.
+    """
+    scanner = _high_confidence_scanner()
+    plain = _without_marks(_MARKDOWN, text)
+    starts = sorted(first for first, _, _ in _places(scanner, plain))
+    joined = {(first, last) for first, last, _ in _joined_keys(text)}
+    ordinary = joined - {(first, last) for first, last, _ in _joined_keys(text, by_chance=False)}
+    found = _places(scanner, text) + _hidden_keys(scanner, text, by_chance=False)
+    after = 0  # The next start in *plain*. Both lists go forward.
+    for first, last, rule_id in sorted(found):
+        if rule_id not in _FIXED_KEY_RULES:
+            if rule_id in _FIXED_STARTS:
+                return True
+            while after < len(starts) and starts[after] < first:
+                after += 1
+            value = text[first:last].strip(punctuation)
+            # With 8 characters, the scanner knows the value also without its marks.
+            short = len(value) < _SHORTEST_SECRET and not value.isalpha()
+            if short or (after < len(starts) and starts[after] < last):
+                return True
+        elif _is_complete_key(rule_id, text, first, last):
+            return True
+        ordinary.add((first, last))
+    parts, done = [], 0
+    for first, last in sorted(ordinary):
+        parts += [text[done:first], "-" * (last - max(first, done))]
+        done = max(done, last)
+    text = "".join([*parts, text[done:]])
+    return _redact_text(scanner, text) != text
+
+
 def _redact_joined(scanner: DLPScanner, text: str) -> str:
-    keys = _joined_keys(text)
+    keys = _hidden_keys(scanner, text)
     if not keys:
         return text
     whole = sorted((found.start, found.end) for found in scanner.scan(text))
     parts, done, place, covered = [], 0, 0, 0
     for first, last, rule_id in sorted(keys):
-        while place < len(whole) and whole[place][0] < first:
+        while place < len(whole) and whole[place][0] <= first:
             covered = max(covered, whole[place][1])
             place += 1
         if last <= covered:
@@ -1013,7 +1302,7 @@ def _redact_text(scanner: DLPScanner, text: str, name: str = "") -> str:
     ``api_key``, ``Authorization``.
     """
     # First the joined keys: after "-" the scanner finds only a part of some of them.
-    given = text
+    given, name = text, name[-_NAME_END:]
     text = scanner.redact(_redact_joined(scanner, text))
     if len(text) <= _LONGEST_NAME:
         text = _redact_lowered(text)
@@ -1024,12 +1313,8 @@ def _redact_text(scanner: DLPScanner, text: str, name: str = "") -> str:
     if "[" in text or "\\" in text:
         text = _redact_lists(scanner, text, name if "[" in text else "")
     if "\\" in text:
-        plain = _without_escapes(text)
-        for found in scanner.scan(plain):
-            if found._is_key:  # Its place in *text* is not known.
-                return f"[REDACTED:{found.rule_id}]"
-        for first, last, rule_id in _joined_keys(plain):
-            if _is_fixed_key(rule_id, plain[first:last]):
+        for rule_id, is_key in sorted(_secrets(scanner, _without_escapes(text))):
+            if is_key:  # Its place in *text* is not known.
                 return f"[REDACTED:{rule_id}]"
     return text
 
@@ -1057,11 +1342,23 @@ def _redact_export_value(value: Any, *, keep: Collection[str] = ()) -> Any:
     """
     scanner = _high_confidence_scanner()
 
-    def clean(item: Any, name: str = "", keep: Collection[str] = ()) -> Any:
+    def clean(
+        item: Any, name: str = "", keep: Collection[str] = (), level: int = 0, outer: str = ""
+    ) -> Any:
         if isinstance(item, str):
-            return _redact_text(scanner, item, name)
+            text = _redact_text(scanner, item, name)
+            if outer and outer != name:
+                text = _redact_text(scanner, text, outer)
+            data = _data_in(text, level)
+            try:
+                new = None if data is None else clean(data, name, level=level + 1, outer=outer)
+                # Only what the text itself does not show is written again.
+                return text if new == data else json.dumps(new, ensure_ascii=text.isascii())
+            except RecursionError:
+                return text
         if isinstance(item, (list, tuple)):
-            return [clean(entry, name) for entry in item]
+            name, outer = _above(name), _above(outer)
+            return [clean(entry, name, level=level, outer=outer) for entry in item]
         if not isinstance(item, dict):
             return item
         out: dict[Any, Any] = {}
@@ -1072,7 +1369,8 @@ def _redact_export_value(value: Any, *, keep: Collection[str] = ()) -> Any:
             while new in out:  # Two secrets can have the same placeholder.
                 numbers[first] = numbers.get(first, 1) + 1
                 new = f"{first} ({numbers[first]})"
-            out[new] = entry if key in keep else clean(entry, named)
+            above = _key_name(named, outer)
+            out[new] = entry if key in keep else clean(entry, named, level=level, outer=above)
         return out
 
     return clean(value, keep=keep)

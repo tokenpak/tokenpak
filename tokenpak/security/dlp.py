@@ -824,11 +824,15 @@ _FIXED_KEY_RULES = frozenset(
         "stripe-secret-key",
     }
 )
-#: Text that reads like a file name: words and numbers with "-" or "_" between them.
-_NOT_WORDS = (
-    r"(?!(?:(?:[A-Z]?[a-z]+|[A-Z]+|[a-z]*[0-9]+)[_\-]+)*"
-    r"(?:[A-Z]?[a-z]+|[A-Z]+|[a-z]*[0-9]+)?(?![0-9A-Za-z_\-]))"
+#: Text that reads like a file name: words and numbers with "-" or "_" between them. The last
+#: two forms are for ``GitLab``, ``OAuth2``, ``OpenAI`` and ``macOS``. Each word fits one form only, or
+#: the time for a long name grows without a limit.
+_WORD_IN_A_NAME = (
+    r"(?:[A-Z]?[a-z]+|[A-Z]+|[a-z]*[0-9]+"
+    r"|(?![A-Z][a-z]+(?![0-9A-Za-z]))(?:[A-Z]{1,2}[a-z]{2,15}){1,2}(?:AI|API|QL|SQL|[0-9]{1,2})?"
+    r"|(?:i|mac)OS[0-9]{0,2})"
 )
+_NOT_WORDS = rf"(?!(?:{_WORD_IN_A_NAME}[_\-]+)*{_WORD_IN_A_NAME}?(?![0-9A-Za-z_\-]))"
 #: The complete form of a key, for the rules that also find an ordinary name with the same
 #: start: `SG.validation-messages.json`, `sk-admin-navigation-messages`, `xoxo-…`. The rules
 #: find these too, but in ``block-keys`` mode and for a Pak they give only a warning.

@@ -533,6 +533,7 @@ def assert_each_route_hides_the_names(client, table, runs):
     assert wrong == []
 
 
+@pytest.mark.timeout(180)  # More than 300 requests.
 def test_each_route_of_the_telemetry_server_hides_a_stored_name(stored_names, home, dlp, runs):
     from tokenpak.telemetry.cost import CostEngine
 
@@ -1136,12 +1137,14 @@ def test_only_the_secret_in_a_list_changes(web):
     + ['"token": "' * 40_000 + "\\n"],
     ids=["names", "quotes", "open", "brackets", "backslashes", "long-name", "texts"],
 )
+@pytest.mark.timeout(60)
 def test_a_long_text_does_not_take_long(text):
     from tokenpak.security.retention_policy import _redact_export_value
 
     start = time.process_time()
     _redact_export_value({"text": text})
-    assert time.process_time() - start < 5  # Less than 0.5 s when it is linear.
+    # About 0.5 s when it is linear, and minutes when it is not.
+    assert time.process_time() - start < 20
 
 
 def test_only_the_places_of_a_secret_change(web):

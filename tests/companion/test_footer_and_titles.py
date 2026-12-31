@@ -580,6 +580,24 @@ class TestClientTextNamesNoSession:
             for end in ("", "</bash-input> a", "\n</system-reminder>", spaces):
                 _titles.derive_session_title(start + text + end)
 
+    @pytest.mark.timeout(60)
+    @pytest.mark.parametrize(
+        "part",
+        ["is the ", "is the key x ", "key is ", "Ab123456 is the password "]
+        + ["key is Ab123456 ", "key for the ", "__"],
+    )
+    def test_repeated_words_about_a_key_take_linear_time(self, part):
+        text = part * (300_000 // len(part))
+        for whole in (text, f"{text}\nx", f"x\n{text}.", f"{text}{' ' * 300_000}x"):
+            _titles.derive_session_title(whole)
+
+    @pytest.mark.timeout(60)
+    def test_many_placeholders_before_many_passwords_take_linear_time(self):
+        text = "".join(f"password: {word}\n" * 10_000 for word in ("**REQUIRED**", "Test1234"))
+        assert _titles.derive_session_title(f"Review configuration\n{text}") is None
+        for part in ("-eyJ", "-eyJhbGciOiJI.eyJ", "-eyJ_", "a-eyJ" + "b" * 1000 + "."):
+            _titles.derive_session_title(f"x{part * (300_000 // len(part))}")
+
     @pytest.fixture
     def journal(self, tmp_path, monkeypatch):
         session = tmp_path / "session"
@@ -617,6 +635,107 @@ class TestClientTextNamesNoSession:
         assert self.shown(capsys, text) == "\U0001f4e6 Is missing its matching"
         assert self.shown(capsys, "Please fix the login page") is None
         assert _titles.read_saved_title(journal, "conv-1") == "Is missing its matching"
+
+    @pytest.mark.parametrize(
+        "prompt",
+        [
+            "{} is the password for the test server",
+            "Please use this: {} is my API token.\nThen fix the login page",
+            "{}\nis the key for the staging database",
+            "{name} = '{}' does not work on the login page",
+            "Fix the login page\n\nexport DB_{NAME}={}",
+            "{key} gives an error on the login page",
+            "Is the login page down? {} is our admin password, by the way",
+            "`{}` is the token to the build server, fix the login page",
+            "The {name} is {}",
+            "Fix the login page. The {name} for the test server is **{}**.",
+            "My API token is: {}",
+            "The key of the build server is '{}', fix the login page",
+            "Fix __{short}__ on the login page",
+            "Fix **{short}** on the login page",
+            "Fix the login page\n\nIt has _{short}_",
+            "__{short}__",
+            "path/{short}more",  # Only the title, which ends after 44 characters, has a key.
+        ],
+    )
+    def test_a_prompt_with_a_credential_gives_no_title(self, journal, capsys, prompt):
+        word = "Zq7xKp2vLm9TqR4w"
+        key = "-".join(("sk", "ant", "api03", word * 6))
+        short = "".join(("AI", "za", "Sy", "0a1b2C3d" * 4, "e"))
+        names = {"name": "password", "NAME": "PASSWORD", "short": short}
+        text = prompt.format(word, key=key, **names)
+        if self.shown(capsys, text):  # An assertion would print it.
+            pytest.fail("a prompt with a credential gave a title")
+        assert not (journal / "titles").exists()
+        # The next prompt can give the title.
+        assert self.shown(capsys, "Please fix the login page") == "\U0001f4e6 Fix the login page"
+
+    @pytest.mark.parametrize(
+        "sentence", ["The password is {}", "The key for the server is {} now", "{} is my password"]
+    )
+    @pytest.mark.parametrize("quotes", ["{}", '"{}"', "`{}`", "**{}**", "**`{}`**.", "({}),"])
+    @pytest.mark.parametrize("form", ["{}_", "{}!", "{}*", "{}?", "_{}", "!{}", "*{}"])
+    def test_a_mark_can_be_a_part_of_a_password(self, sentence, quotes, form):
+        value = form.format("R7m" + "q9Az")  # Too short for a password without its mark.
+        if _titles.derive_session_title(sentence.format(quotes.format(value))):
+            pytest.fail("a prompt with a password gave a title")
+
+    @pytest.mark.parametrize(
+        "prompt",
+        [
+            "Fix the password field of the login page",
+            "Tell me why the token is not refreshed",
+            "This cache is the key part of the plan",
+            "Call the hotline page " + "-".join(("555", "010", "0199")),  # No credential.
+            "Where is the password reset page?",
+            "What is the key for this dictionary?",
+            "Where is the password validation done?",
+            "What is the key to faster builds?",
+            "Why is the token count too high?",
+            "What is the token limit of GPT-6.3?",
+            "Which column is the key of this table?",
+            "Who is the key contact for the release?",
+            "How is the password stored in the database?",
+            "Which file is the key?",
+            "Is user_id the key for the orders table?",
+            "Check if order_id is the key for the join",
+            "Check that README.md is the key document",
+            "Say why this is our key metric",
+            "Say what is my password policy",
+            "The password is wrong on the login page",
+            "The password for the server is missing",
+            "The token is refreshed every ten minutes",
+            "The key of the map is customer_id",
+            "The key for the cache is computed twice",
+            "Why the token is invalidated after login",
+            "The password is validated in src/auth.py",
+            "The password is missing!",
+            "the token is expired.",
+            "my key is broken?",
+            "Why is my API token (still) rejected?",
+            "The API key is invalid!",
+            "The password is case-sensitive!",
+            "The token for the build is out-of-date, why?",
+            "The key of the build server is **missing**!",
+            "The key of the orders table is **user_id**.",
+            "The key of the orders table is `customer_id`!",
+            'The password for the server is "unchanged".',
+            "The key to the map is undefined...",
+            "The token is read-only; change that",
+            "The password is unknown\u2026",
+            "The password is wrong/expired!",
+            "The key is src/auth.py!",
+            "The password is ********",
+            "Is the password empty?!",
+        ],
+    )
+    def test_a_prompt_about_credentials_gives_a_title(self, prompt):
+        title = _titles.derive_session_title(prompt)
+        assert title and prompt.lower().startswith(title.lower())
+
+    def test_no_check_no_title(self, monkeypatch):
+        monkeypatch.setattr("tokenpak.security.dlp.DLPScanner.redact", lambda *_: 1 / 0)
+        assert _titles.derive_session_title("Please fix the login page") is None
 
     def test_a_title_that_the_user_chose_stays(self, journal, capsys):
         # `/rename` is a matter of Claude Code: the hook must give it no other title.

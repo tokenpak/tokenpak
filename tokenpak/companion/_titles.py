@@ -11,8 +11,8 @@ and ``tokenpak codex``:
   ``--name`` / ``/rename``, or deterministic first-prompt derivation):
   ``📦 <Session Title>``.
 
-All helpers are stdlib-only and fail-open so hooks and launchers never block
-or break an interactive session.
+All helpers fail open so hooks and launchers never block or break an interactive
+session. They use the stdlib, and the secret scanner for a prompt that gives a title.
 """
 
 from __future__ import annotations
@@ -85,6 +85,25 @@ _SUMMARY_RE = re.compile(
     r"|Another language model started to solve this problem and produced a summary of its"
     r" thinking process\.)(?!\S)"
 )
+
+# The scanner knows a secret by its form or by a name such as ``password:`` before it. These
+# find the value in ``<value> is the password`` and ``the password for the server is <value>``.
+_VALUE_BEFORE_RE = re.compile(
+    r" is(?= (?:the|my|our|your) (?:[\w.-]{1,64} ){0,3}?"
+    r"(?:password\b|(?:token|key)(?: (?:for|of|to)\b| ?[^\w ]|\Z)))",
+    re.IGNORECASE,
+)
+_VALUE_AFTER_RE = re.compile(
+    r"\b(?:password|token|key)(?: (?:for|of|to|in|on|at)(?: \S{1,64}(?<![.?!])){1,6}?)?"
+    r" is:? (\S{8,256})",
+    re.IGNORECASE,
+)
+#: What can stand around a value: quotes and brackets, and also other marks, which can be a
+#: part of a password.
+_QUOTE_RE = re.compile(r"[\"'`()\[\]{}<>]")
+_MARKS = "\"'`()[]{}<>*_~.,:;?!\u2026"
+#: Ordinary words, also ``read-only``, ``user_id`` or ``src/auth.py``. They are no password.
+_WORDS_RE = re.compile(r"[^\W\d_]+(?:[-_'\u2019/.][^\W\d_]+)*")
 
 _BOILERPLATE_PREFIX_RE = re.compile(
     r"^(?:"
@@ -382,12 +401,52 @@ def _without_client_text(text: str) -> str:
     return "" if _SUMMARY_RE.match(text) else text
 
 
+def _passwords(value: str) -> list[str]:
+    """What the password in *value* can be: ``Ab1!``, ``Ab1`` for ``"Ab1!".``, none for a word."""
+    plain = value.strip(_MARKS)
+    if not plain or _WORDS_RE.fullmatch(plain):
+        return []
+    if plain == value:
+        return [plain]
+    before, _, after = value.partition(plain)
+    # At the end, because "!" before a value is a tag of YAML for the scanner.
+    marks = _QUOTE_RE.split(after, maxsplit=1)[0] + _QUOTE_RE.split(before)[-1]
+    return [plain + marks, plain]
+
+
+def _named_values(text: str) -> str:
+    """The values that a sentence of *text* calls a password, a token or a key, for the scanner."""
+    plain = " ".join(text.split())
+    values = [
+        plain[max(0, found.start() - 256) : found.start()].rpartition(" ")[2]
+        for found in _VALUE_BEFORE_RE.finditer(plain)
+    ]
+    values += _VALUE_AFTER_RE.findall(plain)
+    return "\n".join(f"password: {found}" for value in values for found in _passwords(value))
+
+
+def _holds_secret(title: str, *texts: str) -> bool:
+    """Whether one of *texts* holds a credential, in linear time. The scan mode does not count.
+
+    Of the *title*, which is cut from them, only a complete key counts.
+    """
+    try:
+        from tokenpak.proxy._retention_policy import _holds_credential, _secrets_in
+
+        return any(is_key for _, is_key in _secrets_in(title)) or any(
+            _holds_credential(part) for text in {*texts} for part in (text, _named_values(text))
+        )
+    except Exception:
+        return True
+
+
 def derive_session_title(prompt: str | None, *, max_len: int = 44) -> str | None:
     """Derive a concise, human-readable session title from a first user prompt.
 
-    Returns ``None`` for slash commands, empty text, trivial acknowledgements and
-    text that the client wrote, such as the notification of a background task, so
-    the session keeps its default placeholder until a substantive prompt arrives.
+    Returns ``None`` for slash commands, empty text, trivial acknowledgements,
+    text that the client wrote, such as the notification of a background task, and
+    a prompt with a credential, so the session keeps its default placeholder until
+    a substantive prompt arrives.
     """
     if not isinstance(prompt, str):
         return None
@@ -438,7 +497,9 @@ def derive_session_title(prompt: str | None, *, max_len: int = 44) -> str | None
     trimmed = _truncate_words(recased, max_len)
     if sum(1 for ch in trimmed if ch.isalnum()) < 3:
         return None
-    return trimmed
+    # The clean-up can cut a text so that a key is left, so the title itself counts too.
+    # Without a tag, the words before a password can become a sentence: only near the title.
+    return None if _holds_secret(trimmed, stripped, first_line[:1000]) else trimmed
 
 
 def title_state_path(journal_dir: Path, session_id: str) -> Path | None:

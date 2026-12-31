@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, TypedDict
 from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_sum import sum_sql, total_sql
 from tokenpak.core._usage_facts import removed_sql
-from tokenpak.proxy.url_credentials import without_credentials
+from tokenpak.proxy.url_credentials import stored_address
 
 if TYPE_CHECKING:
     from tokenpak.proxy.tokenpak_guard.reservation import ReservationRef
@@ -1127,7 +1127,7 @@ class Monitor:
             cost,
             latency_ms,
             status_code,
-            without_credentials(endpoint),
+            stored_address(endpoint),
             compilation_mode,
             protected_tokens,
             compressed_tokens,

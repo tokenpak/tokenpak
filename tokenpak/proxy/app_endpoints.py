@@ -46,6 +46,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
@@ -738,6 +739,77 @@ def _require_journal_metadata(metadata: Any) -> str | None:
     return None
 
 
+class _NoteRefused(ValueError):
+    """A note that is not stored. The text names the rule, never the secret."""
+
+
+def _note_scan_mode() -> str:
+    """The scan mode for what a note stores, or ``off``."""
+    if os.environ.get("TOKENPAK_DLP_ENABLED", "1") == "0":
+        return "off"
+    from tokenpak.security.dlp import resolve_dlp_mode
+
+    return resolve_dlp_mode(read_config_file=True)
+
+
+def _credential_rules(*values: Any, keys_only: bool) -> list[str]:
+    """The rules of the secrets in *values*, also of a key between marks: ``__key__``.
+
+    In an object or a list, each name and text counts as it is, not as it is written in JSON.
+    """
+    from tokenpak.security.retention_policy import _high_confidence_scanner, _secrets_in
+
+    scanner, found = _high_confidence_scanner(), set()
+    for value in values:
+        written = value if isinstance(value, str) else _json_output.dumps(value, ensure_ascii=False)
+        found |= {(match.rule_id, match._is_key) for match in scanner.scan_request_text(written)}
+        found |= _secrets_in(value)
+    return sorted({rule_id for rule_id, is_key in found if is_key or not keys_only})
+
+
+def _checked_note(
+    content: str, metadata: dict[str, Any], labels: list[str], *, handoff: bool
+) -> tuple[str, dict[str, Any], list[str]]:
+    """What of a note is stored, and the rules of the secrets that were replaced in it.
+
+    The scan mode of the proxy decides. A complete key is not stored: other clients read a
+    handoff note, so one with a key is refused, and in another entry the key is replaced, so
+    that the note is not lost. ``block`` treats each other secret like a key, and ``redact``
+    replaces it. ``warn`` and ``TOKENPAK_DLP_ENABLED=0`` keep each note as it is.
+    """
+    mode = _note_scan_mode()
+    if mode in ("off", "warn"):
+        return content, metadata, []
+    from tokenpak.proxy._retention_policy import _redact_export_value
+
+    keys_only = mode == "block-keys"
+    refused = _credential_rules(*labels, keys_only=keys_only) or (
+        handoff and _credential_rules(content, metadata, keys_only=mode != "block")
+    )
+    replaced = [] if refused else _credential_rules(content, metadata, keys_only=keys_only)
+    if replaced:
+        content = _redact_export_value(content)
+        metadata = _redact_export_value(metadata)
+        refused = _credential_rules(content, metadata, keys_only=keys_only)
+    if refused:
+        raise _NoteRefused(
+            f"The note holds a credential ({', '.join(refused)}). Nothing was stored. "
+            "Remove it and send the note again."
+        )
+    return content, metadata, replaced
+
+
+def _label_can_be_stored(label: str) -> bool:
+    """Whether *label* holds no credential, by the same rule as a note."""
+    try:
+        mode = _note_scan_mode()
+        return mode in ("off", "warn") or not _credential_rules(
+            label, keys_only=mode == "block-keys"
+        )
+    except Exception:
+        return False
+
+
 _SOURCE_TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -765,6 +837,7 @@ def _resolve_caller_source_tool(
 
     Note: Caller-supplied labels are sanitized to strict single-line identifiers
     and represent caller-reported attribution rather than cryptographic auth.
+    A label with a credential is left out: the handoff files store it.
     """
     candidates: list[object] = [explicit]
     if isinstance(body, dict):
@@ -780,12 +853,12 @@ def _resolve_caller_source_tool(
                 candidates.append(val)
     for candidate in candidates:
         valid = _validate_source_tool_token(candidate)
-        if valid is not None:
+        if valid is not None and _label_can_be_stored(valid):
             return valid
     env_tool = os.environ.get("TOKENPAK_TOOL", "")
     _require_utf8(env_tool, "source_tool")
     valid_env = _validate_source_tool_token(env_tool)
-    if valid_env is not None:
+    if valid_env is not None and _label_can_be_stored(valid_env):
         return valid_env
     return "unknown"
 
@@ -1015,6 +1088,23 @@ def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) ->
     except ValueError as exc:
         _send_error(handler, 400, "invalid_journal_text", str(exc))
         return
+    is_handoff = _is_handoff(entry_type, content)
+    labels = [session_id, entry_type, str(body.get("source_tool") or "")]
+    try:
+        content, metadata, replaced = _checked_note(content, metadata, labels, handoff=is_handoff)
+    except _NoteRefused as exc:
+        _send_error(handler, 400, "credential_in_note", str(exc))
+        return
+    except Exception as exc:  # A wrong scan mode, or a fault: the note can hold a key.
+        detail = "The credential check failed. Nothing was stored."
+        if type(exc).__name__ == "InvalidDLPModeError":
+            detail = f"{exc} Nothing was stored."
+        _send_error(handler, 500, "credential_check_failed", detail)
+        return
+    caller_tool = None
+    if is_handoff:
+        with suppress(ValueError):  # ``_record_handoff`` gives the reason again.
+            caller_tool = _resolve_caller_source_tool(handler=handler, body=body)
     try:
         store = _get_journal_store()
         # Register the session row on first write so the sessions table is
@@ -1039,9 +1129,8 @@ def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) ->
     # current-session capsule so a different client can retrieve the latest
     # handoff without knowing the writer's per-tool session id.
     handoff = None
-    if _is_handoff(entry_type, content):
+    if is_handoff:
         try:
-            caller_tool = _resolve_caller_source_tool(handler=handler, body=body)
             handoff = _record_handoff(session_id, content, source_tool=caller_tool)
         except Exception:
             handoff = None  # mirroring is best-effort; the entry already landed
@@ -1052,6 +1141,8 @@ def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) ->
     }
     if handoff:
         out["handoff"] = handoff
+    if replaced:
+        out["redacted"] = replaced
     _send_json(handler, 200, out)
 
 
