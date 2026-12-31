@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from tokenpak.proxy import monitor
 from tokenpak.proxy.tokenpak_guard import _sqlite, pending
 
 COLUMNS = "SELECT name FROM pragma_table_info('pending_requests')"
@@ -84,3 +85,29 @@ def test_a_complete_store_opens_while_another_process_writes(tmp_path, monkeypat
     monkeypatch.setattr(_sqlite, "BUSY_TIMEOUT_MS", 0)
     other.execute("BEGIN IMMEDIATE")
     assert store.get_by_session("s") is None
+
+
+def test_a_new_ledger_waits_for_the_other_process(tmp_path, monkeypatch, other):
+    """SQLite fails at once here. The proxy then refused each request with a limit for 5 s."""
+    other.execute("BEGIN IMMEDIATE")
+    refused = []
+
+    def run(statement, sql):
+        try:
+            return statement()
+        except sqlite3.OperationalError:
+            if sql == "PRAGMA journal_mode=WAL" and not refused:
+                refused.append(sql)
+                other.execute("COMMIT")
+            raise
+
+    pause(monkeypatch, run)
+    monitor.Monitor(tmp_path / "store.db")
+    assert refused and other.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+def test_a_ledger_that_stays_locked_is_refused(tmp_path, monkeypatch, other):
+    monkeypatch.setattr(monitor, "_WAL_WAIT_S", 0.05, raising=False)
+    other.execute("BEGIN IMMEDIATE")
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        monitor.Monitor(tmp_path / "store.db")

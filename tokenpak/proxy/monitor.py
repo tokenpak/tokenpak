@@ -564,6 +564,23 @@ def _close_db_connection() -> None:
 # ---------------------------------------------------------------------------
 
 
+#: Seconds to repeat the switch to WAL. Two programs that open a new ledger need much less.
+_WAL_WAIT_S = 1.0
+
+
+def _use_wal(conn: sqlite3.Connection) -> None:
+    """Switch to WAL. SQLite does not wait here if another program writes at that moment."""
+    deadline = time.monotonic() + _WAL_WAIT_S
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.02)
+
+
 def _apply_schema_migration(conn: sqlite3.Connection, ddl: str) -> None:
     """Run an idempotent ALTER TABLE, tolerating only 'duplicate column name'.
 
@@ -870,7 +887,7 @@ class Monitor:
         # that transition synchronously with schema initialization instead of
         # deferring it to the first background write, where it can make a
         # bounded flush time out with an otherwise healthy queue.
-        conn.execute("PRAGMA journal_mode=WAL")
+        _use_wal(conn)
         conn.execute("PRAGMA synchronous=NORMAL")
         # Batch all schema work into one durable commit. Without an explicit
         # transaction SQLite autocommits every CREATE/ALTER separately; on
