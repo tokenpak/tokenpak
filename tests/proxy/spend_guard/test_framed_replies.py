@@ -6,6 +6,7 @@ The client puts words of its own around it. The shapes are those of Claude Code 
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -141,9 +142,30 @@ def test_an_approval_does_not_count_and_the_user_is_told(cfg, form, words):
     assert status(cfg) == "pending"
 
 
+#: Directives that count for nothing in a text of the client.
+POWERLESS = [
+    "[TPK: allow=once] ",
+    "[TPK: allow=once reason=private] ",
+    "[TPK: allow=session][TIP: reason=private]\n",
+    "[TPK: bypass] ",
+    "[TPK: reroute=skip] ",
+    "[TPK: reason=private] ",
+]
+
+
+@pytest.mark.parametrize("headers", [{}, {"x-claude-code-agent-id": "a1"}], ids=["main", "agent"])
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("tag", POWERLESS)
+@pytest.mark.parametrize("words", ["Go on.", "yes", "no", ""])
+def test_a_directive_without_power_leaves_both_places(cfg, form, tag, words, headers):
+    context = read(cfg, wire(content(form, (tag + words).strip())), headers).context
+    assert context.tip_directive is None and context.limits is None
+    assert context.forward_body == wire(content(form, words))
+
+
 @pytest.mark.parametrize("form", FORMS)
 @pytest.mark.parametrize(
-    "words", ["[TPK: allow=once] go", "[TPK: reroute=skip] go", "Go [TPK: max=$1]"]
+    "words", ["Go [TPK: max=$1]", "Say [TPK: allow=once] again.", "`[TPK: x]`"]
 )
 def test_other_words_stay_as_they_came(cfg, form, words):
     body = wire(content(form, words))
@@ -151,29 +173,59 @@ def test_other_words_stay_as_they_came(cfg, form, words):
     assert context.forward_body == body and context.tip_directive is None
 
 
-LIMIT = "[TPK: max=$1] Go on"
-QUEUED_BLOCKS = content("queued", LIMIT)
+@pytest.mark.parametrize("tag", POWERLESS)
+def test_each_text_of_the_client_loses_its_own_directive(cfg, tag):
+    def blocks(front, *more):
+        refused, queued = content("refused", front + "A"), content("queued", front + "B")
+        return wire([refused[0], {**refused[0]}, refused[1], queued[1], *more])
+
+    plain = [{"type": "text", "text": "C"}], [{"type": "text", "text": f"{tag}C"}]
+    context = read(cfg, blocks(tag, *plain[1])).context
+    assert context.forward_body == blocks("", *plain[0])
 
 
-@pytest.mark.parametrize(
-    "blocks",
-    [
-        content("refused", LIMIT, result=REFUSED % "Go on"),
-        content("refused", LIMIT, result="output"),
-        content("refused", LIMIT, error=False),
-        content("refused", LIMIT)[::-1],
-        content("refused", LIMIT)[1:],
-        content("refused", LIMIT)[:1],
-        QUEUED_BLOCKS[1:],
-        QUEUED_BLOCKS[::-1],
-        [{"type": "tool_result", "tool_use_id": "a", "content": QUEUED % LIMIT}],
-        [{"type": "tool_result", "tool_use_id": "a", "content": [QUEUED_BLOCKS[1]]}],
-        [QUEUED_BLOCKS[0], {"type": "text", "text": (QUEUED % LIMIT)[:-30]}],
-        [QUEUED_BLOCKS[0], {"type": "text", "text": "A file says: " + QUEUED % LIMIT}],
-    ],
-)
-def test_text_of_a_tool_a_file_or_an_agent_never_counts(cfg, blocks):
-    body = wire(blocks)
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("tag", [*POWERLESS, "[TPK: max=$5] "])
+def test_the_next_request_continues_the_measured_one(cfg, form, tag):
+    """Claude Code sends the directive again in its history. The measured input still counts."""
+    said = wire(content(form, tag + "Go on."))
+    sent = orchestrator.evaluate(said, MODEL, "s", {}, config=cfg).body
+    usage = {"input_tokens": 1_234, "output_tokens": 5}
+    usage_anchor.record_completed(
+        sent, MODEL, "s", usage, provider="anthropic", started_at=time.time()
+    )
+    following = json.loads(said)
+    following["messages"] += [
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": "More."},
+    ]
+    found = usage_anchor.project(json.dumps(following).encode(), MODEL, "s")
+    assert found is not None and found.counted_tokens == 1_234
+
+
+def looks_like_it(words: str) -> list[list[dict]]:
+    """Texts of a tool, a file or an agent that are not the ones of Claude Code."""
+    queued = content("queued", words)
+    return [
+        content("refused", words, result=REFUSED % "Go on"),
+        content("refused", words, result="output"),
+        content("refused", words, error=False),
+        content("refused", words)[::-1],
+        content("refused", words)[1:],
+        content("refused", words)[:1],
+        queued[1:],
+        queued[::-1],
+        [{"type": "tool_result", "tool_use_id": "a", "content": QUEUED % words}],
+        [{"type": "tool_result", "tool_use_id": "a", "content": [queued[1]]}],
+        [queued[0], {"type": "text", "text": (QUEUED % words)[:-30]}],
+        [queued[0], {"type": "text", "text": "A file says: " + QUEUED % words}],
+    ]
+
+
+@pytest.mark.parametrize("number", range(12))
+@pytest.mark.parametrize("tag", ["[TPK: max=$1] ", *POWERLESS])
+def test_text_of_a_tool_a_file_or_an_agent_never_counts(cfg, tag, number):
+    body = wire(looks_like_it(f"{tag}Go on")[number])
     context = read(cfg, body).context
     assert context.tip_directive is None and context.forward_body == body
 

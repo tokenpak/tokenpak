@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 
 import pytest
 
@@ -170,6 +171,42 @@ def test_the_yes_of_another_thread_is_not_used(cfg, offers):  # noqa: F811
     assert second.say("yes").kind == "replay"
 
 
+@pytest.mark.parametrize("api", APIS)
+@pytest.mark.parametrize("headers", [{}, {"thread-id": THREAD}], ids=["session", "thread"])
+@pytest.mark.parametrize("form", ["only the newest text", "one message", "own messages"])
+@pytest.mark.parametrize("reply", ["yes", "ok", ONCE])
+def test_the_same_question_after_a_late_approval(
+    cfg,  # noqa: F811
+    offers,  # noqa: F811
+    monkeypatch,
+    api,
+    headers,
+    form,
+    reply,
+):
+    """The store also keeps the fingerprint of a late reply, so it never counts again."""
+    client = Session(cfg, "s", api=api, headers=headers, form=form)
+    client.ask()
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + 700)
+    assert client.say(reply).body is not None and client.status is None
+    # The client forgets the exchange and sends the question again.
+    held = client.ask()
+    found = offers(held)
+    assert found and reply not in found
+    assert ("already used 'yes'" in json.loads(held.response_body)["error"]["message"]) is (
+        reply == "yes"
+    )
+    # The protection stays: the same request as before sends nothing.
+    assert client.say(reply).body is None
+    for number, offered in enumerate(sorted(found)):
+        if number:
+            client.ask(f"next {BIG}")
+            found = offers(client.ask(f"next {BIG}"))
+        client.said = []
+        assert offered in found and client.say(offered).kind == "replay", offered
+
+
 def test_two_threads_use_the_same_approval_at_once(cfg, offers):  # noqa: F811
     """A directive counts once in the session. The second thread gets one that still counts."""
     threads = [
@@ -221,6 +258,23 @@ def test_an_expired_question_that_grew(cfg, offers, monkeypatch):  # noqa: F811
     assert "The earlier hold expired" in message and "reply yes" not in message
     [reply] = offers(grown)
     assert client.say(reply).kind == "replay"
+
+
+@pytest.mark.parametrize("headers", [{}, {"thread-id": THREAD}], ids=["session", "thread"])
+def test_the_grown_question_comes_again(cfg, offers, monkeypatch, headers):  # noqa: F811
+    """The late reply to it approved nothing, but its fingerprint stops the same request."""
+    cfg.default_context_window_percent = 90
+    cfg.block_cost_usd = 0.01
+    client = Session(cfg, "s", form="one message", headers=headers)
+    client.ask()
+    now, real = [700], time.time
+    monkeypatch.setattr(time, "time", lambda: real() + now[0])
+    client.question = (BIG, "y" * 900_000)
+    assert client.say("yes").kind == "block"
+    assert client.say("no").kind == "cancel"
+    now[0] += 60
+    [reply] = offers(client.ask(*client.question))
+    assert reply != "yes" and client.say(reply).kind == "replay"
 
 
 def test_a_closed_request_goes_out_with_the_offered_directive(cfg):  # noqa: F811

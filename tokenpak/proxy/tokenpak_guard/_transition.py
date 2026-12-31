@@ -54,6 +54,8 @@ class Part:
     framed: Optional[str] = None
     #: The refused tool calls of the same message that repeat these words.
     refusals: tuple[int, ...] = ()
+    #: Whether a directive stands in front, also one that counts for nothing. It is never sent.
+    marked: bool = False
 
     @property
     def withdraws(self) -> bool:
@@ -209,12 +211,13 @@ def read_turn(body: bytes) -> Turn:
             text: Optional[str] = None
             media = False
             framed, refusals = frames.get(number, ("", ()))
+            marked = False
             if kind in ("text", "input_text"):
                 typed = _typed(block)
                 if not typed:
                     continue
                 tip, rest = _directives(framed or typed)
-                text = rest.strip()
+                text, marked = rest.strip(), tip is not None
                 if framed:
                     tip = stricter(tip)
                     # A "no" and a directive alone are read without the words of the client.
@@ -230,7 +233,7 @@ def read_turn(body: bytes) -> Turn:
                 media = True
                 digest.update(b"m:")
                 _add(digest, block)
-            parts.append(Part(index, number, text, tip, media, framed or None, refusals))
+            parts.append(Part(index, number, text, tip, media, framed or None, refusals, marked))
             keys.append(digest.copy().hexdigest())
     return Turn(tuple(parts), tuple(keys), before.hexdigest(), newest, conversation)
 
@@ -361,7 +364,7 @@ def strip_turn(body: bytes, turn: Turn) -> bytes:
     A text that was only a directive goes away with its block, or with its message, because
     providers refuse an empty text. Without another text or file in the turn, the last one stays.
     """
-    marked = [part for part in turn.parts if part.tip is not None]
+    marked = [part for part in turn.parts if part.marked]
     if not marked:
         return body
     request = body.decode("utf-8", errors="replace")

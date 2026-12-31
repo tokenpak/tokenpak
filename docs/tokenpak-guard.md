@@ -468,6 +468,9 @@ The rest of the request keeps its bytes, also on a route that TokenPak does not 
 not change the earlier messages. So when your client sends the conversation again, the model can see a directive
 of an earlier message there. Do not write a secret in a `reason`.
 
+Claude Code puts words of its own around what you type at a refused tool call, or while it works. An approval
+does not count there, and its directive does not go out either.
+
 ```text
 [TPK: allow=once max=$15 reason="planned deep refactor"]
 <your actual prompt>

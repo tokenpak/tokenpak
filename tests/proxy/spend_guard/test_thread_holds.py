@@ -861,6 +861,8 @@ def test_a_client_without_threads_can_answer_its_next_question(client, kind, n, 
         released = [] if second == "no" or (used and not late) else [not late]
         assert ["Question two" in raw for raw in c.sent[sent:]] == released, second
         extra = int(late and second in ("yes", "ok") and not used)
+        # Each approval of an expired hold also has a mark, so that no answer offers it again.
+        extra += int(ended) + int(late and second != "no" and not used)
         stored = len(_rows(c)[2])
         assert stored - records == counts[n] + extra, second
         records = stored

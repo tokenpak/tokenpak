@@ -111,7 +111,10 @@ def _parts(history: list[Any]) -> Iterator[tuple[object, int, int]]:
         empty = True
         blocks = [content] if isinstance(content, str) else content
         frames = _framed(blocks) if role == "user" else {}
+        refused = {at: words.strip() for words, calls in frames.values() for at in calls}
         for number, block in enumerate(blocks, 1):
+            if isinstance(block, dict) and (words := refused.get(number - 1)):
+                block = {**block, "content": without_directives(block["content"], words)}
             text = block
             if isinstance(block, dict) and block.get("type", "text") in _TEXT_TYPES:
                 if not block.keys() - {"type", "text", "cache_control"}:

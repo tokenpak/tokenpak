@@ -578,7 +578,7 @@ class ContextApprovals:
                 (key, reply_hash, time.time()),
             )
             if answer:
-                self._record_answer(conn, key, answer)
+                self._record_answer(conn, key, answer, late=True)
 
     @staticmethod
     def _answered_another(conn: sqlite3.Connection, key: str, answer: tuple[str, str]) -> bool:
@@ -599,20 +599,28 @@ class ContextApprovals:
         with self._connect() as conn:
             return self._answered_another(conn, key, answer)
 
-    def _record_answer(self, conn: sqlite3.Connection, key: str, answer: _Answer) -> None:
+    def _record_answer(
+        self, conn: sqlite3.Connection, key: str, answer: _Answer, late: bool = False
+    ) -> None:
         """Record the answer of a thread, and at the time 0 as an earlier version reads it.
 
         That version knows no thread and reads no time, so after a rollback the reply
         stays used. This version skips the time 0, so the threads stay apart.
+
+        With ``late``, for an expired hold, the caller also stores the fingerprint of the
+        request. That one stops the same reply behind the same question too, and the mark
+        tells the next answer not to offer it.
         """
         own, plain = answer
         if self._answered_another(conn, key, own):
             raise ReplyClaimLost(own[0])
+        marks = (f"{own[0]}:late",) if late else ()
         conn.executemany(
             "INSERT INTO expired_approval_uses VALUES (?, ?, ?) "
             "ON CONFLICT(scope_key, reply_hash) "
             "DO UPDATE SET used_at = max(used_at, excluded.used_at)",
-            [(key, name, 0) for name in plain] + [(key, name, time.time()) for name in own],
+            [(key, name, 0) for name in plain]
+            + [(key, name, time.time()) for name in (*own, *marks)],
         )
 
     def claim_reply(self, key: str, reply_hash: str) -> bool:
@@ -760,7 +768,7 @@ class ContextApprovals:
                     (key, extra_reply_hash, now),
                 )
             if answer:
-                self._record_answer(conn, key, answer)
+                self._record_answer(conn, key, answer, late=True)
             if tip is not None and risk is not None:
                 self._insert_grant_in_tx(conn, key, tip, risk, "", session_scope_key, now)
             return True

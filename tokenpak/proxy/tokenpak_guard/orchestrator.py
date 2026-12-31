@@ -259,10 +259,12 @@ def _used_replies(
         for name in (turn, _in_thread(headers, turn))
     }
     again = {name: f"{name}:{question}" for name in plain}
-    rows = approvals.replies_used(key, plain.union(again.values(), *names.values()))
+    late = {f"{name}:late" for name in plain}
+    rows = approvals.replies_used(key, plain.union(late, again.values(), *names.values()))
     used = {text for text, own in names.items() if own & rows}
-    # A "yes" behind the same question counts again, as ``_answered_another`` decides.
-    if any(name in rows and again[name] not in rows for name in plain):
+    # A "yes" behind the same question counts again, as ``_answered_another`` decides. After
+    # the approval of an expired hold it does not, see ``_record_answer``.
+    if late & rows or any(name in rows and again[name] not in rows for name in plain):
         used.add("yes")
     return frozenset(used)
 
@@ -2217,7 +2219,9 @@ def _admit_final(
             late_limit = _explain.of_late_approval(
                 expired_input, window, est.projected_input_tokens
             )
-            approvals.remember_reply(approval_key, late_reply_hash)
+            answer, _ = _reply_to(late_pending, ctx.raw_body, reply_at)
+            for name in (late_reply_hash, f"{answer[0]}:late"):  # See ``_record_answer``.
+                approvals.remember_reply(approval_key, name)
             tip_directive = with_limits(limits_of(tip_directive), ctx.limits)
     tip_directive = with_limits(tip_directive, ctx.since, framed=True)
 
