@@ -54,6 +54,7 @@ from tokenpak.proxy._handoff_check import (
     HandoffOmitted,
     check_json,
     handoff_name,
+    handoffs_locked,
     is_from_live_request,
     is_live,
     omission_record,
@@ -1283,14 +1284,15 @@ def _write_text(
 
     out_path = cfg.resolved_handoff_dir() / handoff_name(session_id)
     out_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if keep_live and session_id and is_from_live_request(out_path):
-        return None
-    if session_id and isinstance(new_metadata, Mapping):
-        saved = _saved_metadata(out_path, session_id)
-        if saved and not replaces_seed(saved, new_metadata):
+    with handoffs_locked(out_path.parent):
+        if keep_live and session_id and is_from_live_request(out_path):
             return None
-    remove_stale_files(out_path.parent)
-    write_private_text(out_path, text)
+        if session_id and isinstance(new_metadata, Mapping):
+            saved = _saved_metadata(out_path, session_id)
+            if saved and not replaces_seed(saved, new_metadata):
+                return None
+        remove_stale_files(out_path.parent)
+        write_private_text(out_path, text)
     return str(out_path)
 
 
@@ -1302,7 +1304,8 @@ def _write_omission(cfg: RerouteConfig, session_id: str, live: bool, keep_live: 
         record = _handoff_text(omission_record(live_request=live), "")
         _write_text(record, cfg, session_id, keep_live)
     except Exception:
-        return remove_unchanged(path, before)
+        with handoffs_locked(path.parent):
+            return remove_unchanged(path, before)
     return True
 
 

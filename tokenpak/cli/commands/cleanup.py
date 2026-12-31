@@ -1043,12 +1043,13 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
         elif isinstance(target, _Unfinished):
             _delete_unfinished(target)
         elif isinstance(target, _AutomaticHandoff):
-            from tokenpak.proxy._handoff_check import remove_unchanged
+            from tokenpak.proxy._handoff_check import handoffs_locked, remove_unchanged
 
             target.outcome = _plan.DONE
-            if not remove_unchanged(target.path, target.content):
-                target.outcome = _plan.FAILED
-                target.reason = "not deleted: it changed after the look, or cannot be removed"
+            with handoffs_locked(target.path.parent) as held:
+                if not held or not remove_unchanged(target.path, target.content):
+                    target.outcome = _plan.FAILED
+                    target.reason = "not deleted: it changed after the look, or cannot be removed"
         elif target.kind == _HANDOFFS:
             from tokenpak.orchestration.handoff import HandoffManager
 

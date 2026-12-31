@@ -15,7 +15,6 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import stat
 import tempfile
 import time
@@ -23,7 +22,7 @@ from bisect import bisect_right
 from datetime import datetime
 from itertools import accumulate, chain
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 #: The entry in the reasons of a decision that has no handoff because of this check.
 OMITTED_REASON = "handoff_omitted_by_credential_check"
@@ -113,12 +112,13 @@ def handoff_name(session_id: str) -> str:
 def written_at(path: Path, content: Optional[bytes]) -> Optional[float]:
     """When TokenPak wrote this automatic handoff, or ``None`` if it did not or nobody knows.
 
-    The name of the file must be the one of the session in it. A record without text has no
-    session. The later one counts of the time in the file and the time of the file.
+    The name of the file must be the one of the session in it, or the file is exactly a
+    record without text. The later one counts of the time in it and the time of the file.
     """
     try:
-        pak = json.loads(content or b"")["pak"]
-        if "omitted" not in pak:
+        saved = json.loads(content or b"")
+        pak = saved["pak"]
+        if not _is_omission(saved):
             if handoff_name(pak["reroute_metadata"]["source_session_id"]) != path.name:
                 return None
         when = datetime.fromisoformat(pak["source"]["created_at"].replace("Z", "+00:00"))
@@ -139,6 +139,13 @@ def omission_record(*, live_request: bool) -> dict[str, Any]:
     }
 
 
+def _is_omission(saved: Mapping[str, Any]) -> bool:
+    """Whether a file has only what ``omission_record`` gives, with any time."""
+    made = {"created_at": saved["pak"]["source"]["created_at"]}
+    records = ({**omission_record(live_request=live), "source": made} for live in (False, True))
+    return any(saved == {"pak": record, "seed_prompt": ""} for record in records)
+
+
 def saved_bytes(path: Path) -> Optional[bytes]:
     """The content of a file, empty if there is none, or ``None`` if it cannot be read."""
     try:
@@ -151,28 +158,32 @@ def saved_bytes(path: Path) -> Optional[bytes]:
 
 
 def remove_unchanged(path: Path, before: Optional[bytes]) -> bool:
-    """Remove *path* if it still has the content *before*. Another process can be faster.
-
-    It is read again under another name, so what a writer puts there meanwhile stays. The
-    name is one of ``remove_stale_files``, for the case that the process stops in between.
-    """
+    """Remove *path* if it still has the content *before*. Another process can be faster."""
     if before is None or saved_bytes(path) != before:
         return False
-    aside = path.with_name(f"{_TEMPORARY}{secrets.token_hex(4)}.tmp")
     try:
-        os.rename(path, aside)
-    except FileNotFoundError:
-        return True
+        path.unlink(missing_ok=True)
     except (OSError, ValueError):
         return False
-    if saved_bytes(aside) == before:
-        with contextlib.suppress(OSError):
-            aside.unlink()
-            return True
-    with contextlib.suppress(OSError):  # Back, but not over a file that is newer still.
-        if not path.exists():
-            os.rename(aside, path)
-    return False
+    return True
+
+
+@contextlib.contextmanager
+def handoffs_locked(folder: Path) -> Iterator[bool]:
+    """Whether this process alone writes and deletes the automatic handoffs in *folder* now.
+
+    A writer goes on without the lock, as before 1.42. ``tokenpak cleanup`` then deletes nothing.
+    The empty file of the lock stays in *folder*, which only the owner can read on POSIX.
+    """
+    from tokenpak.core.atomic_config_io import locked
+
+    with contextlib.ExitStack() as stack:
+        held = False
+        with contextlib.suppress(OSError, ValueError):
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            stack.enter_context(locked(folder / "handoffs", timeout=1.0, state_dir=folder))
+            held = True
+        yield held
 
 
 def _load(path: Path) -> dict[str, Any]:

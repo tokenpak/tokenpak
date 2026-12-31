@@ -7,6 +7,7 @@ import io
 import json
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,10 +18,11 @@ from tests.cli._cleanup_home import DAY, picture
 from tokenpak import _interactive
 from tokenpak.cli.commands import cleanup
 from tokenpak.core.runtime import lifecycle
-from tokenpak.proxy._handoff_check import handoff_name
+from tokenpak.proxy._handoff_check import handoff_name, handoffs_locked, omission_record
 from tokenpak.proxy.reroute import (
     RerouteConfig,
     _write_omission,
+    _write_text,
     build_reroute_handoff_pak,
     compute_topic_drift,
     persist_handoff_pak,
@@ -197,25 +199,47 @@ def test_a_newer_handoff_after_the_look_stays(home, capsys, monkeypatch):
     assert target["outcome"] == "failed" and path.exists()
 
 
-@pytest.mark.parametrize("second", [False, True])
-def test_a_newer_handoff_in_the_last_moment_stays(home, capsys, monkeypatch, second):
-    """The proxy replaces the file between the last look and the deletion."""
+def test_a_newer_handoff_in_the_last_moment_stays(home, capsys, monkeypatch):
+    """The proxy writes between the last look and the deletion: it waits, and its file stays."""
     path = saved(home, handoff_name("s"), made=99, file_days=99)
-    rename = os.rename
+    unlink = Path.unlink
+    writers = []
 
-    def write_first(source, target):
-        if Path(source) == path:
-            saved(home, path.name, made=0, file_days=0)
-        rename(source, target)
-        if second and Path(source) == path:
-            saved(home, path.name, made=1, file_days=1)
+    def write():
+        assert _write_text("new", RerouteConfig(), "s", False) == str(path)
 
-    monkeypatch.setattr(os, "rename", write_first)
-    [target] = run(capsys, apply=True, expect=1)
-    assert target["outcome"] == "failed"
-    made = json.loads(path.read_bytes())["pak"]["source"]["created_at"]
-    age = (datetime.now(timezone.utc) - datetime.fromisoformat(made.replace("Z", "+00:00"))).days
-    assert age == int(second)  # Never the old one, and not the older one of the two new ones.
+    def write_first(self, missing_ok=False):
+        if self == path:
+            writers.append(threading.Thread(target=write))
+            writers[0].start()
+            time.sleep(0.3)
+            assert path.read_text(encoding="utf-8") != "new"
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", write_first)
+    [target] = run(capsys, apply=True)
+    writers[0].join(30)
+    assert target["outcome"] == "done" and path.read_text(encoding="utf-8") == "new"
+
+
+def test_nothing_goes_while_a_writer_has_the_lock(home, capsys):
+    path = saved(home, handoff_name("s"), made=99, file_days=99)
+    before = path.read_bytes()
+    with handoffs_locked(path.parent) as held:
+        assert held
+        [target] = run(capsys, apply=True, expect=1)
+        assert target["outcome"] == "failed" and path.read_bytes() == before
+    assert [item["outcome"] for item in run(capsys, apply=True)] == ["done"]
+
+
+def test_a_writer_goes_on_without_the_lock(home, capsys, monkeypatch):
+    """A folder in which nobody can take the lock. The cleanup then deletes nothing."""
+    old = saved(home, handoff_name("old"), made=99, file_days=99)
+    (old.parent / "handoffs.lock").mkdir()
+    assert _write_text("new", RerouteConfig(), "s", False)
+    assert (old.parent / handoff_name("s")).read_text(encoding="utf-8") == "new"
+    targets = {Path(item["path"]): item for item in run(capsys, apply=True, expect=1)}
+    assert targets[old]["outcome"] == "failed" and old.exists()
 
 
 def test_a_file_in_use_stays(home, capsys, monkeypatch):
@@ -228,7 +252,7 @@ def test_a_file_in_use_stays(home, capsys, monkeypatch):
     monkeypatch.setattr(Path, "unlink", refuse)
     [target] = run(capsys, apply=True, expect=1)
     assert target["outcome"] == "failed" and path.read_bytes() == before
-    assert list(path.parent.iterdir()) == [path]
+    assert {file.name for file in path.parent.iterdir()} == {"handoffs.lock", path.name}
 
 
 @pytest.mark.parametrize(
@@ -253,6 +277,34 @@ def test_a_file_of_a_person_with_such_a_name_stays(home, capsys, pak):
     os.utime(path, (1, 1))
     [target] = run(capsys, apply=True)
     assert target["state"] == "unverifiable" and path.exists()
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize(
+    "more",
+    [
+        None,
+        {"seed_prompt": "text"},
+        {"seed_prompt": None},
+        {"note": "text"},
+        {"pak": {"note": "text"}},
+        {"pak": {"omitted": False}},
+        {"pak": {"title": "text"}},
+        {"pak": {"reroute_metadata": {"live_request": True, "source_session_id": "other"}}},
+        {"pak": {"source": {"created_at": "2026-01-01T00:00:00Z", "note": "text"}}},
+    ],
+)
+def test_only_the_exact_record_without_text_needs_no_session(home, capsys, live, more):
+    """A file of a person can have the same name and a field with the name ``omitted``."""
+    path = saved(home, handoff_name("s"), made=99, file_days=99)
+    pak = {**omission_record(live_request=live), "source": {"created_at": "2026-01-01T00:00:00Z"}}
+    more = more or {}
+    text = {"seed_prompt": "", **more, "pak": {**pak, **more.get("pak", {})}}
+    path.write_text(json.dumps(text), encoding="utf-8")
+    os.utime(path, (1, 1))
+    [target] = run(capsys, apply=True)
+    assert path.exists() == bool(more)
+    assert target["state"] == ("unverifiable" if more else "reclaimable")
 
 
 @pytest.mark.parametrize("answer", ["y\n", "\n"])
