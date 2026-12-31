@@ -156,6 +156,10 @@ class PendingRequest:
     held_route: str = ""  # empty if an earlier version stored it
     question: str = ""  # see pending._asked; empty if an earlier version stored it
     _expired_question: Optional[_Question] = field(default=None, init=False, repr=False)
+    #: What the user set since the question, and the refusal of a "yes" that it causes, if any.
+    _set_since: Optional[tuple[TIPDirective, Optional[PreflightDecision]]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 # ---------------------------------------------------------------------------

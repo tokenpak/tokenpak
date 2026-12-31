@@ -187,12 +187,37 @@ _HOLD_USED = (
 )
 
 
+def _note_limits(
+    approvals: ContextApprovals,
+    cfg: SpendGuardConfig,
+    hold: PendingRequest,
+    since: Optional[TIPDirective] = None,
+) -> None:
+    """Keep what the user set since the question of ``hold``, so that its answers offer
+    only what works: above that limit, or after an estimate, a "yes" sends nothing."""
+    from .policy import decide as compare  # This is no verdict on a request.
+
+    with contextlib.suppress(Exception):  # Only the text depends on it.
+        said = with_limits(since, approvals.limits_of_hold(hold))
+        if said is not None:
+            decision = compare(_synthetic_decision(hold).risk, cfg, tip=limits_of(said))
+            above = decision.threshold_hit == "tip_ceiling"
+            hold._set_since = (said, decision if above else None)
+
+
+def _held_body(pending: PendingRequest) -> bytes:
+    said, refusal = pending._set_since or (None, None)
+    if refusal is not None:
+        return build_block(refusal, pending, limits=said)
+    if pending.block_response:
+        return _explain.with_explanation(pending.block_response, pending)
+    return build_block(_synthetic_decision(pending), pending)
+
+
 def _held_response(pending: PendingRequest) -> GuardOutcome:
     return GuardOutcome(
         kind="block",
-        response_body=_explain.with_explanation(pending.block_response, pending)
-        if pending.block_response
-        else build_block(_synthetic_decision(pending), pending),
+        response_body=_held_body(pending),
         http_status=402,
         pending_id=pending.pending_id,
         audit_event="pending_waiting",
@@ -348,6 +373,7 @@ class InboundGuardContext:
     late_reply_hash: str
     reply_at: int
     existing_pending_id: str
+    held: Optional[PendingRequest] = None  #: The hold with that ID.
     expired_to_discard: str = ""
     #: The hold of an expired question that stays, because a new batch answers no question.
     unanswered: Optional[PendingRequest] = None
@@ -1078,6 +1104,9 @@ def _resolve_inbound(
     session_scope_key = scope_key(session_id, "", headers)
     hold, tip_directive, forward_body = reply.hold, reply.tip, reply.stripped
 
+    if hold is not None:
+        _note_limits(approvals, cfg, hold, reply.since)
+
     def refuse(pending: Optional[PendingRequest]) -> InboundGuardResult:
         unnamed = _unnamed_reply(store, session_id, headers)
         return InboundGuardResult(
@@ -1240,6 +1269,7 @@ def _resolve_inbound(
         and scope_key(session_id, recent.model, recent.raw_request_headers) == approval_key
         and not _tip_acts(tip_directive)
     ):
+        _note_limits(approvals, cfg, recent)
         repeated = _repeat_block(recent)
         _audit(
             cfg,
@@ -1280,6 +1310,7 @@ def _resolve_inbound(
         late_reply_hash="",
         reply_at=reply.reply_at,
         existing_pending_id=hold.pending_id if hold else "",
+        held=hold,
         deferred_cancel=deferred_cancel,
         limits=reply.limits,
         since=reply.since if reply.approves or asks else None,
@@ -1945,6 +1976,7 @@ def _admit_final(
             and recent.expires_at > time.time()
             and scope_key(session_id, recent.model, recent.raw_request_headers) == approval_key
         ):
+            _note_limits(approvals, cfg, recent)
             repeated = _repeat_block(recent)
             _audit(
                 cfg,
@@ -2168,7 +2200,9 @@ def _admit_final(
             )
             return GuardOutcome(
                 kind="estimate",
-                response_body=build_estimate(est, prior_count=prior_count, held=holds),
+                response_body=build_estimate(
+                    est, prior_count=prior_count, held=ctx.held if holds else None
+                ),
                 http_status=200,
                 decision=decision,
                 audit_event="estimate",
@@ -2391,9 +2425,13 @@ def _admit_final(
             # An approval outside this band's scope leaves the original hold
             # available for a one-request approval, without adding another row.
             held = _held_response(scope_replay)
-            if ctx.since is not None and decision.threshold_hit == "tip_ceiling":
+            if decision.threshold_hit == "tip_ceiling":
+                # Without a limit since the question, only this approval has the limit.
                 held.response_body = build_block(
-                    decision, scope_replay, prior_count=prior_count, limits=tip_directive
+                    decision,
+                    scope_replay,
+                    prior_count=prior_count,
+                    limits=tip_directive if ctx.since is not None else None,
                 )
             return held
         if ctx.unanswered is not None:
@@ -2727,6 +2765,8 @@ def _repeat_block(recent: PendingRequest) -> bytes:
     if recent.status != "pending":
         # A "yes" would only open a new hold.
         return build_block(replace(decision, requires_approval=False), recent)
+    if recent._set_since is not None and recent._set_since[1] is not None:
+        return _held_body(recent)
     if recent.block_response:
         try:
             payload = json.loads(recent.block_response)

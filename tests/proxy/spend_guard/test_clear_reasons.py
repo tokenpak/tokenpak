@@ -199,8 +199,10 @@ def test_the_limit_of_a_directive(tip, basis, said, compared):
     cfg = settings()
     cfg.accounting_basis = basis
     error = answer(decide(risk(), cfg, tip, model_max_context_tokens=WINDOW))
-    end = "requires approval." if compared else "cannot be checked here."
+    end = "stops this request." if compared else "cannot be checked here."
+    end += " The request will not be sent with this limit."
     assert f"\n{said} of your directive {end}\n" in error["message"]
+    assert error["explanation"]["state"] == "hard_stop" and "'yes'" not in error["message"]
     limit = error["explanation"]["limit"]
     assert (limit["kind"], limit["source"], limit["compared"]) == ("directive",) * 2 + (compared,)
 
@@ -404,7 +406,7 @@ def test_a_limit_without_a_usable_value(limit):
         limit=_explain.of_directive(tip, 5, 7, tokens_ok=True, priced=True),
     )
     assert record["limit"]["value"] is None
-    assert "The unknown limit of your directive requires approval." in _explain.text(record)
+    assert "The unknown limit of your directive stops this request." in _explain.text(record)
     json.dumps(record, allow_nan=False)
 
 

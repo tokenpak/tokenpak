@@ -31,7 +31,7 @@ _SEND_ID = "send_id"  # In the audit row of a warning.
 
 WARNING = "warning"
 APPROVAL = "approval_required"
-HARD_STOP = "hard_stop"  # No approval releases the request.
+HARD_STOP = "hard_stop"  # No approval releases the request, or none with the limit of a directive.
 BLOCKED = "blocked"  # Nobody can answer here, or a check was not possible.
 ESTIMATE = "estimate"
 
@@ -258,6 +258,11 @@ _SENT = {
 }
 
 
+def _state(state: str, limit: Mapping[str, Any] | None) -> str:
+    """The limit of a directive asks for nothing: with this limit, the request is not sent."""
+    return HARD_STOP if state == APPROVAL and limit and limit["kind"] == "directive" else state
+
+
 def explanation(
     risk: Any,
     state: str,
@@ -282,7 +287,7 @@ def explanation(
         for name in ("value", "compared", "already_used", "percent"):
             record[name] = _amount(record[name])
     return {
-        "state": state,
+        "state": _state(state, record),
         "sent": sent,
         "last_measured_input_tokens": _count(measured),
         "estimated_input_tokens": tokens,
@@ -361,7 +366,7 @@ def _of_hold(pending: Any, state: str) -> dict[str, Any]:
         stored = json.loads(pending.block_response)["error"]
         found = _checked(stored.get(FIELD))
         if found is not None:
-            return {**found, "state": state, "sent": "no"}
+            return {**found, "state": _state(state, found["limit"]), "sent": "no"}
         # An earlier version stored this hold.
         parts = stored["input_breakdown"]
         record["last_measured_input_tokens"] = _count(parts["prior_provider_input_tokens"])
@@ -382,6 +387,30 @@ def _of_hold(pending: Any, state: str) -> dict[str, Any]:
     if uncertain is not None and uncertain > (record["estimated_input_tokens"] or 0):
         record["uncertain_input_tokens"] = None
     return record
+
+
+HIGHER = "a higher limit"
+
+
+def enough(decision: Any, hold: Any = None) -> tuple[str, str] | None:
+    """What releases a request that the limit of a directive stops, else None: the kind of
+    limit in words, and a ``max`` with a tenth more than the estimate."""
+    try:
+        record = (
+            _of_hold(hold, APPROVAL)
+            if decision is None
+            else explanation(decision.risk, APPROVAL, limit=decision._limit)
+        )
+        limit = record["limit"]
+        if limit["kind"] != "directive":
+            return None
+        cost = limit["compared"] if limit["counts"] == "cost_usd" else None
+        if cost is not None:
+            return HIGHER, f"max=${math.ceil(cost * 110) / 100:.2f}"
+        other = HIGHER if limit["counts"] != "cost_usd" else "a limit in tokens"
+        return other, f"max={math.ceil(record['projected_total_tokens'] * 1.1 / 1000)}k_tokens"
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +444,9 @@ def _limit_name(limit: Mapping[str, Any]) -> str:
     return f"{whose} {size} {level}{' for one request' if money else ''}{named}"
 
 
+_NOT_WITH_IT = " The request will not be sent with this limit."
+
+
 def _limit_text(record: Mapping[str, Any]) -> str:
     """What the limit did, with the number that reached it where the sum does not show it."""
     limit, state = record["limit"], record["state"]
@@ -436,12 +468,15 @@ def _limit_text(record: Mapping[str, Any]) -> str:
     name = _limit_name(limit)
     money = limit["counts"] == "cost_usd"
     if limit["kind"] == "directive" and money and compared is None:
-        return f"{name} cannot be checked here."
+        checked = f"{name} cannot be checked here."
+        return checked + (_NOT_WITH_IT if state == HARD_STOP else "")
     said = {
         WARNING: f"{name} is reached.",
         APPROVAL: f"{name} requires approval.",
         HARD_STOP: f"{name} stops this request.",
     }.get(state, f"{name} stopped this request.")
+    if limit["kind"] == "directive" and state == HARD_STOP:
+        said += _NOT_WITH_IT
     show = _dollars if money else lambda number: _shown(_count(number))
     what = "input" if limit["counts"] == "input_tokens" else "input and output"
     if compared is None:
@@ -603,12 +638,12 @@ def describe(
 ) -> None:
     """Explain the answer to a decision. With *hold* its stored numbers count."""
     try:
+        limit = getattr(decision, "_limit", None)
+        risk = getattr(decision, "risk", None)
+        record = explanation(risk, state, limit=limit, measured=measured)
         if hold is not None:
-            record = _of_hold(hold, state)
-        else:
-            limit = getattr(decision, "_limit", None)
-            risk = getattr(decision, "risk", None)
-            record = explanation(risk, state, limit=limit, measured=measured)
+            newer = {} if limit is None else {name: record[name] for name in ("state", "limit")}
+            record = {**_of_hold(hold, state), **newer}
         _add(answer, record)
     except Exception:
         pass  # The answer stays as it was. It is a refusal in any case.
@@ -802,7 +837,10 @@ def shown_events(conn: sqlite3.Connection, rows: Iterable[Mapping[str, Any]]) ->
     for event in events:
         try:
             if (record := event[FIELD]) is not None:
-                event["text"] = text(record) + _ROW_END.get(record["state"], "")
+                said = text(record)
+                # A stop by the limit of a directive has its end already.
+                end = "" if _NOT_WITH_IT in said else _ROW_END.get(record["state"], "")
+                event["text"] = said + end
         except Exception:
             event[FIELD] = None
     return events

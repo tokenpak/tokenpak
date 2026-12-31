@@ -256,7 +256,7 @@ has only the text.
 
 | Field | Meaning |
 |---|---|
-| `state` | `warning`, `approval_required`, `hard_stop` (no approval releases the request), `blocked` (nobody can answer here, or a check was not possible) or `estimate` |
+| `state` | `warning`, `approval_required`, `hard_stop` (no approval releases the request, or none with the limit of your directive when `limit.source` is `directive`), `blocked` (nobody can answer here, or a check was not possible) or `estimate` |
 | `sent` | `no`, `yes` or `unknown`: whether the provider got the request |
 | `last_measured_input_tokens` | what the provider counted for the matching earlier request of this session |
 | `estimated_input_tokens` | the estimate for the next input, with its uncertain part |
@@ -434,6 +434,10 @@ While a request is held, you can also send `[TPK: max=$5]` alone, without other 
 the held request only within that limit. Of several limits the lowest counts. If the request is above it, nothing
 is sent and the request stays held. For a higher limit, reply `no` and send the request again. After
 `[TPK: estimate]` alone, a `yes` sends nothing. Reply `[TPK: allow=once]` to send the held request.
+
+A request above the `max` in its own directive is held too, and it is not sent with that limit. The answer
+names an approval with a `max` that is enough, for example `[TPK: allow=once max=$6]`. A plain `yes` is an
+approval without a limit, so it sends that request once.
 
 ### Programmatic (`[TPK: ...]` directive)
 

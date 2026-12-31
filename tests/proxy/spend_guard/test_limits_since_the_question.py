@@ -7,11 +7,15 @@ when the client does not send that text again.
 from __future__ import annotations
 
 import json
+import re
+import sqlite3
+from contextlib import closing
 
 import pytest
 
-from tokenpak.proxy.tokenpak_guard import orchestrator, usage_anchor
+from tokenpak.proxy.tokenpak_guard import _explain, orchestrator, usage_anchor
 from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+from tokenpak.proxy.tokenpak_guard.audit import flush_audit_queue
 from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore, reset_schema_cache_for_testing
 
@@ -417,7 +421,7 @@ def test_the_answer_names_the_limits_and_what_to_do(cfg):  # noqa: F811
     )
     assert error["message"].endswith(
         "\nReply 'no' to cancel it.\n"
-        "To use another limit, cancel it first. Then send the request again."
+        "After that, send it again with a higher limit, or send a smaller request."
     )
 
 
@@ -428,6 +432,131 @@ def test_a_limit_in_dollars_without_prices(cfg):  # noqa: F811
     error = json.loads(client.say(HIGH, "yes").response_body)["error"]
     assert error["reason"] == "tip_dollar_limit_unavailable"
     assert error["message"].endswith("Use max=Nk_tokens for a limit.")
+
+
+def told(outcome):
+    """The approvals that an answer offers above the user's own limit. The text and the field
+    say that this limit stops the request, and that no "yes" sends it."""
+    error = json.loads(outcome.response_body)["error"]
+    message, record = error["message"], error["explanation"]
+    assert (record["state"], record["limit"]["kind"]) == ("hard_stop", "directive")
+    assert "The request will not be sent with this limit.\n" in message
+    assert not any(words in message for words in ("yes", "requires approval", ONCE))
+    assert "\nReply 'no' to cancel it.\nAfter that, send it again with a " in message
+    return re.findall(r"^Reply '(.+ max=.+)' to send it once with a ", message, re.MULTILINE)
+
+
+#: The texts that lead to an answer about the limit in the question itself.
+OWN = {"first": (), "unclear": ("Hm.",), "again": ("no", None), "with a yes": ("{0} yes",)}
+TOO_LOW = pytest.mark.parametrize("low", [LOW, "[TPK: max=1_tokens]"], ids=["dollars", "tokens"])
+
+
+@every_api
+@TOO_LOW
+@pytest.mark.parametrize("state", OWN)
+def test_above_the_own_limit_of_a_question(cfg, api, low, state):  # noqa: F811
+    """Each way that the answer names works."""
+
+    def refused():
+        client = Client(cfg, api)
+        outcome = client.ask(BIG if state == "with a yes" else f"{low} {BIG}")
+        for text in OWN[state]:
+            outcome = client.say(text.format(low)) if text else client.ask(*client.question)
+        return client, outcome
+
+    client, outcome = refused()
+    [offer] = told(outcome)
+    assert client.say(offer).kind == "replay"
+    for again in (f"[TPK: max=900k_tokens] {BIG}", f"{HIGH} {BIG}", "A smaller request."):
+        client, outcome = refused()
+        assert client.say("no").kind == "cancel"
+        assert client.send([("user", [again])]).kind in ("forward", "forward_modified")
+
+
+@every_api
+@TOO_LOW
+@pytest.mark.parametrize("form", ["only the newest text", "one message", "own messages, each"])
+def test_above_a_limit_since_the_question(cfg, api, low, form):  # noqa: F811
+    client = Client(cfg, api, form)
+    held = json.loads(client.ask().response_body)["error"]["explanation"]
+    for text in (low, "Hm.", "yes", ONCE, "[TPK: allow=once max=900k_tokens]", None):
+        outcome = client.say(text) if text else client.send([("user", client.question)])
+        assert told(outcome) == []  # The lowest limit counts until the hold is cancelled.
+        error = json.loads(outcome.response_body)["error"]
+        assert not error.get("requires_approval") and error["approval_prompt"] is None
+        same = ("uncertain_input_tokens", "output_allowance_tokens", "sent")
+        assert [error["explanation"][name] for name in same] == [held[name] for name in same]
+    message = json.loads(client.say(ASK).response_body)["spend_guard"]["message"]
+    assert "\nThe held request is not within the limit that you set.\nReply 'no' to" in message
+    assert "yes" not in message and "allow=once" not in message
+    assert client.say("no").kind == "cancel"
+    assert client.send([("user", [f"{HIGH} {BIG}"])]).kind in ("forward", "forward_modified")
+
+
+def test_a_late_yes_above_the_limit(cfg, monkeypatch):  # noqa: F811
+    real, late = orchestrator.time.time, [0.0]
+    monkeypatch.setattr(orchestrator.time, "time", lambda: real() + late[0])
+    client = Client(cfg, form="one message")
+    client.ask()
+    late[0] = 700
+    [offer] = told(client.say(LOW, "yes"))
+    assert client.say(offer).kind == "replay"
+
+
+def test_a_limit_that_cannot_be_checked(cfg):  # noqa: F811
+    cfg.accounting_basis = "provider_tokens"
+    client = Client(cfg)
+    outcome = client.ask(f"{HIGH} {BIG}")
+    [offer] = told(outcome)
+    assert "$5.00 limit of your directive cannot be checked here." in str(outcome.response_body)
+    assert "k_tokens]" in offer and client.say(offer).kind == "replay"
+
+
+def test_the_other_answers_stay(cfg):  # noqa: F811
+    client = Client(cfg)
+    client.ask()
+    error = json.loads(client.say(HIGH).response_body)["error"]
+    assert "Reply 'yes' to send the held request once.\n" in error["message"]
+    assert error["explanation"]["state"] == "approval_required" and error["approval_prompt"]
+    client.say(ASK)
+    message = json.loads(client.say("Hm.").response_body)["error"]["message"]
+    assert "Reply 'yes'" not in message and f"\nReply '{ONCE}' to send it once.\n" in message
+
+
+@pytest.mark.parametrize(
+    "session, headers, said",
+    [
+        ("", {}, "Retry the original request with a session identifier, or send it with a higher"),
+        ("s", {"x-claude-code-agent-id": "a"}, "Set a higher limit there, or give the subagent"),
+    ],
+)
+def test_where_nobody_can_answer(cfg, session, headers, said):  # noqa: F811
+    def ask(text):
+        body = Client(cfg).body([("user", [f"{text} {BIG}"])])
+        return orchestrator.evaluate(body, MODELS["messages"], session, headers, config=cfg)
+
+    error = json.loads(ask("[TPK: max=1_tokens]").response_body)["error"]
+    assert said in error["message"] and "allow=once" not in error["message"]
+    assert error["explanation"]["state"] == "blocked"
+    if not session:
+        assert ask("[TPK: max=900k_tokens]").kind in ("forward", "forward_modified")
+
+
+def test_the_row_of_an_answer_says_the_same(cfg):  # noqa: F811
+    client = Client(cfg)
+    for low in (LOW, "[TPK: max=1_tokens]"):
+        client.ask(f"{low} {BIG}")
+        client.say("Hm.")
+        client.say("no")
+    assert flush_audit_queue()
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute("SELECT * FROM spend_guard_audit ORDER BY id").fetchall()
+        shown = _explain.shown_events(db, rows)
+    texts = [event["text"] for event in shown if event["event_type"] in ("block", "reprompt")]
+    assert len(texts) == 4
+    for text in texts:
+        assert "The request will not be sent with this limit." in text and "approv" not in text
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["built-in", "wrapped"])
