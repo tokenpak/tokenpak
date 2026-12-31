@@ -45,6 +45,7 @@ EXCLUDED = {
     ".env": "user-owned env file; config_env only checks its permissions",
     "windows-env.json": "operator-written Windows path profile; the native launchers only read it",
     "cards": "named only in the uninstall purge list; no product code writes it",
+    "auth.json": "login file of Codex in a Codex home, which uninstall compares with; no TokenPak store",
 }
 
 #: Files whose home-relative segment is a variable, with why that is fine.

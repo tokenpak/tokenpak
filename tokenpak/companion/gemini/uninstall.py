@@ -10,10 +10,17 @@ session data (``journal.db``, ``budget.db``, ``capsules/``). Idempotent.
 from __future__ import annotations
 
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 from ._atomic_io import read_json_object
+from ._leftovers import (
+    clear_records,
+    has_leftovers,
+    names_tokenpak,
+    report_copies,
+    retained_copies,
+)
 from .clients import (
     AUTO_PRIORITY,
     CLIENT_ANTIGRAVITY,
@@ -21,21 +28,12 @@ from .clients import (
     resolve_paths,
     resolve_target_clients,
 )
-from .gemini_md import clean_gemini_md
+from .gemini_md import _sentence_note, clean_gemini_md
 from .hooks import check_antigravity_hooks, check_gemini_hooks, clean_hooks
 from .mcp_config import is_mcp_registered, unregister_mcp
 from .skills import list_client_skills, uninstall_client_skills
 
 __all__ = ["main", "run"]
-
-
-def _names_tokenpak(file: Path) -> bool:
-    """Whether the text of *file* names TokenPak, also if nothing else can read it."""
-    try:
-        data = file.read_bytes()
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    return b"tokenpak" in data.replace(b"\0", b"").lower()  # A UTF-16 text has zero bytes.
 
 
 def is_installed(environ: Mapping[str, str] | None = None) -> bool:
@@ -44,34 +42,44 @@ def is_installed(environ: Mapping[str, str] | None = None) -> bool:
     Nothing is changed and no lock file is made. Raise ``OSError`` if a file
     cannot be read.
     """
+    files = _all_files(environ)
+    return (
+        any(map(names_tokenpak, files))
+        or any(list_client_skills(client, environ=environ) for client in AUTO_PRIORITY)
+        or any(map(has_leftovers, files))
+        or bool(_sentence_note(resolve_paths(environ).gemini_md))
+    )
+
+
+def copies(environ: Mapping[str, str] | None = None) -> list[str]:
+    """A line for each copy beside a client file that stays, also if nothing is installed."""
+    lines = (line for file in _all_files(environ) for line in retained_copies(file))
+    return list(dict.fromkeys(lines))  # Two files can be links to the same one.
+
+
+def _all_files(environ: Mapping[str, str] | None) -> tuple[Path, ...]:
+    configs = [file for client in AUTO_PRIORITY for file in _config_files(client, environ)]
+    return (*configs, resolve_paths(environ).gemini_md)
+
+
+def _config_files(client: str, environ: Mapping[str, str] | None) -> tuple[Path, ...]:
     paths = resolve_paths(environ)
-    files = (
-        paths.antigravity_mcp_config,
-        paths.antigravity_hooks_config,
-        paths.gemini_settings,
-        paths.gemini_md,
-    )
-    return any(map(_names_tokenpak, files)) or any(
-        list_client_skills(client, environ=environ) for client in AUTO_PRIORITY
-    )
+    if client == CLIENT_ANTIGRAVITY:
+        return paths.antigravity_mcp_config, paths.antigravity_hooks_config
+    return (paths.gemini_settings,)
 
 
 def _cannot_be_cleaned(client: str, environ: Mapping[str, str] | None) -> list[str]:
-    """Why the configuration files of *client* still name TokenPak, if they are no JSON.
+    """Why the configuration files of *client* still name TokenPak, if nothing can write them.
 
-    The clients accept comments in their JSON files, TokenPak does not.
+    The clients accept comments and equal keys in their JSON files. TokenPak does not, because
+    it cannot write them again.
     """
-    paths = resolve_paths(environ)
-    files = (
-        (paths.antigravity_mcp_config, paths.antigravity_hooks_config)
-        if client == CLIENT_ANTIGRAVITY
-        else (paths.gemini_settings,)
-    )
     problems = []
-    for file in files:
+    for file in _config_files(client, environ):
         try:
-            if _names_tokenpak(file):
-                read_json_object(file)
+            if names_tokenpak(file):
+                read_json_object(file, reject_duplicates=True)
         except (OSError, ValueError) as exc:
             problems.append(f"{file} still names TokenPak. Remove this by hand: {exc}")
     return problems
@@ -120,7 +128,23 @@ def run(
     print(f"  GEMINI.md: {paths.gemini_md}")
     print()
 
+    def clear(*steps: Iterator[tuple[bool, str]]) -> None:
+        """What a stopped removal left. Without such files nothing is said or changed."""
+        for step in steps:
+            try:
+                for changed, detail in step:
+                    print(f"  [{'ok' if changed else '--'}] {detail}")
+            except Exception as exc:
+                errors.append(f"leftovers: {exc}")
+                print(f"  [!!] leftovers: {exc}")
+
+    # A client that is not here now can have a copy too.
+    named = targets if client else AUTO_PRIORITY
+    clear(*(report_copies(file) for name in named for file in _config_files(name, environ)))
+    clear(report_copies(paths.gemini_md))
+
     for target_client in targets:
+        files = _config_files(target_client, environ)
         label = CLIENT_LABELS[target_client]
         for step_label, fn in (
             (
@@ -144,6 +168,8 @@ def run(
             errors.append(problem)
             print(f"  [!!] {problem}")
 
+        clear(*map(clear_records, files))
+
         try:
             removed = uninstall_client_skills(target_client, environ=environ)
             detail = f"removed {len(removed)}" if removed else "nothing to remove"
@@ -158,13 +184,19 @@ def run(
         peer_names = ", ".join(CLIENT_LABELS[p] for p in active_peers)
         print(f"  [--] GEMINI.md: retained (still used by {peer_names})")
     else:
+        left: list[str] = []
         try:
             changed, detail = clean_gemini_md(environ=environ)
+            detail, *left = (detail + _sentence_note(paths.gemini_md)).split("\n")
             tag = "ok" if changed else "--"
             print(f"  [{tag}] GEMINI.md: {detail}")
+            for line in left:
+                print(f"  [--] {line}")
         except Exception as exc:
             errors.append(f"GEMINI.md: {exc}")
             print(f"  [!!] GEMINI.md: {exc}")
+        if not left:  # A sentence of the block is still there, so the record stays too.
+            clear(clear_records(paths.gemini_md))
 
     print()
     print("journal.db + budget.db retained (user data)")

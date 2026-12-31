@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import json
 import os
@@ -311,6 +312,33 @@ def test_config_seed_removes_storage_overrides_that_break_isolation(
     assert "animations = false" in seeded
     assert "sqlite_home" not in seeded
     assert "log_dir" not in seeded
+
+
+LINES = [
+    'model = "mine"\n[x]\ny = 1\n',
+    'model = "mine"\r\n\r\n[x]\r\ny = 1\r\n',
+    '# a\r\nmodel = "mine"\n[x]\r\ny = 1\n',
+    'model = "mine"\n[x]\ny = 1',
+    'model = "a\u2028b\u0085c"\r\n\r\n',
+    "\n\n# only a comment",
+]
+
+
+@pytest.mark.parametrize("text", LINES)
+@pytest.mark.parametrize("redirect", ["", 'sqlite_home = "/tmp"\r\n', "log_dir = '/tmp'\n"])
+def test_a_config_keeps_its_line_ends(text: str, redirect: str) -> None:
+    assert sh._sanitized_config((redirect + text).encode()) == text.encode()
+
+
+@pytest.mark.parametrize("redirect", ["", 'sqlite_home = "/tmp"\n', 'log_dir = """\n/tmp"""\n'])
+def test_a_text_that_looks_like_a_storage_setting_stays(redirect: str) -> None:
+    text = 'note = """\nlog_dir = 1\n[x]\n"""\n'
+    assert sh._sanitized_config((text + redirect).encode()) == text.encode()
+    commented = redirect.replace("\n", "  # mine: '/tmp'\n") if redirect.count("\n") == 1 else ""
+    comment = "# mine: '/tmp'\n" if commented else ""
+    assert sh._sanitized_config((commented + text).encode()) == (comment + text).encode()
+    # Nobody can remove this one by its line. The start stops with its message about the file.
+    assert sh._sanitized_config((text + "log_dir.x = 1\n").encode()) is None
 
 
 def test_existing_config_is_revalidated_and_storage_redirects_are_removed(
@@ -711,11 +739,9 @@ def _run_beside(paths: sh.SessionPaths) -> None:
 
 
 def test_shared_start_after_a_kill(leftover) -> None:
-    """Windows cannot prove that the session has ended. macOS refused each start."""
+    """macOS refused each start, and Windows kept the record for good."""
     paths, record = leftover
     _write_private_sentinel(paths.pid_sentinel, record)
-    if os.name == "nt":
-        return _run_beside(paths)
     lease = sh.SessionLease.acquire(paths, session_id="next")
     assert lease.owns_sentinel is True
     assert lease.release() is True
@@ -764,16 +790,7 @@ def test_uninstall_after_a_kill_without_procfs(
     assert ("active or unsafe" in capsys.readouterr().err) is not absent
 
 
-@pytest.mark.parametrize(
-    "state",
-    [
-        pytest.param(
-            "ended", marks=pytest.mark.skipif(os.name == "nt", reason="POSIX process check")
-        ),
-        "running",
-        "other-program",
-    ],
-)
+@pytest.mark.parametrize("state", ["ended", "running", "other-program"])
 def test_uninstall_asks_the_system_for_the_process(
     leftover, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
@@ -826,24 +843,93 @@ def test_uninstall_refuses_beside_another_live_session(
 
 def test_uninstall_goes_on_inside_its_own_session(leftover, monkeypatch) -> None:
     paths, _record = leftover
+    monkeypatch.setitem(sys.modules, "psutil", None)  # A normal installation has none.
     with sh.SessionLease.acquire(paths) as own:
         assert _uninstall(paths, monkeypatch) == 0
         assert sh.read_pid_sentinel(paths.pid_sentinel) == own.sentinel
 
 
-def test_the_shell_of_a_session_belongs_to_it(leftover) -> None:
+# The process that asks is a child of a shell, and the shell is a child of the session.
+IN_A_SHELL = """
+import subprocess, sys
+sys.modules["psutil"] = None  # A normal installation has none.
+place, system, *pids = sys.argv[1:]
+if place == "shell":
+    again = [sys.executable, __file__, "program", system, *pids]
+    raise SystemExit(subprocess.run(again).returncode)
+from tokenpak.companion.codex import session_home
+sys.platform = system
+print(*(session_home._is_own_session(int(pid)) for pid in pids))
+"""
+
+
+@pytest.mark.parametrize(
+    "system",
+    [
+        sys.platform,
+        pytest.param(
+            "darwin",
+            marks=pytest.mark.skipif(not Path("/bin/ps").exists(), reason="needs /bin/ps"),
+        ),
+    ],
+)
+def test_the_shell_of_a_session_belongs_to_it(leftover, tmp_path: Path, system: str) -> None:
     _paths, ended = leftover
-    script = (
-        "import sys; from tokenpak.companion.codex.session_home import _is_own_session as own; "
-        "print(own(int(sys.argv[1])), own(int(sys.argv[2])))"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(os.getpid()), str(ended.pid)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert result.stdout.split() == ["True", "False"]
+    script = tmp_path / "in_a_shell.py"
+    script.write_text(IN_A_SHELL, encoding="utf-8")
+    other = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        pids = [str(pid) for pid in (os.getpid(), other.pid, ended.pid)]
+        result = subprocess.run(
+            [sys.executable, str(script), "shell", system, *pids],
+            env={**os.environ, "PYTHONPATH": str(Path(sh.__file__).parents[3])},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    finally:
+        other.kill()
+        other.communicate()
+    assert result.stdout.split() == ["True", "False", "False"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda pid: 0,
+        lambda pid: 10 if pid == 11 else 11,  # A circle.
+        lambda pid: 1 / 0,
+        lambda pid: int(""),
+        lambda pid: subprocess.run([sys.executable, "-c", "input()"], input=b"", check=True).pid,
+    ],
+    ids=["none", "circle", "error", "no number", "failed program"],
+)
+def test_in_doubt_a_session_is_another_one(monkeypatch: pytest.MonkeyPatch, answer) -> None:
+    monkeypatch.setattr(sh, "_parent_pid", answer)
+    assert sh._is_own_session(os.getpid()) is True
+    assert sh._is_own_session(2**30) is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process check")
+def test_windows_takes_no_later_process_for_the_parent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows gives the number of an ended parent to a later process."""
+    own, parent = os.getpid(), os.getppid()
+    identity = sh._portable_process_identity
+    start = identity(own)[1]
+    assert sh._parent_pid(own) == parent and sh._is_own_session(parent)
+    assert sh._parent_pid(4) == 0  # The system process refuses each look.
+    for of_parent, certain in (
+        (("R", start), True),
+        (("R", start + 1), False),
+        (None, False),  # It has ended, or it refuses the look.
+    ):
+        monkeypatch.setattr(
+            sh,
+            "_portable_process_identity",
+            lambda pid: of_parent if pid == parent else ("R", start),
+        )
+        assert sh._parent_pid(own) == (parent if certain else 0)
+        assert sh._is_own_session(parent) is certain
 
 
 @pytest.mark.parametrize(
@@ -863,9 +949,61 @@ def test_only_a_missing_process_is_absent(
     monkeypatch.setattr(sh, "os", SimpleNamespace(name="posix", kill=kill))
     assert sh._process_is_absent(123) is absent
     assert signals == [(123, 0)]
-    monkeypatch.setattr(sh, "os", SimpleNamespace(name="nt", kill=kill))
+    monkeypatch.setattr(sh, "os", SimpleNamespace(name="other", kill=kill))
     assert sh._process_is_absent(123) is False
     assert signals == [(123, 0)]
+
+
+@pytest.mark.parametrize(
+    ("handle", "error", "wait", "absent"),
+    [
+        (0, 87, None, True),  # No process has this PID.
+        (0, 5, None, False),  # Access denied.
+        (0, 0, None, False),
+        (7, 0, 0, True),  # It has ended, but its object is still there.
+        (7, 0, 258, False),  # It runs.
+        (7, 0, 2**32 - 1, False),  # The question failed.
+    ],
+)
+def test_windows_asks_the_system_and_sends_no_signal(
+    monkeypatch: pytest.MonkeyPatch, handle: int, error: int, wait: int | None, absent: bool
+) -> None:
+    closed: list[int] = []
+
+    class Function:
+        def __init__(self, answer) -> None:
+            self.answer = answer
+
+        def __call__(self, *args):
+            return self.answer(*args)
+
+    kernel32 = SimpleNamespace(
+        OpenProcess=Function(lambda access, _inherit, pid: handle if pid == 123 else 1 / 0),
+        WaitForSingleObject=Function(lambda _handle, _time: wait),
+        CloseHandle=Function(closed.append),
+    )
+    monkeypatch.setitem(sys.modules, "psutil", None)  # A normal installation has none.
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: error, raising=False)
+    monkeypatch.setattr(sh, "os", SimpleNamespace(name="nt"))  # It has no ``kill``.
+    assert sh._process_is_absent(123) is absent
+    assert closed == [handle] * bool(handle)
+    assert sh._process_is_absent(2**32 + 123) is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process check")
+def test_windows_sees_an_ended_process_that_still_has_a_handle() -> None:
+    program = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        assert sh._process_is_absent(program.pid) is False
+    finally:
+        program.kill()
+        program.communicate()
+    assert sh._process_is_absent(program.pid) is True  # ``program`` keeps the handle open.
+    assert sh._process_is_absent(4) is False  # The system process refuses each look.
+    ended = subprocess.Popen([sys.executable, "-c", "import os; os._exit(259)"])
+    ended.wait()
+    assert sh._process_is_absent(ended.pid) is True  # 259 is also the code of a running one.
 
 
 def test_absence_does_not_end_a_session_of_a_linux_container(

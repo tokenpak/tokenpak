@@ -36,6 +36,18 @@ def _finite(value: str) -> float:
     return number
 
 
+def rewrite_problem(text: str) -> str:
+    """Why a program that reads this JSON text and writes it again loses a value of the user.
+
+    Of two equal keys only the last one stays, and a number can be too large. Empty if all stay.
+    """
+    try:
+        parse_json(text.removeprefix("\ufeff"))
+    except ValueError as exc:
+        return f"a value in it would get lost ({exc}). Repair the file and try again"
+    return ""
+
+
 def parse_json(text: str) -> Any:
     """Parse *text* rejecting duplicate keys and non-finite numbers."""
     return json.loads(text, object_pairs_hook=_unique, parse_constant=_finite, parse_float=_finite)

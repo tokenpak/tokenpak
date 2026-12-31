@@ -703,7 +703,8 @@ def test_default_off_reports_retained_codex_guidance_across_retries(
 
     with patch("tokenpak.harnesses.get_default_registry", return_value=reg):
         assert run("on")[0] == 0
-        edited = agents.read_bytes() + b"\r\n## My addition\r\nKeep this.\r\n"
+        edited = agents.read_bytes().replace(b"when durable", b"never when durable")
+        edited += b"\r\n## My addition\r\nKeep this.\r\n"
         assert b"<!-- tokenpak-companion:begin" in edited
         agents.write_bytes(edited)
         assert run("on")[0] == 0
@@ -1807,10 +1808,10 @@ def test_cpv05_user_h2_heading_after_managed_block_survives_default_on_refresh_a
     assert refreshed.endswith(user_after_h2.encode("utf-8"))
     assert refreshed == with_h2
 
-    # Rollback preserves the edited file untouched (incomplete rollback -> status="preserved").
+    # Rollback removes only the unchanged section. All lines of the user stay.
     rev_edited = revert_adapter_state("codex")
-    assert rev_edited.outcomes[0].status == "preserved"
-    assert agents.read_bytes() == with_h2
+    assert rev_edited.outcomes[0].status == "section_removed"
+    assert agents.read_bytes() == (user_before + "\n" + user_after_h2).encode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -19978,3 +19979,23 @@ def test_dr2_r41_n1_discarded_pass2_candidate_does_not_supersede_dedicated(
                 if select_codex_effective_command(h, is_windows=not is_win)[1] == a_opp
             ]
             assert a_slots == [(4, 5)], (lbl, only_broken, a_slots, out_hs)
+
+
+@pytest.mark.parametrize("quotes", ['"', '"""', "'''"])
+def test_legacy_leftovers_are_settings_and_no_text(tmp_path: Path, quotes: str) -> None:
+    from tokenpak.harnesses.codex import _detect_legacy_leftovers
+
+    line = "suppress_unstable_features_warning = true, codex_hooks, tokenpak-companion"
+    text = f"text = {quotes}{line}{quotes}\n"
+    if quotes != '"':
+        text += f"more = {quotes}\n{line}\n[mcp_servers.tokenpak-companion]\n{quotes}\n"
+    config = tmp_path / "config.toml"
+    config.write_text(text, encoding="utf-8")
+    assert _detect_legacy_leftovers(tmp_path)[0] == []
+    config.write_text(
+        text + "[features]\ncodex_hooks = true\n[mcp_servers.tokenpak-companion]\ncommand = 'x'\n",
+        encoding="utf-8",
+    )
+    assert len(_detect_legacy_leftovers(tmp_path)[0]) == 2
+    config.write_text(f"{line} = [", encoding="utf-8")
+    assert len(_detect_legacy_leftovers(tmp_path)[0]) == 2, "nobody can read it, so it is named"

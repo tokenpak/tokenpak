@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+import errno
+import functools
 import inspect
+import itertools
 import json
 import os
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -23,6 +28,12 @@ from tokenpak.companion.codex import (
 )
 from tokenpak.companion.codex import skills_installer as skills
 from tokenpak.companion.codex.session_home import select_paths
+from tokenpak.core.managed_sections import merge_managed_section
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib  # type: ignore[no-redef]
 
 
 @pytest.fixture(autouse=True)
@@ -180,6 +191,7 @@ def test_skills_config_is_idempotent_and_excludes_runtime_files(monkeypatch, tmp
 def test_skills_config_cleanup_restores_original_bytes(monkeypatch, tmp_path: Path, original: str):
     monkeypatch.setattr(skills, "_BUNDLED_SKILLS", _fake_bundled(tmp_path))
     root = tmp_path / ".agents" / "skills"
+    monkeypatch.setattr(skills, "_DEFAULT_TARGET", root)
     config = tmp_path / "codex-home" / "config.toml"
     config.parent.mkdir(parents=True)
     config.write_text(original, encoding="utf-8")
@@ -189,6 +201,413 @@ def test_skills_config_cleanup_restores_original_bytes(monkeypatch, tmp_path: Pa
     assert skills._clean_skills_config(config)
 
     assert config.read_text(encoding="utf-8") == original
+
+
+@pytest.fixture
+def config(monkeypatch, tmp_path: Path) -> Path:
+    monkeypatch.setattr(skills, "_BUNDLED_SKILLS", _fake_bundled(tmp_path))
+    monkeypatch.setattr(skills, "_default_skills_root", lambda: tmp_path / ".agents" / "skills")
+    skills.install_skills(tmp_path / ".agents" / "skills")
+    path = tmp_path / "codex-home" / "config.toml"
+    path.parent.mkdir()
+    return path
+
+
+TABLE = '[projects."example"]\ntrust_level = "trusted"\n'
+OWN_SKILL = '[[skills.config]]\npath = "mine"\nenabled = false\n'
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["LF", "CRLF"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ('model = "mine"', TABLE),
+        ('model = "mine"', "\n" + TABLE),
+        ('model = "mine"\n', TABLE),
+        ("", TABLE),
+        (OWN_SKILL, OWN_SKILL + "\n# end"),
+        ("[skills]\n# none", TABLE),
+        ("no TOML", TABLE),
+        ("a = nan\nb = 2026-12-30\n# \u201cmine\u201d", TABLE),
+    ],
+)
+def test_skills_cleanup_keeps_each_line_of_the_user(
+    config: Path, before: str, after: str, newline: str
+) -> None:
+    before, after = before.replace("\n", newline), after.replace("\n", newline)
+    # Without a line end in the file, the installer cannot know which one the user has.
+    missing = newline if newline in before else "\n"
+    joined = before and not before.endswith("\n") and not after.startswith(newline)
+    expected = before + (missing if joined else "") + after
+    config.write_bytes(before.encode())
+    skills._configure_skills(config)
+    with config.open("ab") as stream:
+        stream.write(after.encode())
+    skills._configure_skills(config)
+    assert skills._clean_skills_config(config)
+    assert config.read_bytes().decode() == expected
+    assert not skills._clean_skills_config(config)
+
+
+SERVER = '[mcp_servers.demo]\ncommand = "echo"\nargs = ["hi"]\n'
+FEATURES = "[features]\nunified_exec = true\n"
+BEGIN, END = skills._SKILLS_CONFIG_BEGIN, skills._SKILLS_CONFIG_END
+
+
+def _change(config: Path, old: str, new: str) -> None:
+    content = config.read_bytes().decode()
+    assert old in content
+    config.write_bytes(content.replace(old, new, 1).encode())
+
+
+def _entry(name: str, enabled: str = "true") -> str:
+    path = json.dumps(str(skills._default_skills_root() / name))
+    return f"[[skills.config]]\npath = {path}\nenabled = {enabled}\n"
+
+
+def _of_the_user(config: Path) -> dict:
+    """All settings that Codex reads, without the entries that TokenPak writes."""
+    data = tomllib.loads(config.read_bytes().decode())
+    paths = {str(skills._default_skills_root() / name) for name in ("alpha", "beta")}
+    entries = [
+        entry
+        for entry in data.pop("skills", {}).get("config", [])
+        if entry.keys() - {"path", "enabled"}
+        or entry.get("path") not in {None, *paths}
+        or entry.get("enabled") not in (None, True)
+    ]
+    return {**data, "entries": entries}
+
+
+@pytest.mark.parametrize("launches", [0, 1, 2])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["LF", "CRLF"])
+@pytest.mark.parametrize("original", ["", 'model = "mine"', 'model = "mine"\n'])
+@pytest.mark.parametrize(
+    "text",
+    [
+        SERVER,
+        TABLE,
+        FEATURES,
+        "# mine\n",
+        f"{SERVER}\n# mine\n\n{TABLE}",
+        f"{FEATURES}\n{OWN_SKILL}",
+        OWN_SKILL,
+        FEATURES.rstrip(),
+    ],
+    ids=["server", "trust", "features", "comment", "two", "table-skill", "skill", "no-line-end"],
+)
+def test_text_before_our_end_marker_stays(
+    config: Path, text: str, original: str, newline: str, launches: int
+) -> None:
+    """Codex adds a table there. For an editor of TOML, the marker is only the last comment."""
+    original, text = (part.replace("\n", newline) for part in (original, "\n" + text))
+    config.write_bytes(original.encode())
+    skills._configure_skills(config)
+    _change(config, END, text + END)
+    settings, written = _of_the_user(config), b""
+    for _ in range(launches):
+        skills._configure_skills(config)
+        assert text.encode() in config.read_bytes()
+        assert _of_the_user(config) == settings
+        assert written in (b"", config.read_bytes()), "one more launch changes nothing"
+        written = config.read_bytes()
+    assert uninstall._clean_selected_skills_config(config) == (
+        True,
+        f"removed TokenPak skill references from {config}",
+    )
+    assert config.read_bytes().decode() == original + text
+    assert not skills._clean_skills_config(config)
+
+
+@pytest.mark.parametrize("launch", [False, True])
+@pytest.mark.parametrize(
+    ("line", "name"),
+    [
+        *((line, name) for line in (TABLE, OWN_SKILL, "# mine\n") for name in ("alpha", "beta")),
+        ("mine = 1\n", "alpha"),
+    ],
+)
+def test_text_before_our_first_or_second_entry_stays(
+    config: Path, line: str, name: str, launch: bool
+) -> None:
+    config.write_bytes(b"[projects]\n")
+    skills._configure_skills(config)
+    _change(config, _entry(name), line + _entry(name))
+    settings = _of_the_user(config)
+    if launch:
+        skills._configure_skills(config)
+        assert _of_the_user(config) == settings
+        assert config.read_bytes().decode().count(_entry(name)) == 1
+    assert skills._clean_skills_config(config)
+    assert _of_the_user(config) == settings
+    assert config.read_bytes().decode().replace("\n\n", "\n") == "[projects]\n" + line
+
+
+@pytest.mark.parametrize("launch", [False, True])
+@pytest.mark.parametrize(
+    ("last", "late"),
+    [
+        ("enabled = false\n", ""),
+        ('enabled = true\nname = "mine"\n', ""),
+        ("enabled = true # mine\n", ""),
+        ("enabled = true\n", 'model = "late"\n'),
+        ("enabled = true\n", "[skills.config.mine]\nkey = 1\n"),
+    ],
+    ids=["value", "key", "comment", "late-key", "late-table"],
+)
+def test_our_entry_that_the_user_changed_stays_and_is_named(
+    config: Path, last: str, late: str, launch: bool
+) -> None:
+    """A line directly after the block belongs to our last entry."""
+    config.write_bytes(b"[projects]\n")
+    skills._configure_skills(config)
+    changed = _entry("beta").replace("enabled = true\n", last)
+    _change(config, f"{_entry('beta')}{END}\n", f"{changed}{END}\n{late}")
+    settings = _of_the_user(config)
+    if launch:
+        for _ in range(2):
+            skills._configure_skills(config)
+            assert _of_the_user(config) == settings
+        assert [path.name for path in skills._configured_skill_paths(config)] == ["alpha", "beta"]
+    for done in (True, False):
+        cleaned, detail = uninstall._clean_selected_skills_config(config)
+        assert cleaned is done
+        left = f"\nleft in {config}, because you or Codex changed it: the entry for beta"
+        assert detail.endswith(left)
+        text = config.read_bytes().decode().replace("\n\n", "\n")
+        assert text == f"[projects]\n{changed}{late}"
+
+
+@pytest.mark.parametrize(
+    "folder", ["work/project/.agents/skills", ".agents/skills/more", ".codex/skills", ""]
+)
+def test_a_skill_with_our_name_in_another_folder_stays(
+    config: Path, tmp_path: Path, folder: str
+) -> None:
+    mine = str(tmp_path / folder / "alpha") if folder else "alpha"
+    entry = f"[[skills.config]]\npath = {json.dumps(mine)}\nenabled = true\n"
+    skills._configure_skills(config)
+    _change(config, END, entry + END)
+    skills._configure_skills(config)
+    assert skills._clean_skills_config(config)
+    assert config.read_text(encoding="utf-8") == entry
+
+
+def test_a_skill_that_the_user_turned_off_in_codex_stays_off(config: Path) -> None:
+    """Codex adds an entry for the file of the skill, after ours. The last one counts."""
+    file = skills._default_skills_root() / "alpha" / "SKILL.md"
+    off = f"[[skills.config]]\npath = {json.dumps(str(file))}\nenabled = false\n"
+    skills._configure_skills(config)
+    _change(config, END, "\n" + off + END)
+    for _ in range(2):
+        skills._configure_skills(config)
+        assert skills._configured_skill_paths(config)[-1] == file
+    cleaned, detail = uninstall._clean_selected_skills_config(config)
+    assert cleaned and detail.endswith("you or Codex changed it: the entry for alpha")
+    assert config.read_text(encoding="utf-8") == "\n" + off
+
+
+@pytest.mark.parametrize("launch", [False, True])
+@pytest.mark.parametrize("gone", ["begin", "end"])
+def test_a_marker_that_codex_removed_stops_nothing(config: Path, gone: str, launch: bool) -> None:
+    """Codex removes a table with the comments before it, so also with our marker."""
+    config.write_bytes(b'model = "mine"\n')
+    skills._configure_skills(config)
+    complete = config.read_bytes()
+    if gone == "begin":
+        _change(config, f"\n{BEGIN}\n{_entry('alpha')}", "")
+    else:
+        _change(config, END + "\n", "")
+    if launch:
+        skills._configure_skills(config)
+        assert config.read_bytes() == complete
+    assert skills._clean_skills_config(config)
+    assert config.read_bytes() == b'model = "mine"\n'
+
+
+def _check_each_command(config: Path, text: str, *mine: str) -> None:
+    """Two launches and an uninstall, and an uninstall alone, with *text* as the config."""
+    root = skills._default_skills_root()
+    once = skills._with_skill_block(text, root)
+    assert once is not None, text
+    assert (once.count(BEGIN), once.count(END)) == (1, 1), text
+    assert skills._with_skill_block(once, root) == once, text
+    for start in (text, once):
+        rest = skills._without_skill_block(start)
+        assert BEGIN not in rest and END not in rest, text
+        assert all(part in rest for part in mine), text
+        config.write_bytes(rest.encode())
+        for name in ("alpha", "beta"):
+            ours = json.dumps(str(root / name)) in rest
+            assert (f"the entry for {name}" in skills._left_in_config(config)) is ours, text
+        try:
+            settings = _of_the_user(config)
+        except tomllib.TOMLDecodeError:
+            continue
+        config.write_bytes(text.encode())
+        assert settings == _of_the_user(config), text
+
+
+@pytest.fixture
+def quick(config: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The skills do not change during the test, so their files are read once."""
+    known = functools.cache(skills._is_known_shipped_copy)
+    monkeypatch.setattr(skills, "_is_known_shipped_copy", known)
+    return config
+
+
+@pytest.mark.parametrize("begin", [True, False], ids=["begin", "no begin"])
+@pytest.mark.parametrize(
+    ("before", "after", "newline"),
+    [("", "", "\n"), ('model = "mine"\n', "", "\r\n"), ("", TABLE, "\n"), ("", TABLE, "\r\n")],
+)
+def test_each_subset_of_our_lines(
+    quick: Path, before: str, after: str, newline: str, begin: bool
+) -> None:
+    config = quick
+    ours = [BEGIN, *_entry("alpha").splitlines(), "", *_entry("beta").splitlines(), END]
+    before, after = before.replace("\n", newline), after.replace("\n", newline)
+    for choice in itertools.product([True, False], repeat=len(ours) - 1):
+        lines = [line + newline for line, stays in zip(ours, [begin, *choice]) if stays]
+        _check_each_command(config, before + newline + "".join(lines) + after, before, after)
+
+
+def test_two_blocks_become_one(quick: Path) -> None:
+    """Somebody can put a part of an older file into the file."""
+    config = quick
+    units = [f"\n{BEGIN}\n", _entry("alpha"), "\n" + _entry("beta"), END + "\n"]
+    some = [
+        "".join(filter(None, choice)) for choice in itertools.product(*((u, "") for u in units))
+    ]
+    for first, second in itertools.product(some, some):
+        _check_each_command(
+            config, SERVER + first + TABLE + second + FEATURES, SERVER, TABLE, FEATURES
+        )
+
+
+@pytest.mark.parametrize("ends", itertools.product(["\n", "\r\n"], repeat=3))
+def test_each_line_of_the_user_keeps_its_end(config: Path, ends: tuple[str, ...]) -> None:
+    first, second, third = (f"user{n} = {n}{end}" for n, end in enumerate(ends))
+    ours = f"{BEGIN}\r\n{_entry('alpha')}\r\n{_entry('beta')}{END}\r\n"
+    root = skills._default_skills_root()
+    # Codex or the user can delete the blank line before the block.
+    for text in (f"{first}{second}{ours}", f"{first}{second}\n{ours}"):
+        once = skills._with_skill_block(text, root)
+        assert once is not None and once.startswith(first + second)
+        assert skills._with_skill_block(once, root) == once
+    table = f"[mine]{ends[2]}{third}"
+    assert skills._without_skill_block(first + second + ours + table) == first + second + table
+    # This is no correct line end, but it is not ours.
+    odd = f'x = "y"\r{second}{BEGIN}\n{_entry("alpha")}path = "mine"\n'
+    rest = skills._without_skill_block(odd)
+    assert rest.startswith(f'x = "y"\r{second}') and rest.endswith('path = "mine"\n')
+
+
+def test_a_marker_with_other_text_is_a_line_of_the_user(config: Path) -> None:
+    skills._configure_skills(config)
+    _change(config, END, END + " mine")
+    for _ in range(2):
+        skills._configure_skills(config)
+    assert skills._clean_skills_config(config)
+    assert config.read_bytes().decode() == f"{END} mine\n"
+    assert skills._left_in_config(config) == [f"the line {END + ' mine'!r}"]
+
+
+@pytest.mark.parametrize("quotes", ['"""', "'''"])
+def test_an_example_of_our_block_in_a_text_stays(config: Path, quotes: str) -> None:
+    text = f"text = {quotes}\n{BEGIN}\n{_entry('alpha')}{END}\n{quotes}\n"
+    config.write_bytes(text.encode())
+    for _ in range(2):
+        assert len(skills._configure_skills(config)) == 2
+        content = config.read_bytes().decode()
+        assert content.startswith(text) and content.count(BEGIN) == 2
+    assert skills._clean_skills_config(config)
+    assert config.read_bytes() == text.encode()
+    assert not skills._clean_skills_config(config)
+    assert skills._left_in_config(config) == []
+
+
+def test_a_launch_that_keeps_the_file_says_so(config: Path, capsys, monkeypatch) -> None:
+    config.write_bytes(b'model = "mine"\n')
+    content = config.read_bytes()
+    monkeypatch.setattr(skills, "_same_for_the_user", lambda *_: False)
+    assert skills._configure_skills(config) == []
+    assert config.read_bytes() == content
+    assert f"{config} stays as it is, and the TokenPak skills in it can be old" in (
+        capsys.readouterr().err
+    )
+
+
+@pytest.mark.skipif(shutil.which("codex") is None, reason="needs the Codex command")
+def test_with_the_real_codex_the_file_is_as_without_tokenpak(tmp_path: Path) -> None:
+    dead = dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"), "http://127.0.0.1:9")
+    env = {name: value for name, value in os.environ.items() if not name.startswith("CODEX_")}
+    skills.install_skills()
+
+    def run(config: Path, *arguments: str) -> None:
+        result = subprocess.run(
+            [str(shutil.which("codex")), *arguments],
+            env={**env, **dead, "CODEX_HOME": str(config.parent)},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, arguments
+
+    def use(config: Path, launch) -> bytes:
+        config.parent.mkdir()
+        config.write_bytes(b'model = "mine"\n')
+        launch(config)
+        run(config, "mcp", "add", "first", "--", "echo", "hi")
+        run(config, "features", "enable", "unified_exec")
+        launch(config)
+        run(config, "mcp", "add", "second", "--", "echo", "hi")
+        launch(config)
+        run(config, "mcp", "remove", "first")
+        launch(config)
+        launch(config)
+        return config.read_bytes()
+
+    expected = use(tmp_path / "without" / "config.toml", lambda _: None)
+    config = tmp_path / "with" / "config.toml"
+    assert b"second" in expected and b"unified_exec" in expected
+    assert use(config, skills._configure_skills) != expected
+    assert len(skills._configured_skill_paths(config)) == len(skills.bundled_skill_names())
+    assert skills._clean_skills_config(config)
+    assert config.read_bytes() == expected
+
+
+def test_skills_cleanup_replaces_the_file_in_one_step(config: Path, monkeypatch) -> None:
+    config.write_text('model = "mine"\n', encoding="utf-8")
+    skills._configure_skills(config)
+    content = config.read_bytes()
+    other = config.with_name("other.toml")
+    os.link(config, other)
+
+    def busy(*_: object) -> None:
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", busy)
+        with pytest.raises(OSError, match="busy"):
+            skills._clean_skills_config(config)
+    assert config.read_bytes() == content
+    assert skills._clean_skills_config(config)
+    assert config.read_text(encoding="utf-8") == 'model = "mine"\n'
+    assert other.read_bytes() == content, "nothing is written into the file itself"
+    assert sorted(item.name for item in config.parent.iterdir()) == ["config.toml", "other.toml"]
+
+
+def test_skills_cleanup_keeps_a_link(config: Path, tmp_path: Path) -> None:
+    real = tmp_path / "mine.toml"
+    real.write_text('model = "mine"\n', encoding="utf-8")
+    skills._configure_skills(real)
+    try:
+        config.symlink_to(real)
+    except OSError:
+        pytest.skip("this user may not make links")
+    assert skills._clean_skills_config(config)
+    assert config.is_symlink() and real.read_text(encoding="utf-8") == 'model = "mine"\n'
 
 
 def test_default_skill_roots_follow_runtime_home(monkeypatch, tmp_path: Path):
@@ -333,6 +752,34 @@ def test_explicit_global_skill_removal_preserves_unrelated_skills(monkeypatch, t
     assert unrelated.is_dir()
     assert skills.list_installed_skills(canonical) == []
     assert skills.list_installed_skills(legacy) == []
+
+
+@pytest.mark.parametrize("ours", [False, True], ids=["alone", "beside the installed text"])
+def test_uninstall_says_that_the_section_of_default_on_stays(monkeypatch, tmp_path, capsys, ours):
+    """Only `integrate codex --default off` has the record of this section."""
+    selected = tmp_path / "selected-codex"
+    paths = select_paths("shared", selected_home=selected)
+    selected.mkdir(parents=True)
+    selected.chmod(0o700)
+    if ours:
+        agents_md._install_agents_md(codex_home=selected)
+    mine = paths.agents.read_text(encoding="utf-8") if ours else "# Mine\n"
+    text = merge_managed_section(mine, "## TokenPak Companion\nUse the tools.\n")
+    paths.agents.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda codex_home=None: "absent")
+    monkeypatch.setattr(uninstall, "clean_rates_snapshot", lambda: (False, "absent"))
+
+    assert uninstall._run_selected(paths=paths, remove_global_skills=False) == 1
+    out = capsys.readouterr().out
+    assert "no TokenPak section to remove" not in out
+    assert "[!!] AGENTS.md: the marked TokenPak section is still in" in out
+    assert "tokenpak integrate codex --default off" in out
+    left = paths.agents.read_text(encoding="utf-8")
+    assert "tokenpak-companion:begin" in left and ("# Mine" in left) is not ours
+
+    paths.agents.write_text("# Mine\n", encoding="utf-8")
+    assert uninstall._run_selected(paths=paths, remove_global_skills=False) == 0
+    assert "AGENTS.md: no TokenPak section to remove" in capsys.readouterr().out
 
 
 def test_shared_uninstall_removes_global_skills_when_no_managed_home_references_exist(

@@ -302,7 +302,7 @@ def clean_antigravity_hooks(
         if not real.exists():
             return False, f"{target} absent"
         try:
-            data = read_json_object(real, allow_empty=True)
+            data = read_json_object(real, allow_empty=True, reject_duplicates=True)
         except ValueError as exc:
             return False, f"invalid JSON, leaving alone: {exc}"
 
@@ -349,7 +349,7 @@ def clean_gemini_hooks(
         if not real.exists():
             return False, f"{target} absent"
         try:
-            data = read_json_object(real, allow_empty=True)
+            data = read_json_object(real, allow_empty=True, reject_duplicates=True)
         except ValueError as exc:
             return False, f"invalid JSON, leaving alone: {exc}"
 

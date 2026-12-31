@@ -553,6 +553,7 @@ def test_another_fault_keeps_the_instructions(
         settings.write_text("[]")
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(settings.parent))
     else:
+        (home / "kept").touch()
         monkeypatch.setattr(
             "tokenpak.core.harness.list_preserved_harness_entries",
             lambda **_: [("codex", str(home / "kept"))],

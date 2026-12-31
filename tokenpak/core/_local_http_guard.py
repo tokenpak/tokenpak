@@ -89,7 +89,7 @@ def _is_name_of_this_computer(name: str, wait: bool) -> bool:
     """Only a name that is not the host name asks the resolver."""
     names = _machine_name._names
     return name == names.short().lower().rstrip(".") or (
-        name == names.full(wait=wait).lower().rstrip(".")
+        name == names.full(wait=wait, asked=name).lower().rstrip(".")
     )
 
 

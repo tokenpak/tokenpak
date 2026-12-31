@@ -49,6 +49,10 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 backport
     import tomli as tomllib  # type: ignore[no-redef]  # tomli backport stands in for the stdlib tomllib name on Python < 3.11
 
+from tokenpak.core import _parts
+from tokenpak.core import managed_sections as _managed_sections
+
+from . import _files
 from ._files import _patient
 
 # Launcher-internal implementation.  Keeping the module out of ``import *``
@@ -626,39 +630,29 @@ def _read_bounded_regular(
 
 
 def _sanitized_config(data: bytes) -> bytes | None:
-    """Validate one TOML config and remove isolation-breaking root keys."""
+    """Validate one TOML config and remove isolation-breaking root keys.
+
+    All other lines keep their bytes and their line ends.
+    """
     try:
         text = data.decode("utf-8")
-        tomllib.loads(text)
+        settings = tomllib.loads(text)
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         return None
+    if settings.keys().isdisjoint(_ISOLATION_BREAKING_CONFIG_KEYS):
+        return data
+    for key in _ISOLATION_BREAKING_CONFIG_KEYS:
+        settings.pop(key, None)
 
-    lines = text.splitlines()
-    top_level_end = next(
-        (index for index, line in enumerate(lines) if re.match(r"^\s*\[", line)),
-        len(lines),
+    head, tail, _ = _managed_sections.edit_top_level(
+        text, _ISOLATION_BREAKING_CONFIG_KEYS, _managed_sections.without_setting
     )
-    key_pattern = re.compile(
-        r"^\s*(?:"
-        + "|".join(
-            rf"(?:{re.escape(key)}|\"{re.escape(key)}\"|'{re.escape(key)}')"
-            for key in _ISOLATION_BREAKING_CONFIG_KEYS
-        )
-        + r")\s*="
-    )
-    filtered = [
-        line
-        for index, line in enumerate(lines)
-        if not (index < top_level_end and key_pattern.match(line))
-    ]
-    sanitized = "\n".join(filtered)
-    if text.endswith("\n"):
-        sanitized += "\n"
+    sanitized = head + tail
     try:
         parsed = tomllib.loads(sanitized)
     except tomllib.TOMLDecodeError:
         return None
-    if any(key in parsed for key in _ISOLATION_BREAKING_CONFIG_KEYS):
+    if repr(parsed) != repr(settings):  # For example `log_dir.x = 1`, which has no line for it.
         return None
     return sanitized.encode("utf-8")
 
@@ -675,7 +669,7 @@ def _write_all(fd: int, data: bytes) -> None:
 
 def _replace_private_at(dir_fd: int, name: str, data: bytes) -> None:
     """Atomically replace one regular file inside a pinned directory."""
-    tmp_name = f".{name}.{uuid.uuid4().hex}.tmp"
+    tmp_name = f"{_parts.prefix(Path(name))}{uuid.uuid4().hex[:8]}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
     try:
@@ -802,6 +796,7 @@ def provision(paths: SessionPaths, *, home_fd: int | None = None) -> Provisioned
     try:
         _validate_selected_entries(fd)
         for name in SAFE_CONFIG_FILES:
+            _files.clear(paths.home / name)
             if _provision_config(paths.source_home / name, fd, name):
                 seeded.append(name)
         for name in SAFE_CREDENTIAL_LINKS:
@@ -948,9 +943,38 @@ def read_pid_sentinel(path: Path, *, dir_fd: int | None = None) -> PidSentinel |
         return None
 
 
+def _windows_process_has_ended(pid: int) -> bool:
+    """Whether Windows says that this process is not there or has ended.
+
+    psutil is no part of a normal installation, so this asks the system directly.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    if not 0 < pid < 2**32:  # ctypes would cut the number.
+        return False
+    win_dll = cast(Callable[..., ctypes.CDLL], getattr(ctypes, "WinDLL"))
+    get_last_error = cast(Callable[[], int], getattr(ctypes, "get_last_error"))
+    kernel32 = win_dll("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel32.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return get_last_error() == 87  # ERROR_INVALID_PARAMETER: no process has this PID.
+    try:  # Another program can keep the object of an ended process.
+        return bool(kernel32.WaitForSingleObject(handle, 0) == 0)  # WAIT_OBJECT_0
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _process_is_absent(pid: int) -> bool:
-    """Whether a POSIX system says that no process has this PID."""
-    if os.name != "posix":  # On Windows, ``os.kill`` can end the process.
+    """Whether the system says that no process has this PID. A refused look says nothing."""
+    if os.name == "nt":  # Here ``os.kill`` can end the process.
+        return _windows_process_has_ended(pid)
+    if os.name != "posix":
         return False
     try:
         os.kill(pid, 0)
@@ -2457,25 +2481,77 @@ def _unlink_sentinel(path: Path, home_fd: int | None) -> None:
         _fsync_directory(home_fd)
 
 
-def _is_own_session(pid: int) -> bool:
-    """Whether this process runs inside the session, such as in the shell of Codex."""
-    current = os.getpid()
-    if not sys.platform.startswith("linux"):
-        try:
-            import psutil
+def _windows_parent_pid(pid: int) -> int:
+    """The parent of a running process of Windows, or 0 when that is not certain."""
+    import ctypes
+    from ctypes import wintypes
 
-            return pid == current or any(p.pid == pid for p in psutil.Process().parents())
-        except Exception:  # noqa: BLE001 - without proof, it is another session
-            return False
+    win_dll = cast(Callable[..., ctypes.CDLL], getattr(ctypes, "WinDLL"))
+    kernel32, ntdll = win_dll("kernel32"), win_dll("ntdll")
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    ntdll.NtQueryInformationProcess.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.ULONG,
+        ctypes.c_void_p,
+    )
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return 0
+    try:
+        # PROCESS_BASIC_INFORMATION: six fields as wide as a pointer, the last is the parent.
+        info = (ctypes.c_size_t * 6)()
+        if ntdll.NtQueryInformationProcess(handle, 0, info, ctypes.sizeof(info), None) != 0:
+            return 0
+    finally:
+        kernel32.CloseHandle(handle)
+    parent = int(info[5])
+    child_identity = _portable_process_identity(pid)
+    parent_identity = _portable_process_identity(parent) if parent else None
+    if child_identity is None or parent_identity is None:
+        return 0
+    # Windows gives the number of an ended parent to a later process.
+    return parent if parent_identity[1] <= child_identity[1] else 0
+
+
+def _parent_pid(pid: int) -> int:
+    """The parent of a running process. Return 0 or raise when that is not certain.
+
+    psutil is no part of a normal installation, so this asks the system directly.
+    """
+    if sys.platform.startswith("linux"):
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return int(raw.rpartition(")")[2].split()[1])
+    if os.name == "nt":
+        return _windows_parent_pid(pid)
+    result = subprocess.run(
+        ["/bin/ps", "-o", "ppid=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        timeout=2,
+        check=True,
+    )
+    return int(result.stdout)
+
+
+def _is_own_session(pid: int) -> bool:
+    """Whether this process runs inside the session, such as in the shell of Codex.
+
+    In doubt, it is another session.
+    """
+    current = os.getpid()
     seen: set[int] = set()
     while current > 0 and current not in seen:
         if current == pid:
             return True
         seen.add(current)
         try:
-            raw = Path(f"/proc/{current}/stat").read_text(encoding="utf-8", errors="replace")
-            current = int(raw.rpartition(")")[2].split()[1])
-        except (OSError, ValueError, IndexError):
+            current = _parent_pid(current)
+        except Exception:  # noqa: BLE001 - without proof, it is another session
             return False
     return False
 

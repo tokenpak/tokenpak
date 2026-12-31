@@ -1647,6 +1647,43 @@ def test_selected_home_setup_installs_the_skills_its_doctor_requires(monkeypatch
         doctor._ACTIVE_CODEX_HOME.reset(home)
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["LF", "CRLF"])
+@pytest.mark.parametrize("mode", ["shared", "isolated", "workspace"])
+def test_each_launch_keeps_a_table_that_codex_put_between_our_markers(
+    monkeypatch, tmp_path, mode, newline
+):
+    from tokenpak.companion.codex import skills_installer
+
+    install, configure = skills_installer.install_skills, skills_installer._configure_skills
+    _stub_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(skills_installer, "install_skills", install)
+    monkeypatch.setattr(skills_installer, "_configure_skills", configure)
+    monkeypatch.setenv("TOKENPAK_CODEX_SESSION_MODE", mode)
+    config = tmp_path / "user" / ".codex" / "config.toml"
+    install()
+    config.write_bytes(f'model = "gpt-test"{newline}'.encode())
+    configure(config)
+    table = (
+        '\n[mcp_servers.demo]\ncommand = "echo"\n\n[projects."example"]\ntrust_level = "trusted"\n'
+    )
+    table = table.replace("\n", newline)
+    marker = skills_installer._SKILLS_CONFIG_END
+    content = config.read_bytes().decode()
+    config.write_bytes(content.replace(marker, table + marker).encode())
+    source = config.read_bytes()
+    receipt = tmp_path / "receipt.json"
+    for run in range(3):
+        arguments = {"receipt_out": str(receipt), "run_id": f"run_{run}"}
+        assert launcher.main(["--install-only"], **arguments) == 0
+        setup = json.loads(receipt.read_text(encoding="utf-8"))["tokenpak_setup"]
+        used = Path(setup["codex_home"]) / "config.toml"
+        assert (used == config) is (mode == "shared")
+        assert table.encode() in used.read_bytes()
+        assert config.read_bytes() == source
+        paths = skills_installer._configured_skill_paths(used)
+        assert [path.name for path in paths] == list(skills_installer.bundled_skill_names())
+
+
 def test_receipt_only_mode_skips_companion_setup_and_writes_no_body_receipt(monkeypatch, tmp_path):
     from tokenpak.companion.codex import (
         agents_md,

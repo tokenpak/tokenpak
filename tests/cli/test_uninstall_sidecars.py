@@ -453,6 +453,55 @@ def test_a_gemini_file_that_cannot_be_read_is_an_error(home, capsys, tmp_path, n
     assert uninstall_gemini(capsys)[0] == 0
 
 
+@pytest.mark.parametrize("name", ["settings.json", "config/mcp_config.json", "config/hooks.json"])
+def test_a_gemini_file_with_two_equal_keys_stays_as_it_is(home, capsys, tmp_path, name):
+    """The program that writes the file again would keep only the last one."""
+    install_gemini()
+    file = tmp_path / ".gemini" / name
+    text = file.read_text(encoding="utf-8").replace("{", '{"mine": 1, "mine": 2, ', 1)
+    file.write_text(text, encoding="utf-8")
+    code, outcome, _, errors = uninstall_gemini(capsys)
+    assert (code, outcome, str(file) in errors) == (1, "fail", True)
+    assert file.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("mode", ["soft", "hard"])
+def test_the_receipt_names_a_settings_copy_that_stays(home, capsys, tmp_path, mode):
+    """A stopped removal left a copy, and the user changed the settings after it."""
+    install_gemini()
+    file = tmp_path / ".gemini" / "settings.json"
+    copy = file.with_name(".settings.json.abcd1234")
+    copy.write_bytes(file.read_bytes())
+    file.write_text(json.dumps({**json.loads(file.read_text()), "theme": "dark"}))
+    code, outcome, detail, errors = uninstall_gemini(capsys, mode)
+    assert (code, outcome, errors) == (0, "done", "")
+    assert f"left {copy}" in detail
+    assert copy.exists()
+    # Without --json the report of the companion is on the screen.
+    install_gemini()
+    options = {"soft": mode == "soft", "hard": mode == "hard", "yes": True, "json": False}
+    assert _cli_core.cmd_uninstall(argparse.Namespace(**options)) == 0
+    assert f"left {copy}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["settings.json", "GEMINI.md", "config/hooks.json"])
+@pytest.mark.parametrize("text", ["", "mine", "tokenpak"])
+def test_each_later_run_names_a_copy_without_a_companion(home, capsys, tmp_path, name, text):
+    install_gemini()
+    file = tmp_path / ".gemini" / name
+    copy = file.with_name(f".{file.name}.abcd1234")
+    copy.write_text(text, encoding="utf-8")
+    for run in range(3):
+        code, outcome, detail, errors = uninstall_gemini(capsys)
+        assert (code, outcome, errors) == (0, "noop" if run else "done", "")
+        assert detail.count(f"left {copy}: ") == 1
+        assert ("Gemini companion not present" in detail) == bool(run)
+    options = {"soft": True, "hard": False, "yes": True, "json": False}
+    assert _cli_core.cmd_uninstall(argparse.Namespace(**options)) == 0
+    assert f"left {copy}: " in capsys.readouterr().out
+    assert copy.read_text(encoding="utf-8") == text
+
+
 def test_a_user_without_the_gemini_companion_gets_no_files(home, capsys, tmp_path):
     folder = tmp_path / ".gemini"
     folder.mkdir()

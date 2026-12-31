@@ -37,6 +37,7 @@ __all__ = (
 )
 
 
+import copy
 import json
 import os
 import re
@@ -69,6 +70,8 @@ from tokenpak._codex_hook_cmd import (
     sibling_semantically_covers,
 )
 from tokenpak._python_spawn import python_spawn_prefix
+from tokenpak.core import managed_sections as _managed_sections
+from tokenpak.core._verified_json import rewrite_problem as _rewrite_problem
 
 from . import _files
 
@@ -335,23 +338,47 @@ def _mixed_ownership_handlers(document: object) -> list[tuple[str, str, str]]:
     return mixed
 
 
+def _is_pure_tokenpak_handler(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    posix_owned, has_user_posix, owned_win_keys, user_win_keys = _handler_field_ownership(entry)
+    return bool(posix_owned or owned_win_keys) and not (has_user_posix or user_win_keys)
+
+
 def _has_pure_tokenpak_hook(document: object) -> bool:
     """Return True iff *document* has at least one purely TokenPak-owned handler."""
-    events = document.get("hooks") if isinstance(document, dict) else None
-    for groups in events.values() if isinstance(events, dict) else ():
-        for group in groups if isinstance(groups, list) else ():
+    return _without_own_hooks(document) != document
+
+
+def _without_own_hooks(document: object) -> object:
+    """*document* without our handlers. All else stays, also what Codex does not accept.
+
+    Codex stores the trust in a hook under its position. So a group that we made empty stays if
+    a hook of the user is in a later one. A group that was empty before always stays.
+    """
+    left = copy.deepcopy(document)
+    events = left.get("hooks") if isinstance(left, dict) else None
+    if not isinstance(events, dict):
+        return left
+    for event, groups in list(events.items()):
+        if not isinstance(groups, list):
+            continue
+        emptied: list[int] = []
+        last = -1  # The last group that is not empty.
+        for index, group in enumerate(groups):
             entries = group.get("hooks") if isinstance(group, dict) else None
-            for entry in entries if isinstance(entries, list) else ():
-                if not isinstance(entry, dict):
-                    continue
-                posix_owned, has_user_posix, owned_win_keys, user_win_keys = (
-                    _handler_field_ownership(entry)
-                )
-                has_any_owned = posix_owned or bool(owned_win_keys)
-                has_any_user = has_user_posix or bool(user_win_keys)
-                if has_any_owned and not has_any_user:
-                    return True
-    return False
+            if isinstance(entries, list):
+                group["hooks"] = [e for e in entries if not _is_pure_tokenpak_handler(e)]
+                if len(group["hooks"]) < len(entries) and group == {"hooks": []}:
+                    emptied.append(index)
+            if entries is None or group["hooks"]:
+                last = index
+        for index in reversed(emptied):
+            if index > last:
+                del groups[index]
+        if emptied and not groups:
+            del events[event]
+    return left
 
 
 def _has_any_tokenpak_hook_field(document: object) -> bool:
@@ -438,6 +465,14 @@ def install_hooks(target: str = "global") -> Path:
     return _install_hooks(target)
 
 
+def _copy_of_invalid(hooks_path: Path) -> Path:
+    """Copy a file that Codex cannot read before TokenPak writes a correct one."""
+    copies = (hooks_path.with_name(f"hooks.json.invalid{n or ''}") for n in count())
+    copy = next(path for path in copies if not os.path.lexists(path))
+    shutil.copy2(hooks_path, copy)
+    return copy
+
+
 def _install_hooks(
     target: str = "global", *, codex_home: Path | None = None, only_broken: bool = False
 ) -> Path:
@@ -462,6 +497,7 @@ def _install_hooks(
 
     hooks_dir.mkdir(parents=True, exist_ok=True)
     hooks_path = hooks_dir / "hooks.json"
+    _files.clear(hooks_path)
 
     new_hooks = generate_hooks_json()
 
@@ -484,9 +520,7 @@ def _install_hooks(
                 )
             merged = _merge_hooks(cast(dict[str, object], loaded), new_hooks, only_broken)
         except (KeyError, RecursionError, TypeError, ValueError):
-            copies = (hooks_path.with_name(f"hooks.json.invalid{n or ''}") for n in count())
-            copy = next(path for path in copies if not os.path.lexists(path))
-            shutil.copy2(hooks_path, copy)
+            copy = _copy_of_invalid(hooks_path)
             print(f"tokenpak: hooks.json was not valid. A copy is in {copy}", file=sys.stderr)
             merged = new_hooks
     else:
@@ -494,6 +528,13 @@ def _install_hooks(
 
     text = json.dumps(merged, indent=2) + "\n"
     if before is None or text != _files.plain_text(before):
+        if before is not None and merged is not new_hooks and _rewrite_problem(before):
+            copy = _copy_of_invalid(hooks_path)
+            print(
+                "tokenpak: hooks.json has a name twice, or a number that is too large. Not all of "
+                f"it can stay. A copy is in {copy}",
+                file=sys.stderr,
+            )
         # Codex does not accept a byte order mark in this file.
         _files.write_text(hooks_path, text, keep_mark=False)
     return hooks_path
@@ -3631,6 +3672,17 @@ def _ensure_hooks_feature_enabled(codex_home: Path | None = None) -> bool:
     return True
 
 
+_UNSTABLE_KEY = "suppress_unstable_features_warning"
+_UNSTABLE_SETTING = f"{_UNSTABLE_KEY} = true"
+
+
+def _has_unstable_setting(config_path: Path) -> bool:
+    """Whether the config has the line of :func:`_suppress_unstable_warning`."""
+    text = _files.read_text(config_path) if config_path.exists() else ""
+    lines = _managed_sections.hide_toml_values(text).removeprefix("\ufeff").split("\n")
+    return any(line.strip() == _UNSTABLE_SETTING for line in lines)
+
+
 def _suppress_unstable_warning(codex_home: Path | None = None) -> None:
     """Add the warning suppression to the selected ``config.toml``.
 
@@ -3638,20 +3690,26 @@ def _suppress_unstable_warning(codex_home: Path | None = None) -> None:
     than fail the install. The warning is cosmetic.
     """
     config_path = _selected_codex_home(codex_home) / "config.toml"
+    _files.clear(config_path)
     try:
-        content = _files.read_text(config_path) if config_path.exists() else ""
+        data = _files.read_bytes(config_path) if config_path.exists() else b""
     except OSError:
         return
+    mark, content = _managed_sections.split_bom(data.decode("utf-8", "surrogateescape"))
 
-    if "suppress_unstable_features_warning" in content:
+    if _managed_sections.edit_top_level(content, [_UNSTABLE_KEY], lambda _, line: line)[2]:
         return
 
     # After the comment at the start. A later place can be inside a value of many lines.
-    lines = content.split("\n")
+    lines = _managed_sections.lines_of(content)
     place = next((i for i, line in enumerate(lines) if not line.startswith("#")), len(lines))
-    lines.insert(place, "suppress_unstable_features_warning = true")
+    newline = _managed_sections.newline_of(content)
+    if place and not lines[place - 1].endswith("\n"):
+        lines[place - 1] += newline
+    lines.insert(place, _UNSTABLE_SETTING + newline)
     try:
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        _files.write_text(config_path, "\n".join(lines).rstrip("\n") + "\n")
+        text = mark + "".join(lines)
+        _files.write_bytes(config_path, text.encode("utf-8", "surrogateescape"))
     except OSError:
         pass

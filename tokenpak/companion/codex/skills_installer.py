@@ -33,14 +33,28 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
+import stat
+import sys
 import tempfile
 import threading
 import time
 import warnings
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import Path
 from typing import Callable, cast
+
+from tokenpak.core import _parts
+from tokenpak.core import managed_sections as _managed_sections
+from tokenpak.core.atomic_config_io import atomic_write_bytes
+
+from . import _files
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 backport
+    import tomli as tomllib  # type: ignore[no-redef]  # as in session_home.py
 
 _BUNDLED_SKILLS = Path(__file__).parent / "skills"
 
@@ -53,6 +67,21 @@ _LEGACY_TARGET: Path | None = None
 # selected CODEX_HOME gets explicit references in its own config.toml.
 _SKILLS_CONFIG_BEGIN = "# >>> tokenpak managed skills >>>"
 _SKILLS_CONFIG_END = "# <<< tokenpak managed skills <<<"
+
+# A marker line. With other text after it, it is a comment of the user.
+_MARKER = re.compile(
+    f"({re.escape(_SKILLS_CONFIG_BEGIN)}|{re.escape(_SKILLS_CONFIG_END)})[ \\t]*(?:\\r?\\n|\\Z)"
+)
+# An entry with only the lines that each version writes. An editor can have removed one.
+_OWN_ENTRY = re.compile(
+    r"^\[\[skills\.config\]\](?:\r?\n|\Z)"
+    r"(?:path = (\".*\")(?:\r?\n|\Z))?(?:enabled = true(?:\r?\n|\Z))?",
+    re.MULTILINE,
+)
+# Then only blank lines and comments, up to another table or the end of the file.
+_END_OF_ENTRY = re.compile(
+    r"(?:\s|#[^\n]*\n)*(?:(?:#[^\n]*)?\Z|\[(?!\[?\s*skills\s*\.\s*config\s*\.))"
+)
 
 # Transient dirs created during an atomic publish. Hidden + prefixed so
 # they are never mistaken for a skill (which must be a directory holding
@@ -444,34 +473,148 @@ def _orphaned_legacy_skills() -> list[str]:
     return [name for name in bundled_skill_names() if (legacy / name).exists()]
 
 
-def _split_managed_skill_config(content: str) -> tuple[str, str | None]:
-    """Return config without our managed block and the prior block, if any.
+def _own_paths(*roots: Path) -> set[str]:
+    """Each path that a version of TokenPak wrote. A skill of a project can have the same name."""
+    every = (_default_skills_root(), Path.home() / ".agents" / "skills", *roots)
+    return {os.path.normcase(root / name) for root in every for name in bundled_skill_names()}
 
-    A lone marker fails closed instead of risking damage to a user-owned TOML
-    file whose ownership boundary cannot be determined safely.
+
+def _own_parts(content: str, own: set[str]) -> tuple[list[tuple[int, int]], int]:
+    """The parts of *content* that TokenPak wrote, and which of them is the first entry.
+
+    These are all marker lines and the unchanged entries between them. For an editor of TOML, a
+    marker is only a comment: Codex puts a new table before the end marker, and drops a marker
+    together with the table after it. So a marker can be missing, or be there again after
+    somebody repaired the file, and all other text is of the user.
     """
-    starts = content.count(_SKILLS_CONFIG_BEGIN)
-    ends = content.count(_SKILLS_CONFIG_END)
-    if starts != ends or starts > 1:
-        raise ValueError("malformed TokenPak skills config markers")
-    if starts == 0:
-        return content, None
+    plain = _managed_sections.hide_toml_values(content)
+    markers = list(_MARKER.finditer(plain))
+    if not markers:
+        return [], 0
+    found = [(marker.start(), marker.end(), marker[1]) for marker in markers]
+    # Without a marker at one side, our entries can be anywhere at that side.
+    first = markers[0].start() if markers[0][1] == _SKILLS_CONFIG_BEGIN else 0
+    last = markers[-1].start() if markers[-1][1] == _SKILLS_CONFIG_END else len(content)
+    for entry in _OWN_ENTRY.finditer(plain, first, last):
+        try:
+            path = json.loads(entry[1] or "null")
+        except ValueError:
+            continue
+        is_ours = path is None or isinstance(path, str) and os.path.normcase(path) in own
+        if is_ours and _END_OF_ENTRY.match(plain, entry.end()):
+            found.append((entry.start(), entry.end(), ""))
 
-    start = content.index(_SKILLS_CONFIG_BEGIN)
-    end = content.index(_SKILLS_CONFIG_END, start) + len(_SKILLS_CONFIG_END)
-    # The installer owns exactly one separator newline before the marker and
-    # one terminator newline after it.  Keeping those bytes inside the managed
-    # region makes install -> uninstall restore user config byte-for-byte.
-    managed_start = start - 1 if start > 0 and content[start - 1] == "\n" else start
-    managed_end = end + 1 if content[end : end + 1] == "\n" else end
-    return content[:managed_start] + content[managed_end:], content[managed_start:managed_end]
+    parts: list[tuple[int, int]] = []
+    place = -1
+    for start, stop, marker in sorted(found):
+        gap = content[parts[-1][1] if parts else 0 : start]
+        line = next((mark for mark in ("\r\n", "\n") if gap.endswith(mark)), "")
+        # The installer adds a line break before the block, and a blank line before an entry.
+        blank = gap == line or (not parts and gap.removesuffix(line).endswith("\n"))
+        if marker == _SKILLS_CONFIG_BEGIN or (blank and not marker):
+            start -= len(line)
+        if not marker and place < 0:
+            place = len(parts)
+        parts.append((start, stop))
+    return parts, place if place >= 0 else len(parts)
 
 
-def _render_skill_config(skills_root: Path) -> str:
+def _with_skill_block(content: str, root: Path) -> str | None:
+    """*content* with a new block for the skills in *root*, and all text of the user.
+
+    A skill that another entry names gets no second one: the user can have turned it off.
+    None if a setting of the user would get lost or change.
+    """
+    own = _own_paths(root)
+    parts, index = _own_parts(content, own)
+    try:
+        entries, _ = _read_settings(_managed_sections.cut_parts(content, parts))
+    except ValueError:
+        entries = []
+    newline = _managed_sections.newline_of(content)
+    block = _render_skill_config(root, set(map(_path_of, entries))).replace("\n", newline)
+    # A setting after the block would belong to its last entry. After an unchanged entry, and
+    # at the end, there is none.
+    replaces = index < len(parts) and "[[skills.config]]" in block
+    place = parts[index][0] if replaces else len(content)
+    before = _managed_sections.cut_parts(content[:place], [p for p in parts if p[0] < place])
+    after = _managed_sections.cut_parts(
+        content[place:], [(start - place, stop - place) for start, stop in parts if start >= place]
+    )
+    end = place  # Of the text before the block. The line break there can be of the user.
+    for start, stop in reversed(parts):
+        end = start if stop == end else end
+    line_break = _managed_sections.first_break(content[end:]) or newline
+    new = before + (line_break if before else "") + block + newline + after
+    return new if _same_for_the_user(content, new, own) else None
+
+
+def _without_skill_block(content: str) -> str:
+    """*content* without the parts that TokenPak wrote.
+
+    It raises ``ValueError`` if a setting of the user would get lost or change.
+    """
+    own = _own_paths()
+    remaining = _managed_sections.cut_parts(content, _own_parts(content, own)[0])
+    if not _same_for_the_user(content, remaining, own):
+        raise ValueError(
+            "without the TokenPak skills block, another setting would get lost or change. "
+            f"Nothing was written. Remove the lines {_SKILLS_CONFIG_BEGIN!r} and "
+            f"{_SKILLS_CONFIG_END!r}, and the TokenPak skills between them, by hand"
+        )
+    return remaining
+
+
+def _same_for_the_user(old: str, new: str, own: set[str]) -> bool:
+    """Whether Codex reads the same from *old* and *new*, apart from our unchanged entries."""
+
+    def settings(content: str) -> str:
+        entries, others = _read_settings(content)
+        left = [
+            entry
+            for entry in entries
+            if entry.keys() - {"path", "enabled"}
+            or entry.get("enabled", True) is not True
+            or ("path" in entry and _path_of(entry) not in own)
+        ]
+        return json.dumps([left, others], sort_keys=True, default=repr)
+
+    try:
+        before = settings(old)
+    except ValueError:
+        return True  # Codex cannot read it now, so nothing can get worse.
+    try:
+        return settings(new) == before
+    except ValueError:
+        return False
+
+
+def _read_settings(content: str) -> tuple[list[dict[str, object]], dict[str, object]]:
+    """The entries of ``[[skills.config]]``, and all other settings."""
+    try:
+        data = tomllib.loads(content.removeprefix("\ufeff"))
+    except RecursionError as exc:
+        raise ValueError("too many levels") from exc
+    entries: list[dict[str, object]] = []
+    if isinstance(skills := data.get("skills"), dict):
+        found = skills.get("config")
+        if isinstance(found, list) and all(isinstance(entry, dict) for entry in found):
+            entries = skills.pop("config")
+        if not skills:
+            del data["skills"]
+    return entries, data
+
+
+def _path_of(entry: dict[str, object]) -> str:
+    path = entry.get("path")
+    return os.path.normcase(path) if isinstance(path, str) else ""
+
+
+def _render_skill_config(skills_root: Path, without: Collection[str] = ()) -> str:
     lines = [_SKILLS_CONFIG_BEGIN]
     for name in bundled_skill_names():
         skill_dir = skills_root / name
-        if not _is_known_shipped_copy(skill_dir, name):
+        if os.path.normcase(skill_dir) in without or not _is_known_shipped_copy(skill_dir, name):
             continue
         lines.extend(
             (
@@ -487,14 +630,19 @@ def _render_skill_config(skills_root: Path) -> str:
     return "\n".join(lines)
 
 
+def _read_config(path: Path) -> str:
+    """The text of *path* with its line ends. Bytes that are not UTF-8 stay as they are."""
+    return _files.read_bytes(path).decode("utf-8", "surrogateescape")
+
+
 def _write_private(path: Path, content: str) -> None:
     """Replace one selected-home config atomically with private permissions."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    fd, tmp_name = tempfile.mkstemp(".tmp", _parts.prefix(path), path.parent)
     tmp = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(content)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content.encode("utf-8", "surrogateescape"))
             stream.flush()
             os.fsync(stream.fileno())
         os.chmod(tmp, 0o600)
@@ -511,56 +659,63 @@ def _configure_skills(
 ) -> list[Path]:
     """Reference installed TokenPak skills from one selected CODEX_HOME.
 
-    Only an explicitly delimited ``[[skills.config]]`` block is owned. User
-    configuration outside that block is preserved byte-for-byte except for a
-    separating newline. The referenced paths are skill directories containing
-    ``SKILL.md``, as required by Codex's config schema.
+    Only the unchanged entries of the ``[[skills.config]]`` block are owned. All other text
+    is preserved byte-for-byte except for a separating newline, also between the markers.
+    The referenced paths are skill directories containing ``SKILL.md``, as required by
+    Codex's config schema.
     """
+    _files.clear(config_path)
     root = skills_root or _default_skills_root()
-    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    _, prior = _split_managed_skill_config(existing)
-    block = _render_skill_config(root)
-    if prior is not None:
-        managed = (
-            ("\n" if prior.startswith("\n") else "")
-            + block
-            + ("\n" if prior.endswith("\n") else "")
+    existing = _read_config(config_path) if config_path.exists() else ""
+    content = _with_skill_block(existing, root)
+    if content is None:
+        print(
+            f"tokenpak: {config_path} stays as it is, and the TokenPak skills in it can be old: "
+            "with a new skills block, another setting in it would change",
+            file=sys.stderr,
         )
-        content = existing.replace(prior, managed, 1)
-    else:
-        content = existing + ("\n" if existing else "") + block + "\n"
+        return []
     _write_private(config_path, content)
     return [root / name for name in list_installed_skills(root)]
 
 
 def _configured_skill_paths(config_path: Path) -> list[Path]:
-    """Return directory paths from TokenPak's managed config block."""
+    """The skill directories that one config names."""
     if not config_path.exists():
         return []
-    _, block = _split_managed_skill_config(config_path.read_text(encoding="utf-8"))
-    if block is None:
+    entries, _ = _read_settings(_read_config(config_path))
+    return [Path(path) for entry in entries if isinstance(path := entry.get("path"), str)]
+
+
+def _left_in_config(config_path: Path) -> list[str]:
+    """What is still in the config after the cleanup, because somebody changed it."""
+    if not config_path.exists():
         return []
-    paths: list[Path] = []
-    for line in block.splitlines():
-        key, separator, value = line.partition("=")
-        if not separator or key.strip() != "path":
-            continue
-        try:
-            parsed = json.loads(value.strip())
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, str):
-            paths.append(Path(parsed))
-    return paths
+    content = _managed_sections.hide_toml_values(_read_config(config_path))
+    left = [
+        f"the line {line.strip()!r}"
+        for line in content.split("\n")
+        if _SKILLS_CONFIG_BEGIN in line or _SKILLS_CONFIG_END in line
+    ]
+    # Codex writes a path in other quotes. To turn a skill off, it adds an entry for its file.
+    same = os.path.normcase(content)
+    for path in sorted(_own_paths()):
+        texts = "|".join({re.escape(path), re.escape(os.path.normcase(json.dumps(path)[1:-1]))})
+        if re.search(rf"(?:{texts})(?=[\"'/\\])", same):
+            left.append(f"the entry for {Path(path).name}")
+    return left
 
 
 def _clean_skills_config(config_path: Path) -> bool:
     """Remove only TokenPak's managed skill references from one config."""
+    _files.clear(config_path)
     if not config_path.exists():
         return False
-    existing = config_path.read_text(encoding="utf-8")
-    base, block = _split_managed_skill_config(existing)
-    if block is None:
+    existing = _read_config(config_path)
+    remaining = _without_skill_block(existing)
+    if remaining == existing:
         return False
-    _write_private(config_path, base)
+    # In one step, or not at all. A link stays, and its file gets the text.
+    mode = stat.S_IMODE(config_path.stat().st_mode)
+    atomic_write_bytes(config_path, remaining.encode("utf-8", "surrogateescape"), mode=mode)
     return True

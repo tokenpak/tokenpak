@@ -25,6 +25,7 @@ import json
 import os
 import stat
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -893,3 +894,174 @@ def test_config_writers_never_emit_bypass_flags(tmp_home):
         text = p.read_text()
         assert CLAUDE_BYPASS not in text
         assert CODEX_BYPASS not in text
+
+
+LINES = [
+    'model = "mine"\n[x]\ny = 1\n',
+    'model = "mine"\r\n\r\n[x]\r\ny = 1\r\n',
+    '# a\r\nmodel = "mine"\n[x]\r\ny = 1\n',
+    'model = "mine"\n[x]\ny = 1',
+    'model = "a\u2028b\u0085c"\r\n\r\n',
+    "\n\n# only a comment",
+]
+
+
+@pytest.mark.parametrize("text", LINES)
+def test_a_codex_tier_changes_no_line_of_the_user(tmp_home, text):
+    config = _write_codex_config(tmp_home, "")
+    config.write_bytes(text.encode())
+    assert perms.apply_codex_tier("standard").ok
+    changed = config.read_bytes().decode()
+    assert perms.applied_tier("codex") == "standard"
+    ours = [f'{key} = "{value}"' for key, value in perms.CODEX_TIER_TO_SETTINGS["standard"].items()]
+    lines = changed.split("\n")
+    assert [line.rstrip("\r") for line in lines if line.rstrip("\r") in ours] == ours
+    left = "\n".join(line for line in lines if line.rstrip("\r") not in ours)
+    assert [line for line in left.split("\n") if line.strip()] == [
+        line for line in text.split("\n") if line.strip()
+    ]
+    assert perms.apply_codex_tier("strict").ok and perms.apply_codex_tier("standard").ok
+    assert config.read_bytes().decode() == changed
+    assert perms.reset_codex_tier().ok
+    assert config.read_bytes().decode() == left
+
+
+def _commented(approval: str, sandbox: str) -> str:
+    return (
+        f'"approval_policy" = {approval} # it\'s "mine" = 1\r\n'
+        f"# before\nsandbox_mode={sandbox}#mine too\n[x]\ny = 1\n"
+    )
+
+
+def test_a_codex_tier_changes_no_comment(tmp_home):
+    config = _write_codex_config(tmp_home, "")
+    backup = config.with_name("config.toml.bak")
+    first = _commented("'on-request'", "'workspace-write'")
+    config.write_bytes(first.encode())
+    for run in ("first", "second"):
+        result = perms.apply_codex_tier("standard")
+        assert result.ok and not result.changes and not result.backup_path, run
+        assert config.read_bytes() == first.encode(), "a line with the wanted value stays"
+        state = perms._state_path()
+        if run == "first":
+            state.write_text(f"# mine\n{state.read_text(encoding='utf-8')}", encoding="utf-8")
+        assert state.read_text(encoding="utf-8").startswith("# mine\n"), "the tier is the same"
+        assert perms.applied_tier("codex") == "standard"
+        assert not backup.exists(), "nothing changed"
+
+    auto = first.replace("\"approval_policy\" = 'on-request'", 'approval_policy = "never"')
+    for run in ("first", "second"):
+        result = perms.apply_codex_tier("auto")
+        assert result.ok and bool(result.changes) == bool(result.backup_path) == (run == "first")
+        assert config.read_bytes() == auto.encode()
+        assert backup.read_bytes() == first.encode(), "the second run must not replace the backup"
+
+    for run in ("first", "second"):
+        result = perms.reset_codex_tier()
+        assert result.ok and bool(result.changes) == bool(result.backup_path) == (run == "first")
+        left = '# it\'s "mine" = 1\r\n# before\n#mine too\n[x]\ny = 1\n'
+        assert config.read_bytes() == left.encode()
+        assert backup.read_bytes() == auto.encode()
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("[launcher]\nfleet_mode = false", "[launcher]\nfleet_mode = 0"),
+        ("[launcher]\nfleet_mode = false", "[launcher]\nfleet_mode = 0.0"),
+        ("schema_version = 2", "schema_version = 2.0"),
+        ("", "launcher = []\n"),
+        ("", "launcher = 1\n"),
+        ("", "launcher = [{ fleet_mode = false }]\n"),
+        ("", "\x00"),
+        ("", "x = " + "[" * 5000 + "]" * 5000 + "\n"),
+    ],
+    ids=["zero", "float", "version", "list", "number", "tables", "no-toml", "deep"],
+)
+def test_the_command_for_inherit_repairs_a_damaged_state(tmp_home, old, new):
+    state = perms._state_path()
+    perms._write_state({})
+    good = state.read_text(encoding="utf-8")
+    assert old in good
+    # Without a text to replace, the damaged line is the whole file.
+    state.write_text(good.replace(old, new) if old else new, encoding="utf-8")
+    assert any(perms._get_launcher_mode_status(client)[1] for client in perms.CLIENTS)
+    perms._set_launcher_modes(dict.fromkeys(perms.CLIENTS, "inherit"), "test")
+    for client in perms.CLIENTS:
+        assert perms._get_launcher_mode_status(client) == ("inherit", None)
+
+
+def test_a_command_that_changes_no_setting_keeps_the_record(tmp_home):
+    """``permissions.toml`` can have a comment of the user."""
+    from tokenpak._cli_core import build_parser
+
+    state = perms._state_path()
+
+    def run(*words):
+        assert not perms.run_permissions(build_parser().parse_args(["permissions", *words]))
+        return state.read_text(encoding="utf-8")
+
+    for words in (
+        ("launcher", "inherit", "--client", "both"),
+        ("launcher", "full-bypass", "--client", "claude-code", "--yes"),
+        ("set", "standard", "--client", "codex"),
+        ("reset", "--client", "both"),
+    ):
+        text = "# Keep my launcher defaults\n" + run(*words)
+        state.write_text(text, encoding="utf-8")
+        assert run(*words) == text, words
+    assert "# Keep" not in run("launcher", "full-bypass", "--client", "claude-code", "--yes")
+
+
+EXAMPLE = """developer_instructions = \"\"\"
+Document the following example:
+approval_policy = "never"
+sandbox_mode = "read-only"
+[profiles.example]
+\"\"\"
+"""
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    "before", ["", 'approval_policy = "on-failure"\n', '"sandbox_mode" = "x"\n']
+)
+@pytest.mark.parametrize("after", ["", "lists = [\n[1],\n]\n", '[x]\napproval_policy = "never"\n'])
+def test_a_codex_tier_changes_no_example_in_a_text(tmp_home, before, after, newline):
+    config = _write_codex_config(tmp_home, "")
+    text = (before + EXAMPLE + after).replace("\n", newline)
+    mine = {
+        key: value
+        for key, value in tomllib.loads(text).items()
+        if key not in ("approval_policy", "sandbox_mode")
+    }
+    config.write_bytes(text.encode())
+    for tier in ("standard", "strict"):
+        assert perms.apply_codex_tier(tier).changes
+        assert perms.applied_tier("codex") == tier
+        settings = tomllib.loads(config.read_bytes().decode())
+        assert settings == {**mine, **perms.CODEX_TIER_TO_SETTINGS[tier]}
+    assert perms.reset_codex_tier().changes
+    assert tomllib.loads(config.read_bytes().decode()) == mine
+    # Without a real setting, there is nothing to remove.
+    content = config.read_bytes()
+    assert not perms.reset_codex_tier().changes
+    assert config.read_bytes() == content
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'text = """\napproval_policy = "never"\n',
+        "approval_policy.granular.rules = true\nsandbox_mode = 1\n",
+        'sandbox_mode = "x"\n[approval_policy]\ngranular = 1\n',
+    ],
+    ids=["not readable", "in parts", "table"],
+)
+def test_a_codex_config_that_tokenpak_cannot_change_stays(tmp_home, text):
+    config = _write_codex_config(tmp_home, "")
+    config.write_bytes(text.encode())
+    for result in (perms.apply_codex_tier("standard"), perms.reset_codex_tier()):
+        assert not result.ok and result.error
+        assert config.read_bytes() == text.encode()
+        assert not config.with_name("config.toml.bak").exists()

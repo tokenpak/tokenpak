@@ -519,6 +519,25 @@ RECORD = "TOKENPAK_INSTALLED_BASE_URL"
 MISSING = object()
 
 
+@pytest.mark.parametrize("extra", ['"theme": "dark", "theme": "light"', '"limit": 1e999'])
+def test_the_removal_stops_if_a_value_would_get_lost(settings_path, extra, capsys):
+    """Of two equal keys, a program that writes the file again keeps only the last one."""
+    install.configure_settings(proxy_url=DEFAULT_PROXY)
+    text = settings_path.read_text(encoding="utf-8").rstrip()
+    settings_path.write_text(text.removesuffix("}") + ", " + extra + "}", encoding="utf-8")
+    content = settings_path.read_bytes()
+    for options in ({"dry_run": True}, {}, {"hard": True}):
+        hard = options.get("hard", False)
+        uninstall.run_uninstall(**options, soft=not hard, yes=hard, output_json=True)
+        step = json.loads(capsys.readouterr().out)["operations"][0]
+        assert "still has the TokenPak settings" in step["detail"]
+        assert step["outcome"] == ("skip" if "dry_run" in options else "fail")
+        assert settings_path.read_bytes() == content
+    # Without a setting of TokenPak, nothing has to be written.
+    settings_path.write_text("{" + extra + "}", encoding="utf-8")
+    assert _uninstall(capsys)["outcome"] == "noop"
+
+
 def _route(router, proxy_url):
     env = install._load_settings_for_update().get("env", {})
     if "ANTHROPIC_BASE_URL" in env and env["ANTHROPIC_BASE_URL"] != env.get(RECORD):

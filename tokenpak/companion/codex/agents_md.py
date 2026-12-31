@@ -18,6 +18,8 @@ import hashlib as _hashlib
 import os
 from pathlib import Path
 
+from tokenpak.core.managed_sections import CODEX_GUIDANCE, outside_sections, sentence_note
+
 from .. import _style
 from . import _files
 
@@ -43,6 +45,17 @@ _SHIPPED = (
     (26, "5388263c85854a02624934f4825c9d26e9a4c2ec6a4a16711a00b185fd8ce67a"),
     (23, "bfd4eb839f9eebe2724e4e27b2db2343817b994e60de90cb50208ba8f29d602e"),
     (23, "e35effd4f332fdc7b5e717b9f0f76f3240bd90a182835d9df79d20eb99c19ee8"),
+)
+
+# A sentence and the headings of the older texts that are not in the text of this version.
+_EARLIER_GUIDANCE = "You have access to TokenPak companion tools via MCP."
+_EARLIER_HEADINGS = (
+    "## Available MCP tools",
+    "## When to use tools",
+    "## When NOT to load capsules",
+    "## Budget awareness",
+    "## Context hygiene",
+    "## Verification",
 )
 
 _AGENTS_CONTENT = """\
@@ -120,6 +133,7 @@ def _install_agents_md(target: str = "global", *, codex_home: Path | None = None
         agents_path = Path(target) / "AGENTS.md"
 
     agents_path.parent.mkdir(parents=True, exist_ok=True)
+    _files.clear(agents_path)
 
     new_content = generate_agents_md().rstrip() + "\n"
 
@@ -181,6 +195,15 @@ def _merge_agents(existing: str, tokenpak_section: str) -> str:
         return mark + text + end
     # The last line keeps its state: with a line end or without one.
     return existing + (end + text + end if existing.endswith("\n") else end * 2 + text)
+
+
+def _sentence_note(path: Path, text: str) -> str:
+    """What a report says about a text of TokenPak that is outside our sections in *text*."""
+    ours = [generate_agents_md(style) for style in (_style.STANDARD, _style.LEAN)]
+    # A user can have a heading like one of the older texts too.
+    headings = _EARLIER_HEADINGS if _EARLIER_GUIDANCE in text else ()
+    outside = outside_sections(text, [CODEX_GUIDANCE], ours, headings)
+    return sentence_note(path, outside, CODEX_GUIDANCE, _EARLIER_GUIDANCE, *ours)
 
 
 def _without_section(existing: str) -> str:

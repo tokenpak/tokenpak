@@ -9,6 +9,7 @@ import json
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,7 @@ REMOTE = "192.0.2.7"
 def settings(monkeypatch):
     for name in (guard._TOKEN_ENV, guard._LOCAL_ONLY_ENV, guard._HOSTS_ENV, guard._ORIGINS_ENV):
         monkeypatch.delenv(name, raising=False)
-    names = SimpleNamespace(short=lambda: "desk", full=lambda wait: "desk.lan")
+    names = SimpleNamespace(short=lambda: "desk", full=lambda **_: "desk.lan")
     monkeypatch.setattr(_machine_name, "_names", names)
 
 
@@ -94,12 +95,15 @@ def test_a_request_waits_a_short_time_for_the_name_of_this_computer(monkeypatch,
     monkeypatch.setattr(socket, "getfqdn", slow)
     try:
         started = time.monotonic()
-        hosts = ("desk.corp.example", "evil.test") * 5
-        assert [status(host) for host in hosts] == [403] * 10
-        assert 1 < time.monotonic() - started < 10  # All requests together wait once.
-        answer.set()
-        assert _machine_name._names._answered.wait(10)
-        assert [status(host) for host in hosts] == [200, 403] * 5
+        with ThreadPoolExecutor(1) as pool:
+            own = pool.submit(status, "desk.corp.example")  # Waits as long as the resolver needs.
+            assert [status(host) for host in ("evil.test", "adesk.test") * 5] == [403] * 10
+            assert 1 < time.monotonic() - started < 10  # All others together wait once.
+            assert not own.done()
+            answer.set()
+            assert own.result(10) == 200
+        hosts = ("desk.corp.example", "evil.test", "desk.evil.test") * 3
+        assert [status(host) for host in hosts] == [200, 403, 403] * 3
     finally:
         answer.set()
     assert asked == [1]

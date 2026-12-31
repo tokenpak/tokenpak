@@ -7220,7 +7220,11 @@ def cmd_uninstall(args: CommandArgs) -> int:
         yes=getattr(args, "yes", False),
         keep_data=getattr(args, "keep_data", False),
         output_json=getattr(args, "json", False),
-        teardowns=[Companion("Gemini", gemini.is_installed, lambda: gemini.run(client="all"))],
+        teardowns=[
+            Companion(
+                "Gemini", gemini.is_installed, lambda: gemini.run(client="all"), gemini.copies
+            )
+        ],
     )
 
 

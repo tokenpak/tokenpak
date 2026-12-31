@@ -734,13 +734,19 @@ def test_a_request_waits_a_short_time_for_the_name_of_this_machine(tmp_path, mon
             assert [status(host) for host in ("build-box", "localhost")] == [200, 200]
             assert asked == []
             started = time.monotonic()
-            hosts = ("rebind.example", "build-box.corp.example") * 5
-            assert [status(host) for host in hosts] == [403] * 10
-            # All requests together wait once.
-            assert 1 < time.monotonic() - started < 10
-            answer.set()
-            assert names._answered.wait(10)
-            assert [status(host) for host in hosts] == [403, 200] * 5
+            with ThreadPoolExecutor(1) as pool:
+                # Its own full name waits as long as the resolver needs.
+                own = pool.submit(status, "build-box.corp.example")
+                assert [status(host) for host in ("rebind.example", "box.example") * 5] == [
+                    403
+                ] * 10
+                # All other requests together wait once.
+                assert 1 < time.monotonic() - started < 10
+                assert not own.done()
+                answer.set()
+                assert own.result(10) == 200
+            hosts = ("rebind.example", "build-box.corp.example", "build-box.example") * 3
+            assert [status(host) for host in hosts] == [403, 200, 403] * 3
     finally:
         answer.set()
     assert asked == [1]

@@ -912,7 +912,7 @@ def _is_machine_name(host: str) -> bool:
     names = _machine_name._names
     return bool(host) and (
         host == _normalize_policy_host(names.short())
-        or host == _normalize_policy_host(names.full(wait=True))
+        or host == _normalize_policy_host(names.full(wait=True, asked=host))
     )
 
 

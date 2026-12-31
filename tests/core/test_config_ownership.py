@@ -45,6 +45,7 @@ from tokenpak.core.config_ownership import (
     value_digest,
 )
 from tokenpak.core.managed_sections import (
+    cut_parts,
     managed_section_state,
     merge_managed_section,
     remove_managed_sections,
@@ -379,3 +380,30 @@ def test_managed_sections_ignore_fenced_examples_and_reject_bad_marker_names() -
 
     with pytest.raises(ValueError, match="Invalid managed section marker name"):
         managed_section_state("hello", marker_name="bad --> name")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a\n[]\nb\n", "a\n\nb\n"),
+        ("a[]b\n", "a\nb\n"),
+        ("a[]b\r\n", "a\r\nb\r\n"),
+        ("a[][]b[]", "a\nb"),
+        ("[]a[]", "a"),
+        ("[]", ""),
+    ],
+)
+def test_a_cut_never_joins_two_lines(text: str, expected: str) -> None:
+    places = [index for index, sign in enumerate(text) if sign == "["]
+    assert cut_parts(text, [(place, place + 2) for place in places]) == expected
+
+
+@pytest.mark.parametrize("client", ["codex", "gemini"])
+@pytest.mark.parametrize("sign", ["\x0c", "\u2028"])
+def test_a_section_after_a_sign_that_ends_a_line_only_for_python(client: str, sign: str) -> None:
+    from tokenpak.companion.gemini.gemini_md import remove_gemini_md_blocks
+
+    remove = remove_managed_sections if client == "codex" else remove_gemini_md_blocks
+    section = merge_managed_section("", "ours")
+    assert remove(f"mine{sign}{section}more\n") == (f"mine{sign}\nmore\n", 1)
+    assert remove(f"mine\n\n{section}{section}") == ("mine\n", 2)

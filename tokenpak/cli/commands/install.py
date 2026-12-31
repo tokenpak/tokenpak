@@ -14,6 +14,8 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, cast
 
+from tokenpak.core import _parts
+
 _DEFAULT_CLAUDE_PROXY_URL = "http://127.0.0.1:8766"
 PROXY_URL = os.environ.get("TOKENPAK_PROXY_URL", _DEFAULT_CLAUDE_PROXY_URL)
 
@@ -310,6 +312,7 @@ def _claude_settings_lock(path: Optional[Path] = None) -> Iterator[None]:
                 "Claude Code settings.json is being modified by another TokenPak process; "
                 "no changes were written."
             ) from exc
+        _parts.clear(p)
         yield
     finally:
         if os.name == "nt":
@@ -328,7 +331,7 @@ def _atomic_replacement(
     path: Path, *, before_replace: Optional[Callable[[], None]] = None
 ) -> Iterator[Path]:
     """Stage a replacement beside its destination and clean up on failure."""
-    fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    fd, name = tempfile.mkstemp(".tmp", _parts.prefix(path), path.parent)
     tmp = Path(name)
     try:
         os.close(fd)
@@ -338,6 +341,7 @@ def _atomic_replacement(
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+    _parts.clear(path)  # At the end, because it can wait and not each caller has a lock.
 
 
 def _atomic_write_settings(
