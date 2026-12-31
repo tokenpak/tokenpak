@@ -10,7 +10,6 @@ classes such as ``private-home-path`` or ``internal-task-id-shape``.
 from __future__ import annotations
 
 import argparse
-import codecs
 import os
 import re
 import subprocess
@@ -373,23 +372,21 @@ def _git_root(root: str) -> str | None:
     return os.path.abspath(raw.strip())
 
 
-def looks_binary(abspath: str) -> bool:
+def looks_binary(abspath: str, rel: str) -> bool:
+    """True for a file that is not scanned. Unless its type says so, the log names it."""
     ext = os.path.splitext(abspath)[1].lower()
     if ext in _BINARY_EXT:
         return True
     try:
         with open(abspath, "rb") as fh:
-            chunk = fh.read(4096)
-    except OSError:
-        return True
-    if b"\x00" in chunk:
-        return True
-    decoder = codecs.getincrementaldecoder("utf-8")()
-    try:
-        decoder.decode(chunk, final=False)
-    except UnicodeDecodeError:
-        return True
-    return False
+            content = fh.read()
+        content.decode("utf-8")
+        readable = b"\x00" not in content
+    except (UnicodeDecodeError, OSError):
+        readable = False
+    if not readable:
+        print(f"::warning file={rel}::Not scanned: this file cannot be read as text.")
+    return not readable
 
 
 def collect_tree(root: str, prefix_strip: str = "") -> list[ScanFile]:
@@ -404,7 +401,7 @@ def collect_tree(root: str, prefix_strip: str = "") -> list[ScanFile]:
             rel = os.path.relpath(abspath, rel_base).replace(os.sep, "/")
             if prefix_strip and rel.startswith(prefix_strip):
                 rel = rel[len(prefix_strip) :]
-            if is_excluded(rel) or looks_binary(abspath):
+            if is_excluded(rel) or looks_binary(abspath, rel):
                 continue
             out.append(ScanFile(relpath=rel, abspath=abspath))
     return out
@@ -424,7 +421,7 @@ def collect_git_tracked(root: str) -> list[ScanFile]:
         if not rel:
             continue
         abspath = root_path / rel
-        if not abspath.is_file() or is_excluded(rel) or looks_binary(str(abspath)):
+        if not abspath.is_file() or is_excluded(rel) or looks_binary(str(abspath), rel):
             continue
         out.append(ScanFile(relpath=rel.replace(os.sep, "/"), abspath=str(abspath)))
     return out
@@ -440,7 +437,7 @@ def collect_paths(root: str, paths: list[str]) -> list[ScanFile]:
         if Path(rel).suffix and Path(rel).suffix not in TEXT_SUFFIXES:
             continue
         abspath = root_path / rel
-        if not abspath.is_file() or looks_binary(str(abspath)):
+        if not abspath.is_file() or looks_binary(str(abspath), rel):
             continue
         out.append(ScanFile(relpath=rel, abspath=str(abspath)))
     return out

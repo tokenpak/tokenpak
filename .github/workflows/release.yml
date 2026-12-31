@@ -179,6 +179,7 @@ jobs:
             release-readiness/${{ github.ref_name }}/test-chaos/
             tests/chaos/output/*.json
           if-no-files-found: ignore
+          retention-days: 30
 
   release-gate-snapshots:
     # Std 30 §7 + §13.3 (R7 + R11): snapshot checks before any build/release.

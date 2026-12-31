@@ -42,13 +42,12 @@ repos:
         name: Check for case-insensitive filename conflicts
 
   # ── Secret detection ────────────────────────────────────────────────────
-  - repo: https://github.com/Yelp/detect-secrets
-    rev: v1.4.0
+  # The version and the rules (.gitleaks.toml) of the secret scan in CI.
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.18.4
     hooks:
-      - id: detect-secrets
+      - id: gitleaks
         name: Detect secrets
-        args: [--baseline, .secrets.baseline]
-        exclude: tests/.*|\.env\.example
 
   # ── Public-surface guards (local hooks) ─────────────────────────────────
   # These keep workbench / internal language out of the public repo.

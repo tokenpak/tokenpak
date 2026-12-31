@@ -79,7 +79,7 @@ tokenpak --version
 ```bash
 make hooks   # install hooks into .git/hooks/
 # Hooks: ruff lint+format, trailing-whitespace, end-of-file-fixer,
-#        check-yaml, check-toml, check-json, detect-secrets
+#        check-yaml, check-toml, check-json, gitleaks
 ```
 
 ### Project Structure

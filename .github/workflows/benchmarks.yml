@@ -56,6 +56,7 @@ jobs:
         with:
           name: health-contract-inputs-python-${{ matrix.python-version }}
           path: health-contract-inputs.sha256
+          retention-days: 30
 
   benchmark:
     name: Compile Latency (Python 3.12)
@@ -155,6 +156,7 @@ jobs:
             artifacts/benchmark-summary.json
             docs/BENCHMARKS.md
             comparison/
+          retention-days: 30
 
       # Save as new baseline when merging to main
       - name: Save baseline (main branch only)
@@ -165,6 +167,7 @@ jobs:
           path: comparison/reference.json
           if-no-files-found: error
           overwrite: true
+          retention-days: 30
 
       - name: Fail on a failed benchmark run
         if: ${{ !cancelled() }}

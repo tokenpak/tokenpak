@@ -1471,6 +1471,7 @@ EXPECTED_BENCHMARK_WORKFLOW = {
                         "artifacts/benchmark-summary.json\n"
                         "docs/BENCHMARKS.md\n"
                         "comparison/\n",
+                        "retention-days": "30",
                     },
                 },
                 {
@@ -1484,6 +1485,7 @@ EXPECTED_BENCHMARK_WORKFLOW = {
                         "path": "comparison/reference.json",
                         "if-no-files-found": "error",
                         "overwrite": "true",
+                        "retention-days": "30",
                     },
                 },
                 {
