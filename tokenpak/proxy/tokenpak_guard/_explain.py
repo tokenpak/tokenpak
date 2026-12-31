@@ -466,6 +466,14 @@ def without_numbers(state: str = BLOCKED, sent: str = "no") -> dict[str, Any]:
     return explanation(None, state, sent=sent)
 
 
+def facts_of_hold(pending: Any) -> dict[str, Any]:
+    """The record for an answer about a held request that this message cannot send."""
+    try:
+        return _of_hold(pending, BLOCKED)
+    except Exception:
+        return without_numbers()
+
+
 def remember_measured(decision: Any, measured: int | None) -> None:
     """Keep the last measured input for an answer that is written later."""
     try:

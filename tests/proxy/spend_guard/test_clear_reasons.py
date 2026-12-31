@@ -9,6 +9,7 @@ import sqlite3
 import time
 import types
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from tests.proxy.spend_guard.test_thread_holds import (
     client,  # noqa: F401
     reservations,  # noqa: F401
 )
+from tokenpak.proxy import held_route
 from tokenpak.proxy import tokenpak_guard as guard
 from tokenpak.proxy.tokenpak_guard import _explain, block_response, orchestrator, usage_anchor
 from tokenpak.proxy.tokenpak_guard.audit import flush_audit_queue
@@ -544,11 +546,29 @@ def test_answers_without_an_estimate(cfg):
         record = dict(error["explanation"])
         assert (record.pop("state"), record.pop("sent")) == ("blocked", "no")
         assert set(record.values()) == {None}
+    # Every refusal by the guard has the record, also one about a replaced evaluator.
+    raw = guard._evaluator_refusal("t", "m", explanation=_explain.without_numbers()).response_body
+    assert json.loads(raw)["error"]["explanation"]["sent"] == "no"
     # An approval sent it or not. Nothing here knows.
     outcome = orchestrator._already_settled_outcome("hold_already_consumed", "tpg_1")
     error = json.loads(outcome.response_body)["error"]
     assert error["explanation"]["sent"] == "unknown"
     assert "It is unknown whether the held request was sent." in error["message"]
+
+
+def test_a_held_request_that_an_approval_cannot_send_keeps_its_numbers(cfg):
+    held = ask(cfg, "claude", HELD)
+    facts = json.loads(held.response_body)["error"]["explanation"]
+    pending = orchestrator.PendingStore(cfg.audit_db_path).get_by_id(held.pending_id)
+    there = json.dumps(["claude", "https://a.invalid/v1/messages", {}])
+    here = json.dumps(["claude", "https://b.invalid/v1/messages", {}])
+    for outcome in (
+        orchestrator._expired_hold_response(pending),
+        held_route.refuse_other_route(replace(pending, held_route=there), here, ""),
+    ):
+        error = json.loads(outcome.response_body)["error"]
+        assert error["explanation"] == {**facts, "state": "blocked"}
+        assert "sent nothing" in error["message"] or "Nothing was sent" in error["message"]
 
 
 @pytest.mark.parametrize("stored", [None, b"", b"no json", b'{"error": {"message": "earlier"}}'])

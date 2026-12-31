@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlsplit
 
 from tokenpak.proxy.circuit_breaker import provider_from_url
+from tokenpak.proxy.tokenpak_guard import _explain
 from tokenpak.proxy.tokenpak_guard.contracts import GuardOutcome, PendingRequest
 from tokenpak.proxy.tokenpak_guard.contracts import TIPDirective as _TIPDirective
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore, peek_hold
@@ -421,6 +422,7 @@ def refuse_other_route(held: PendingRequest, route: str, audit_db_path: str) -> 
         "message": f"TokenPakGuard sent nothing. {reason} {waits} {remedy}",
         "pending_id": held.pending_id,
         "retryable": False,
+        _explain.FIELD: _explain.facts_of_hold(held),
     }
     return GuardOutcome(
         kind="block",

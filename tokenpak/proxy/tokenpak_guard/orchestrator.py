@@ -275,7 +275,7 @@ def _expired_hold_response(pending: PendingRequest) -> GuardOutcome:
             "requires_approval": False,
             "retryable": True,
             "recovery_status": "user_action_required",
-            _explain.FIELD: _explain.without_numbers(),
+            _explain.FIELD: _explain.facts_of_hold(pending),
         }
     }
     return GuardOutcome(

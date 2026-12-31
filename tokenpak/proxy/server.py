@@ -5367,7 +5367,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             if _sg_next is None or _sg_next_bad:
                                 import logging as _sg_log
 
-                                from tokenpak.proxy.tokenpak_guard import _evaluator_refusal
+                                from tokenpak.proxy.tokenpak_guard import (
+                                    _evaluator_refusal,
+                                    _explain,
+                                )
 
                                 log_safely(
                                     _sg_log.getLogger(__name__).warning,
@@ -5381,6 +5384,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     "a request body that it may not send. It may return the body "
                                     "it was given, that body without its control directive, or "
                                     "the held request that was approved.",
+                                    explanation=_explain.without_numbers(),
                                 )
                             elif _sg_next != _sg_scanned_expected:
                                 _sg_refusal = self._scan_evaluator_body(
