@@ -23,6 +23,7 @@ import contextlib
 import json
 import os
 import re
+from bisect import bisect_right
 from collections.abc import Collection, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -1570,7 +1571,9 @@ _NEXT_VALUE = re.compile(
     rf"(?:[,;{{(\[]|{_NEW_LINE})[ \t]{{0,32}}(?:(?:export|set|-)[ \t]{{1,4}})?(?:{_QUOTE})?"
     rf"(?P<name>[\w.\-]{{1,64}}){_ASSIGN}[(\[]?(?:{_QUOTE})?\Z"
 )
-_OPEN_NAME = re.compile(r"(?i)aws|key|secret|token|pass|cred|auth|value")
+_OPEN_NAME = re.compile(
+    r"(?i)aws|key|secret|token|pass|cred|auth|value|backup|old|prev|prod|staging"
+)
 
 
 def _is_of_another_name(text: str, at: int) -> bool:
@@ -1583,37 +1586,50 @@ def _keys_after_a_name(text: str) -> Iterator[tuple[int, int, str]]:
     """Each text with the form of an AWS secret key not far behind the name of one.
 
     No matter what stands between them: brackets, YAML with comments, the code of any language
-    or a sentence. Such a key has no start of its own, so nothing else tells what it is. Only
-    where the assignment of the name is complete, the value of another name is no such key.
+    or a sentence. Such a key has no start of its own, so nothing else tells what it is.
     """
-    names: list[tuple[int, int, int]] = []
+    done = 0
     for name in _KEY_NAME.finditer(text):
-        if not names or name.end() > names[-1][2]:  # Not inside the value of the last one.
-            complete = _COMPLETE.match(text, name.end())
-            names.append((*name.span(), complete.end() if complete else 0))
-    ends = [first for first, _, _ in names[1:]] + [len(text)]
-    for (_, start, value), following in zip(names, ends):
-        end = min(start + _FAR_FROM_A_NAME, following)
+        start, end = max(name.end(), done), name.end() + _FAR_FROM_A_NAME
         for key in _KEY_SHAPE.finditer(text, start, end + 42):
-            if key.end() > end or _PATH_OF_WORDS.match(key[0]):
-                continue
-            if 0 < value <= key.start() and _is_of_another_name(text, key.start()):
-                continue
-            yield *key.span(), "aws-secret-key"
-            value = 0  # Beside a key, each other one counts.
+            if key.end() <= end and not _PATH_OF_WORDS.match(key[0]):
+                yield *key.span(), "aws-secret-key"
+                done = key.end()
+        done = max(done, end - 41)
+
+
+def _without_other_settings(
+    text: str, keys: list[tuple[int, int, str]]
+) -> list[tuple[int, int, str]]:
+    """*keys* of ``_keys_after_a_name`` without the values of another setting.
+
+    After ``AWS_SECRET_ACCESS_KEY=`` alone, or with its value, ``PUBLIC_URL=<value>`` is no key.
+    """
+    names: list[tuple[int, int]] = []  # The end of each name, and of its complete assignment.
+    for name in _KEY_NAME.finditer(text) if keys else ():
+        if not names or name.end() > names[-1][1]:  # Not inside the value of the last one.
+            complete = _COMPLETE.match(text, name.end())
+            names.append((name.end(), complete.end() if complete else 0))
+    kept = []
+    for key in keys:
+        value = names[bisect_right(names, (key[0], len(text))) - 1][1]
+        if not 0 < value <= key[0] or not _is_of_another_name(text, key[0]):
+            kept.append(key)
+    return kept
 
 
 def _hidden_keys(
-    scanner: DLPScanner, text: str, *, by_chance: bool = True
+    scanner: DLPScanner, text: str, *, by_chance: bool = True, relaxed: bool = False
 ) -> list[tuple[int, int, str]]:
     """The secrets that *scanner* does not find for what stands around them.
 
     This is a name (``_joined_keys``), a level between the name and the key, or marks:
-    ``aws_secret_access_key: **<key>**``.
+    ``aws_secret_access_key: **<key>**``. With *relaxed*, the value of another setting is none.
     """
     found, lowered = _joined_keys(text, by_chance=by_chance), text.lower()
     plain = _without_marks(_MARKDOWN, text)
-    found += [key for key in _keys_after_a_name(plain) if _is_complete_key(key[2], plain, *key[:2])]
+    named = [key for key in _keys_after_a_name(plain) if _is_complete_key(key[2], plain, *key[:2])]
+    found += _without_other_settings(plain, named) if relaxed else named
     if plain != text:
         found += [place for place in _places(scanner, plain) if place[2] != "aws-secret-key"]
     rules = [rule for rule, words in _KEY_RULES if any(word in lowered for word in words)]
@@ -1652,16 +1668,18 @@ def _is_complete_key(rule_id: str, text: str, first: int, last: int) -> bool:
     )
 
 
-def _secrets(scanner: DLPScanner, text: str, *, by_chance: bool = True) -> set[tuple[str, bool]]:
+def _secrets(
+    scanner: DLPScanner, text: str, *, by_chance: bool = True, relaxed: bool = False
+) -> set[tuple[str, bool]]:
     """The rule of each secret in *text*, and whether it is a complete key."""
     return {
         (rule_id, _is_complete_key(rule_id, text, first, last))
         for first, last, rule_id in _places(scanner, text)
-        + _hidden_keys(scanner, text, by_chance=by_chance)
+        + _hidden_keys(scanner, text, by_chance=by_chance, relaxed=relaxed)
     }
 
 
-def _keys_in(value: Any) -> set[tuple[str, bool]]:
+def _keys_in(value: Any, *, relaxed: bool = False) -> set[tuple[str, bool]]:
     """Each secret with a start or a form of its own in the names and texts of *value*.
 
     As its rule, and whether it is a complete key, at any level. For a password, only the
@@ -1696,9 +1714,9 @@ def _keys_in(value: Any) -> set[tuple[str, bool]]:
                 ]
     # One scan for all. No rule finds a secret across this line.
     text, scanner = "\n/\n".join(texts), _high_confidence_scanner()
-    secrets = _secrets(scanner, text, by_chance=False)
+    secrets = _secrets(scanner, text, by_chance=False, relaxed=relaxed)
     if "\\" in text:
-        secrets |= _secrets(scanner, _without_escapes(text), by_chance=False)
+        secrets |= _secrets(scanner, _without_escapes(text), by_chance=False, relaxed=relaxed)
     return {(rule, is_key) for rule, is_key in secrets if is_key or rule in _FIXED_STARTS}
 
 
@@ -1707,18 +1725,18 @@ def _as_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def _secrets_in(value: Any) -> set[tuple[str, bool]]:
+def _secrets_in(value: Any, *, relaxed: bool = False) -> set[tuple[str, bool]]:
     """The rule of each secret in *value*, and whether it is a complete key.
 
     A password counts as the scanner finds it in the JSON of *value*, because there the
     quotes tell what is an example. A key counts at each place.
     """
     text = value if isinstance(value, str) else _as_json(value)
-    found = _secrets(_high_confidence_scanner(), text, by_chance=False)
-    return found | _keys_in(value)
+    found = _secrets(_high_confidence_scanner(), text, by_chance=False, relaxed=relaxed)
+    return found | _keys_in(value, relaxed=relaxed)
 
 
-def _credential_rules(*values: Any, keys_only: bool) -> list[str]:
+def _credential_rules(*values: Any, keys_only: bool, relaxed: bool = False) -> list[str]:
     """The rules of the secrets in *values*, also of a key between marks: ``__key__``.
 
     In an object or a list, each name and text counts as it is, not as it is written in JSON.
@@ -1727,12 +1745,16 @@ def _credential_rules(*values: Any, keys_only: bool) -> list[str]:
     for value in values:
         written = value if isinstance(value, str) else _as_json(value)
         found |= {(match.rule_id, match._is_key) for match in scanner.scan_request_text(written)}
-        found |= _secrets_in(value)
+        found |= _secrets_in(value, relaxed=relaxed)
     return sorted({rule_id for rule_id, is_key in found if is_key or not keys_only})
 
 
 def _checked_for_others(
-    *values: Any, labels: Collection[str] = (), what: str, refuse_keys: bool = True
+    *values: Any,
+    labels: Collection[str] = (),
+    what: str,
+    refuse_keys: bool = True,
+    relaxed: bool = False,
 ) -> tuple[list[Any], list[str]]:
     """*values* as another agent, client or person may get them, and the rules of what was
     replaced in them. This is the one check for a note, a handoff and each other shared text.
@@ -1742,6 +1764,9 @@ def _checked_for_others(
     like a key, and ``redact`` replaces it. ``warn`` and ``TOKENPAK_DLP_ENABLED=0`` keep each
     text as it is. In *labels*, and in what must stay byte for byte, nothing is replaced: give
     it there, and it is refused.
+
+    *relaxed* is for a text that no earlier version checked, such as a file of settings: the
+    value of another setting behind an empty ``AWS_SECRET_ACCESS_KEY`` is no key there.
     """
     if os.environ.get("TOKENPAK_DLP_ENABLED", "1") == "0":
         return list(values), []
@@ -1750,12 +1775,14 @@ def _checked_for_others(
         return list(values), []
     keys_only = mode == "block-keys"
     checked, replaced = list(values), []
-    refused = _credential_rules(*labels, keys_only=keys_only) or (
-        refuse_keys and _credential_rules(*values, keys_only=mode != "block")
+    refused = _credential_rules(*labels, keys_only=keys_only, relaxed=relaxed) or (
+        refuse_keys and _credential_rules(*values, keys_only=mode != "block", relaxed=relaxed)
     )
-    if not refused and (replaced := _credential_rules(*values, keys_only=keys_only)):
+    if not refused and (
+        replaced := _credential_rules(*values, keys_only=keys_only, relaxed=relaxed)
+    ):
         checked = [_redact_export_value(value) for value in values]
-        refused = _credential_rules(*checked, keys_only=keys_only)
+        refused = _credential_rules(*checked, keys_only=keys_only, relaxed=relaxed)
     if refused:
         raise _CredentialRefused(
             f"The {what} holds a credential ({', '.join(refused)}). Nothing was stored. "

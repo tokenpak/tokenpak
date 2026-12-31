@@ -97,6 +97,6 @@ def no_credential(*values: Any) -> None:
                 texts.append(value.replace("\0", ""))
         texts.append(value)
     try:
-        _checked_for_others(labels=texts, what="text")
+        _checked_for_others(labels=texts, what="text", relaxed=True)
     except ValueError as exc:  # Also a wrong scan mode.
         raise HandoffCodecError("credential_check", str(exc)) from None

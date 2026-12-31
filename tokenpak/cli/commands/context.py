@@ -803,6 +803,7 @@ def cmd_context_route_eval(args: Any) -> int:
 def cmd_context_hook(args: Any) -> int:
     from tokenpak.context import ContextStore, HandoffCodecError, build_cache_stable_prompt
     from tokenpak.context._store_validation import no_credential
+    from tokenpak.context._store_validation import text as valid_text
 
     raw_text = (
         sys.stdin.read()
@@ -816,15 +817,16 @@ def cmd_context_hook(args: Any) -> int:
     if not isinstance(chunks, list):
         raise ValueError("chunks must be a list of {kind, text} objects")
 
-    objects = [
-        (str(ch.get("kind", f"chunk-{idx}")), str(ch.get("text", "")).encode("utf-8"))
-        for idx, ch in enumerate(chunks)
-        if isinstance(ch, dict)
-    ]
+    objects: list[tuple[str, bytes]] = []
     manifest: list[Any] = []
-    raw_chunk_bytes = sum(len(data) for _, data in objects)
     try:
         # What the store gets, all of it before the first one is stored.
+        for idx, ch in enumerate(chunks):
+            if isinstance(ch, dict):
+                kind, body = str(ch.get("kind", f"chunk-{idx}")), str(ch.get("text", ""))
+                for part in (kind, body):
+                    valid_text(part, "invalid_text", blank=True)
+                objects.append((kind, body.encode("utf-8")))
         no_credential(*(part for one in objects for part in one))
         store = ContextStore(args.store)
         for kind, data in objects:
@@ -847,6 +849,7 @@ def cmd_context_hook(args: Any) -> int:
         dynamic_blocks.append({"label": "task", "content": task})
     built = build_cache_stable_prompt(static_prefix, dynamic_blocks)
     prompt = str(built["prompt"])
+    raw_chunk_bytes = sum(len(data) for _, data in objects)
     inline_bytes = len(static_prefix.encode("utf-8")) + raw_chunk_bytes + len(task.encode("utf-8"))
     prompt_bytes = int(built["total_bytes"])
     out = {

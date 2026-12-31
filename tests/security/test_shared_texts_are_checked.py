@@ -549,12 +549,24 @@ def test_the_value_of_another_name_is_no_key(text) -> None:
     assert refused_forms(text, ADDRESS) == []
 
 
+@pytest.mark.parametrize("name", WAYS)
+def test_each_way_tells_a_setting_from_a_backup_of_the_key(name, capsys) -> None:
+    text = f"AWS_SECRET_ACCESS_KEY=; backup={NAMED_KEY}"
+    assert refuses(lambda: WAYS[name](text), capsys, NAMED_KEY, "aws-secret-key") == ""
+    assert stores(WAYS[name], f"AWS_SECRET_ACCESS_KEY=; PUBLIC_URL={ADDRESS}")
+
+
 @pytest.mark.parametrize(
     "text",
     [
         'NAME: ""\nVALUE',
         'NAME: ""\n# VALUE',
         "NAME: ''\nnew_key: VALUE",
+        "NAME=\nbackup: VALUE",
+        "NAME=changeme\nold_one=VALUE",
+        "NAME=\nPREV_ONE=VALUE",
+        'NAME: ""\nProduction: "VALUE"',
+        '{"NAME": "", "staging": "VALUE"}',
         'NAME: "", value: VALUE',
         "NAME: ''\nThe right one is: VALUE",
         "NAME:\nstaging: VALUE",

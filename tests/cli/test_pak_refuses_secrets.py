@@ -447,8 +447,10 @@ JOINED = "".join(("AI", "za", "Sy", "0a1b2C3d" * 4, "e"))
         (f"aws_secret_access_key:\n  `{NAMED}`", "aws-secret-key"),
         (json.dumps({"env": {"aws_secret_access_key": ["old", NAMED]}}), "aws-secret-key"),
         (json.dumps({"aws_secret_access_key": {"value": NAMED}}), "aws-secret-key"),
+        (f"AWS_SECRET_ACCESS_KEY=\nbackup: {NAMED}", "aws-secret-key"),
     ],
-    ids=["between marks", "between two marks", "next line", "list in JSON", "object in JSON"],
+    ids=["between marks", "between two marks", "next line", "list in JSON", "object in JSON"]
+    + ["backup"],
 )
 def test_a_pak_is_read_like_a_note(cli, source, tmp_path, text, rule):
     pak, out = tmp_path / "x.json", tmp_path / "out"
@@ -555,7 +557,8 @@ def test_equal_durations_give_the_same_end(cli, source, tmp_path, ttl):
 
 @pytest.mark.parametrize(
     "ttl",
-    ["6m", "6 months", "30 minutes", "until the release", "0d", "7", "-7d", "1.5h", "1d 2h", " "]
+    ["6m", "30m", "1 month", "1y", "30 minutes", "until the release", "0d", "7", "-7d", "1.5h"]
+    + ["", " ", "1d 2h"]
     + ["\u0667d", "9" * 12 + "d", "9" * 5000 + "s", f"use {AWS}"],
     ids=lambda ttl: ttl[:10],
 )
@@ -627,19 +630,49 @@ def test_a_vault_pak_follows_the_same_rule(cli, tmp_path, monkeypatch):
     assert not (tmp_path / "out").exists()
 
 
-@pytest.mark.parametrize(
-    "words",
-    [
-        ("create", AWS, "-o", "x.json"),
-        ("export", f"{AWS}.json", "-o", "out"),
-        ("export", f"pak:{AWS}", "-o", "out"),
-        ("export", f"pak:{AWS}/..", "-o", "out"),
-        ("export", f"vault:{AWS}", "-o", "out"),
-    ],
-    ids=["folder", "file", "id", "invalid id", "vault id"],
-)
-def test_a_refusal_does_not_repeat_a_key(cli, tmp_path, monkeypatch, words):
+def test_no_refusal_repeats_a_key(cli, source, tmp_path, monkeypatch):
+    """Each refusal of the two commands that shows an argument, and what a success shows."""
     monkeypatch.chdir(tmp_path)
-    code, out, err = cli("pak", *words)
-    assert (code, AWS in out + err) == (1, False) and "[REDACTED:aws-access-key]" in err
-    assert list(tmp_path.iterdir()) in ([], [tmp_path / "home"])
+    Path(f"{AWS}-folder.json").mkdir()
+    Path(f"{AWS}-bytes.json").write_bytes(b"\xff\xfe\x00")
+    Path(f"{AWS}-text.json").write_text("no JSON", encoding="utf-8")
+    Path("file").write_text("x", encoding="utf-8")
+    pak = json.dumps({"pak_id": f"pak:{AWS}", "anchors": []})
+    Path("wrong.json").write_text(json.dumps({"privacy": {"class": AWS}}), encoding="utf-8")
+    Path("ended.json").write_text(json.dumps({"export_ends_at": AWS}), encoding="utf-8")
+    Path("clean.json").write_text(json.dumps({"pak_id": "pak:x"}), encoding="utf-8")
+    Path("named.json").write_text(pak, encoding="utf-8")
+    before = sorted(path.name for path in tmp_path.iterdir())
+    create = (
+        (AWS, "-o", "x.json"),
+        ("source", "-o", f"file/{AWS}/x.json"),
+        ("source", "-o", "x.json", "--ttl", AWS),
+        ("source", "-o", "x.json", "--title", AWS),
+    )
+    export = [AWS, f"{AWS}.json", f"{AWS}-folder.json", f"{AWS}-bytes.json", f"{AWS}-text.json"]
+    export += [f"pak:{AWS}", f"pak:{AWS}/..", f"vault:{AWS}", f"a/{AWS}"]
+    export += ["wrong.json", "ended.json", "named.json"]
+    cases = [("create", *words) for words in create] + [("export", ref) for ref in export]
+    for number, words in enumerate([*cases, ("export", "clean.json", "-o", f"file/{AWS}")]):
+        words += ("-o", "out") if words[0] == "export" and "-o" not in words else ()
+        code, out, err = cli("pak", *words)
+        assert (number, code, AWS in out + err, "✗ tokenpak pak" in err) == (number, 1, False, True)
+    assert sorted(path.name for path in tmp_path.iterdir() if path.name != "home") == before
+    for words in (("create", "source", "-o", f"{AWS}/x"), ("export", "clean.json", "-o", AWS)):
+        code, out, err = cli("pak", *words)
+        assert (code, AWS in out + err, "[REDACTED:aws-access-key]" in out) == (0, False, True)
+
+
+#: A file of settings with an empty name of a key and another value of 40 characters.
+SETTINGS = 'AWS_SECRET_ACCESS_KEY: ""\nPUBLIC_URL: {}\n'.format(
+    base64.b64encode(b"https://example.com/index.html").decode()
+)
+
+
+def test_a_file_of_settings_without_a_key_is_packed(cli, source, tmp_path):
+    (source / "settings.yaml").write_text(SETTINGS, encoding="utf-8", newline="")
+    pak, out = tmp_path / "x.json", tmp_path / "out"
+    for words in (("create", source, "-o", pak), ("export", pak, "-o", out)):
+        code, _, err = cli("pak", *words)
+        assert (code, err) == (0, "")
+    assert (out / "settings.yaml").read_text(encoding="utf-8") == SETTINGS

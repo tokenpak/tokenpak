@@ -359,6 +359,8 @@ def test_a_named_key_is_found_in_each_nesting(home, seed) -> None:
         "aws_secret_access_key:\n- old\n- KEY\n",
         "aws:\n  - aws_secret_access_key:\n      region: a\n\n# note\n      value: 'KEY'\n",
         "aws_secret_access_key:\n  # staging\n  KEY",
+        "aws_secret_access_key=\nbackup: KEY",
+        "aws_secret_access_key: ''\nPUBLIC_URL: KEY",
         'cfg = dict(aws_secret_access_key=dict(note=f"1) {stage}", value="KEY"))',
         "<aws-secret-access-key><value>KEY</value></aws-secret-access-key>",
         "My SecretAccessKey for staging is KEY.",

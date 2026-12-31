@@ -271,6 +271,12 @@ def test_the_hook_stores_no_chunk_if_one_holds_a_key(store, chunk) -> None:
     assert not text_is_there()
 
 
+@pytest.mark.parametrize("chunk", [{"text": "a\ud800"}, {"kind": "\ud800", "text": "x"}])
+def test_the_hook_refuses_a_text_that_is_no_unicode(store, chunk) -> None:
+    assert error_of(hook(store, {"kind": "a", "text": TEXT}, chunk)) == "invalid_text"
+    assert not Path("ctx.db").exists()
+
+
 def test_the_hook_checks_only_what_it_stores(store) -> None:
     code, out, _ = hook(store, {"kind": "a", "text": TEXT, "note": KEY}, {"text": "y"})
     assert code == 0 and KEY not in out and text_is_there()

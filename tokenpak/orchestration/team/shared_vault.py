@@ -99,7 +99,8 @@ class SharedVault:
         from tokenpak.security.retention_policy import _checked_for_others
 
         blocks = deepcopy(list(blocks))
-        checked, replaced = _checked_for_others(*(b.to_dict() for b in blocks), what="block")
+        given = [block.to_dict() for block in blocks]
+        checked, replaced = _checked_for_others(*given, what="block", relaxed=True)
         if replaced:
             blocks = [SharedVaultBlock.from_dict(block) for block in checked]
         with self._lock:

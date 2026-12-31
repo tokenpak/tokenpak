@@ -61,7 +61,7 @@ def _checked(template: Template) -> Template:
     from tokenpak.security.retention_policy import _checked_for_others
 
     template = deepcopy(template)
-    _checked_for_others(labels=[template.to_dict()], what="template")
+    _checked_for_others(labels=[template.to_dict()], what="template", relaxed=True)
     return template
 
 

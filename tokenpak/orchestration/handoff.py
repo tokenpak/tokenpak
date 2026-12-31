@@ -193,7 +193,7 @@ def _checked_handoff(data: JsonObject) -> tuple[JsonObject, list[str]]:
     from tokenpak.security.retention_policy import _checked_for_others
 
     labels = [str(data["from_agent"]), str(data["to_agent"])]
-    [checked], replaced = _checked_for_others(data, labels=labels, what="handoff")
+    [checked], replaced = _checked_for_others(data, labels=labels, what="handoff", relaxed=True)
     return checked, replaced
 
 

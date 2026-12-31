@@ -111,7 +111,9 @@ def build_pak_parser(sub: Any) -> None:
     p_create.add_argument("--objective", default="", help="Pak objective (free-form)")
     p_create.add_argument("--summary", default="", help="Pak summary (free-form)")
     p_create.add_argument(
-        "--ttl", default="", help="Time after which `pak export` refuses this Pak: 12h, 7d, 2w"
+        "--ttl",
+        type=lambda text: text or " ",  # Given without a text: refused, not as if left out.
+        help="Time after which `pak export` refuses this Pak: 12h, 7d, 2w",
     )
     p_create.add_argument(
         "--continuation-notes",
@@ -475,11 +477,12 @@ def _pak_refused(command: str, args: Any, payload: Any) -> bool:
             for match in scanner.scan_request_text(form):
                 item = (_shown(place), match.rule_id)
                 found[item] = found.get(item, False) or match._is_key
-            for rule, is_key in _keys_in(form):  # Also between marks, or in JSON in a text.
+            # Also between marks, or in JSON in a text.
+            for rule, is_key in _keys_in(form, relaxed=True):
                 if is_key:
                     found[(_shown(place), rule)] = True
     if not any(found.values()):  # The name can be some levels above the key.
-        for rule, is_key in _keys_in(_without_files(payload)):
+        for rule, is_key in _keys_in(_without_files(payload), relaxed=True):
             if is_key:
                 found[("the Pak", rule)] = True
     keys = [item for item, is_key in found.items() if is_key]
@@ -549,7 +552,7 @@ def cmd_pak_export(args: Any) -> int:
             return 1
         pak_json_path = out_dir / "pak.json"
         pak_json_path.write_text(json.dumps(pak.to_dict(), indent=2))
-        print(f"✅ Exported Vault Pak → {pak_json_path}")
+        print(f"✅ Exported Vault Pak → {_shown(str(pak_json_path))}")
         print(
             "ℹ️  Anchors not included (Vault Paks reference source files directly; "
             "use `tokenpak vault block <id>` to fetch source content)."
@@ -571,7 +574,7 @@ def cmd_pak_export(args: Any) -> int:
         return _export_file_pak(pak_ref, out_dir, args)
 
     return _emit_pro_required(
-        f"Exporting Pak {pak_ref!r} requires the Pro daemon.",
+        f"Exporting Pak {_shown(pak_ref)!r} requires the Pro daemon.",
         as_json=False,
     )
 
@@ -673,8 +676,9 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
         return 1
     try:
         payload = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"✗ tokenpak pak export — cannot parse Pak file: {exc}", file=sys.stderr)
+    except (OSError, ValueError) as exc:  # Also a file that is no text.
+        reason = _shown(str(exc))
+        print(f"✗ tokenpak pak export — cannot parse Pak file: {reason}", file=sys.stderr)
         return 1
 
     if _pak_refused("export", args, payload) or not _make_export_dir(out_dir):
@@ -724,8 +728,8 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
                 file=sys.stderr,
             )
             skipped += 1
-    print(f"✅ Exported Pak {_shown(str(payload.get('pak_id', '?')))} → {out_dir}")
-    print(f"   files written: {written}  skipped: {skipped}  metadata: {pak_json}")
+    print(f"✅ Exported Pak {_shown(str(payload.get('pak_id', '?')))} → {_shown(str(out_dir))}")
+    print(f"   files written: {written}  skipped: {skipped}  metadata: {_shown(str(pak_json))}")
     return 0
 
 
@@ -852,7 +856,7 @@ def cmd_pak_create(args: Any) -> int:
         {
             "schema_version": 2,
             "objective": args.objective,
-            "ttl_hint": args.ttl,
+            "ttl_hint": args.ttl or "",
             **({"export_ends_at": ends_at} if ends_at else {}),
             "continuation_notes": getattr(args, "continuation_notes", ""),
             "source_root": str(src),
@@ -876,7 +880,7 @@ def cmd_pak_create(args: Any) -> int:
         )
         return 1
 
-    print(f"✅ Created Pak {pak_id} → {out}")
+    print(f"✅ Created Pak {pak_id} → {_shown(str(out))}")
     print(
         f"   anchors: {len(anchors)}  skipped: {len(skipped)}  "
         f"checksum: {pak_payload['checksum'][:24]}…"
