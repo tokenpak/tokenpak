@@ -157,6 +157,7 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
         "config": {
             "enabled": cfg.enabled,
             "mode": cfg.mode,
+            "subagents": cfg.subagents,
             "handoff_mode": cfg.handoff.to_dict(),
             "horizon_turns": cfg.horizon_turns,
             "min_history_tokens": cfg.min_history_tokens,
@@ -179,6 +180,9 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
     for line in section_header("Session Reroute", f"mode: {cfg.mode}"):
         print(line)
     print(f"  Mode:                 {mode_badge} ({'active' if cfg.enabled else 'disabled'})")
+    if cfg.mode == "enforce":
+        paused = "recommendation only" if cfg.subagents == "advise" else "paused too"
+        print(f"  Sub-agents:           {cfg.subagents} ({paused})")
     print(f"  Handoff preference:   {cfg.handoff.effective} ({cfg.handoff.reason})")
     print(f"  Forecast horizon:     {cfg.horizon_turns} turns")
     print(f"  Min history tokens:   {cfg.min_history_tokens:,}")

@@ -129,7 +129,10 @@ export interface SessionRerouteErrorDetails {
     reasons: string[];
     handoffPakPath?: string | null;
     seedPrompt?: string | null;
+    /** Empty: no directive skips this pause. */
     bypassDirective: string;
+    /** Default: true. */
+    wireRetryable?: boolean;
     raw?: unknown;
 }
 export declare class SessionRerouteError extends TokenPakError {
@@ -146,8 +149,15 @@ export declare class SessionRerouteError extends TokenPakError {
     readonly reasons: string[];
     readonly handoffPakPath: string | null;
     readonly seedPrompt: string | null;
+    /**
+     * Empty: no directive skips this pause, as in a sub-agent. The message names what works.
+     * The proxy sends null for it, and `cause` (the body of the answer) keeps that.
+     */
     readonly bypassDirective: string;
+    /** Always true until a major version, also for a sub-agent. Read `wireRetryable` instead. */
     readonly retryable = true;
+    /** What the proxy says: false if the same request cannot pass, as in a sub-agent. */
+    readonly wireRetryable: boolean;
     constructor(message: string, details: SessionRerouteErrorDetails);
 }
 /**

@@ -177,6 +177,8 @@ names a limit that is ignored, and `tokenpak config validate` finds it.
 
 For all other models with a known window, such as Claude and Gemini, the fixed
 limits do not apply, also when you set them.
+So `TOKENPAK_GUARD_BLOCK_TOKENS`, and its earlier name `TOKENPAK_SPEND_GUARD_BLOCK_TOKENS`, holds nothing
+for a Claude model with a known window. To hold earlier there, lower `TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT`.
 
 `tokenpak doctor`, the dashboard (TokenPakGuard tab) and `model_limits` in
 `GET /v1/guard/summary` show which rules apply to the models that you used last:
@@ -203,7 +205,7 @@ bands when the window is unavailable.
 {
  "error": {
  "type": "tokenpak_spend_guard_blocked",
- "message": "TokenPakGuard blocked this request before provider send. Reply 'yes' to proceed, 'no' to cancel, or prepend '[TPK: allow=once]' to bypass.",
+ "message": "TokenPakGuard blocked this request before provider send.\nReply 'yes' to send it once.\nReply 'no' to cancel it.\nReply '[TPK: allow=once]' to send it once.\nWhile the hold is open, words after the directive are not sent.",
  "reason": "projected_exceeds_context_window_percent",
  "threshold_hit": "default_context_window_percent>=90 max_context=200000 projected_input=184000",
  "projected_input_tokens": 184000,
@@ -348,7 +350,7 @@ Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the firs
 | `max` | `$N` (cost USD) / `Nk_tokens` / `Nm_tokens` | Additional approval ceiling; it cannot raise a configured cap. |
 | `estimate` | `on` (default if bare) | Return RiskEstimate JSON, no provider call. |
 | `cancel` | `on` (default if bare) | Discard any pending request of this agent thread, and end the persistent grants of the session. |
-| `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. |
+| `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. In a sub-agent it does not skip that pause. |
 | `reason` | `"text"` | Annotation written to the audit log. |
 
 Mid-sentence `[TPK: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
@@ -451,7 +453,9 @@ WHERE event_type IN ('block', 'anti_loop_hit', 'pending_waiting')
 ORDER BY id DESC LIMIT 50;
 ```
 
-Event types: `block`, `hard_block`, `warn`, `allow`, `tip_bypass`, `approve_yes`, `cancel_no`, `cancel`, `replay`, `reprompt`, `estimate`, `expire`, `anti_loop_hit`, `pending_waiting`, `replay_race`, `rolling_cap_block`, `limit_unmeasurable`, `reservation_block`.
+Event types: `block`, `hard_block`, `warn`, `allow`, `tip_bypass`, `approve_yes`, `cancel_no`, `cancel`, `replay`, `reprompt`, `estimate`, `expire`, `anti_loop_hit`, `pending_waiting`, `replay_race`, `rolling_cap_block`, `limit_unmeasurable`, `reservation_block`, `reroute_pause`, `reroute_advice`.
+
+`reroute_pause` and `reroute_advice` are for sub-agents only: Session Reroute paused the request, or `reroute.subagents: advise` let it go. `extra_json` has the sub-agent and the estimated saving. See [Sub-agents in `enforce` mode](reroute.md#sub-agents-in-enforce-mode).
 
 `tip_bypass` is a request that went on with a directive that approves (`allow=`, `bypass` or `max=`). A directive that approves nothing, because it is invalid or has only a `reason=`, gives `allow` instead. That does not count as an approval.
 

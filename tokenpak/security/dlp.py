@@ -778,11 +778,22 @@ _RULES: List[_Rule] = [
         # Negative lookbehind prevents matching mid-word (e.g., variable names).
         # A name has at least one letter, digit or underscore. A diff marker or the letter
         # of a JSON escape is no name, so `+@pytest.fixture` and `\n@property.setter`
-        # are no addresses.
+        # are no addresses. A domain from a pixel ratio to an image ending, as in
+        # `@2x.png` or `@1.5x-dark.min.svg`, is an image name. With another ending, as in
+        # `@2x.png.example.com`, it belongs to an address.
+        # One or three dots after an address are punctuation only at the end of a sentence:
+        # `jane@example.com.` is an address, but `tool@1.0.0-beta.rc.1`, `….rc.*`, `….rc..`
+        # and `….rc.${BUILD}` are none. A text that starts with the name, such as
+        # `"tool@1.0.0-beta.rc."` or `PREFIX=…`, is more often a prefix (group 1).
         re.compile(
-            r"(?<![A-Za-z0-9_.\-])(?!(?<=\\)(?:[nrtbf]|u[0-9A-Fa-f]{4})[.%+\-]{0,64}@)"
-            r"(?=[.%+\-]{0,63}[A-Za-z0-9_])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,63}"
-            r"(?![A-Za-z0-9_.\-])"
+            r"(?<![A-Za-z0-9_.\-])(?:(?<=([\"'`=^/]))|(?<![\"'`=^/]))(?!(?<=\\)(?:[nrtbf]|u[0-9A-Fa-f]{4})[.%+\-]{0,64}@)"
+            r"(?=[.%+\-]{0,63}[A-Za-z0-9_])[A-Za-z0-9._%+\-]{1,64}@"
+            r"(?!(?i:[0-9]{1,3}(?:\.[0-9]{1,3})?x[A-Za-z0-9.\-]{0,63}"
+            r"\.(?:png|jpe?g|gif|webp|svg|avif|ico|bmp|tiff?|heic))(?![.\-]*[A-Za-z0-9]|[@+%]))"
+            r"[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,63}"
+            r"(?:(?![A-Za-z0-9_.\-])"
+            r"|(?=\.(?:\.\.)?(?(1)[ ]|(?:[\"'`]{1,3}[,;:}]"
+            r"|[\"'`]{0,3}(?:\Z|[\s)\]>]|[^\x00-\x7F])))))"
         ),
         "medium",
         opt_in=True,

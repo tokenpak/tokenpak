@@ -51,6 +51,7 @@ class SessionRerouteError extends types_1.TokenPakError {
     constructor(message, details) {
         super(message, 402, details.raw);
         this.errorType = 'tokenpak_reroute_recommended';
+        /** Always true until a major version, also for a sub-agent. Read `wireRetryable` instead. */
         this.retryable = true;
         this.name = 'SessionRerouteError';
         this.action = details.action;
@@ -66,6 +67,7 @@ class SessionRerouteError extends types_1.TokenPakError {
         this.handoffPakPath = details.handoffPakPath ?? null;
         this.seedPrompt = details.seedPrompt ?? null;
         this.bypassDirective = details.bypassDirective;
+        this.wireRetryable = details.wireRetryable ?? true;
     }
 }
 exports.SessionRerouteError = SessionRerouteError;
@@ -125,7 +127,11 @@ function parseControlPlaneError(statusCode, body) {
             reasons,
             handoffPakPath: typeof err.handoff_pak_path === 'string' ? err.handoff_pak_path : null,
             seedPrompt: typeof err.seed_prompt === 'string' ? err.seed_prompt : null,
-            bypassDirective: String(err.bypass_directive ?? '[TPK: reroute=skip]'),
+            // An explicit null says that no directive works. Only an absent one gets the default.
+            bypassDirective: err.bypass_directive === undefined
+                ? '[TPK: reroute=skip]'
+                : String(err.bypass_directive ?? ''),
+            wireRetryable: err.retryable === undefined || err.retryable === true,
             raw: body,
         });
         return Object.assign(found, { statusCode });

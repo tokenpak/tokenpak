@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from tokenpak._cli_core import build_parser
+from tokenpak.protocol._handoff_limits import requires_authorization_export
 from tokenpak.protocol.pak import Pak
 from tokenpak.proxy import reroute
 from tokenpak.proxy._handoff_check import OMITTED_REASON, HandoffOmitted
@@ -970,6 +971,124 @@ def test_private_instruction_requires_revalidation_without_disclosure(role):
     assert meta["next_task"] == ""
     assert "confirm applicable restrictions" in prompt.lower()
     assert policy not in prompt + json.dumps(meta)
+
+
+CLIENTS = ["claude", "codex"]
+
+
+def client_request(client: str, *turns) -> dict:
+    """The turns as Claude Code or Codex sends them: always with their own instructions."""
+    if client == "claude":
+        body = conversation("messages", *turns)
+        body["system"] = [
+            {"type": "text", "text": "You are Claude Code, SYSTEM-MARKER."},
+            {"type": "text", "text": "SYSTEM-MARKER rules", "cache_control": {"type": "ephemeral"}},
+        ]
+        reminder = "<system-reminder>\nThe date is today.\n</system-reminder>"
+        body["messages"][0]["content"].insert(0, {"type": "text", "text": reminder})
+        return body
+    body = conversation("responses", *turns)
+    rules = [{"type": "input_text", "text": "You are Codex, SYSTEM-MARKER."}]
+    place = [{"type": "input_text", "text": "<environment_context>\n</environment_context>"}]
+    body["instructions"] = "SYSTEM-MARKER rules"
+    body["input"][:0] = [
+        {"type": "message", "role": "developer", "content": rules},
+        {"type": "message", "role": "user", "content": place},
+    ]
+    return body
+
+
+NOTICE = "Private instructions omitted. Confirm applicable restrictions before acting."
+
+
+DEPLOY = "Deploy build 41 to production."
+POEM = "Write a poem about autumn leaves for the newsletter."
+REJECTED = (
+    "The user doesn't want to proceed with this tool use. The tool use was rejected."
+    " To tell you how to proceed, the user said:\nDon't deploy. Just run the tests."
+)
+# The turns, and the requests that the handoff lists.
+ASKED = {
+    "one request": ((user(TASK),), [TASK]),
+    "only replies": ((user(TASK), says("Ready."), user("yes")), [TASK]),
+    "an addition": (
+        (user(TASK), says("Ready."), user("Also add a test to billing/ledger.py.")),
+        [TASK],
+    ),
+    "several requests": ((user(TASK), says("Ready."), user(POEM)), [TASK, POEM]),
+    "a clear new task": (
+        (user(TASK), says("Done."), user(f"Switch gears: {DEPLOY}")),
+        [f"Switch gears: {DEPLOY}"],
+    ),
+    "withdrawn": (
+        (user(DEPLOY), says("Ready."), user("Actually, don't deploy. Just run the tests.")),
+        [DEPLOY],
+    ),
+    "withdrawn at a tool call": (
+        (user(DEPLOY), call("Bash", {"command": "./deploy 41"}, REJECTED, error=True)),
+        [DEPLOY],
+    ),
+}
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+@pytest.mark.parametrize("case", ASKED)
+def test_no_task_is_named_when_client_instructions_are_left_out(client, case):
+    turns, requests = ASKED[case]
+    meta, prompt = build(client_request(client, *turns))
+    listed = "".join(f"\n{number}. {text}" for number, text in enumerate(requests, 1))
+    ask = "Not selected. Ask the user which request to continue:"
+    assert f"Next request:\n{NOTICE}\n{ask}{listed}\n" in prompt and prompt.count(NOTICE) == 1
+    assert "Instructions changed" not in prompt
+    # The metadata still stops each reader that acts by itself.
+    assert meta["objective_status"] == "needs_selection" and meta["next_task"] == ""
+    assert meta["objective_reason"] == "instructions_changed" and NOTICE in meta["constraints"]
+    assert requires_authorization_export({"reroute_metadata": meta})
+    assert "SYSTEM-MARKER" not in prompt + json.dumps(meta)
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_a_real_change_still_asks_for_the_task(client):
+    turns = (user(TASK), says("Ready."), user("I withdraw permission to deploy. Fix the tests."))
+    meta, prompt = build(client_request(client, *turns))
+    assert "Next request:\nInstructions changed. Ask the user to confirm" in prompt
+    assert "Not selected." in prompt and "I withdraw permission to deploy." in prompt
+    assert NOTICE in prompt and meta["objective_reason"] == "instructions_changed"
+
+
+def test_a_redacted_address_is_no_change_of_instructions():
+    meta, prompt = build(
+        conversation("messages", user("Mail the report to finance" + "@" + "corp.example now"))
+    )
+    assert "Confirm the recipient before acting.\nNot selected. Ask the user" in prompt
+    assert "\n1. Mail the report to " in prompt and "Instructions changed" not in prompt
+    assert meta["objective_status"] == "needs_selection" and "finance@" not in prompt
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("after", [".", "...", "!", ")", '."', ".\nThen stop."])
+def test_an_address_at_the_end_of_a_sentence_is_redacted(shape, after):
+    meta, prompt = build(
+        conversation(shape, user("Mail the report to jane" + "@" + f"example.com{after}"))
+    )
+    assert "jane@" not in prompt + json.dumps(meta) and "[REDACTED:email]" in prompt
+    assert "Confirm the recipient before acting." in prompt
+
+
+@pytest.mark.parametrize("limit", [260, 400, 2_400])
+def test_a_long_task_with_client_instructions_keeps_the_limit_and_says_so(limit):
+    body = client_request("claude", user("Rewrite the parser " + "and keep each case " * 90))
+    pak, prompt = build_reroute_handoff_pak(
+        body,
+        session_id="mine",
+        model="claude-sonnet-4-6",
+        topic_drift=TopicDriftResult(score=0.1, label="on_topic", reason="test"),
+        tokens_shed=1,
+        savings_usd=0.5,
+        max_summary_chars=limit,
+    )
+    assert len(prompt) <= limit and "Rewrite the parser" in prompt and "before acting." in prompt
+    assert "[shortened]" in prompt and pak["reroute_metadata"]["request_truncated"] is True
 
 
 @pytest.mark.parametrize("shape", SHAPES)

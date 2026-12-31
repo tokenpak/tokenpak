@@ -309,7 +309,8 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
     look = transfer_command(*target, *places)
     handoff: dict[str, Any] = {**cfg.handoff.to_dict(), "recommended": False}
     fresh = {"id": "reroute", "label": "Continue in a new session", "preview_command": look}
-    text = f" To continue in a new session instead, look at the handoff in a terminal: {look}"
+    # Each command has a line of its own, so that a person can copy it.
+    text = f"\nTo continue in a new session instead, look at the handoff in a terminal:\n{look}"
 
     skipped = json.loads(held.held_route or "[]")[3:] == ["reroute=skip"]
     small = len(held.raw_request_blob) <= _MAX_AUTOMATIC_PREVIEW_BYTES
@@ -330,7 +331,7 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
 
         found_in_time, late = _in_time(recommend)
         if late:
-            text += " (No recommendation: the forecast for this request takes too long.)"
+            text += "\n(No recommendation: the forecast for this request takes too long.)"
         if found_in_time is not None:
             decision, preview, count = found_in_time
             size = len(preview.seed_prompt)
@@ -341,21 +342,26 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
                 "characters": size,
                 "savings_usd": round(decision.savings_usd, 6),
             }
+            meta = preview.pak["reroute_metadata"]
+            listed = len(meta["candidates"])
+            content = "has a task" if preview.has_task else "has no task"
+            if preview.has_task and meta["objective_status"] != "selected":
+                content = f"lists {listed} request{'s' * (listed != 1)} to choose from"
             text = (
-                " Session Reroute recommends a new session (estimated saving"
+                "\nSession Reroute recommends a new session (estimated saving"
                 f" ${decision.savings_usd:.2f} over {decision.horizon_turns} turns). The handoff"
-                f" has {'a task' if preview.has_task else 'no task'}, {size:,} characters from"
-                f" {count:,} messages. Look at it in a terminal: {look}"
+                f" {content}, {size:,} characters from"
+                f" {count:,} messages. Look at it in a terminal:\n{look}"
             )
             if preview.has_task:
                 digest = ("--confirmation-digest", preview.binding.confirmation_digest)
                 fresh["command"] = transfer_command(*target, digest, *places) + " --confirm"
-                text += f" Start fresh, which closes this hold: {fresh['command']}"
+                text += f"\nStart fresh, which closes this hold:\n{fresh['command']}"
     if cfg.handoff.configured == "auto" or not cfg.handoff.valid:
-        text += f" (Handoff preference: {cfg.handoff.reason}.)"
+        text += f"\n(Handoff preference: {cfg.handoff.reason}.)"
 
     if not any(word in error["message"] for word in ("'no'", "yes or no")):
-        text = " Reply 'no' to cancel." + text
+        text = "\nReply 'no' to cancel." + text
     error["actions"] = [
         {"id": "continue_once", "label": "Send this request once", "reply": "yes"},
         {"id": "cancel", "label": "Cancel this request", "reply": "no"},

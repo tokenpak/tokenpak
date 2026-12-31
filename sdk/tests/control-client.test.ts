@@ -276,6 +276,41 @@ describe('TIP Control-Plane TypeScript SDK', () => {
     }
   });
 
+  test('an explicit null directive is empty, and an explicit false is kept', () => {
+    const read = (fields: object) =>
+      parseControlPlaneError(402, {
+        error: { type: 'tokenpak_reroute_recommended', ...fields },
+      }) as SessionRerouteError;
+    const subagent = read({ bypass_directive: null, retryable: false });
+    expect([subagent.bypassDirective, subagent.wireRetryable]).toEqual(['', false]);
+    expect(subagent.retryable).toBe(true); // Until a major version.
+    const sent = { type: 'tokenpak_reroute_recommended', bypass_directive: null, retryable: false };
+    expect(subagent.cause).toEqual({ error: sent });
+    // An answer of an earlier proxy, and one with each field alone.
+    expect([read({}).bypassDirective, read({}).wireRetryable]).toEqual(['[TPK: reroute=skip]', true]);
+    expect(read({ bypass_directive: null }).wireRetryable).toBe(true);
+    expect(read({ retryable: false }).bypassDirective).toBe('[TPK: reroute=skip]');
+    expect(read({ retryable: true }).wireRetryable).toBe(true);
+    for (const sent of [null, 'false', 'true', 1, 0]) {
+      expect(read({ retryable: sent }).wireRetryable).toBe(false);
+    }
+  });
+
+  test('a caller that makes the error itself needs no new field', () => {
+    const error = new SessionRerouteError('Paused.', {
+      action: 'reroute',
+      cacheState: 'warm',
+      continueHorizonUsd: 1,
+      coldStartHorizonUsd: 0.5,
+      savingsUsd: 0.5,
+      savingsPct: 50,
+      tokensShed: 100,
+      reasons: [],
+      bypassDirective: '[TPK: reroute=skip]',
+    });
+    expect(error.wireRetryable).toBe(true);
+  });
+
   test.each([0, 1e-7, 0.004, 0.009, 1.999, 2.5, 100])('sends the cost limit %d as it is', (cost) => {
     const sent = /^\[TIP: max=\$(\S+)\]$/.exec(tipDirective({ maxCostUsd: cost }));
     expect(Number(sent?.[1])).toBe(cost);

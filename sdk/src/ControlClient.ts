@@ -166,7 +166,10 @@ export interface SessionRerouteErrorDetails {
   reasons: string[];
   handoffPakPath?: string | null;
   seedPrompt?: string | null;
+  /** Empty: no directive skips this pause. */
   bypassDirective: string;
+  /** Default: true. */
+  wireRetryable?: boolean;
   raw?: unknown;
 }
 
@@ -184,8 +187,15 @@ export class SessionRerouteError extends TokenPakError {
   readonly reasons: string[];
   readonly handoffPakPath: string | null;
   readonly seedPrompt: string | null;
+  /**
+   * Empty: no directive skips this pause, as in a sub-agent. The message names what works.
+   * The proxy sends null for it, and `cause` (the body of the answer) keeps that.
+   */
   readonly bypassDirective: string;
+  /** Always true until a major version, also for a sub-agent. Read `wireRetryable` instead. */
   readonly retryable = true;
+  /** What the proxy says: false if the same request cannot pass, as in a sub-agent. */
+  readonly wireRetryable: boolean;
 
   constructor(message: string, details: SessionRerouteErrorDetails) {
     super(message, 402, details.raw);
@@ -203,6 +213,7 @@ export class SessionRerouteError extends TokenPakError {
     this.handoffPakPath = details.handoffPakPath ?? null;
     this.seedPrompt = details.seedPrompt ?? null;
     this.bypassDirective = details.bypassDirective;
+    this.wireRetryable = details.wireRetryable ?? true;
   }
 }
 
@@ -272,7 +283,12 @@ export function parseControlPlaneError(
       handoffPakPath:
         typeof err.handoff_pak_path === 'string' ? err.handoff_pak_path : null,
       seedPrompt: typeof err.seed_prompt === 'string' ? err.seed_prompt : null,
-      bypassDirective: String(err.bypass_directive ?? '[TPK: reroute=skip]'),
+      // An explicit null says that no directive works. Only an absent one gets the default.
+      bypassDirective:
+        err.bypass_directive === undefined
+          ? '[TPK: reroute=skip]'
+          : String(err.bypass_directive ?? ''),
+      wireRetryable: err.retryable === undefined || err.retryable === true,
       raw: body,
     });
     return Object.assign(found, { statusCode });

@@ -314,6 +314,8 @@ class HandoffSeed:
     uncertain_effects: tuple[str, ...] = ()
     files: tuple[str, ...] = ()
     attachments_omitted: int = 0
+    #: Why nothing is selected although no instruction changed. Empty after a change.
+    to_confirm: tuple[str, ...] = ()
 
     @property
     def next_task(self) -> str:
@@ -913,6 +915,7 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
 
     found = _read(body)
     limits, changes, changed_at, shortened_items = _current_requests(found)
+    changed = bool(changes)
     # The next client may have different private instructions. Do not export
     # them, or present an incomplete task as ready for execution.
     if (
@@ -933,6 +936,8 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
         for reply in found.replies
     ):
         changes.append("Contact details may be redacted. Confirm the recipient before acting.")
+    # Clients send a system prompt with each request: the text must not call that a change.
+    to_confirm = () if changed else tuple(changes)
     threads = _threads(found)
     start = max((n for n, thread in enumerate(threads) if thread.clear), default=0)
     choices = threads[start:]
@@ -1014,6 +1019,7 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
         uncertain_effects=_counted(uncertain),
         files=_unique([path for text in texts for path in _iter_file_paths(text)])[:20],
         attachments_omitted=sum(count for at, count in found.attachments if at >= since),
+        to_confirm=to_confirm,
     )
 
 
@@ -1023,7 +1029,7 @@ def _render_seed_with_stats(
     """Render *seed* strictly within *limit* characters using safety-first priority.
 
     Priority order:
-    1. Mandatory framing: ``header[0]``, safety prefix (if ``instructions_changed``),
+    1. Mandatory framing: ``header[0]``, safety prefix (for ``instructions_changed``),
        user request, mandatory closing, and minimum safety notices for constraints
        (section 3) and uncertain tool effects (section 5).
     2. Optional non-safety header lines (``header[1:]``, e.g. savings/file stats)
@@ -1040,8 +1046,8 @@ def _render_seed_with_stats(
     """
     safety_prefix = (
         "Instructions changed. Ask the user to confirm the current task and limits.\n"
-        if seed.reason == "instructions_changed"
-        else ""
+        if seed.reason == "instructions_changed" and not seed.to_confirm
+        else "".join(f"{notice}\n" for notice in seed.to_confirm)
     )
     active_heading = request_heading
     objective_shortened_at_render = False
@@ -1120,7 +1126,11 @@ def _render_seed_with_stats(
         if len(active_heading) > 5:
             active_heading = "Task:"
         if safety_prefix:
-            safety_prefix = "Instructions changed; confirm task & limits.\n"
+            safety_prefix = (
+                "Confirm restrictions and recipients before acting.\n"
+                if seed.to_confirm
+                else "Instructions changed; confirm task & limits.\n"
+            )
         if seed.attachments_omitted:
             closing = f"\nAttachments omitted: {seed.attachments_omitted}." + base_closing
         if has_uncertain:

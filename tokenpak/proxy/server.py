@@ -1640,14 +1640,14 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
 
 
 def _warn_of_unknown_reroute_mode() -> None:
-    """One line in the log at start. The proxy goes on with the mode ``advise``."""
+    """One line in the log at start for each. The proxy goes on with the default."""
     try:
-        from tokenpak.proxy.reroute import _unknown_mode_warning
+        from tokenpak.proxy.reroute import _unknown_mode_warnings
 
-        warning = _unknown_mode_warning()
+        warnings = _unknown_mode_warnings()
     except Exception:  # The mode is read again for each request.
         return
-    if warning:
+    for warning in warnings:
         logger.warning("tokenpak.reroute: %s", warning)
 
 
@@ -3247,16 +3247,30 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         headers.update(decision.response_headers())
         return decision
 
+    def _reroute_subagent(self) -> str:
+        """The sub-agent that sends this request, as TokenPakGuard recognizes one, or ``""``."""
+        from tokenpak.proxy.tokenpak_guard.orchestrator import _subagent
+
+        return _subagent(self._headers_for_hold())
+
     def _write_reroute_pause(
         self, decision: Any, cfg: Any, headers: dict[str, str], *request: Any
     ) -> None:
         """Refuse the request with the enforced reroute recommendation."""
-        from tokenpak.proxy.reroute import HTTP_REROUTE, build_reroute_block_response
+        from tokenpak.proxy.reroute import (
+            HTTP_REROUTE,
+            _record_subagent,
+            _subagent_block_response,
+            build_reroute_block_response,
+        )
 
         # The client can retry at once, so nothing of this request stays held.
         self._release_request_holds()
+        agent = self._reroute_subagent()
+        if agent:
+            _record_subagent(decision, agent, paused=True)
         decision = self._save_reroute_handoff(decision, cfg, headers, *request)
-        raw = build_reroute_block_response(decision)
+        raw = (_subagent_block_response if agent else build_reroute_block_response)(decision)
         self.send_response(HTTP_REROUTE)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -3823,6 +3837,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # Enforced reroute that waits for the check of the mandatory limits.
         _reroute_enforced: Any = None
         _reroute_pause = False
+        # The sub-agent that ``reroute.subagents: advise`` spares a pause.
+        _reroute_spared = ""
         _ci_record: Any = None  # Cache tracking that waits for guard & reroute pauses.
         _ci_was_replay = False
         # What the handoff needs. It is built when nothing can refuse the request any more.
@@ -4103,6 +4119,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     _approved_once as _rr_approved_once,
                 )
                 from tokenpak.proxy.reroute import (
+                    _evaluate_subagent as _rr_evaluate_subagent,
+                )
+                from tokenpak.proxy.reroute import (
                     evaluate_reroute as _rr_evaluate,
                 )
                 from tokenpak.proxy.reroute import (
@@ -4117,6 +4136,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 )
 
                 _rr_cfg = _rr_load_cfg()
+                _rr_agent = self._reroute_subagent() if _rr_cfg.enabled else ""
+                # Text of an agent is no decision of the user, so it skips no pause.
+                _rr_no_skip = bool(_rr_agent) and _rr_cfg.mode == "enforce"
+                if _rr_no_skip and _rr_cfg.subagents == "advise":
+                    _rr_cfg = _rr_replace(_rr_cfg, mode="advise")
+                    _reroute_spared = _rr_agent
                 if _rr_cfg.enabled:
                     _rr_payload = shared_json.read(body, "replace")
                     if isinstance(_rr_payload, dict) and (
@@ -4186,7 +4211,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         )
                         if _rr_model and _rr_model != _rr_body_model:
                             _rr_payload = {**_rr_payload, "model": _rr_model}
-                        _rr_decision = _rr_evaluate(
+                        _rr_decision = (_rr_evaluate_subagent if _rr_agent else _rr_evaluate)(
                             _rr_payload,
                             db_path=_RR_DB,
                             session_id=_rr_session,
@@ -4195,7 +4220,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             live_request=True,
                             reply_start=_rr_start,
                         )
-                        _rr_bypassed = bool(
+                        _rr_bypassed = not _rr_no_skip and bool(
                             _rr_decision.bypassed or _rr_pre_bypass or _rr_body_has_skip
                         )
                         _reroute_response_headers = _rr_decision.response_headers()
@@ -5967,6 +5992,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # What a write of a finished answer raised, because the client is gone.
         _client_left: OSError | None = None
         try:
+            if _reroute_spared and _reroute_handoff is not None and not _is_guard_replay:
+                from tokenpak.proxy.reroute import _record_subagent
+
+                _record_subagent(_reroute_handoff[0], _reroute_spared, paused=False)
             if (
                 _reroute_handoff is not None
                 and _reroute_handoff[1].write_handoff_pak

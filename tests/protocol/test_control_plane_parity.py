@@ -321,6 +321,40 @@ def test_session_reroute_payload_parity_with_live_reroute_emitter():
     assert sdk_err.bypass_directive == parsed.bypass_directive
 
 
+def test_the_pause_of_a_sub_agent_keeps_null_and_false_in_each_reader():
+    live = json.loads(reroute._subagent_block_response(_sample_reroute_decision()))
+    assert (live["error"]["bypass_directive"], live["error"]["retryable"]) == (None, False)
+    parsed = SessionReroutePayload.from_dict(live)
+    assert (parsed.bypass_directive, parsed.retryable) == (None, False)
+    assert parsed.to_dict() == live
+    found = parse_control_plane_error(402, live)
+    assert isinstance(found, SessionRerouteError)
+    assert (found.bypass_directive, found.retryable) == ("", False)
+    assert found.raw["error"]["bypass_directive"] is None
+
+
+@pytest.mark.parametrize(
+    "sent, directive, retryable",
+    [
+        ({}, "[TPK: reroute=skip]", True),  # An earlier proxy.
+        ({"bypass_directive": "[TIP: reroute=skip]"}, "[TIP: reroute=skip]", True),
+        ({"bypass_directive": None}, None, True),
+        ({"retryable": True}, "[TPK: reroute=skip]", True),
+        ({"retryable": False}, "[TPK: reroute=skip]", False),
+        ({"retryable": None}, "[TPK: reroute=skip]", False),
+    ],
+)
+def test_an_absent_field_of_a_reroute_answer_keeps_its_default(sent, directive, retryable):
+    body = {"error": {"type": ERR_SESSION_REROUTE_RECOMMENDED, "message": "Paused.", **sent}}
+    parsed = SessionReroutePayload.from_dict(body)
+    assert (parsed.bypass_directive, parsed.retryable) == (directive, retryable)
+    found = parse_control_plane_error(402, body)
+    assert isinstance(found, SessionRerouteError)
+    # The type of the SDK is ``str``, so no directive is an empty one.
+    assert (found.bypass_directive, found.retryable) == (directive or "", retryable)
+    assert SessionRerouteError("Paused.").retryable is True
+
+
 def test_reroute_header_contract_parity_with_live_response_headers():
     decision = _sample_reroute_decision()
     # Live headers from RerouteDecision.response_headers() + server.py mode/bypass headers.

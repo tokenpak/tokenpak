@@ -25,6 +25,7 @@ WORDS = (
 
 # A synthetic AWS-style key, built from parts so secret scanners see no key literal.
 FAKE_AWS_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
+# Example addresses are written with \x40 for the same reason.
 
 
 def _prose(size: int, seed: int = 1) -> str:
@@ -137,6 +138,13 @@ ADVERSARIAL = {
     "email-at": "a@" * 100_000,
     "email-local": "a" * 200_000 + "@b.com",
     "email-dots": "a@" + "b." * 100_000,
+    "email-end-dots": "a\x40b.cc" + "." * 200_000 + "1",
+    "email-end-repeated": "a@b.cc..-_1 " * 17_000,
+    "email-image-dots": "a\x402x.png" + "." * 200_000,
+    "email-image-long": "a@2x" + ".png" * 50_000,
+    "email-image-middle": ("a@2x" + "-a.png" * 12 + "-b ") * 2_600,
+    "email-image-repeated": "a@2x.png..- " * 17_000,
+    "email-end-quotes": "a@b.cc." * 14_000 + "'" * 100_000 + "$",
     "akia-repeated": "AKIA" * 50_000,
     "secret-whitespace": "secret" + " " * 200_000 + "=",
     "access-token-repeated": "access_token=" * 15_000,
@@ -565,3 +573,315 @@ def test_an_email_address_after_a_backslash_is_found(name: str) -> None:
     r"""Only a complete JSON escape such as ``\n`` is no name, not a name that starts with n."""
     scanner = DLPScanner(mode="redact")
     assert "@mail" not in scanner.redact(f"DOMAIN\\{name}@mail.example.com")
+
+
+_AFTER_AN_ADDRESS = [
+    *(".", ",", ";", ":", "!", "?", ")", ">", "]", '"', "'", "`", "\u201d", "\u00bb", "\u3002"),
+    *("", "\n", "\r\n", "...", "...\n", ".)", ".]", ".>", '."', ".'", '.")', '.",', '."}', ".`"),
+    *(".\n", ". ", ".\u201d", ".\u3002", "**", "*", " - "),
+]
+
+
+@pytest.mark.parametrize("after", _AFTER_AN_ADDRESS)
+@pytest.mark.parametrize(
+    "before",
+    [
+        "Ask ",
+        "Escribe a ",
+        "\u041f\u0438\u0448\u0438\u0442\u0435 \u043d\u0430 ",
+        "\u8bf7\u53d1\u7ed9",
+    ],
+)
+def test_an_address_before_punctuation_is_found(before: str, after: str) -> None:
+    scanner = DLPScanner(mode="redact")
+    found = f"{before}[REDACTED:email]{after}"
+    assert scanner.redact(f"{before}jane\x40mail.example.com{after}") == found
+    assert (
+        scanner.redact(f"{before}jane\x40mail.example.com{after} \u0438 more")
+        == f"{found} \u0438 more"
+    )
+    body = json.dumps({"content": f"{before}jane\x40mail.example.com{after}"})
+    assert json.loads(scanner._redact_request_text(body)) == {"content": found}
+
+
+@pytest.mark.parametrize("between", [" ", ",", ", ", ";", "\n", ". ", ".\n", "> <"])
+def test_two_addresses_in_a_row_are_found(between: str) -> None:
+    text = f"jane\x40example.com{between}bob\x40example.org."
+    expected = f"[REDACTED:email]{between}[REDACTED:email]."
+    assert DLPScanner(mode="redact").redact(text) == expected
+
+
+@pytest.mark.parametrize("after", ["", ".", ". Next", "...", "-", "_", ")"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Install lodash@4.17.21",
+        "Install react@18.3.0-beta.2",
+        "Install tool@1.0.0-beta.rc.1",
+        "Install @types/node",
+        "Install @types/node@20.1.0",
+        "Pin actions/checkout@v4",
+        "Pin actions/checkout@v4.1.x",
+        "Run ssh deploy@build-host",
+        "Run ssh root@192.0.2.10",
+        "Run git clone git@build-host:team/app.git",
+        "Run git show HEAD@{1}",
+        "Use @pytest.fixture",
+        "Use @app.route",
+        "Open docs/a@b/file.py",
+        "Open icons/logo@2x",
+    ],
+)
+def test_text_that_is_no_address_is_not_changed(text: str, after: str) -> None:
+    scanner = DLPScanner(mode="redact")
+    assert scanner.redact(text + after) == text + after
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["git\x40example.com:team/app.git", "ssh deploy\x40example.com ls", "tool\x40example.com.1"],
+)
+def test_a_login_with_a_full_host_name_reads_as_before(text: str) -> None:
+    """It has the form of an address, so the rule finds it, but not with a number at the end."""
+    changed = text.replace("git\x40example.com", "[REDACTED:email]")
+    changed = changed.replace("deploy\x40example.com", "[REDACTED:email]")
+    assert DLPScanner(mode="redact").redact(text) == changed
+
+
+_TEMPLATES = ["${VAR}", "$VAR", "{{var}}", "%VAR%", "<version>", "$(cmd)", "`cmd`", '"$VAR"']
+_TEMPLATES += ["*", "**", "?", "*'", "?'", "'*", "!(x)", "{a,b}", "[0-9]", ",b}", "|x", "^", "~1"]
+_TEMPLATES += ["'+var", "\\n", "/x", "=1", "&x", "#1", "+1", "+@x.org", "@x.org"]
+
+
+@pytest.mark.parametrize("run", [".", "..", "-", "_", ".-", "..."])
+@pytest.mark.parametrize("name", ["tool\x401.0.0-beta.rc", "x\x40a.bc", "jane\x40example.com"])
+@pytest.mark.parametrize("after", _TEMPLATES)
+def test_a_template_after_a_version_reads_as_before(name: str, run: str, after: str) -> None:
+    text = f'npm install "{name}{run}{after}"'
+    assert _spans(_EMAIL, text) == _spans(_EARLIER_EMAIL, text)
+    if name == "tool\x401.0.0-beta.rc" and not after.endswith("x.org"):
+        assert DLPScanner(mode="redact").redact(text) == text
+
+
+_CODE_LINES = [
+    # Shell and Git: wildcards, prefixes, ranges, parameter expansion.
+    "git tag --list 'tool@1.0.0-beta.rc.*'",
+    "git tag -l tool@1.0.0-beta.rc.* tool@1.0.0-beta.rc.?",
+    "git for-each-ref refs/tags/tool@1.0.0-beta.rc.*",
+    "git log tool@1.0.0-beta.rc..",
+    "find . -name 'logo@2x.png.*'",
+    "ls logo@2x.png.*",
+    "ls logo@2x.png.?",
+    "ls logo@2x.png.!(map)",
+    "cp {logo@2x.png.,x.}map out",
+    "grep '^tool@1.0.0-beta.rc.' tags.txt",
+    'grep "tool@1.0.0-beta.rc." tags.txt',
+    "PREFIX=tool@1.0.0-beta.rc.\ngit tag",
+    "PREFIX=tool@1.0.0-beta.rc.; git tag",
+    "echo ${TAG#tool@1.0.0-beta.rc.}",
+    "sed 's/tool@1.0.0-beta.rc.//'",
+    "case $t in tool@1.0.0-beta.rc.*) ;; esac",
+    # npm, YAML, JSON
+    "npm view tool@1.0.0-beta.rc.x",
+    "tags: ['tool@1.0.0-beta.rc.*', \"tool@1.0.0-beta.rc.**\"]",
+    '{"prefix": "tool@1.0.0-beta.rc.", "next": 1}',
+    # Python and JavaScript
+    'tag.startswith("tool@1.0.0-beta.rc.")',
+    "tag.startsWith('refs/tags/tool@1.0.0-beta.rc.')",
+    '"tool@1.0.0-beta.rc." + build',
+    "`tool@1.0.0-beta.rc.${build}`",
+    'f"tool@1.0.0-beta.rc.{build}"',
+    '"tool@1.0.0-beta.rc.%s" % build',
+    "y = (X@self.coef_)",
+    "y = X@self.coef_ + b",
+    "y = x@self.proj_\n",
+    "y = X@self.coef__",
+    # CSS and Markdown
+    "Tags such as `tool@1.0.0-beta.rc.`",
+]
+
+
+@pytest.mark.parametrize("line", _CODE_LINES)
+def test_a_usual_line_of_code_reads_as_before(line: str) -> None:
+    assert _spans(_EMAIL, line) == _spans(_EARLIER_EMAIL, line)
+    assert DLPScanner(mode="redact").redact(line) == line
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "**Ask jane@example.com.**",
+        "_Ask jane@example.com_",
+        '"jane@example.com."',
+        "`jane@example.com.`",
+        "to=jane@example.com.",
+        "Ask jane/bob@example.com.",
+        "jane@example.com..",
+        "jane@example.com.,",
+        "<p>jane@example.com.</p>",
+    ],
+)
+def test_the_known_limits_of_the_rule(text: str) -> None:
+    """These look like a wildcard, a prefix, a range or an attribute, so they stay a miss."""
+    assert _spans(_EMAIL, text) == _spans(_EARLIER_EMAIL, text) == set()
+
+
+@pytest.mark.parametrize("before", ['"', "'", "`", "="])
+def test_an_address_that_starts_a_quoted_sentence_is_found(before: str) -> None:
+    text = f"{before}jane@example.com. Thanks"
+    assert DLPScanner(mode="redact").redact(text) == f"{before}[REDACTED:email]. Thanks"
+
+
+_EMAIL = next(rule.pattern for rule in dlp._RULES if rule.rule_id == "email")
+# The rule of 1.40: no dot, hyphen or underscore after the address.
+_EARLIER_EMAIL = re.compile(
+    r"(?<![A-Za-z0-9_.\-])(?!(?<=\\)(?:[nrtbf]|u[0-9A-Fa-f]{4})[.%+\-]{0,64}@)"
+    r"(?=[.%+\-]{0,63}[A-Za-z0-9_])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,63}"
+    r"(?![A-Za-z0-9_.\-])"
+)
+
+
+def _spans(pattern: "re.Pattern[str]", text: str) -> set[tuple[int, int]]:
+    return {match.span() for match in pattern.finditer(text)}
+
+
+_IMAGE_LINES = [
+    "Optimize assets/logo@2x.png. Keep it.",
+    "Open assets/logo\x402x.png now",
+    "Open logo\x402x.png, please",
+    "Open logo\x402x.png",
+    'Open "logo@2x.png."',
+    "See (logo\x403x.jpg).",
+    "Use hero\x401.5x.webp, HERO\x402X.PNG and hero\x4010x.jpeg.",
+    "Use a\x402x.gif; b\x403x.svg: c\x404x.avif!",
+    '<img srcset="logo.png 1x, logo\x402x.png 2x, img/logo\x403x.png 3x">',
+    "background: url(logo\x402x.png) no-repeat; mask: url('img/logo\x402x.svg');",
+    "![Logo](img/logo\x402x.png)",
+    "git mv icons/a\x402x.png icons/b\x402x.png",
+    "background: url(logo\x402x.png.webp)",
+    "[icon](img/logo\x402x.png.webp)",
+]
+_IMAGE_NAMES = [
+    "logo\x402x.png",
+    "logo\x402x-dark.png",
+    "logo\x402x.png.webp",
+    "logo\x401.5x.min.svg",
+]
+_IMAGE_NAMES += [
+    "Logo\x403X.ICO",
+    "a\x402x.bmp",
+    "a\x402x.tif",
+    "a\x402x.tiff",
+    "a\x402x.heic",
+    "a\x40100x.a-b.jpeg",
+]
+
+
+@pytest.mark.parametrize("name", _IMAGE_NAMES)
+@pytest.mark.parametrize("end", ["", ". Keep it.", ".", " now", ", please", ")", '."', "..."])
+def test_an_image_name_is_no_address_with_any_end(name: str, end: str) -> None:
+    text = f"Optimize assets/{name}{end}"
+    assert DLPScanner(mode="redact").redact(text) == text
+
+
+@pytest.mark.parametrize("name", ["logo\x402x.png.bak", "logo\x402x.png.map", "logo\x401000x.png"])
+def test_the_known_limits_for_image_names(name: str) -> None:
+    """Another ending, or more than three digits in the ratio, reads as before."""
+    text = f"Copy {name} here"
+    assert _spans(_EMAIL, text) == _spans(_EARLIER_EMAIL, text) != set()
+
+
+@pytest.mark.parametrize("line", _IMAGE_LINES)
+def test_an_image_name_with_a_pixel_ratio_is_no_address(line: str) -> None:
+    scanner = DLPScanner(mode="redact")
+    assert scanner.redact(line) == line
+    body = json.dumps({"content": line})
+    assert scanner.scan_request_text(body) == [] and scanner._redact_request_text(body) == body
+
+
+@pytest.mark.parametrize(
+    "domain",
+    [
+        *("2x.example.com", "2x.png.example.com", "2x.png-host.example.com", "x.png", "2x.com"),
+        *("2x-dark.example.com", "2x.min.svg.example.com"),
+        *("a2x.png", "2x.pngs", "cdn.2x.png"),
+    ],
+)
+@pytest.mark.parametrize("end", ["", ".", ", please"])
+def test_a_domain_that_only_resembles_an_image_name_is_found(domain: str, end: str) -> None:
+    text = f"Ask jane@{domain}{end}"
+    assert DLPScanner(mode="redact").redact(text) == f"Ask [REDACTED:email]{end}"
+
+
+# The only addresses of the earlier rule that are lost, on purpose. Before "@", "+" or "%"
+# the image name can be part of the next address, so there it reads as before.
+_IMAGE_NAME = re.compile(
+    r"[^@]+@[0-9]{1,3}(\.[0-9]{1,3})?x[a-z0-9.\-]{0,63}"
+    r"\.(png|jpg|jpeg|gif|webp|svg|avif|ico|bmp|tif|tiff|heic)(?![a-z0-9@+%])",
+    re.IGNORECASE,
+)
+
+
+def _is_image(text: str, start: int, end: int) -> bool:
+    match = _IMAGE_NAME.match(text, start)
+    return match is not None and match.end() == end
+
+
+def test_each_earlier_address_is_still_found_and_a_new_one_ends_a_word() -> None:
+    parts = [
+        "a",
+        "x1",
+        "jane",
+        "example",
+        ".com",
+        ".bc",
+        "@",
+        "@",
+        "@",
+        ".",
+        ".",
+        "-",
+        "_",
+        "+",
+        "%",
+    ]
+    parts += [
+        *" \n,;:!?*)]}>\"'`$({<\\/=&#",
+        "\u3002",
+        "\u201d",
+        "\u0436",
+        "${",
+        "@a.bc",
+        "x@a.bc.",
+    ]
+    parts += [
+        "a\x402x.png",
+        "\x401.5x.JPG",
+        "\x402x",
+        "\x402x-dark",
+        "\x401000x",
+        ".webp",
+        "x.svg",
+        ".tiff",
+    ]
+    rng, new, images = random.Random(141), 0, 0
+    for _ in range(100_000):
+        text = "".join(rng.choices(parts, k=rng.randint(3, 14)))
+        found, earlier = _spans(_EMAIL, text), _spans(_EARLIER_EMAIL, text)
+        lost = {span for span in earlier if _is_image(text, *span)}
+        assert earlier - found == lost, text
+        images += len(lost)
+        for start, end in found - earlier:
+            rest = text[end:]
+            dots = len(rest) - len(rest.lstrip("."))
+            assert dots in (1, 3), text
+            rest = rest[dots:]
+            quotes = len(rest) - len(rest.lstrip("\"'`"))
+            after = rest[quotes : quotes + 1]
+            if start and text[start - 1] in "\"'`=^/":
+                assert (quotes, after) == (0, " "), text
+            else:
+                ends = not after or after.isspace() or after in ")]>" or after > "\x7f"
+                assert quotes <= 3 and (ends or (quotes and after in ",;:}")), text
+            new += 1
+    assert new > 1_000 and images > 1_000

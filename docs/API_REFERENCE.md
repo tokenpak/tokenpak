@@ -183,6 +183,9 @@ by itself.
 | Each type | `False` | `is_hard_stop` is `True`. The same submission cannot simply be repeated. Change first what the message names, or, for a rolling cap, wait until usage has left the window. A request that is still held can be answered on its own route (model, provider and endpoint). |
 
 A session recommendation (`SessionRerouteError`) is separate from a spend decision.
+An empty `bypass_directive` says that no directive skips this pause. The answer for a
+sub-agent has it now, with a `retryable` that is `False`, and its message names what works.
+Each field is read by itself: an answer without `retryable` gives `True`.
 
 ```python
 from tokenpak.sdk import SpendGuardBlockedError, parse_control_plane_error, parse_reroute_headers
@@ -844,6 +847,7 @@ SessionRerouteError(
     seed_prompt: Optional[str] = None,
     bypass_directive: str = '[TPK: reroute=skip]',
     raw: Any = None,
+    retryable: bool = True,
 )
 ```
 

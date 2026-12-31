@@ -2130,6 +2130,26 @@ def run_doctor(
             detail=str(_sg_e),
         )
 
+    # The offer of a new session in the answer to a held request. Only an absent setting
+    # gets a line: it is no fault, so it is no warning. The configuration checks report a
+    # file that cannot be read.
+    try:
+        from tokenpak.core.config_loader import config_read_path as _offer_path
+        from tokenpak.core.config_loader import read_file as _offer_file
+        from tokenpak.proxy.reroute import load_reroute_config
+
+        with contextlib.suppress(FileNotFoundError):
+            _offer_file(_offer_path())
+        if load_reroute_config().handoff.effective == "not_set":
+            _record(
+                "handoff_mode",
+                "pass",
+                "Handoff offer       reroute.handoff_mode is not set — to offer a new session for "
+                "held requests: tokenpak config set reroute.handoff_mode confirm",
+            )
+    except (ImportError, OSError, ValueError):
+        pass
+
     # Required dirs
     required_dirs = [tokenpak_dir / "cache"]
     missing_dirs = [d for d in required_dirs if not d.exists()]

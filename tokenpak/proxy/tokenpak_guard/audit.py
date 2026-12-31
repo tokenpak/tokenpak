@@ -53,6 +53,8 @@ EVENT_TYPES = frozenset(
         "anti_loop_hit",  # cached block returned without re-estimation
         "pending_waiting",  # subsequent request while pending exists
         "replay_race",  # race on double-consume
+        "reroute_pause",  # Session Reroute paused a request of a sub-agent
+        "reroute_advice",  # reroute.subagents=advise let such a request go
         "guard_bypassed_proxy_unhealthy",  # Codex launcher: local proxy health probe failed
     }
 )

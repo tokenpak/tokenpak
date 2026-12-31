@@ -99,7 +99,12 @@ class SpendGuardBlockedError(TokenPakAdapterError):
 
 
 class SessionRerouteError(TokenPakAdapterError):
-    """Raised when Session Reroute (``enforce`` mode) recommends cold-starting (HTTP 402)."""
+    """Raised when Session Reroute (``enforce`` mode) recommends cold-starting (HTTP 402).
+
+    An empty ``bypass_directive`` says that no directive skips this pause, as in a sub-agent.
+    ``retryable`` is then false, and the message names what works instead. The proxy sends
+    null for the directive, and ``raw`` keeps that.
+    """
 
     def __init__(
         self,
@@ -119,6 +124,7 @@ class SessionRerouteError(TokenPakAdapterError):
         seed_prompt: Optional[str] = None,
         bypass_directive: str = "[TPK: reroute=skip]",
         raw: Any = None,
+        retryable: bool = True,
     ) -> None:
         super().__init__(message, status_code=402, raw=raw)
         self.error_type = "tokenpak_reroute_recommended"
@@ -135,7 +141,7 @@ class SessionRerouteError(TokenPakAdapterError):
         self.handoff_pak_path = handoff_pak_path
         self.seed_prompt = seed_prompt
         self.bypass_directive = bypass_directive
-        self.retryable = True
+        self.retryable = retryable
 
 
 _CONTRACT_VERSION_RE = re.compile(r"^(\d{1,9})\.(\d{1,9})$", re.ASCII)
@@ -356,7 +362,9 @@ def parse_control_plane_error(status_code: int, body: Any) -> Optional[TokenPakA
             reasons=reasons,
             handoff_pak_path=_safe_optional_text(err.get("handoff_pak_path")),
             seed_prompt=_safe_optional_text(err.get("seed_prompt")),
-            bypass_directive=_safe_text(err.get("bypass_directive"), default="[TPK: reroute=skip]"),
+            # An explicit null says that no directive works. Only an absent one gets the default.
+            bypass_directive=_safe_text(err.get("bypass_directive", "[TPK: reroute=skip]")),
+            retryable=_read_retryable(err, err_type),
             raw=body,
         )
         result.status_code = status_code

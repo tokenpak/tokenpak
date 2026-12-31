@@ -23,12 +23,14 @@ import httpx
 import pytest
 import yaml
 
+from tests.proxy.test_handoff_seed import ASKED, CLIENTS, client_request
 from tests.proxy.test_handoff_transfer import (
     AWS_FAKE,
     TASK,
     _approval_count,
     _hold_row,
     _large_request,
+    _store_hold,
     guarded_loopback_proxy,  # noqa: F401
 )
 from tests.proxy.test_transfer_cli import NO_TASK, ask
@@ -36,6 +38,7 @@ from tokenpak._cli_core import build_parser
 from tokenpak.config import check
 from tokenpak.core._handoff_mode import HANDOFF_VARIABLE, resolve_handoff_mode
 from tokenpak.proxy import _handoff_transfer, forecast_endpoint, held_route, reroute, token_cache
+from tokenpak.proxy.tokenpak_guard import usage_anchor
 from tokenpak.proxy.tokenpak_guard.contracts import GuardOutcome
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 from tokenpak.sdk.client import parse_control_plane_error
@@ -348,6 +351,29 @@ def test_one_confirmation_starts_the_transfer(proxy, capsys, tmp_path, value):
     assert proxy.received == [] and len(list(transfers.glob("transfer_*"))) == 2
 
 
+def test_the_handoff_names_no_saving_beside_the_one_of_the_answer(proxy, capsys):
+    """The answer has a forecast. The handoff has none and does not say that nothing is saved."""
+    body = _large_request()  # Without a change of the topic, the first lines have the saving.
+    body["messages"][-1]["content"] = "Also check the billing history and billing/ledger.py."
+    error, _raw = proxy.hold(body, handoff_mode="confirm")
+    fresh, saving = check_choices(error), error["handoff"]["savings_usd"]
+    assert saving > 0 and f"estimated saving ${saving:.2f} over" in error["message"]
+    shown = run_command(fresh["preview_command"], capsys)
+    done = run_command(fresh["command"], capsys)
+    (line,) = [line for line in done.out.splitlines() if line.endswith("--retrieve")]
+    again = run_command(line[line.index("tokenpak reroute") :], capsys)
+    for text in (shown.out, done.out, again.out):
+        assert "savings not estimated" in text and "$0.0000)" not in text
+
+
+def test_the_metadata_of_a_transfer_has_no_saving(proxy):
+    error, _raw = proxy.hold(handoff_mode="advise")
+    preview = _handoff_transfer.preview_held_transfer(
+        error["pending_id"], destination="new-session", audit_db_path=str(proxy.audit_db)
+    )
+    assert preview.pak["reroute_metadata"]["estimated_savings_usd"] is None
+
+
 @pytest.mark.parametrize("source", ["home", "relative config", "variables"])
 @pytest.mark.parametrize("terminal", ["bare", "another home"])
 def test_a_command_works_in_another_terminal(
@@ -534,6 +560,89 @@ def test_a_handoff_without_a_task_has_no_confirm_command(proxy):
     error, _raw = proxy.hold(NO_TASK, handoff_mode="confirm")
     assert "command" not in check_choices(error)
     assert error["handoff"]["has_task"] is False and "no task" in error["message"]
+
+
+REPLIES = [
+    "TokenPakGuard blocked this request before provider send.",
+    "Reply 'yes' to send it once.",
+    "Reply 'no' to cancel it.",
+    "Reply '[TPK: allow=once]' to send it once.",
+    "While the hold is open, words after the directive are not sent.",
+]
+LOOK = "To continue in a new session instead, look at the handoff in a terminal:"
+
+
+@pytest.mark.parametrize("task", [True, False])
+@pytest.mark.parametrize("value", ["advise", "confirm", "auto", "always"])
+def test_the_whole_text_has_each_command_on_its_own_line(proxy, value, task):
+    usage_anchor.reset_for_testing()  # A count of an earlier test adds a sentence.
+    error, _raw = proxy.hold(None if task else NO_TASK, handoff_mode=value)
+    fresh, handoff = error["actions"][2], error["handoff"]
+    look = fresh["preview_command"]
+    if value in ("advise", "always"):
+        lines = [LOOK, look]
+    else:
+        found = re.search(r" over (\d+) turns", error["message"])
+        lines = [
+            "Session Reroute recommends a new session (estimated saving"
+            f" ${handoff['savings_usd']:.2f} over {found[1]} turns). The handoff has"
+            f" {'a task' if task else 'no task'}, {handoff['characters']:,} characters from"
+            " 3 messages. Look at it in a terminal:",
+            look,
+        ]
+        if task:
+            lines += ["Start fresh, which closes this hold:", fresh["command"]]
+    if value in ("auto", "always"):
+        lines.append(f"(Handoff preference: {handoff['reason']}.)")
+    assert error["message"].split("\n") == REPLIES + lines
+    assert ("command" in fresh) is (task and value in ("confirm", "auto"))
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+@pytest.mark.parametrize("case", ASKED)
+def test_the_answer_and_the_handoff_agree_about_the_task(proxy, monkeypatch, capsys, client, case):
+    proxy.configure(handoff_mode="confirm")
+    turns, requests = ASKED[case]
+    _store, held = _store_hold(proxy.audit_db, body=client_request(client, *turns))
+    decision = SimpleNamespace(action="reroute", savings_usd=0.5, horizon_turns=8)
+    monkeypatch.setattr(held_route, "_forecast", lambda *_args: decision)
+    plain = {"error": {"message": "Held.", "requires_approval": True}}
+    outcome = GuardOutcome(
+        "block",
+        response_body=json.dumps(plain).encode(),
+        http_status=402,
+        pending_id=held.pending_id,
+    )
+    error = json.loads(held_route._with_handoff(outcome).response_body)["error"]
+    count = f"{len(requests)} request{'s' if len(requests) > 1 else ''}"
+    assert f" The handoff lists {count} to choose from, " in error["message"]
+    assert "a task" not in error["message"] and error["handoff"]["has_task"] is True
+    shown = run_command(error["actions"][2]["preview_command"], capsys)
+    assert shown.code == 0 and "Not selected. Ask the user which request" in shown.out
+    assert f"\n{len(requests)}. {requests[-1]}" in shown.out
+    assert f"\n{len(requests) + 1}. " not in shown.out
+    assert "Instructions changed" not in shown.out
+
+
+def test_the_other_notes_have_their_own_line(proxy, monkeypatch):
+    error, _raw = proxy.hold(handoff_mode="confirm")
+    monkeypatch.setattr(held_route, "_in_time", lambda _work: (None, True))
+    plain = {"error": {"message": "Reply yes to approve.", "requires_approval": True}}
+    outcome = GuardOutcome(
+        "block",
+        response_body=json.dumps(plain).encode(),
+        http_status=402,
+        pending_id=error["pending_id"],
+    )
+    answer = json.loads(held_route._with_handoff(outcome).response_body)["error"]
+    look = answer["actions"][2]["preview_command"]
+    assert answer["message"].split("\n") == [
+        "Reply yes to approve.",
+        "Reply 'no' to cancel.",
+        LOOK,
+        look,
+        LATE,
+    ]
 
 
 @pytest.mark.parametrize("failure", ["credential", "forecast"])
