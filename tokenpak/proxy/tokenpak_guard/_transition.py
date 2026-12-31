@@ -98,6 +98,11 @@ class Turn:
     #: Identifies the ``conversation`` that the request names, or "" without one.
     conversation: str = ""
 
+    @property
+    def has_content(self) -> bool:
+        """Whether a text, a file or the result of a tool is left without the directives."""
+        return any(part.text is None or part.text for part in self.parts)
+
 
 def _directives(text: str) -> tuple[Optional[TIPDirective], str]:
     first, _, rest = _parse_all(text)
@@ -362,7 +367,8 @@ def strip_turn(body: bytes, turn: Turn) -> bytes:
     """The request without the control directives in its newest user turn.
 
     A text that was only a directive goes away with its block, or with its message, because
-    providers refuse an empty text. Without another text or file in the turn, the last one stays.
+    providers refuse an empty text. Without anything else to send, the last one stays, and the
+    caller answers such a request itself. See ``only_directives``.
     """
     marked = [part for part in turn.parts if part.marked]
     if not marked:
@@ -382,7 +388,7 @@ def strip_turn(body: bytes, turn: Turn) -> bytes:
     if isinstance(view.get("input"), str) and not view.get("messages"):
         strip(own, "input")
         return _remove(request, own, places)
-    left = any(part.text is None or part.text for part in turn.parts)
+    left = turn.has_content or not turn.newest
     drop: list[tuple[int, dict[str, Any]]] = []
     for part in marked:
         message = history[part.message]
@@ -410,6 +416,15 @@ def strip_turn(body: bytes, turn: Turn) -> bytes:
 def strip_directives(body: bytes) -> bytes:
     """The request without the control directives in its newest user turn."""
     return strip_turn(body, read_turn(body))
+
+
+def only_directives(body: bytes) -> bool:
+    """Whether the user wrote only control directives, so nothing is left to send.
+
+    Behind an answer or the result of a tool, the request goes on without that text.
+    """
+    turn = read_turn(body)
+    return turn.newest and not turn.has_content and any(part.marked for part in turn.parts)
 
 
 def limits_of(tip: Optional[TIPDirective], *, estimate: bool = False) -> Optional[TIPDirective]:

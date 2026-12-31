@@ -95,7 +95,9 @@ def test_how_often_a_user_is_asked_again(tmp_path, monkeypatch, recording_proxy,
     later = {
         "next question": SESSIONS * (QUESTIONS - 1),
         "next step": SESSIONS * QUESTIONS * STEPS,
-        "the same request": SESSIONS * QUESTIONS,
+        # It ends with the reply. Without a used directive nothing is left to send, so TokenPak
+        # answers that itself and asks for no approval.
+        "the same request": 0 if words == "[TPK: allow=once]" else SESSIONS * QUESTIONS,
     }
     assert held.pop("first question") == SESSIONS
     assert held == (later if again else dict.fromkeys(later, 0))

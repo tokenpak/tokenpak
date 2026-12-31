@@ -25,7 +25,7 @@ After `PR-1.1a` (`#904`), `TokenPakGuard.evaluate()` still ran on the **inbound*
 Guard evaluation is split across the transform/DLP boundary into explicit phases:
 
 - **Phase 1 — Inbound control resolution (`prepare_inbound`):**
-  - Checks `cfg.enabled`; returns `passthrough` immediately when disabled.
+  - Checks `cfg.enabled`. When disabled, it removes the control directives and makes no decision.
   - Resolves `existing_pending` (`store.latest_hold` on inbound model), `reply_at`, `resent` (which enforces TPK-015 anti-self-approval even when transforms/DLP redaction altered the stored hold blob), and `any_no`.
   - Parses and strips `[TPK:]` control directives from the raw inbound body.
   - **Terminal control short-circuits** (`cancel` with bare directive or active hold matched strictly within the requesting principal `scope_key` across models, `reprompt`, `pending_waiting`, inbound anti-loop `block`, expired-hold `NEGATIVE` cancel) return immediately to the client without entering Phase 2; terminal `cancel`/`NEGATIVE` revokes persistent grants across all models in the session/principal scope (using both the schema-free `grant:` index in `expired_approval_uses` and any legacy `pending_requests` rows belonging to that principal) and writes the corresponding audit event.

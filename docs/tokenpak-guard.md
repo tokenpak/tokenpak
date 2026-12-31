@@ -43,7 +43,8 @@ tokenpak_guard:  # legacy alias: spend_guard:
 
 Every key is overrideable via `TOKENPAK_GUARD_*` (legacy alias: `TOKENPAK_SPEND_GUARD_*`) environment variables (e.g. `TOKENPAK_GUARD_BLOCK_COST_USD=5.0`).
 
-To disable entirely: `TOKENPAK_GUARD_ENABLED=0` or `tokenpak_guard.enabled: false`.
+To disable entirely: `TOKENPAK_GUARD_ENABLED=0` or `tokenpak_guard.enabled: false`. The guard then holds and
+refuses nothing. Its [directives](#programmatic-tpk--directive) have no effect, but TokenPak still removes them.
 
 The per-request and session dollar limits shown above are disabled at `0.0`.
 Set a positive limit to opt in. Rolling caps are configured separately and
@@ -467,6 +468,10 @@ counts for nothing, and one in a request that is not held. A text that was only 
 The rest of the request keeps its bytes, also on a route that TokenPak does not change otherwise. TokenPak does
 not change the earlier messages. So when your client sends the conversation again, the model can see a directive
 of an earlier message there. Do not write a secret in a `reason`.
+
+A message with only a directive, when no request is held, sends nothing. TokenPak answers it itself and asks
+for your question (`cancel` and `estimate` have answers of their own). When a question needs a directive,
+write both in one message, with the directive in front.
 
 Claude Code puts words of its own around what you type at a refused tool call, or while it works. An approval
 does not count there, and its directive does not go out either.

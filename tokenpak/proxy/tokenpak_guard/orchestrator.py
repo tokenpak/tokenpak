@@ -60,6 +60,7 @@ from ._transition import (
     newest_item,
     newest_stop,
     next_turns,
+    only_directives,
     published_turns,
     read_turn,
     stricter,
@@ -84,6 +85,9 @@ from .block_response import (
     continue_here,
     offers_used,
     reply_that_sends,
+)
+from .block_response import (
+    _only_a_directive as build_only_a_directive,
 )
 from .block_response import (
     block as build_block,
@@ -317,6 +321,34 @@ def _ask_again(pending: PendingRequest, not_approved: bool = False) -> GuardOutc
         pending_id=pending.pending_id,
         audit_event="reprompt",
     )
+
+
+def _nothing_to_send() -> GuardOutcome:
+    """The answer to a request that had only directives. Providers refuse an empty text."""
+    return GuardOutcome(
+        kind="reprompt",
+        response_body=build_only_a_directive(),
+        http_status=200,
+        audit_event="reprompt",
+    )
+
+
+def _while_off(body: bytes) -> GuardOutcome:
+    """What a guard that is off does: a directive has no effect, but it does not go out.
+
+    It refuses no request. When the removal fails, the request goes out as it came.
+    """
+    failure = ""
+    try:
+        if only_directives(body):
+            return _nothing_to_send()
+        clean = _strip_inbound(strip_directives(body), None, 0)[1]
+        if clean != body:
+            return GuardOutcome(kind="forward_modified", body=clean)
+    except Exception as e:
+        failure = type(e).__name__
+    _log_failure("TPK directive removal", failure)
+    return GuardOutcome.passthrough(body)
 
 
 def _uncertain_response(hold: Optional[PendingRequest], *, unnamed: bool = False) -> GuardOutcome:
@@ -1005,6 +1037,11 @@ class _EvaluatorBodies:
         tip = self.limits.tip_directive
         return tip is not None and tip.estimate_only
 
+    @property
+    def is_empty(self) -> bool:
+        """Whether the request has only directives and no hold is open that they can be for."""
+        return self.held is None and only_directives(self.request)
+
     def run(
         self,
         evaluate: Any,
@@ -1179,9 +1216,9 @@ def prepare_inbound(
     spent = _spent if _spent is not None else []
     cfg = config or replace(load_config(), reservations_enabled=False)
 
-    # Disabled → forward unchanged. This is the soft-launch path.
+    # Disabled → forward without a decision. This is the soft-launch path.
     if not cfg.enabled:
-        return InboundGuardResult(outcome=GuardOutcome.passthrough(body))
+        return InboundGuardResult(outcome=_while_off(body))
 
     store = PendingStore(cfg.audit_db_path)
     approvals = ContextApprovals(store.path)
@@ -2362,6 +2399,25 @@ def _admit_final(
                 decision=decision,
                 audit_event="estimate",
             )
+
+        if (
+            ctx.forward_body != ctx.raw_body
+            and scope_replay is None
+            and ctx.unanswered is None
+            and (decision.decision in ("allow", "warn") or decision.requires_approval)
+            and only_directives(ctx.raw_body)
+        ):
+            # Before a grant, a hold or an approval changes. A limit answers in front of this.
+            _cancel_admission()
+            _audit(
+                cfg,
+                "reprompt",
+                session_id,
+                decision_str="reprompt",
+                reason="only_directives",
+                tip=tip_directive,
+            )
+            return _nothing_to_send()
 
         grant_helps = above_grant = False
         if earlier_hold_expired and (

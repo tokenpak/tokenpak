@@ -829,7 +829,7 @@ def test_a_refused_message_does_not_approve_itself(cfg, monkeypatch, tip, behind
 
 
 def test_a_refused_message_behind_a_used_directive_does_not_approve_itself(cfg):
-    first, second = "[TIP: allow=once]", "[TIP: bypass]"
+    first, second = "[TIP: allow=once] Q", "[TIP: bypass]"
     assert run(wire(BIG, ANSWER, user(REMINDER, first)), cfg).kind == "forward_modified"
     for _ in range(3):
         assert run(wire(BIG, ANSWER, user(REMINDER, first, second)), cfg).kind == "block"

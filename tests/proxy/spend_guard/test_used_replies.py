@@ -189,7 +189,13 @@ def test_the_same_question_after_a_late_approval(
     client.ask()
     real = time.time
     monkeypatch.setattr(time, "time", lambda: real() + 700)
-    assert client.say(reply).body is not None and client.status is None
+    late = client.say(reply)
+    if form == "only the newest text" and reply == ONCE:
+        # Nothing is left to send, so this approval is not used.
+        assert (late.kind, late.body) == ("reprompt", None)
+        assert ONCE in offers(client.ask()) and client.say(ONCE).kind == "replay"
+        return
+    assert late.body is not None and client.status is None
     # The client forgets the exchange and sends the question again.
     held = client.ask()
     found = offers(held)

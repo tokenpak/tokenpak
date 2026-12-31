@@ -36,7 +36,6 @@ TURNS = {
     "alone behind": ([["Sum.", f"{ALLOW} {NOTE}"]], [["Sum."]]),
     "alone in own messages": ([[NOTE], ["Sum."], [LIMIT]], [["Sum."]]),
     "in a sentence": ([[f"{NOTE} Explain {ALLOW}."]], [[f"Explain {ALLOW}."]]),
-    "nothing else": ([[NOTE]], [[""]]),
 }
 HISTORY = [("user", ("Hello.",)), ("assistant", ("Hi.",))]
 

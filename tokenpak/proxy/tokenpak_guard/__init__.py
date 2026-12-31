@@ -26,8 +26,8 @@ Public surface:
         ``[TPK: estimate=on]`` requests).
 
 The whole subsystem is config-driven via ``tokenpak_guard.*`` (and legacy ``spend_guard.*``) keys
-(see ``proxy/config.py``). ``tokenpak_guard.enabled = false`` makes ``evaluate``
-a no-op (returns ``GuardOutcome.passthrough()``).
+(see ``proxy/config.py``). With ``tokenpak_guard.enabled = false``, ``evaluate``
+only removes the control directives and makes no decision.
 
 Authority:
 - Agent contract for the structured block error.
@@ -412,6 +412,15 @@ def _evaluator_refusal(
     )
 
 
+def _while_off(body: bytes) -> GuardOutcome:
+    """See ``orchestrator._while_off``. Without that module the request goes out as it came."""
+    try:
+        from .orchestrator import _while_off as answer
+    except ImportError:
+        return GuardOutcome.passthrough(body)
+    return answer(body)
+
+
 def prepare_inbound(
     body: bytes,
     model: str,
@@ -428,7 +437,7 @@ def prepare_inbound(
             self.context = None
 
     if config is not None and getattr(config, "enabled", True) is False:
-        return _FallbackInboundResult(GuardOutcome.passthrough(body))
+        return _FallbackInboundResult(_while_off(body))
 
     arrived = time.time()  # A retry must not reach a hold that is newer than the request.
 
@@ -523,7 +532,7 @@ def evaluate(
 
         # The proxy has its own config for a request that it hands to a wrapper.
         if _REPLACED.get() is None:
-            return GuardOutcome.passthrough(body)
+            return _while_off(body)
 
     def _call():
         from .orchestrator import evaluate as _evaluate

@@ -2642,10 +2642,14 @@ def test_dr2_r10_p3_passthrough_unchanged_request_strips_recognized_directive(
         assert sent_json["messages"][-1]["content"] == "Short clean question."
 
 
-def test_dr2_r10_p3_disabled_guard_passthrough_keeps_original_body(
+def test_dr2_r10_p3_disabled_guard_passthrough_sends_no_directive(
     rig, monkeypatch: pytest.MonkeyPatch
 ):
-    """When TokenPakGuard is disabled, passthrough preserves the exact original body."""
+    """With TokenPakGuard off, the request goes out as it came, but without its directive.
+
+    Up to 1.41.0 the directive went out too. It can have a private ``reason``, and the guide
+    says that no directive of the newest message goes out.
+    """
     monkeypatch.setenv("TOKENPAK_GUARD_ENABLED", "0")
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "off")
     monkeypatch.setattr(
@@ -2661,9 +2665,7 @@ def test_dr2_r10_p3_disabled_guard_passthrough_keeps_original_body(
     resp = r.post(req)
     assert resp.status_code == 200
     assert len(r.sent) == 1
-    assert json.loads(r.sent[0])["messages"][-1]["content"] == (
-        "[TPK: allow=once] Short clean question."
-    )
+    assert json.loads(r.sent[0])["messages"][-1]["content"] == "Short clean question."
 
 
 @pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])

@@ -635,6 +635,17 @@ def reprompt(pending: PendingRequest, *, not_approved: bool = False) -> bytes:
     return _json_output.dumps(payload).encode()
 
 
+def _only_a_directive() -> bytes:
+    """The user wrote only a directive, and no hold waits for it. It is no refusal."""
+    message = (
+        "Your message has only a TPK directive, and no request is held here. "
+        "Nothing was sent for this message, and it approves nothing.\n"
+        "Write your question. If it needs a directive, put the directive in front of it in the "
+        "same message."
+    )
+    return _json_output.dumps({"spend_guard": {"type": ERR_REPROMPT, "message": message}}).encode()
+
+
 def estimate_only(
     risk: RiskEstimate, *, prior_count: int | None = None, held: PendingRequest | None = None
 ) -> bytes:

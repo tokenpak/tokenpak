@@ -3372,7 +3372,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_resp = _with_handoff(outcome).response_body or b"{}"
         _sg_status, _sg_type = outcome.http_status or 402, "application/json"
         try:
-            if outcome.kind in ("cancel", "estimate"):
+            if outcome.kind in ("cancel", "estimate") or (
+                outcome.kind == "reprompt" and _sg_status == 200
+            ):
                 from tokenpak.proxy.tokenpak_guard.provider_answer import render
 
                 _sg_status, _sg_type, _sg_resp = render(body, target_url, _sg_resp)
@@ -3954,6 +3956,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if should_log and _is_guarded and body:
             _sg_received = body  # The guard takes a directive out of ``body``.
             _sg_failure: Exception | None = None
+            _sg_without: bytes | None = None
             try:
                 from tokenpak.proxy import held_route
                 from tokenpak.proxy import tokenpak_guard as _sg_mod
@@ -4000,10 +4003,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if isinstance(_sg_first, _sg_mod.GuardOutcome):
                         self._write_accounting_block(_sg_first)
                         return
-                    if _sg_first.is_estimate:
+                    if _sg_first.is_estimate or _sg_first.is_empty:
                         # It sends nothing, so the built-in guard answers it. A replaced
                         # one sees the body after a transform can move the directive.
                         _sg_wrapped, _sg_first = False, None
+                    elif not _sg_first.limits.cfg.enabled:
+                        # Only a body that the checks below accept. Without a guard none refuses.
+                        _, _sg_bad = _canonical_guard_model(
+                            _sg_first.stripped, target_url, strict=True
+                        )
+                        _sg_without = None if _sg_bad else _sg_first.stripped
                 if _sg_wrapped:
                     # Preserve compatibility for callers/tests that explicitly wrap or
                     # stub tokenpak_guard.evaluate / spend_guard.evaluate: invoke their
@@ -4039,6 +4048,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             self._write_guard_outcome(_sg_prep.outcome, body, target_url)
                             return
                         # Passthrough (TokenPakGuard disabled): Phase 3 skipped.
+                        _sg_without = _sg_prep.outcome.body
                     else:
                         _sg_ctx = _sg_prep.context
                         if _sg_ctx is not None and _sg_ctx.scope_replay is not None:
@@ -4082,6 +4092,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 return
                             _sg_inbound_model = _sg_strip_model
                             _sg_inbound_malformed = False
+                if _sg_without is not None and _sg_without != body:
+                    # The guard is off. A directive has no effect, but it does not go out.
+                    _directive_stripped = True
+                    if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
+                        _applied_transforms.append(Transform.TPK_DIRECTIVE_STRIP)
+                    body = _sg_anchor_body = _sg_without
             except ImportError as _sg_import_exc:
                 if self._guard_accounting.config.accounting_basis == "provider_tokens":
                     from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome

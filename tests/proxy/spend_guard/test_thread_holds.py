@@ -546,7 +546,9 @@ def test_an_unnamed_approval_waits_until_the_named_hold_has_its_answer(client, t
     assert (c.sent, _rows(c)) == ([], before)
     assert c.answer(LEAD, "no").status_code == 200
     assert c.post(body, c.named()).status_code == 200
-    assert (len(c.sent), c.status()) == (1, {held: "discarded"})
+    # Without a text or the result of a tool, nothing is left to send.
+    sent = int(bool(tool) or not text.endswith("]"))
+    assert (len(c.sent), c.status()) == (sent, {held: "discarded"})
 
 
 @pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
