@@ -60,6 +60,8 @@ class Limit:
     percent: int | float | None = None
     window_tokens: int | None = None
     window_seconds: int | None = None
+    reserved_input_tokens: int | None = None  # Only of a durable reservation.
+    reserved_output_tokens: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -190,8 +192,13 @@ def of_late_approval(earlier: int, window: int | None, now: int) -> Limit:
     return Limit("late_approval", "input_tokens", BUILT_IN, value, now, window_tokens=window)
 
 
-def of_rolling_cap(breach: Any, cfg: Any = None) -> Limit | None:
-    """The limit for the use in the last hours, of one agent or of all."""
+def of_rolling_cap(
+    breach: Any, cfg: Any = None, reserved: tuple[int, int] | None = None
+) -> Limit | None:
+    """The limit for the use in the last hours, of one agent or of all.
+
+    *reserved* is what a durable reservation takes for the input and for the output.
+    """
     dimension = str(getattr(breach, "cap_dimension", ""))
     scope, _, what = dimension.removeprefix("per_").partition("_")
     if scope not in ("agent", "fleet") or not what:
@@ -216,6 +223,8 @@ def of_rolling_cap(breach: Any, cfg: Any = None) -> Limit | None:
         scope="agent" if scope == "agent" else "all_agents",
         already_used=used,
         window_seconds=breach.window_seconds,
+        reserved_input_tokens=_count(reserved[0]) if reserved else None,
+        reserved_output_tokens=_count(reserved[1]) if reserved else None,
     )
 
 
@@ -256,11 +265,10 @@ def explanation(
     limit: Limit | None = None,
     measured: int | None = None,
     sent: str = "no",
-    output: int | None = None,
 ) -> dict[str, Any]:
-    """The record for a program. ``output`` replaces the reserved output of the estimate."""
+    """The record for a program."""
     tokens = _count(getattr(risk, "projected_input_tokens", None))
-    reserved = _count(getattr(risk, "projected_output_tokens", None) if output is None else output)
+    output = _count(getattr(risk, "projected_output_tokens", None))
     parts = [
         _count(getattr(risk, name, 0) if risk is not None else None)
         for name in ("unreadable_input_tokens", "encrypted_reasoning_tokens")
@@ -279,8 +287,8 @@ def explanation(
         "last_measured_input_tokens": _count(measured),
         "estimated_input_tokens": tokens,
         "uncertain_input_tokens": uncertain,
-        "output_allowance_tokens": reserved,
-        "projected_total_tokens": None if tokens is None or reserved is None else tokens + reserved,
+        "output_allowance_tokens": output,
+        "projected_total_tokens": None if tokens is None or output is None else tokens + output,
         "limit": record,
     }
 
@@ -318,6 +326,8 @@ def _checked_limit(found: Any) -> dict[str, Any] | None:
             percent=percent if percent is not None and percent <= 100 else None,
             window_tokens=_count(found.get("window_tokens")),
             window_seconds=_count(found.get("window_seconds")),
+            reserved_input_tokens=_count(found.get("reserved_input_tokens")),
+            reserved_output_tokens=_count(found.get("reserved_output_tokens")),
         )
     )
 
@@ -461,18 +471,35 @@ def _added_text(record: Mapping[str, Any], show: Callable[[Any], str]) -> str:
         return ""
     added = limit["compared"] - limit["already_used"]
     before = f"\n{show(limit['already_used'])} already counted"
-    if limit["counts"] == "cost_usd":
-        return f"{before} + {show(round(added, 6))} for this request = {show(limit['compared'])}."
-    sum_text = f"= {show(limit['compared'])} tokens for this limit."
+    after = f"= {show(limit['compared'])} tokens for this limit."
+    reserved, output = limit["reserved_input_tokens"], limit["reserved_output_tokens"]
+    full_window = reserved is not None and record["estimated_input_tokens"] not in (None, reserved)
+    because = (
+        "because accounting_basis is provider_tokens. This is the full context window of the model."
+    )
     if limit["counts"] == "cache_read_tokens":
-        return f"{before} + {show(added)} cached input of this request {sum_text}"
+        if reserved is None:
+            return f"{before} + {show(added)} cached input of this request {after}"
+        if not full_window:
+            because = "because nobody knows before the send how much of the input is cached."
+        return (
+            f"{before} + {show(added)} reserved {after}"
+            f"\nTokenPak reserves up to {show(added)} tokens for cached input, {because}"
+        )
+    why = ""
+    if full_window:
+        why = f"\nTokenPak reserves {_shown(reserved)} tokens for the input, {because}"
+    if output not in (None, record["output_allowance_tokens"]):
+        why += f"\nTokenPak reserves {_shown(output)} tokens for the output."
+    held = "for this request" if reserved is None else "reserved for this request"
+    if limit["counts"] == "cost_usd":
+        return f"{before} + {show(round(added, 6))} {held} = {show(limit['compared'])}.{why}"
     if added == total:
-        return f"{before} + {show(added)} projected total {sum_text}"
-    said = f"{before} + {show(added)} reserved {sum_text}"
-    if total is not None:
+        return f"{before} + {show(added)} projected total {after}"
+    if reserved is None and total is not None:
         more = "more" if added > total else "less"
-        said += f"\nThis limit reserves {more} for the request than its projected total."
-    return said
+        why = f"\nThis limit counts {more} for the request than its projected total."
+    return f"{before} + {show(added)} {held} {after}{why}"
 
 
 def _sum_text(record: Mapping[str, Any]) -> str:
@@ -480,10 +507,10 @@ def _sum_text(record: Mapping[str, Any]) -> str:
     total = record["projected_total_tokens"]
     if tokens is None and output is None:
         if total is None:
-            return "The estimated input and the reserved output are unknown."
+            return "The estimated input and output are unknown."
         return f"{_shown(total)} projected total tokens."
     return (
-        f"{_shown(tokens)} estimated input + {_shown(output)} reserved output"
+        f"{_shown(tokens)} estimated input + {_shown(output)} estimated output"
         f" = {_shown(total)} projected total tokens."
     )
 
@@ -514,9 +541,40 @@ def hard_stop_help(decision: Any) -> str:
         ways.append("start a new session")
     # Above its context window, the model itself refuses the request.
     if limit is None or limit.percent is None or limit.percent < 100:
-        ways.append("raise this limit in the TokenPakGuard settings")
+        ways.append(_RAISE)
+    return _help(ways)
+
+
+_RAISE = "raise this limit in the TokenPakGuard settings"
+
+
+def _help(ways: list[str]) -> str:
     said = " or ".join([", ".join(ways[:-1]), ways[-1]] if len(ways) > 1 else ways)
     return f"An approval cannot release it. To go on, {said}."
+
+
+def reservation_help(
+    breach: Any, for_input: int | float, *, limited: bool | None, smaller: bool
+) -> str:
+    """What works after a durable reservation that did not fit. Each way is enough alone.
+
+    *for_input* is the part of the reservation without the output. *limited* says whether the
+    request has an output limit, or None if another one changes nothing. *smaller* says
+    whether a smaller request has a smaller reservation.
+    """
+    for_output, room = breach.projected_add - for_input, breach.cap - breach.used
+    ways = []
+    if breach.projected_add <= breach.cap:
+        ways.append("wait until other requests end or older use leaves the time window")
+    if limited is not None and for_output > 0 and for_input < room:
+        ways.append(
+            "set a lower output limit in the request"
+            if limited
+            else "set an output limit in the request (if its API has one)"
+        )
+    if smaller and for_output < room:
+        ways.append("make the request smaller")
+    return _help([*ways, _RAISE])
 
 
 # ---------------------------------------------------------------------------
@@ -571,14 +629,14 @@ def describe_rolling_cap(
     *,
     measured: int | None = None,
     cfg: Any = None,
-    output: int | None = None,
+    reserved: tuple[int, int] | None = None,
 ) -> bytes:
     """*raw*, the answer for a rolling cap, with the record and the text."""
     try:
         payload = json.loads(raw)
-        limit = of_rolling_cap(breach, cfg)
+        limit = of_rolling_cap(breach, cfg, reserved)
         state = HARD_STOP if limit is not None else BLOCKED
-        record = explanation(risk, state, limit=limit, measured=measured, output=output)
+        record = explanation(risk, state, limit=limit, measured=measured)
         _add(payload["error"], record)
         return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode()
     except Exception:
@@ -729,7 +787,9 @@ def shown_events(conn: sqlite3.Connection, rows: Iterable[Mapping[str, Any]]) ->
         except Exception:
             event[FIELD] = None
         event["text"] = None
-        names.append(name if isinstance(name, str) else "")
+        # The form of ``ReservationStore.begin_request``.
+        own = isinstance(name, str) and re.fullmatch(r"tpc_[0-9a-f]{32}", name)
+        names.append(name if own else "")
         events.append(event)
     waiting = [
         (event[FIELD], name)

@@ -305,12 +305,26 @@ class RequestAccounting:
         if not preview:
             self.ref = ref
         if breach:
+            for_input = reserved_input
+            if breach.cap_dimension.endswith("cost_usd"):
+                for_input = _usd(_micros(_cost((reserved_input, input_rate))))
             payload = {
                 "error": {
                     "type": "tokenpak_spend_guard_reservation_blocked",
                     "message": "Concurrent reserved and recorded usage would exceed the configured cap.\n"
-                    "An approval cannot release it. Wait until other requests end or older use "
-                    "leaves the time window, or make the request smaller.",
+                    + _explain.reservation_help(
+                        breach,
+                        for_input,
+                        # In a batch, the output has a lower bound.
+                        limited=None if largest else bool(declared),
+                        # Less input can leave more room for the output.
+                        smaller=self.config.accounting_basis != "provider_tokens"
+                        and (
+                            bool(declared)
+                            or output
+                            >= pessimistic_output_reservation(None, None, 0) * answer_count(payload)
+                        ),
+                    ),
                     **asdict(breach),
                     "retryable": True,
                     "approval_prompt_available": False,
@@ -326,7 +340,7 @@ class RequestAccounting:
                     est,
                     measured=prior_count,
                     cfg=self.config,
-                    output=output,
+                    reserved=(reserved_input, output),
                 ),
                 http_status=402,
                 audit_event="reservation_block",

@@ -205,7 +205,7 @@ bands when the window is unavailable.
 {
  "error": {
  "type": "tokenpak_spend_guard_blocked",
- "message": "TokenPakGuard blocked this request before provider send.\n184,000 estimated input + 4,000 reserved output = 188,000 projected total tokens.\nThe built-in limit of 90% of the context window (180,000 input tokens) requires approval.\nNothing was sent.\nLast measured input: 171,500 tokens. Uncertain part of the input: none.\nReply 'yes' to send it once.\nReply 'no' to cancel it.\nReply '[TPK: allow=once]' to send it once.\nWhile the hold is open, words after the directive are not sent.",
+ "message": "TokenPakGuard blocked this request before provider send.\n184,000 estimated input + 4,000 estimated output = 188,000 projected total tokens.\nThe built-in limit of 90% of the context window (180,000 input tokens) requires approval.\nNothing was sent.\nLast measured input: 171,500 tokens. Uncertain part of the input: none.\nReply 'yes' to send it once.\nReply 'no' to cancel it.\nReply '[TPK: allow=once]' to send it once.\nWhile the hold is open, words after the directive are not sent.",
  "reason": "projected_exceeds_context_window_percent",
  "threshold_hit": "default_context_window_percent>=90 max_context=200000 projected_input=184000",
  "projected_input_tokens": 184000,
@@ -237,7 +237,9 @@ bands when the window is unavailable.
  "already_used": null,
  "percent": 90,
  "window_tokens": 200000,
- "window_seconds": null
+ "window_seconds": null,
+ "reserved_input_tokens": null,
+ "reserved_output_tokens": null
  }
  }
  }
@@ -259,8 +261,8 @@ has only the text.
 | `last_measured_input_tokens` | what the provider counted for the matching earlier request of this session |
 | `estimated_input_tokens` | the estimate for the next input, with its uncertain part |
 | `uncertain_input_tokens` | the part of that estimate whose size the request does not show: files, images and encrypted reasoning |
-| `output_allowance_tokens` | the output that the guard reserves, from the output limit in the request |
-| `projected_total_tokens` | estimated input plus reserved output |
+| `output_allowance_tokens` | the output in the estimate: the output limit in the request, or 4,096 tokens for each answer without one |
+| `projected_total_tokens` | estimated input plus estimated output |
 | `limit` | the limit that applied: its `value`, what it `counts`, the number that reached it (`compared`), its `setting` and its `source`: `user_setting`, `built_in`, `directive` or `unknown` |
 
 `null` means that the number is not known. The text then says "unknown". A 0 is a real 0. A hard stop
@@ -272,7 +274,7 @@ built-in one.
 Examples of the lines about the limit:
 
 ```text
-499,274 estimated input + 4,096 reserved output = 503,370 projected total tokens.
+499,274 estimated input + 4,096 estimated output = 503,370 projected total tokens.
 Your 500,000-token limit (block_tokens) requires approval.
 Nothing was sent.
 ```
@@ -289,9 +291,13 @@ Your 9,000,000-token limit for all agents in 3,600 seconds (rolling_caps.per_fle
 Nothing was sent.
 ```
 
-With `accounting_basis: provider_tokens`, this limit reserves the full context window of the model.
-Then the second line says "reserved" instead of "projected total", and one more line says that the
-two numbers are not the same.
+With durable reservations (`reservations_enabled`), a limit like the last one compares what TokenPak
+reserves before the send. That can be more than the estimate, and the text then says how much and
+why: up to 32,000 tokens for the output of a request without an output limit, all of the input for
+a limit on cached input, and with `accounting_basis: provider_tokens` the full context window of the
+model for the input. `limit.reserved_input_tokens` and `limit.reserved_output_tokens` have these
+numbers. The text offers only what can release such a request. When the reservation alone is above
+the limit and does not depend on the request, that is only a higher limit.
 
 A request that you repeat within 30 seconds after you cancelled it is refused without a question,
 because a `yes` could not send it. The text says what works: wait 30 seconds, or use `[TPK: allow=once]`.
@@ -303,11 +309,14 @@ has the header `X-TokenPak-Guard-Notice` with the same record as JSON, also when
 with an error. Without an answer of the provider there is no such header.
 
 The dashboard and the `recent_events` of `GET /v1/guard/summary` show the record (`explanation`) and
-its text (`text`) for each warning and for each refusal by a limit, as the answer to the client has
-them. Other rows, such as an expired hold, have only their `reason`. The row of a warning is written
+its text (`text`) for each warning, for each refusal by a limit, and for each later answer about a
+held request (a repeat, an unclear reply, an expired hold), as the answer to the client has them.
+Other rows, such as a cancellation, have only their `reason`. The row of a warning is written
 before the request is sent. So there `sent` is `unknown`, unless durable reservations
 (`reservations_enabled`) recorded the send of exactly this request. The `X-Request-ID` of a client is
-not used for that, and a warning does not store it.
+not used for that, and the row of a warning does not have it. Each audit row has the session ID, and
+the directive of the request, if there is one, with its `reason` text after the removal of secrets.
+The summary does not show the directive.
 
 ### Guard state unavailable (operator repair)
 

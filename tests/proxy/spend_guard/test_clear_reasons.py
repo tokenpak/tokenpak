@@ -27,6 +27,7 @@ from tests.proxy.spend_guard.test_thread_holds import (
 from tokenpak.proxy import held_route
 from tokenpak.proxy import tokenpak_guard as guard
 from tokenpak.proxy.tokenpak_guard import (
+    _context_window,
     _explain,
     block_response,
     orchestrator,
@@ -43,6 +44,7 @@ from tokenpak.proxy.tokenpak_guard.contracts import (
 )
 from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig, decide, load_config
 from tokenpak.proxy.tokenpak_guard.request_accounting import RequestAccounting
+from tokenpak.proxy.tokenpak_guard.reservation import ReservationBreach
 
 WINDOW = 922_000
 SECRET = "sk-" + "test"
@@ -74,7 +76,7 @@ def test_the_example_of_the_decision():
     error = answer(verdict, prior_count=480_000)
     assert error["message"].split("\n")[:5] == [
         "TokenPakGuard blocked this request before provider send.",
-        "499,274 estimated input + 4,096 reserved output = 503,370 projected total tokens.",
+        "499,274 estimated input + 4,096 estimated output = 503,370 projected total tokens.",
         "Your 500,000-token limit (block_tokens) requires approval.",
         "Nothing was sent.",
         "Last measured input: 480,000 tokens. Uncertain part of the input: none.",
@@ -100,6 +102,8 @@ def test_the_example_of_the_decision():
             "percent": None,
             "window_tokens": None,
             "window_seconds": None,
+            "reserved_input_tokens": None,
+            "reserved_output_tokens": None,
         },
     }
 
@@ -231,7 +235,7 @@ def test_a_batch_names_the_request_that_reached_the_limit():
     batch._largest = (RiskEstimate("claude-opus-5-5", 0, 0, 950_000, 50, 0.1, 0.0),)
     error = answer(decide(batch, settings()))
     assert error["message"].startswith("TokenPakGuard blocked")
-    assert "1,500,000 estimated input + 4,096 reserved output = 1,504,096 " in error["message"]
+    assert "1,500,000 estimated input + 4,096 estimated output = 1,504,096 " in error["message"]
     assert (
         "The largest request of this batch has 950,000 estimated input tokens." in error["message"]
     )
@@ -286,8 +290,8 @@ def test_a_level_without_a_known_source_has_no_owner():
         (
             "tokens_total",
             1_052_672,
-            "7 already counted + 1,052,672 reserved = 1,052,679 tokens for this limit.\n"
-            "This limit reserves more for the request than its projected total.",
+            "7 already counted + 1,052,672 for this request = 1,052,679 tokens for this limit.\n"
+            "This limit counts more for the request than its projected total.",
         ),
         (
             "cache_read_tokens",
@@ -359,18 +363,18 @@ def test_a_number_that_is_missing_or_damaged_is_unknown_and_never_zero(bad):
     numbers = [value for name, value in record.items() if name.endswith("_tokens")]
     assert numbers == [None] * 5
     said = _explain.text(record)
-    assert "0" not in said and "The estimated input and the reserved output are unknown." in said
+    assert "0" not in said and "The estimated input and output are unknown." in said
     assert "Last measured input: unknown. Uncertain part of the input: unknown." in said
     assert "The limit that applied is unknown." in said
     only_output = _explain.text(_explain.explanation(risk(bad), "hard_stop"))
     assert (
-        "unknown estimated input + 4,096 reserved output = unknown projected total" in only_output
+        "unknown estimated input + 4,096 estimated output = unknown projected total" in only_output
     )
 
 
 def test_zero_one_and_very_large_numbers():
     zero = _explain.text(_explain.explanation(risk(0, 0), "hard_stop", measured=0))
-    assert "0 estimated input + 0 reserved output = 0 projected total tokens." in zero
+    assert "0 estimated input + 0 estimated output = 0 projected total tokens." in zero
     assert "Last measured input: 0. Uncertain part of the input: none." in zero
     one = risk(1, 1, unreadable_input_tokens=1)
     assert "input: 1 token. Uncertain part of the input: 1 token." in _explain.text(
@@ -379,7 +383,7 @@ def test_zero_one_and_very_large_numbers():
     for huge in (10**15, 10**400, 10**5_000):  # Python writes no number of 5,000 digits.
         verdict = decide(risk(huge, cost=1e300), settings(block_cost_usd=1), None)
         said = _explain.text(_explain.explanation(verdict.risk, "hard_stop", limit=verdict._limit))
-        assert said.startswith("more than 999,999,999,999,999 estimated input + 4,096 reserved")
+        assert said.startswith("more than 999,999,999,999,999 estimated input + 4,096 estimated")
         assert len(said) < 600
         # The header is left out, or it is one line that a program can read.
         warned = PreflightDecision("warn", "projected_in_warn_band", False, risk=risk(huge))
@@ -510,7 +514,7 @@ def test_the_states_of_a_hold_for_each_client(cfg, kind):
     total = facts["projected_total_tokens"]
     assert facts["output_allowance_tokens"] == 1_000
     assert total == held["projected_input_tokens"] + held["projected_output_tokens"]
-    line = f"{facts['estimated_input_tokens']:,} estimated input + 1,000 reserved output = "
+    line = f"{facts['estimated_input_tokens']:,} estimated input + 1,000 estimated output = "
     assert f"\n{line}{total:,} projected total tokens.\n" in held["message"]
 
     # The same request again, and an answer that is neither yes nor no.
@@ -523,7 +527,7 @@ def test_the_states_of_a_hold_for_each_client(cfg, kind):
 
     estimate = ask(cfg, kind, [("user", BIG), ("user", "[TPK: estimate=on] go")], session="other")
     shown = said_by(estimate, "estimate")
-    assert " reserved output = " in shown["message"] and shown["explanation"]["limit"] is None
+    assert " estimated output = " in shown["message"] and shown["explanation"]["limit"] is None
     assert shown["message"].count("Nothing was sent.") == 1
 
     assert ask(cfg, kind, after("yes")).kind == "replay"
@@ -531,6 +535,61 @@ def test_the_states_of_a_hold_for_each_client(cfg, kind):
     assert {"block", "replay"} <= {event for event, _ in rows}
     assert PRIVATE not in str(rows) and SECRET not in str(rows)
     assert [extra["explanation"] for event, extra in rows if event == "block"] == [facts]
+
+
+@pytest.mark.parametrize("kind", FORMATS)
+def test_a_later_repeat_has_a_row_like_its_answer(cfg, kind):
+    """After the 30 seconds in which the same body is a repeat, and with another body."""
+    held = said_by(ask(cfg, kind, HELD), "approval_required")
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db, db:
+        db.execute("UPDATE pending_requests SET created_at = created_at - 31")
+    for _ in range(2):  # Two rows with one content are one row.
+        again = said_by(ask(cfg, kind, HELD), "approval_required")
+        assert again["explanation"] == held["explanation"]
+        text = shown_row(cfg, again)
+        assert "Your limit of 1% of the context window" in text and "Nothing was sent." in text
+    assert audit_rows(cfg)[1:] == [
+        ("pending_waiting", {"cause": "retry", "explanation": held["explanation"]})
+    ]
+    unclear = said_by(ask(cfg, kind, after("well, perhaps")), "approval_required")
+    shown_row(cfg, unclear)
+    assert audit_rows(cfg)[-1][0] == "reprompt"
+
+
+def test_an_expired_hold_has_a_row_like_its_answer(cfg):
+    """The hold expires between the reply and the admission."""
+    held = said_by(ask(cfg, "claude", HELD), "approval_required")
+    body, headers = (
+        json.dumps(_claude(after("yes"))).encode(),
+        {"authorization": "Bearer " + SECRET},
+    )
+    model = "claude-opus-5-5"
+    found = orchestrator.prepare_inbound(body, model, "s", headers, config=cfg)
+    assert found.context.scope_replay is not None
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db, db:
+        db.execute("UPDATE pending_requests SET expires_at = 1")
+    outcome = orchestrator.admit_final(
+        found.context, found.context.scope_replay.raw_request_blob, model
+    )
+    error = said_by(outcome, "blocked")
+    assert error["reason"] == "pending_hold_expired"
+    assert error["explanation"]["limit"] == held["explanation"]["limit"]
+    assert audit_rows(cfg)[-1] == ("pending_expired", {"explanation": error["explanation"]})
+
+
+def test_the_row_of_a_warning_has_a_directive_only_as_before(cfg):
+    """The reason of a directive is in its own column. The record repeats no words."""
+    cfg.default_context_window_percent, cfg.warn_tokens = 90, 1
+    words = '[TPK: max_tokens=900000 reason="my-own-words"] go'
+    assert ask(cfg, "claude", [("user", words)]).kind == "forward_modified"
+    assert flush_audit_queue()
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+        db.row_factory = sqlite3.Row
+        [row] = db.execute("SELECT * FROM spend_guard_audit WHERE event_type = 'warn'")
+    assert row["session_id"] == "s"
+    assert [name for name in row.keys() if "my-own-words" in str(row[name])] == [
+        "tip_directive_json"
+    ]
 
 
 def audit_rows(cfg):
@@ -734,7 +793,7 @@ def test_a_hold_of_an_earlier_version_has_only_what_it_stored(stored):
     held.projected_input_tokens = 499_274
     for raw in (orchestrator._repeat_block(held), block_response.reprompt(held)):
         error = json.loads(raw)["error"]
-        assert "499,274 estimated input + 4,096 reserved output = 503,370" in error["message"]
+        assert "499,274 estimated input + 4,096 estimated output = 503,370" in error["message"]
         assert "The limit that applied is unknown." in error["message"]
         assert error["explanation"]["uncertain_input_tokens"] is None
     # Without the input, or with one that cannot be, only the sum is known.
@@ -864,7 +923,7 @@ def test_what_a_client_gets_and_what_the_summary_shows(client, monkeypatch, kind
     monkeypatch.setenv("TOKENPAK_GUARD_WARN_TOKENS", "1")
     c = client(kind)
     held = c.ask(LEAD, "Question.", large=PRIVATE).json()["error"]
-    for part in ("reserved output", "Your limit of 5% of the context window", "Nothing was sent."):
+    for part in ("estimated output", "Your limit of 5% of the context window", "Nothing was sent."):
         assert part in held["message"]
     refused = c.ask(A, "Question.", large=PRIVATE)
     if kind == "claude":
@@ -874,7 +933,7 @@ def test_what_a_client_gets_and_what_the_summary_shows(client, monkeypatch, kind
     for stream in (False, True):
         value = {**c.body("[TPK: estimate=on] go", large="x"), "stream": stream}
         shown = c.post(value, c.headers("estimate"))
-        assert shown.status_code == 200 and " reserved output = " in shown.text
+        assert shown.status_code == 200 and " estimated output = " in shown.text
         assert "Last measured input: unknown." in shown.text and "Nothing was sent." in shown.text
         assert stream or shown.json()["spend_guard"]["explanation"]["state"] == "estimate"
     assert c.sent == []
@@ -898,6 +957,7 @@ def test_what_a_client_gets_and_what_the_summary_shows(client, monkeypatch, kind
 
 
 NOTICE = "X-TokenPak-Guard-Notice"
+FLEET_CAP = "TOKENPAK_GUARD_ROLLING_PER_FLEET_TOKENS"
 ALL = ["codex_responses", "codex_chat", "claude", "gemini"]
 
 
@@ -997,14 +1057,16 @@ def test_a_name_of_the_client_is_no_evidence_and_in_no_row(client, monkeypatch, 
     durable = reservations == "1"
     if durable:
         # Another request took the rest of the limit after the check before the admission.
-        monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_FLEET_TOKENS", "10")
+        monkeypatch.setenv(FLEET_CAP, "10")
         monkeypatch.setattr(RequestAccounting, "preview_admit", lambda *_args, **_kwargs: None)
         assert c.post(c.body("Hello."), named).status_code == 402
     assert len(c.sent) == 1
     sent = [event["explanation"]["sent"] for event in summary_of(c)]
     assert sent == (["no", "yes"] if durable else ["unknown"])
-    rows = str(c.rig.rows("spend_guard_audit", "extra_json"))
+    with closing(sqlite3.connect(c.rig.dir / "guard.db")) as db:
+        rows = str(db.execute("SELECT * FROM spend_guard_audit").fetchall())
     assert name not in rows and json.dumps(name)[1:-1] not in rows and "request_id" not in rows
+    assert LEAD in rows  # The session of the row.
 
 
 @pytest.mark.needs_proxy
@@ -1017,7 +1079,7 @@ def test_a_request_without_a_warning_has_no_notice(client):  # noqa: F811
 @pytest.mark.needs_proxy
 @pytest.mark.parametrize("reservations", ["1"], indirect=True)
 def test_the_refusal_of_a_durable_cap(client, monkeypatch):  # noqa: F811
-    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_FLEET_TOKENS", "10")
+    monkeypatch.setenv(FLEET_CAP, "10")
     c = client("codex_responses")
     error = c.ask(LEAD, "Hello.").json()["error"]
     assert error["type"] == "tokenpak_spend_guard_reservation_blocked" and c.sent == []
@@ -1026,6 +1088,190 @@ def test_the_refusal_of_a_durable_cap(client, monkeypatch):  # noqa: F811
     record = error["explanation"]
     assert record["state"] == "hard_stop" and record["limit"]["already_used"] == 0
     assert record["limit"]["compared"] == record["projected_total_tokens"]
+
+
+@pytest.mark.needs_proxy
+def test_a_request_without_an_output_limit(client, monkeypatch, reservations):  # noqa: F811
+    """What is called reserved is the reservation. The estimate has a number of its own."""
+    monkeypatch.setenv("TOKENPAK_GUARD_WARN_TOKENS", "1")
+    c = client("codex_responses")
+    value = c.body("Hello.")
+    del value["max_output_tokens"]
+    warned = c.post(value, c.headers(LEAD))
+    notice = json.loads(warned.headers[NOTICE])
+    assert (warned.status_code, notice["output_allowance_tokens"]) == (200, 4_096)
+    [event] = summary_of(c)
+    assert " + 4,096 estimated output = " in event["text"] and "reserve" not in event["text"]
+    if reservations == "0":
+        return
+    assert c.rig.rows("budget_reservations", "reserved_output_tokens") == [32_000]
+    monkeypatch.setenv(FLEET_CAP, "10")
+    error = c.post(value, c.headers(LEAD)).json()["error"]
+    record = error["explanation"]
+    limit = record["limit"]
+    assert (record["output_allowance_tokens"], limit["reserved_output_tokens"]) == (4_096, 32_000)
+    added = limit["reserved_input_tokens"] + 32_000
+    assert limit["compared"] == limit["already_used"] + added
+    assert f" + {added:,} reserved for this request = " in error["message"]
+    assert "\nTokenPak reserves 32,000 tokens for the output.\n" in error["message"]
+
+
+WAIT = "wait until other requests end or older use leaves the time window"
+SMALLER = "make the request smaller"
+LOWER = "set a lower output limit in the request"
+SET = "set an output limit in the request (if its API has one)"
+RAISE = "raise this limit in the TokenPakGuard settings"
+FULL = "because accounting_basis is provider_tokens. This is the full context window of the model."
+HIDDEN = "because nobody knows before the send how much of the input is cached."
+
+
+@pytest.mark.parametrize(
+    "what, basis, output, used, cap, ways, said",
+    [
+        # The full window is reserved, so only what changes the limit or the rest works.
+        (
+            "cache_read_tokens",
+            "provider_tokens",
+            500,
+            0,
+            9_000,
+            [],
+            "{window} tokens for cached input, " + FULL,
+        ),
+        (
+            "cache_read_tokens",
+            "provider_tokens",
+            500,
+            9,
+            WINDOW,
+            [WAIT],
+            "{window} tokens for cached input, " + FULL,
+        ),
+        (
+            "tokens_total",
+            "provider_tokens",
+            500,
+            0,
+            9_000,
+            [],
+            "{window} tokens for the input, " + FULL,
+        ),
+        (
+            "tokens_total",
+            "provider_tokens",
+            500,
+            0,
+            WINDOW + 9,
+            [LOWER],
+            "{window} tokens for the input, " + FULL,
+        ),
+        (
+            "tokens_total",
+            "provider_tokens",
+            500,
+            600,
+            WINDOW + 700,
+            [WAIT, LOWER],
+            "{window} tokens for the input, " + FULL,
+        ),
+        # The estimated input is reserved.
+        (
+            "cache_read_tokens",
+            "priced_usage",
+            500,
+            0,
+            2,
+            [SMALLER],
+            "tokens for cached input, " + HIDDEN,
+        ),
+        (
+            "cache_read_tokens",
+            "priced_usage",
+            500,
+            9,
+            9_000,
+            None,
+            "tokens for cached input, " + HIDDEN,
+        ),
+        ("tokens_total", "priced_usage", 500, 0, 2, [], "projected total"),
+        ("tokens_total", "priced_usage", 500, 0, 501, [SMALLER], "projected total"),
+        (
+            "tokens_total",
+            "priced_usage",
+            None,
+            0,
+            9_000,
+            [SET],
+            "TokenPak reserves 32,000 tokens for the output.",
+        ),
+        (
+            "tokens_total",
+            "priced_usage",
+            None,
+            0,
+            32_001,
+            [SET, SMALLER],
+            "TokenPak reserves 32,000 tokens for the output.",
+        ),
+        (
+            "cost_usd",
+            "priced_usage",
+            None,
+            0,
+            0.1,
+            [SET],
+            "TokenPak reserves 32,000 tokens for the output.",
+        ),
+        ("cost_usd", "priced_usage", 500, 0, 1e-6, [], "reserved for this request"),
+    ],
+)
+def test_a_durable_cap_offers_only_what_can_work(
+    monkeypatch, what, basis, output, used, cap, ways, said
+):
+    """Synthetic use. The check is the one of the store: what is used and added is above the cap."""
+    monkeypatch.setattr(_context_window, "_reservation_window", lambda _model: WINDOW)
+    accounting = RequestAccounting(types.SimpleNamespace(_guard_serving_basis=None), {})
+    accounting.config = SpendGuardConfig(reservations_enabled=True, accounting_basis=basis)
+    accounting.owner_id = "owner"
+
+    def refused(limit, words):
+        """Whether a request with this output limit and length does not fit."""
+
+        def reserve(*, projection, **_):
+            added = {
+                "cost_usd": projection.cost_usd,
+                "tokens_total": projection.input_tokens + projection.output_tokens,
+                "cache_read_tokens": projection.cache_read_tokens,
+            }[what]
+            breach = ReservationBreach(f"per_fleet_{what}", "", 3_600, used, cap, added, 0)
+            return None, breach if used + added > cap else None
+
+        accounting.store = types.SimpleNamespace(reserve=reserve)
+        body = {"input": "word " * words} | ({"max_output_tokens": limit} if limit else {})
+        return accounting.admit(json.dumps(body).encode(), "gpt-6.3-astra", "r", {})
+
+    if ways is None:
+        assert refused(output, 900) is None
+        return
+    error = json.loads(refused(output, 900).response_body)["error"]
+    listed = [*ways, RAISE]
+    joined = " or ".join([", ".join(listed[:-1]), listed[-1]] if ways else listed)
+    assert f"An approval cannot release it. To go on, {joined}." in error["message"]
+    assert said.format(window=f"{WINDOW:,}") in error["message"]
+    assert "cached input of this request" not in error["message"]
+    record = error["explanation"]
+    assert _explain.text(_explain._checked(record)) == _explain.text(record)
+    # Each way is enough alone, and what is not in the text is not.
+    assert (refused(1, 900) is None) is (LOWER in ways or SET in ways)
+    assert (refused(output, 1) is None) is (SMALLER in ways)
+
+
+def test_a_smaller_request_that_gets_more_output_is_not_offered():
+    """Near the end of the window, less input leaves more room for the output."""
+    breach = ReservationBreach("per_fleet_tokens_total", "", 3_600, 0, 20_000, 921_000, 0)
+    for smaller in (False, True):
+        said = _explain.reservation_help(breach, 920_000, limited=False, smaller=smaller)
+        assert (SMALLER in said) is smaller and SET not in said and WAIT not in said
 
 
 def test_the_row_of_a_durable_cap_says_the_same_as_its_answer(cfg):
@@ -1077,18 +1323,19 @@ def test_the_send_of_a_warned_request_comes_from_the_durable_record(records, sen
     record = _explain.of_decision(
         PreflightDecision("warn", "projected_in_warn_band", False, risk=risk()), "unknown"
     )
+    own, other = ("tpc_" + digit * 32 for digit in "a1")
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("CREATE TABLE budget_guard_coverage (coverage_id, state, workload_json)")
         # Another request, which was sent.
-        db.execute("INSERT INTO budget_guard_coverage VALUES ('tpc_2', 'recorded', NULL)")
+        db.execute("INSERT INTO budget_guard_coverage VALUES (?, 'recorded', NULL)", [other])
         for values in records:
-            db.execute("INSERT INTO budget_guard_coverage VALUES ('tpc_1', ?, ?)", values)
-        rows = [
-            {"extra_json": json.dumps({**name, "explanation": record})}
-            for name in ({"send_id": "tpc_1"}, {"request_id": "tpc_2"}, {"send_id": 7}, {})
-        ]
+            db.execute("INSERT INTO budget_guard_coverage VALUES (?, ?, ?)", (own, *values))
+        # A damaged name is no name. The text of a broken pair cannot even be asked for.
+        damaged = (7, None, [own], "\ud800", own + "\ud800", own[:-1], own.upper(), own + "\n", "x")
+        names = [{"send_id": own}, {"request_id": other}, {}, *({"send_id": n} for n in damaged)]
+        rows = [{"extra_json": json.dumps({**name, "explanation": record})} for name in names]
         event, *others = _explain.shown_events(db, rows)
-    assert [other["explanation"]["sent"] for other in others] == ["unknown"] * 3
+    assert [other["explanation"]["sent"] for other in others] == ["unknown"] * 11
     assert event["explanation"]["sent"] == sent
 
 

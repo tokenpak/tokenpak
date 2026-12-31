@@ -1239,6 +1239,7 @@ def _resolve_inbound(
     # A hold is in scope: approve it, cancel it, ask again or go on without it.
     def wait(same_question: bool = False) -> InboundGuardResult:
         assert hold is not None
+        outcome = _held_response(hold)
         write = partial(
             _audit,
             cfg,
@@ -1249,14 +1250,16 @@ def _resolve_inbound(
             pending_id=hold.pending_id,
             projected_tokens=hold.projected_tokens,
             tip=tip_directive,
-            extra={"cause": _cause(body, hold, request_hash, same_question)},
+            extra=_explain.as_answered(
+                outcome.response_body, cause=_cause(body, hold, request_hash, same_question)
+            ),
             once_in=_WAITING_ROW_SECONDS,
         )
         if later is None:
             write()
         else:
             later.append(write)
-        return InboundGuardResult(outcome=_held_response(hold))
+        return InboundGuardResult(outcome=outcome)
 
     expired = hold.expires_at <= time.time()
     if not reply.typed and not _tip_acts(tip_directive):
@@ -1328,6 +1331,7 @@ def _resolve_inbound(
         return InboundGuardResult(
             context=replace(context, expired_to_discard=hold.pending_id if expired else "")
         )
+    outcome = _ask_again(hold, reply.not_approved)
     write = partial(
         _audit,
         cfg,
@@ -1338,12 +1342,13 @@ def _resolve_inbound(
         pending_id=hold.pending_id,
         projected_tokens=hold.projected_tokens,
         tip=tip_directive,
+        extra=_explain.as_answered(outcome.response_body),
     )
     if later is None:
         write()
     else:
         later.append(write)
-    return InboundGuardResult(outcome=_ask_again(hold, reply.not_approved))
+    return InboundGuardResult(outcome=outcome)
 
 
 def _final_without_directives(
@@ -1913,6 +1918,7 @@ def _admit_final(
         _spent.append(True)
         if scope_replay is not None:
             if scope_replay.expires_at <= time.time():
+                outcome = _expired_hold_response(scope_replay)
                 _audit(
                     cfg,
                     "pending_expired",
@@ -1920,8 +1926,9 @@ def _admit_final(
                     decision_str="block",
                     reason="pending_hold_expired",
                     pending_id=scope_replay.pending_id,
+                    extra=_explain.as_answered(outcome.response_body),
                 )
-                return _expired_hold_response(scope_replay)
+                return outcome
             return _held_response(scope_replay)
         stripped_ctx = replace(
             ctx,
@@ -2212,6 +2219,7 @@ def _admit_final(
                         latest_row is not None
                         and (latest_row.status == "expired" or latest_row.expires_at <= time.time())
                     ) or scope_replay.expires_at <= time.time():
+                        outcome = _expired_hold_response(latest_row or scope_replay)
                         _audit(
                             cfg,
                             "pending_expired",
@@ -2220,8 +2228,9 @@ def _admit_final(
                             reason="pending_hold_expired",
                             pending_id=scope_replay.pending_id,
                             tip=tip_directive,
+                            extra=_explain.as_answered(outcome.response_body),
                         )
-                        return _expired_hold_response(latest_row or scope_replay)
+                        return outcome
                     return _held_response(scope_replay)
             if has_persistent_grant and not grant_created_in_tx:
                 # The approval of an expired hold has recorded the turn already.
