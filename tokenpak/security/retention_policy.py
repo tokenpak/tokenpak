@@ -683,7 +683,8 @@ def managed_stores(
             (
                 "Credential headers are excluded from companion records. In an entry that a client "
                 "sends to the proxy, a complete key is replaced. TOKENPAK_DLP_MODE=warn and "
-                "TOKENPAK_DLP_ENABLED=0 switch this off."
+                "TOKENPAK_DLP_ENABLED=0 switch this off. Entries of earlier versions keep what "
+                "they have."
             ),
             (
                 "Stop the clients and delete `journal.db` with the files beside it "
@@ -740,7 +741,10 @@ def managed_stores(
             ("companion", "capsules"),
             "yes_session_context_snapshots",
             "Retained locally until removed by the user (not auto-pruned by `tokenpak cleanup`).",
-            "Stored locally; review contents before sharing or exporting.",
+            (
+                "Stored locally; review contents before sharing or exporting. Capsules of earlier "
+                "versions keep what they have, also a key."
+            ),
             "Delete unneeded capsule files directly.",
             _STAYS,
         ),
@@ -838,7 +842,8 @@ def managed_stores(
                 "If nobody can read an object any more, its body and its summary go: with a "
                 "withdrawal at once, and with an end at the next writes to the store, a few in each. "
                 "If another process reads the store at that moment, the text goes when the last "
-                "reader has ended and TokenPak uses the store again. Names, times and the audit stay."
+                "reader has ended and TokenPak uses the store again. Names, times and the audit stay. "
+                "If you put an older copy of the file back, what you withdrew later can be read again."
             ),
             (
                 "Enforces recipient grant claims and audit-chain integrity. An object with a "
@@ -1023,7 +1028,8 @@ def managed_stores(
             "settings_and_counters",
             "Settings, sign-ins, counters and state of TokenPak",
             (
-                "Settings: config.yaml, config.json, budget_config.yaml, debug.json, fleet.yaml, "
+                "Settings: config.yaml and its old copy config.yaml.bak, config.json, "
+                "budget_config.yaml, debug.json, fleet.yaml, "
                 "footer.json, goals.yaml, alert_settings.json, memory-optimization.json, "
                 "memory-optimization.preimage.json, pricing.json, routes.toml, routes.yaml, "
                 "vault.yaml. "
