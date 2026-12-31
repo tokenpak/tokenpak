@@ -413,9 +413,11 @@ def test_text_without_a_utf8_form_goes_on_without_cache_markers(
     recording_proxy, settings, monkeypatch, capsys, system, question, tools
 ):
     """Half of a surrogate pair. What the compression saved stays, and nothing counts as a fault."""
-    from tokenpak.proxy import degradation
+    from tokenpak.proxy import degradation, prompt_builder
 
     monkeypatch.setattr(degradation, "_tracker", degradation.DegradationTracker())
+    stats = prompt_builder.PromptCacheStats()
+    monkeypatch.setattr(prompt_builder, "_stats", stats)
     sent = (
         '{"model":"claude-sonnet-4-5","max_tokens":10,"system":"%s",%s'
         '"messages":[{"role":"user","content":"%s"}]}' % (system, tools, question)
@@ -425,6 +427,9 @@ def test_text_without_a_utf8_form_goes_on_without_cache_markers(
     _proxy_roundtrip(recording_proxy, ANTHROPIC, original, sent, (Transform.CAPSULE,))
     assert "Compression failed" not in capsys.readouterr().out
     assert not degradation.get_degradation_tracker().is_degraded()
+    # The body has no marker, so none is counted.
+    assert set(stats.breakpoint_applied.values()) == {0}
+    assert sum(stats.breakpoint_skipped.values()) >= 4
 
 
 @pytest.mark.parametrize("enabled", [False, True])

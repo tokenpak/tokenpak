@@ -330,3 +330,34 @@ def test_an_agent_of_a_session_is_forgotten_after_the_window(
     assert (response.status, len(recording_proxy.received)) == (200, 1)
     agents = {session: agent for session, (agent, _) in rc._SESSION_AGENT.items()}
     assert agents == {"recent": "builder", "new": "planner"}
+
+
+def test_a_session_in_use_does_not_keep_the_older_ones(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(rc, "_SESSION_AGENT", {})
+    monkeypatch.setattr(rc.time, "time", lambda: clock[0])
+    for clock[0], session in ((1000.0, "used"), (1010.0, "old"), (1020.0, "used"), (1030.0, "new")):
+        rc.record_session_agent(session, "builder")
+    clock[0] = 1115.0
+    rc._forget_session_agents(100)
+    assert list(rc._SESSION_AGENT) == ["used", "new"]
+    rc._forget_session_agents(100)
+    assert list(rc._SESSION_AGENT) == ["used", "new"]
+
+
+def test_each_request_looks_only_at_the_sessions_that_go(monkeypatch):
+    """Not at each session that is in use: this runs for each request."""
+
+    class Sessions(dict):
+        seen = 0
+
+        def items(self):
+            for item in super().items():
+                self.seen += 1
+                yield item
+
+    now = time.time()
+    sessions = Sessions((f"s{n}", ("builder", now - (200 if n < 3 else 1))) for n in range(500))
+    monkeypatch.setattr(rc, "_SESSION_AGENT", sessions)
+    rc._forget_session_agents(100)
+    assert (len(sessions), sessions.seen) == (497, 4)
