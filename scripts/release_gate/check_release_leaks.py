@@ -585,7 +585,8 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: str) -> None:
         target = os.path.abspath(os.path.join(dest, member.name))
         if not (target == dest_abs or target.startswith(dest_abs + os.sep)):
             raise SystemExit(f"error: unsafe path in archive: {member.name!r}")
-    tf.extractall(dest)
+    # Without the permissions in the archive: with them, a file could be unreadable here.
+    tf.extractall(dest, filter="data")
 
 
 # ──────────────────────────────────────────────────────────────────────────

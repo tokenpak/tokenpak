@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from scripts.release_gate import check_release_files as check
+from scripts.release_gate import check_release_leaks as leaks
 from scripts.release_gate import public_safety_scan as safety
 
 INFO = "tokenpak-1.0.0.dist-info"
@@ -51,11 +52,12 @@ def _wheel(files: dict) -> bytes:
     return data.getvalue()
 
 
-def _source(files: dict) -> bytes:
+def _source(files: dict, mode: int = 0o644) -> bytes:
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w:gz") as archive:
         for name, content in files.items():
             item = tarfile.TarInfo(name)
+            item.mode = mode
             if name.endswith("/"):
                 item.type = tarfile.DIRTYPE
                 archive.addfile(item)
@@ -430,3 +432,17 @@ def test_a_private_home_folder_stops_the_release(tmp_path, capsys, archive, root
     output = capsys.readouterr().out
     assert "tokenpak/x.py,line=2::public-safety[private-path]" in output
     assert "jroe" not in output
+
+
+@pytest.mark.parametrize("mode", [0o000, 0o200, 0o644])
+@pytest.mark.parametrize("scanner", [leaks, safety])
+def test_permissions_in_the_archive_hide_no_file(tmp_path, capsys, scanner, mode) -> None:
+    # On Linux, Python before 3.14 restores them, also for a folder that nobody can enter.
+    dist = _dist(tmp_path)
+    files = {f"{SOURCE}/": b"", f"{SOURCE}/tokenpak/": b"", f"{SOURCE}/tokenpak/x.py": b"A = 1\n"}
+    (dist / "tokenpak-1.0.0.tar.gz").write_bytes(_source(files, mode))
+    profile = ["--profile", "release"] if scanner is safety else []
+    assert scanner.main(["--dist", str(dist), *profile]) == 0
+    # Two files of the wheel and the one of the source archive.
+    output = capsys.readouterr().out
+    assert "scanned 3 " in output and "Not scanned" not in output
