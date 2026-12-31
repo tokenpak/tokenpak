@@ -400,6 +400,33 @@ def test_a_number_that_stays_the_same_keeps_the_older_cache_markers(
     )
 
 
+@pytest.mark.parametrize(
+    "system,question,tools",
+    [
+        (r"\ud800", "hi", ""),
+        ("stable context", r"hi \udfff", ""),
+        (r"\udc00\ud83d", "hi", ""),
+        ("stable context", "hi", r'"tools":[{"name":"a","description":"\ud800"}],'),
+    ],
+)
+def test_text_without_a_utf8_form_goes_on_without_cache_markers(
+    recording_proxy, settings, monkeypatch, capsys, system, question, tools
+):
+    """Half of a surrogate pair. What the compression saved stays, and nothing counts as a fault."""
+    from tokenpak.proxy import degradation
+
+    monkeypatch.setattr(degradation, "_tracker", degradation.DegradationTracker())
+    sent = (
+        '{"model":"claude-sonnet-4-5","max_tokens":10,"system":"%s",%s'
+        '"messages":[{"role":"user","content":"%s"}]}' % (system, tools, question)
+    ).encode()
+    recording_proxy.request_hook = lambda body, model, trace: (body.replace(b"  ", b""), 5, 9, 0)
+    original = sent.replace(b'"max_tokens"', b'  "max_tokens"')
+    _proxy_roundtrip(recording_proxy, ANTHROPIC, original, sent, (Transform.CAPSULE,))
+    assert "Compression failed" not in capsys.readouterr().out
+    assert not degradation.get_degradation_tracker().is_degraded()
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_standalone_hooks_honor_the_same_profile(settings, monkeypatch, enabled):
     from tokenpak.proxy import capsule_integration

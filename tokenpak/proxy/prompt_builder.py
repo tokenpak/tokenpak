@@ -270,9 +270,9 @@ def apply_deterministic_cache_breakpoints(
 
     Conflict-safe rule: if the caller's request already
     contains any ``cache_control`` marker anywhere in the payload (or has
-    ambiguous duplicate JSON object keys, or a number that JSON output would
-    write in another way), return *body_bytes* unchanged without injecting or
-    mutating markers.
+    ambiguous duplicate JSON object keys, a number that JSON output would
+    write in another way, or text that UTF-8 cannot write), return *body_bytes*
+    unchanged without injecting or mutating markers.
     """
     try:
         data = json.loads(
@@ -414,7 +414,10 @@ def apply_deterministic_cache_breakpoints(
                 if content_index is not None:
                     data["messages"][_loc[1]]["content"][content_index].pop("cache_control", None)
 
-    return json.dumps(data, ensure_ascii=False).encode("utf-8")
+    try:
+        return json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:  # Half of a surrogate pair, such as \ud800, has no UTF-8 form.
+        return body_bytes
 
 
 def inject_with_cache_boundary(
