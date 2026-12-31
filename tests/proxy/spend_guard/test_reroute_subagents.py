@@ -228,7 +228,7 @@ def test_a_large_lead_does_not_count_for_a_new_sub_agent(
 def test_the_history_of_the_session_still_counts_for_the_lead(client, kind):
     c = client(kind)
     _lead_row(c)
-    response = c.ask(LEAD, "Next step")
+    response = c.ask(LEAD, "Next step", large="ledger")
     assert _error(response)["cache_state"] == "expired" and c.sent == []
 
 

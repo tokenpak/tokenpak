@@ -75,6 +75,7 @@ def history_select(available: set[str], *, reroute: bool = False) -> str:
             "cache_read_tokens",
             "cache_creation_tokens",
             "ttl_attribution",
+            "is_subagent",
         )
         if reroute
         else ("status_code", "ttfb_ms", "latency_ms", "stream_duration_ms", *USAGE_COLUMNS)

@@ -231,8 +231,8 @@ def test_a_question_without_the_messages_keeps_the_handoff_of_the_session(live, 
 
 def test_a_live_request_always_replaces_the_handoff_of_its_session(live):
     path = live(LONG)
-    log("mine", read=0, new=150_000)
-    assert live([{"role": "user", "content": "A new task about docs/b.md"}]) == path
+    new = {"role": "user", "content": "Switch gears to a new task about docs/b.md"}
+    assert live([*LONG[:-1], new]) == path
     assert "docs/b.md" in path.read_text(encoding="utf-8")
 
 
@@ -370,8 +370,7 @@ def test_a_folder_that_cannot_be_read_does_not_stop_the_pause(recording_proxy, m
         )
     monkeypatch.setenv("TOKENPAK_REROUTE_MODE", "enforce")
     monkeypatch.setenv("TOKENPAK_REROUTE_WRITE_HANDOFF", write)
-    log("mine", read=0, new=150_000)
-    body = {"model": LARGE["model"], "max_tokens": 5, "messages": LARGE["messages"]}
+    body = {"model": LARGE["model"], "max_tokens": 5, "messages": LONG}
     headers = {"x-api-key": "k", "X-Claude-Code-Session-Id": "mine"}
     answer = recording_proxy.send("POST", "https://api.anthropic.com/v1/messages", body, headers)
     assert answer.status == 402 and recording_proxy.received == []

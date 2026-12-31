@@ -16,7 +16,7 @@ from tokenpak.cli.exit_codes import EXIT_FAILURE
 from tokenpak.proxy import monitor
 
 #: How many columns an older version did not know.
-VERSIONS = {"today": 0, "1.36": 2, "older": 8}
+VERSIONS = {"today": 0, "1.40": 1, "1.36": 3, "older": 9}
 
 
 def ledger(path, version, models):

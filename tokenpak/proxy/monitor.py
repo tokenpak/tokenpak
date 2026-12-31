@@ -200,6 +200,7 @@ _REQUEST_INSERT_COLUMNS = (
     "guard_token_usage_complete",
     "proxy_overhead_ms",
     "proxy_compressed_tokens",
+    "is_subagent",
 )
 
 
@@ -754,6 +755,11 @@ _REQUEST_MIGRATIONS: tuple[tuple[str, str], ...] = (
         "proxy_compressed_tokens",
         "ALTER TABLE requests ADD COLUMN proxy_compressed_tokens INTEGER DEFAULT NULL",
     ),
+    (
+        # 1: a sub-agent sent it. 0: the main conversation. NULL: not known, as in older rows.
+        "is_subagent",
+        "ALTER TABLE requests ADD COLUMN is_subagent INTEGER DEFAULT NULL",
+    ),
 )
 
 
@@ -1085,6 +1091,7 @@ class Monitor:
         guard_token_usage_complete: bool = False,
         proxy_overhead_ms: int | None = None,
         proxy_compressed_tokens: int | None = None,
+        is_subagent: int | None = None,
     ) -> None:
         if type(guard_token_usage_complete) is not bool:
             raise ValueError("guard_token_usage_complete must be a boolean")
@@ -1112,7 +1119,8 @@ class Monitor:
         # (``_resolve_session_id``). Empty string when no session header was
         # present. NOTE: Claude Code spawned subagents reuse the parent
         # session id verbatim, so this attributes to a session but does not
-        # separate subagent traffic from main — see findings 2026-05-30.
+        # separate subagent traffic from main. ``is_subagent`` does, for a
+        # client that marks it (``_resolve_subagent_mark``).
         # P0-06 (A6): ``user_id`` is the SHA-256 hex of the proxy auth bearer
         # token populated by ``_ProxyHandler._enforce_proxy_auth``. Defaults to
         # "" for localhost / pre-A6 callers. The raw token MUST never be passed
@@ -1175,6 +1183,7 @@ class Monitor:
             int(guard_token_usage_complete),
             proxy_overhead_ms,
             proxy_compressed_tokens,
+            is_subagent,
         )
         _queued = False
         try:

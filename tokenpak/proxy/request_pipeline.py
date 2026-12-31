@@ -22,6 +22,7 @@ __all__ = (
 
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -755,6 +756,41 @@ def _resolve_agent_id(headers: object) -> str:
     except Exception:
         pass
     return ""
+
+
+#: The first Claude Code that names the sub-agent in a request. An earlier one sends the
+#: requests of a sub-agent as if they were of the main conversation.
+_CLAUDE_CODE_MARKS_SINCE = (2, 1, 139)
+_CLAUDE_CODE_AGENT = re.compile(r"claude-cli/(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?!\d)")
+
+
+def _resolve_subagent_mark(headers: Mapping[str, str]) -> int | None:
+    """``requests.is_subagent``: 1 for a sub-agent, 0 for the main conversation, else None.
+
+    TokenPakGuard decides what a sub-agent is. Without its marker, a request is of the main
+    conversation only if the client is known to mark the others: Claude Code from the
+    version above, and Codex in the thread that has the ID of the session. No text of the
+    request counts.
+    """
+    from tokenpak.proxy.tokenpak_guard.approvals import thread_of
+    from tokenpak.proxy.tokenpak_guard.orchestrator import _subagent
+
+    try:
+        if _subagent(dict(headers)):
+            return 1
+        named = {name.lower(): value for name, value in headers.items()}
+        # An empty name, or a kind of agent that the guard does not know.
+        if "x-claude-code-agent-id" in named or "x-openai-subagent" in named:
+            return None
+        if named.get("x-claude-code-session-id"):
+            client = _CLAUDE_CODE_AGENT.match(named.get("user-agent", ""))
+            if client is None or tuple(map(int, client.groups())) < _CLAUDE_CODE_MARKS_SINCE:
+                return None
+            return 0
+        session = named.get("session-id")
+        return 0 if session and thread_of(headers) == session else None
+    except Exception:
+        return None  # The row matters more than its mark.
 
 
 def _resolve_cycle_id(headers: object) -> str:

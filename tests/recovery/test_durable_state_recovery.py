@@ -399,7 +399,10 @@ ADDED = {
     "pending_requests": {
         "held_route": ("TEXT", True, "''", 0),
         "expired_question": ("TEXT", False, None, 0),
-    }
+    },
+    "requests": {
+        "is_subagent": ("INTEGER", False, "NULL", 0),
+    },
 }
 
 

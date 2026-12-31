@@ -183,6 +183,18 @@ A confirmed handoff stays in `transfers` in the folder of the checked handoffs u
 
 A cached prefix expires a certain time after its last use. Reroute takes the lifetime from the cache markers of the request, or else from the last cache write that the provider reported in this session. `tokenpak reroute status` has no request, so it uses only the report.
 
+The forecast for a request of the main conversation takes its size and model from the request itself. The history of the session counts only if the provider keeps it (`previous_response_id`, `conversation` or an `item_reference` in the input), or for a question without earlier messages. For the state of the cache, TokenPak uses the latest request of the same model in the session, whatever its size.
+
+The usage database keeps the sub-agents and the main conversation under one session. The column `is_subagent` says who sent a request:
+
+| Value | Sender |
+|-------|--------|
+| `1` | A sub-agent, as TokenPakGuard recognizes it from the headers |
+| `0` | The main conversation of Claude Code 2.1.139 or later, or of Codex |
+| empty | Not known: another client, an earlier Claude Code, or a request from before this column |
+
+A request with `1` counts for the size, idle time and cache of a session only if the session has no other request. This is also true for `tokenpak reroute status`, `tokenpak reroute check --session` and the [session economics](REST_API.md#session-economics). The totals of tokens and cost count each request. A sub-agent without the mark, from before this column or of a client that does not name its sub-agents, can still hide that the cache of the main conversation has expired.
+
 | Cache | Expires after | Price of a write |
 |-------|---------------|------------------|
 | Claude, default | 5 minutes | 1.25 × input |
@@ -222,7 +234,7 @@ Optional fields:
 | `session_id` | The session that the ledger looks up: at most 256 printable characters, another value gives HTTP 400. A header that names a session, such as `X-TokenPak-Session`, wins |
 | `horizon_turns`, `drift`, `history_tokens`, `system_tokens` | Numbers that replace the ones TokenPak finds |
 
-If you send both names of a field, the first one counts, unless it is `null`. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request replaces it, unless that request shows no task and the saved handoff of this session already holds a task or candidate requests.
+If you send both names of a field, the first one counts, unless it is `null`. A request from a web page, or from a program with the `User-Agent` of a browser, gets an answer, but TokenPak writes no file for it. The headers that mark a [sub-agent](#sub-agents-in-enforce-mode) count here too: the answer then comes from the question alone, and TokenPak writes no file for it. The companion tool and the SDK send no such header. A question about a session that has only one message does not replace the Handoff Pak that a live request of this session wrote. A live request replaces it, unless that request shows no task and the saved handoff of this session already holds a task or candidate requests.
 
 ### Credentials in a handoff
 
@@ -274,7 +286,7 @@ With `reroute.mode: enforce`, a sub-agent can be paused too, and nobody can answ
 
 - Text of an agent is no decision of yours. `[TPK: reroute=skip]`, `[TPK: allow=...]` and `[TPK: bypass]` in a request of a sub-agent do not skip the pause.
 - The HTTP `402` for a sub-agent has `retryable: false` and `bypass_directive: null`. The lead agent sees its text. It says what works: start a new sub-agent with a short summary (the `seed_prompt`) or with a smaller task. To start the same task again unchanged does not help.
-- The forecast for a sub-agent takes its size, model and cache state only from its own request, in each mode. The expected length of an answer comes from the recent requests of all sessions with the same model. Without any, it is 500 tokens, or the output limit of the request if that is lower. The usage database keeps the sub-agents and the main conversation under one session, so a large main conversation does not count for a new sub-agent. For the same reason TokenPak cannot see that the cache of a sub-agent has expired. A request with cache markers counts as warm, also on its first turn. If the provider caches without markers, a request with an earlier turn counts as warm. Each other request counts as cold.
+- The forecast for a sub-agent takes its size, model and cache state only from its own request, in each mode. The expected length of an answer comes from the recent requests of all sessions with the same model. Without any, it is 500 tokens, or the output limit of the request if that is lower. The usage database does not say which sub-agent sent a request, so the session does not count for a sub-agent. For the same reason TokenPak cannot see that the cache of a sub-agent has expired. A request with cache markers counts as warm, also on its first turn. If the provider caches without markers, a request with an earlier turn counts as warm. Each other request counts as cold.
 - To let sub-agents go on, set `reroute.subagents: advise`. Their requests are then sent as with `mode: advise`, with the headers and the saved handoff, and the recommendation is only recorded. The main conversation is still paused. The setting changes nothing in the modes `advise` and `off`.
 - Each pause of a sub-agent is a `reroute_pause` row in the [audit log](tokenpak-guard.md#monitoring--audit) of TokenPakGuard, and each request that `reroute.subagents: advise` let go in place of a pause is a `reroute_advice` row. Codex repeats a paused request some times, and each repeat has its own row. The record is best effort: if the row cannot be written, the answer to the request stays the same.
 - A request without one of these headers, with an empty `X-Claude-Code-Agent-Id`, or with another value of the Codex header counts as the main conversation.

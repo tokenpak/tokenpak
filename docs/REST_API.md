@@ -198,6 +198,12 @@ missing counters are never treated as zero. These are partial measurements
 when coverage is incomplete, not full-session totals or inputs to burn,
 runway, or calibration. Older v1 consumers may ignore this object.
 
+A session can have sub-agents. `state` and the limits for one request in
+`runway` describe the main conversation: a request that the ledger marks as one
+of a sub-agent does not count there, unless the session has no other. The totals
+and the caps on the spend count each request. See
+[Cache lifetimes](reroute.md#cache-lifetimes) for the mark.
+
 The proxy computes two of these requests at a time. Another one gets HTTP 503
 with the type `session_economics_busy` and `Retry-After`. Keep the last value
 and ask again later. A request body that takes longer than 5 seconds gets HTTP

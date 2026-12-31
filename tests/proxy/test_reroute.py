@@ -937,22 +937,22 @@ def test_proxy_enforce_skip_directive_bypasses_responses_and_chat(
             assert "[TIP:" not in json.dumps(sent)
             assert "write a haiku" in json.dumps(sent)
 
-        # Responses string input: the history comes from the expired session row.
-        status, resp, raw = send(
-            "/v1/responses", {"model": "gpt-4o", "input": "Next step"}, "sess-resp-live"
-        )
+        # Responses string input, with the history at the provider: it comes from the
+        # expired session row.
+        kept = {"model": "gpt-4o", "previous_response_id": "resp_1"}
+        status, resp, raw = send("/v1/responses", {**kept, "input": "Next step"}, "sess-resp-live")
         assert status == HTTP_REROUTE, raw[:300]
         assert resp.getheader("X-TokenPak-Reroute-Cache-State") == "expired"
         assert len(received) == 2
         status, resp, raw = send(
             "/v1/responses",
-            {"model": "gpt-4o", "input": "[TIP: reroute=skip] Next step"},
+            {**kept, "input": "[TIP: reroute=skip] Next step"},
             "sess-resp-live",
         )
         assert status == 200, raw[:300]
         assert resp.getheader("X-TokenPak-Reroute") == "reroute"
         assert resp.getheader("X-TokenPak-Reroute-Bypassed") == "true"
-        assert received[-1] == ("/v1/responses", {"model": "gpt-4o", "input": "Next step"})
+        assert received[-1] == ("/v1/responses", {**kept, "input": "Next step"})
     finally:
         server.stop()
         upstream.shutdown()

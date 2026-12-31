@@ -144,6 +144,9 @@ paths:
         unavailable rather than being coerced to zero. **No upstream API call
         is made.**
 
+        `state` describes the main conversation of the session. The totals
+        also count the requests of its sub-agents.
+
         Supply a stable session id in `X-Claude-Code-Session-Id` or in the
         request body. If both are supplied, they must match.
       tags: [passthrough]

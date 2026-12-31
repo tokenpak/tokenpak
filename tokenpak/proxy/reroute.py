@@ -780,6 +780,23 @@ def _decompose(
     return counts["system"], counts["history"], counts["current"], markers, marked
 
 
+def _provider_keeps_history(body: Mapping[str, Any]) -> bool:
+    """Whether earlier messages are at the provider, so that the request does not show their size.
+
+    The item that a Responses request refers to can also come without a type. A compaction item
+    is different: it brings its content. The row before it has the size that the compaction
+    removed. A stored prompt or a cached document is no conversation.
+    """
+    return bool(body.get("previous_response_id") or body.get("conversation")) or any(
+        isinstance(item, Mapping)
+        and (
+            item.get("type") == "item_reference"
+            or (item.get("type") is None and bool(item.get("id")) and "role" not in item)
+        )
+        for item in request_messages(body)
+    )
+
+
 def decompose_request_tokens(
     body: Mapping[str, Any], *, count: Optional[Callable[[str], int]] = None
 ) -> tuple[int, int, int, bool]:
@@ -869,6 +886,9 @@ def _read_session_cache_context(
     Returns ``(inferred_cache_state, seconds_since_last_turn, last_input_tokens,
     last_model, observed_cache_lifetime)``. Every model has its own cache, and a
     request that used none (a title, a short prompt) says nothing about it.
+
+    The rows of sub-agents have the same session. One with their mark does not count, unless
+    the session has no other.
     """
     nothing = None, None, None, None, None
     if not db_path or not session_id:
@@ -892,11 +912,14 @@ def _read_session_cache_context(
         conn.row_factory = sqlite3.Row
         now = now_epoch if now_epoch is not None else time.time()
 
+        lead = " AND is_subagent IS NOT 1" if "is_subagent" in cols else ""
+
         def latest(condition: str, *values: str) -> Optional[sqlite3.Row]:
             row: Optional[sqlite3.Row] = conn.execute(
                 _history_select(cols, reroute=True)
                 + " WHERE session_id = ?"
                 + _answered(cols)
+                + lead
                 + condition
                 + " ORDER BY id DESC LIMIT 1",
                 (session_id, *values),
@@ -910,6 +933,9 @@ def _read_session_cache_context(
             return max(0.0, now - epoch) if epoch is not None else None
 
         row = latest("")
+        if row is None and lead:
+            lead = ""  # Each row is of a sub-agent.
+            row = latest("")
         if row is None:
             return nothing
         last_in = (_count(row["input_tokens"]) or 0) if "input_tokens" in cols else None
@@ -1349,6 +1375,8 @@ def evaluate_reroute(
     if (
         hist_tok == 0
         and history_tokens_override is None
+        # Else a live request has its whole history: the size of another row is not its size.
+        and (not live_request or _provider_keeps_history(body))
         and db_last_in
         and db_last_in > sys_tok + cur_tok
     ):
@@ -1558,7 +1586,12 @@ def evaluate_reroute(
 
 
 def _evaluate_subagent(
-    body: Mapping[str, Any], *, session_id: str, config: RerouteConfig, **kwargs: Any
+    body: Mapping[str, Any],
+    *,
+    session_id: str,
+    config: RerouteConfig,
+    cache_state_override: Optional[CacheWarmth] = None,
+    **kwargs: Any,
 ) -> RerouteDecision:
     """``evaluate_reroute`` for a request of a sub-agent, from what the request itself has.
 
@@ -1581,7 +1614,7 @@ def _evaluate_subagent(
         body,
         session_id="",  # Without a session, no row of one is read.
         config=config,
-        cache_state_override="warm" if answered and automatic else None,
+        cache_state_override=cache_state_override or ("warm" if answered and automatic else None),
         **kwargs,
     )
     return replace(decision, session_id=session_id)
@@ -1795,9 +1828,11 @@ def scan_recent_reroute_opportunities(
 
         # Each session's estimate needs only its first input size, last observation,
         # turn count and the last use of each model's cache. Stream through the
-        # ordered history.
+        # ordered history. The rows of sub-agents count only in a session without others.
         by_sess: dict[str, tuple[int, sqlite3.Row, int]] = {}
         caches: dict[tuple[str, str], tuple[sqlite3.Row, Optional[str]]] = {}
+        lead = by_sess, caches
+        agents: tuple[dict[str, Any], dict[tuple[str, str], Any]] = {}, {}
         for r in rows:
             if cutoff_utc:
                 raw_ts = str(r["timestamp"] or "").strip()
@@ -1810,6 +1845,7 @@ def scan_recent_reroute_opportunities(
             sid = r["session_id"]
             if not isinstance(sid, str) or not sid.strip():
                 continue
+            by_sess, caches = agents if "is_subagent" in cols and r["is_subagent"] == 1 else lead
             previous = by_sess.get(sid)
             first = previous[0] if previous else int(r["input_tokens"] or 0)
             by_sess[sid] = (first, r, previous[2] + 1 if previous else 1)
@@ -1824,6 +1860,20 @@ def scan_recent_reroute_opportunities(
                 if lifetime not in _CACHE_LIFETIMES:
                     lifetime = caches[key][1] if key in caches else None
                 caches[key] = r, lifetime
+
+        by_sess, caches = lead
+        # The main conversation can have its requests before the window.
+        others = (
+            f"SELECT 1 FROM requests{where}"  # nosec B608 - fixed conditions
+            "AND is_subagent IS NOT 1 AND session_id = ?"
+        )
+        only = {
+            sid
+            for sid in agents[0].keys() - by_sess.keys()
+            if conn.execute(others, (sid,)).fetchone() is None
+        }
+        caches.update((key, value) for key, value in agents[1].items() if key[0] in only)
+        by_sess.update((sid, value) for sid, value in agents[0].items() if sid in only)
 
         sess_rows: list[dict[str, Any]] = []
         total_saveable = 0.0

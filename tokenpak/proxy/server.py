@@ -3090,6 +3090,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _resolve_agent_id,
             _resolve_cycle_id,
             _resolve_session_id,
+            _resolve_subagent_mark,
         )
         from .tokenpak_guard.estimator import estimate
 
@@ -3145,6 +3146,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     started_at=datetime.fromtimestamp(started_at, tz=timezone.utc).isoformat(),
                     admission_ticket=accounting.admission_ticket,
                     reservation_ref=accounting.ref,
+                    is_subagent=_resolve_subagent_mark(self._headers_for_hold()),
                 )
         except Exception:
             # The client has its answer. The holds then wait for their time limit.
@@ -6890,14 +6892,19 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     from tokenpak.proxy.request_pipeline import (
                         _resolve_session_id as _rsi_mon,
                     )
+                    from tokenpak.proxy.request_pipeline import (
+                        _resolve_subagent_mark as _rsm_mon,
+                    )
 
                     _mon_session_id = _rsi_mon(self.headers, "")
                     _mon_agent_id = _rai_mon(self.headers)
                     _mon_cycle_id = _rci_mon(self.headers)
+                    _mon_subagent = _rsm_mon(self._headers_for_hold())
                 except Exception:
                     _mon_session_id = ""
                     _mon_agent_id = ""
                     _mon_cycle_id = ""
+                    _mon_subagent = None
                 # Honest platform-origin attribution (Path C): non-empty ONLY when
                 # the origin is genuinely known (a recognized active-session file
                 # or platform User-Agent). '' sentinel otherwise — never
@@ -7019,6 +7026,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 _provider_usage,
                                 response_complete=_guard_response_complete,
                             ),
+                            is_subagent=_mon_subagent,
                         )
                     except Exception:
                         pass  # DB errors must never break the request
@@ -7054,6 +7062,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     ps._record_execution_receipt(_exec_receipt)
                     if (
                         _mon_session_id
+                        # The status line shows the cache of the main conversation.
+                        and _mon_subagent != 1
                         and _resp_ok
                         and os.environ.get("TOKENPAK_COMPANION_SESSION_DIR", "").strip()
                     ):
@@ -7783,6 +7793,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         from tokenpak.proxy._request_text import has_request_content
         from tokenpak.proxy.request_pipeline import _resolve_session_id
         from tokenpak.proxy.reroute import (
+            _evaluate_subagent,
             checked_decision,
             evaluate_reroute,
             load_reroute_config,
@@ -7851,7 +7862,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             cache_override = _given("cache_state", "cache_warmth")
             if cache_override not in ("warm", "expired", "cold"):
                 cache_override = None
-            decision = evaluate_reroute(
+            agent = self._reroute_subagent()
+            decision = (_evaluate_subagent if agent else evaluate_reroute)(
                 payload,
                 db_path=MONITOR_DB,
                 session_id=session_id,
@@ -7861,12 +7873,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 drift_override=numbers["drift"],
                 history_tokens_override=numbers["history_tokens"],
                 system_tokens_override=numbers["system_tokens"],
-                include_handoff=include_handoff,
+                include_handoff=include_handoff and not agent,
                 request_text=request_text,
             )
-            if not include_handoff:
+            if agent or not include_handoff:
+                # A question of a sub-agent writes no file: the one of the session stays.
                 decision = checked_decision(
-                    decision, payload, build=False, request_text=request_text
+                    decision,
+                    payload,
+                    build=include_handoff and decision.action != "continue",
+                    request_text=request_text,
                 )
             result = decision.to_dict()
             pak_dict = result.get("tip_handoff_pak")
