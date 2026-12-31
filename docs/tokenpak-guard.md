@@ -430,6 +430,11 @@ Once the checks pass, the proxy sends the **held** request, not your answer. The
 proxy prepared it for the provider, with the same changes as each other request. For example, with an older
 configuration the proxy can sort the tools. After your approval, the proxy changes nothing more in it.
 
+While a request is held, you can also send `[TPK: max=$5]` alone, without other words. Then each approval sends
+the held request only within that limit. Of several limits the lowest counts. If the request is above it, nothing
+is sent and the request stays held. For a higher limit, reply `no` and send the request again. After
+`[TPK: estimate]` alone, a `yes` sends nothing. Reply `[TPK: allow=once]` to send the held request.
+
 ### Programmatic (`[TPK: ...]` directive)
 
 Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the first user-text segment (after optional whitespace). The directive is parsed, applied, and **stripped** before forwarding — the model never sees it.

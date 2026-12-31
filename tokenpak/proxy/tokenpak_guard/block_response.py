@@ -47,6 +47,7 @@ from .contracts import PendingRequest, PreflightDecision, RiskEstimate
 from .session_state import LEDGER_ADVICE
 
 if TYPE_CHECKING:
+    from .contracts import TIPDirective
     from .rolling_caps import CapBreach
 
 # Stable error.type strings — agents key on these. Single source of truth.
@@ -178,8 +179,12 @@ def block(
     pending: PendingRequest | None = None,
     *,
     prior_count: int | None = None,
+    limits: TIPDirective | None = None,
 ) -> bytes:
-    """Describe a block, offering approval only when it can release the request."""
+    """Describe a block, offering approval only when it can release the request.
+
+    ``limits`` are those that the user set since the question, when they stop the approval.
+    """
     risk = decision.risk
     message = (
         "TokenPakGuard blocked this request before provider send.\n"
@@ -222,12 +227,23 @@ def block(
             )
             + ". Review this new estimate and reply yes to approve this request."
         )
+    if limits is not None:
+        caps = [f"max=${limits.max_cost_usd:g}"] if limits.max_cost_usd is not None else []
+        if limits.max_tokens is not None:
+            caps.append(f"max={limits.max_tokens}_tokens")
+        message = (
+            "TokenPakGuard did not send the held request, because it is not within the limit "
+            f"that you set: {' '.join(caps)}.\n"
+            "Reply 'no' to cancel it.\n"
+            "To use another limit, cancel it first. Then send the request again."
+        )
     if decision.reason == "tip_dollar_limit_unavailable":
         message += (
             "\nThe directive has a limit in dollars, and this setup counts only tokens"
-            " (accounting_basis: provider_tokens). Use max=Nk_tokens for a limit. A 'yes' sends"
-            " the request without one."
+            " (accounting_basis: provider_tokens). Use max=Nk_tokens for a limit."
         )
+        if limits is None:
+            message += " A 'yes' sends the request without one."
     payload = {
         "error": {
             "type": ERR_BLOCKED,
@@ -249,6 +265,8 @@ def block(
             else "operator_action_required",
         }
     }
+    if limits is not None:
+        payload["error"]["approval_prompt"] = None  # A "yes" does not send it.
     _describe_input(payload["error"], risk, prior_count, decision)
     _explain.describe(payload["error"], decision, state, measured=prior_count, hold=stored)
     return _json_output.dumps(payload).encode()
@@ -508,14 +526,25 @@ def reprompt(pending: PendingRequest, *, not_approved: bool = False) -> bytes:
     return _json_output.dumps(payload).encode()
 
 
-def estimate_only(risk: RiskEstimate, *, prior_count: int | None = None) -> bytes:
-    """[TPK: estimate=on] — return the risk estimate without forwarding."""
+def estimate_only(
+    risk: RiskEstimate, *, prior_count: int | None = None, held: bool = False
+) -> bytes:
+    """[TPK: estimate=on] — return the risk estimate without forwarding.
+
+    With ``held`` the estimate also stops a later "yes" to an open hold.
+    """
     payload = {
         "spend_guard": {
             "type": INFO_ESTIMATE,
             "message": (
                 f"TokenPakGuard estimate: {risk.projected_input_tokens:,} input tokens, "
                 f"${risk.projected_cost_usd:.4f} projected cost. Nothing was sent."
+                + (
+                    "\nAfter an estimate, a 'yes' does not send the held request.\n"
+                    "Reply '[TPK: allow=once]' to send it once."
+                    if held
+                    else ""
+                )
             ),
             "estimate": {k: v for k, v in asdict(risk).items() if not k.startswith("_")},
         }

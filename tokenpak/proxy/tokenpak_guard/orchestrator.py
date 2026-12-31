@@ -54,10 +54,12 @@ from tokenpak.proxy.safe_log import log_safely
 
 from . import _explain
 from ._transition import (
+    Turn,
     as_typed,
     limits_of,
     newest_item,
     newest_stop,
+    published_turns,
     read_turn,
     stricter,
     strip_turn,
@@ -353,6 +355,8 @@ class InboundGuardContext:
     deferred_cancel: bool = False
     #: Ceilings of the other directives in the turn. They stay when an approval is used.
     limits: Optional[TIPDirective] = None
+    #: What the user typed since the question of the hold. It only restricts. See ``_since``.
+    since: Optional[TIPDirective] = None
     #: Position in the last message of the text behind an earlier question, or 0.
     history: int = 0
     question_key: str = ""
@@ -394,6 +398,7 @@ class _Reply:
     resent: bool  # The body is the question of the hold itself.
     tip: Optional[TIPDirective]
     limits: Optional[TIPDirective]
+    since: Optional[TIPDirective]  # The limits and the estimate behind the question of the hold.
     stripped: bytes
     reply_at: int
     intent: Intent
@@ -684,11 +689,27 @@ def _inbound_hold(
         uncertain = uncertain or _unnamed_reply(store, session_id, headers)
     if hold is not None and hold.created_at > seen_at and (approves or cancels):
         uncertain = True  # Another request opened it after this reply arrived.
+    since = None
+    if (
+        hold is not None
+        and hold.created_at <= seen_at
+        and turn.newest
+        and not (resent or uncertain or cancels)
+        and not _asked_elsewhere(hold, asked_by, question_key)
+    ):
+        since = _since(approvals, hold, body, turn, count, asked_to, reply_at)
+        if approves:
+            since = with_limits(since, approvals.limits_of_hold(hold))
+            if tip is not None and (tip.allow_scope or tip.bypass):
+                since = limits_of(since)  # It is newer than an estimate.
+            elif since is not None and since.estimate_only:
+                tip, approves = with_limits(tip, since, framed=True), False
     return _Reply(
         hold=hold,
         resent=resent,
         tip=tip,
         limits=limits,
+        since=since,
         stripped=stripped,
         reply_at=tip_at,
         intent=intent,
@@ -701,6 +722,37 @@ def _inbound_hold(
         uncertain=uncertain,
         not_approved=turn.newest and any(part.not_approved for part in newer),
     )
+
+
+def _since(
+    approvals: ContextApprovals,
+    hold: PendingRequest,
+    body: bytes,
+    turn: Turn,
+    count: int,
+    asked_to: int,
+    reply_at: int,
+) -> Optional[TIPDirective]:
+    """The limits and the estimate that this turn has alone behind the question of ``hold``.
+
+    A directive alone in its text changes no identity. So the record of the question as the
+    client sent it tells which of them the question itself had at its end. With an approval or
+    other words, a limit was for those only. A ``cancel`` keeps its own meaning.
+    """
+    key = scope_key(hold.session_id, hold.model, hold.raw_request_headers)
+    ends = published_turns(body, turn) if count > asked_to else []
+    records = (f"{hold.pending_id}:{end}" for end in ends[asked_to:count])
+    known = [n for n, one in enumerate(records, asked_to + 1) if approvals.reply_used(key, one)]
+    count = max(known, default=asked_to)
+    parts = turn.parts[count:]
+    if reply_at and not count:  # Only the held body shows where the reply starts.
+        end = parts[-1].message
+        parts = tuple(part for part in parts if part.message == end and part.block >= reply_at)
+    found = None
+    for part in parts:
+        if part.tip is not None and not (part.text or part.tip.cancel or part.approves):
+            found = with_limits(found, limits_of(part.tip, estimate=True))
+    return found
 
 
 def _unscoped(headers: dict[str, str]) -> dict[str, str]:
@@ -1210,6 +1262,7 @@ def _resolve_inbound(
             )
         )
 
+    asks = tip_directive is not None and tip_directive.estimate_only
     context = InboundGuardContext(
         cfg=cfg,
         raw_body=body,
@@ -1229,12 +1282,15 @@ def _resolve_inbound(
         existing_pending_id=hold.pending_id if hold else "",
         deferred_cancel=deferred_cancel,
         limits=reply.limits,
+        since=reply.since if reply.approves or asks else None,
         history=reply.history,
         question_key=reply.question_key,
         seen_at=seen_at,
     )
     if hold is None:
         return InboundGuardResult(context=context)
+    if reply.since is not None and context.since is None and hold.expires_at > time.time():
+        approvals.limit_hold(hold.pending_id, reply.since)
 
     # A hold is in scope: approve it, cancel it, ask again or go on without it.
     def wait(same_question: bool = False) -> InboundGuardResult:
@@ -1978,6 +2034,7 @@ def _admit_final(
             earlier_hold_expired = True
             approvals.remember_reply(approval_key, late_reply_hash)
             tip_directive = with_limits(limits_of(tip_directive), ctx.limits)
+    tip_directive = with_limits(tip_directive, ctx.since, framed=True)
 
     # ── Rolling/cumulative caps (2026-05-15 post-incident P0).
     # Records the session→agent mapping for future per-agent lookups,
@@ -2096,19 +2153,22 @@ def _admit_final(
             and decision.decision != "hard_block"
         ):
             _cancel_admission()  # nothing forwards, nothing spends
+            holds = ctx.since is not None and ctx.since.estimate_only
             _audit(
                 cfg,
                 "estimate",
                 session_id,
                 decision_str="estimate",
                 reason="tip_estimate_only",
+                # A later "yes" to this hold sends nothing. See ``limits_of_hold``.
+                pending_id=ctx.existing_pending_id if holds else "",
                 tip=tip_directive,
                 projected_cost=est.projected_cost_usd,
                 projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
             )
             return GuardOutcome(
                 kind="estimate",
-                response_body=build_estimate(est, prior_count=prior_count),
+                response_body=build_estimate(est, prior_count=prior_count, held=holds),
                 http_status=200,
                 decision=decision,
                 audit_event="estimate",
@@ -2330,7 +2390,12 @@ def _admit_final(
         if scope_replay is not None:
             # An approval outside this band's scope leaves the original hold
             # available for a one-request approval, without adding another row.
-            return _held_response(scope_replay)
+            held = _held_response(scope_replay)
+            if ctx.since is not None and decision.threshold_hit == "tip_ceiling":
+                held.response_body = build_block(
+                    decision, scope_replay, prior_count=prior_count, limits=tip_directive
+                )
+            return held
         if ctx.unanswered is not None:
             # A late yes to the first question must not meet a hold that the user never saw.
             return _held_response(ctx.unanswered)
