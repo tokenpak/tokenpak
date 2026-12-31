@@ -267,6 +267,7 @@ def test_only_a_proven_type_checking_block_needs_no_run(source, expected):
 
 def measure(monkeypatch, tmp_path, source):
     """Run the source as a package file and keep the report of the coverage tool."""
+    pytest.importorskip("coverage")  # The slim environment does not have it
     module = tmp_path / NAME
     module.parent.mkdir()
     module.write_bytes(source.encode())
@@ -299,14 +300,28 @@ def measure(monkeypatch, tmp_path, source):
         ("try:\n    b()\nexcept OSError:\n    pass\nelse:\n    c()\n", 5),
         ("try:\n    b()\nfinally:\n    c()\n", 3),
         ("if a:\n    b()\nelse:\n    try:\n        c()\n    finally:\n        b()\n", 3),
+        ("if a:\n    b()\nelse:\n    text: str\n    text = c()\n", 3),
+        ("global STATE\nSTATE = c()\n", 1),
+        ("text: str\ntext = c()\n", 1),
     ],
-    ids=["if-else", "for-else", "try-else", "finally", "nested"],
+    ids=["if", "for", "try", "finally", "nested", "declaration", "global", "annotation"],
 )
-def test_a_header_without_a_result_uses_its_body(monkeypatch, tmp_path, body, line, ran):
+def test_code_without_a_result_uses_the_next_result(monkeypatch, tmp_path, body, line, ran):
     body = "".join(f"    {text}\n" for text in body.splitlines())
     source = f"def f(a, b, c):\n{body}" + "f((), bool, bool)\n" * ran
     report = measure(monkeypatch, tmp_path, source)
     assert gates.check_coverage({NAME: {line + 1}}, report) is ran
+
+
+def test_a_changed_docstring_needs_no_run(monkeypatch, tmp_path):
+    report = measure(monkeypatch, tmp_path, 'def f():\n    """Text."""\n    return 1\n')
+    assert gates.check_coverage({NAME: {2}}, report)
+
+
+def test_a_guard_that_coverage_measures_must_run(monkeypatch, tmp_path):
+    source = STANDARD + "def f():\n    if (\n        TYPE_CHECKING\n    ):\n        import a\n"
+    report = measure(monkeypatch, tmp_path, source)
+    assert not gates.check_coverage({NAME: {3, 4, 5, 6}}, report)
 
 
 @pytest.mark.parametrize(
@@ -322,7 +337,6 @@ def test_a_header_without_a_result_uses_its_body(monkeypatch, tmp_path, body, li
 )
 def test_a_real_report_exempts_the_block_and_nothing_else(monkeypatch, tmp_path, tail, line):
     # Use the coverage tool itself. Its own exclusions are what the gate must judge.
-    pytest.importorskip("coverage")
     source = STANDARD + "STATE = []\nif TYPE_CHECKING:\n    from a import B\n"
     if tail.startswith("else"):
         source = source.replace("STATE = []\n", "") + tail
@@ -360,7 +374,6 @@ def test_a_real_report_exempts_the_block_and_nothing_else(monkeypatch, tmp_path,
 )
 def test_every_line_of_a_statement_counts(monkeypatch, tmp_path, source, line, passes):
     # Coverage names a statement by its first line. A change can be on any other line.
-    pytest.importorskip("coverage")
     report = measure(monkeypatch, tmp_path, source)
     assert gates.check_coverage({NAME: {line}}, report) is passes
 
@@ -378,7 +391,6 @@ def test_every_line_of_a_statement_counts(monkeypatch, tmp_path, source, line, p
     ids=["def", "signature", "backslash", "elif", "ellipsis", "own-line"],
 )
 def test_a_body_on_the_line_of_its_header_is_unproven(monkeypatch, tmp_path, source, line, passes):
-    pytest.importorskip("coverage")
     report = measure(monkeypatch, tmp_path, source)
     assert gates.check_coverage({NAME: {line}}, report) is passes
 

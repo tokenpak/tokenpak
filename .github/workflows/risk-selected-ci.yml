@@ -737,7 +737,7 @@ jobs:
               response.end(JSON.stringify({ path: request.url }));
             });
             server.listen(0, "127.0.0.1", async () => {
-              const baseUrl = `http://127.0.0.1:${server.address().port}`;
+              const baseUrl = "http://127.0.0.1:" + server.address().port;
               for (const Client of [sdk.TokenPakControlClient, sdk.TokenPakHttpClient]) {
                 assert.equal((await new Client({ baseUrl }).health()).path, "/health");
               }

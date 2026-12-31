@@ -16,7 +16,6 @@ import sys
 import tempfile
 import tokenize
 from collections import Counter
-from itertools import pairwise
 from pathlib import Path
 from typing import NamedTuple
 
@@ -252,15 +251,20 @@ def check_coverage(changes: Changes, report: Path) -> bool:
             raise ValueError("Git and Python count these lines differently")
         first = first_lines(source)
         lines = lines | {first.get(line, line) for line in lines}
-        # Coverage has no result for some headers, such as else. Use their body.
-        for header, body in pairwise(statements(source)):
-            line = header.lines.start
-            if header.words[-1] == ":" and line in lines - executed - missing - excluded:
-                lines.add(body.lines.start)
+        # Coverage has no result for some code, such as else or global. Use the next
+        # result. Text alone, such as a docstring, does nothing.
+        known = executed | missing | excluded
+        waiting = False
+        for line, words in ((s.lines.start, s.words) for s in statements(source)):
+            if line not in known:
+                waiting |= line in lines and words[0][-1] not in "\"'"
+            elif waiting:
+                lines.add(line)
+                waiting = False
         measured += len(lines & (executed | missing))
         flagged = lines & (missing | excluded | shared_lines(source, first))
         if flagged:
-            flagged -= type_checking_lines(source)
+            flagged -= excluded & type_checking_lines(source)
         for line in sorted(flagged):
             print(f"Uncovered or excluded change at {location(path, line)}")
             passed = False

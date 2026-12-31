@@ -30,14 +30,14 @@ jobs:
           cache: pip
       - name: Check changed tests in a clean slim install
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           python -m venv "$RUNNER_TEMP/slim"
           source "$RUNNER_TEMP/slim/bin/activate"
           python -m pip install --upgrade pip
           pip install -e . pytest pytest-asyncio pytest-benchmark pytest-mock
-          python -I -B scripts/ci/slim_tests.py
+          # The event can retain an older base. Use the first parent of the merge.
+          BASE_SHA="$(git rev-parse HEAD^1)" python -I -B scripts/ci/slim_tests.py
 
   test:
     name: Test (Python ${{ matrix.python-version }})

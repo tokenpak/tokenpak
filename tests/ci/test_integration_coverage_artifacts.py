@@ -55,11 +55,8 @@ def test_matrix_contract_runs_without_repository_pytest_configuration():
     assert job["steps"][4:] == [
         {
             "name": "Replay the fixed corpus and run the parser properties",
-            "env": {
-                "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
-                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-            },
-            "run": 'git worktree add --detach "$RUNNER_TEMP/pr-base" "$BASE_SHA"\n'
+            "env": {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+            "run": 'git worktree add --detach "$RUNNER_TEMP/pr-base" HEAD^1\n'
             'python -I -B "$RUNNER_TEMP/pr-base/scripts/ci/lossless_replay.py" "$RUNNER_TEMP/pr-base" .\n'
             'python -m pip install -r "$RUNNER_TEMP/pr-base/tests/ci/requirements-properties.txt"\n'
             "python -c 'import hypothesis'\n"
@@ -80,7 +77,11 @@ def test_matrix_contract_runs_without_repository_pytest_configuration():
         },
         {
             "name": "Require strict typing on changes and no new diagnostics",
+            "env": {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"},
             "run": "python -m pip install mypy==2.5.0\n"
+            'printf \'{"pull_request":{"base":{"sha":"%s"},"head":{"sha":"%s"}}}\' '
+            '"$(git rev-parse HEAD^1)" "$HEAD_SHA" > "$RUNNER_TEMP/event.json"\n'
+            'GITHUB_EVENT_PATH="$RUNNER_TEMP/event.json" '
             'python -I -B "$RUNNER_TEMP/pr-base/scripts/ci/patch_checks.py" types\n',
         },
     ]

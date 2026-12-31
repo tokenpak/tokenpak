@@ -96,8 +96,11 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
     assert patch == {
         "name": "Require coverage of every changed executable package line",
         "if": "github.event_name == 'pull_request'",
-        "env": {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"},
-        "run": 'git show "$BASE_SHA:scripts/ci/patch_checks.py" > "$RUNNER_TEMP/patch_checks.py"\n'
+        "env": {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"},
+        "run": 'git show HEAD^1:scripts/ci/patch_checks.py > "$RUNNER_TEMP/patch_checks.py"\n'
+        'printf \'{"pull_request":{"base":{"sha":"%s"},"head":{"sha":"%s"}}}\' '
+        '"$(git rev-parse HEAD^1)" "$HEAD_SHA" > "$RUNNER_TEMP/event.json"\n'
+        'GITHUB_EVENT_PATH="$RUNNER_TEMP/event.json" '
         'python -I -B "$RUNNER_TEMP/patch_checks.py" coverage\n',
     }
     assert codecov == {

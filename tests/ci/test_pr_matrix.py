@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -12,9 +15,12 @@ import yaml
 
 from scripts.ci import classify_changes as classifier
 from scripts.ci import verify_selected_jobs as verifier
+from tests.ci._bash import workflow_bash
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/risk-selected-ci.yml"
+BASH = workflow_bash()
+TINY_TEST = "import pytest\n\n\n@pytest.mark.oss\ndef test_run():\n    pass\n"
 
 
 @pytest.mark.parametrize("path", ["docs/usage.md", "sdk/src/index.ts", "tokenpak/formatting.py"])
@@ -317,15 +323,13 @@ def test_slim_matrix_matches_the_actual_release_environment():
             },
             {
                 "name": "Check changed tests in a clean slim install",
-                "env": {
-                    "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
-                    "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
-                },
+                "env": {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"},
                 "run": 'python -m venv "$RUNNER_TEMP/slim"\n'
                 'source "$RUNNER_TEMP/slim/bin/activate"\n'
                 "python -m pip install --upgrade pip\n"
                 f"{install}\n"
-                "python -I -B scripts/ci/slim_tests.py\n",
+                "# The event can retain an older base. Use the first parent of the merge.\n"
+                'BASE_SHA="$(git rev-parse HEAD^1)" python -I -B scripts/ci/slim_tests.py\n',
             },
         ],
     }
@@ -393,3 +397,79 @@ def test_slim_tests_cover_an_empty_diff_and_reject_the_wrong_revision(monkeypatc
     assert slim_tests.main() == 1
     with pytest.raises(ValueError):
         slim_tests.select(["tests/test_module.py::test_one.py"])
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize("head,status", [("feature", 0), ("main", 1)])
+@pytest.mark.parametrize(
+    "workflow,job,step,line",
+    [
+        ("integration.yml", "coverage-gate", "Require coverage of every changed", 0),
+        ("python-unit.yml", "slim", "Check changed tests in a clean slim install", -1),
+    ],
+    ids=["coverage", "slim"],
+)
+def test_merge_checks_accept_an_event_with_an_older_base(
+    tmp_path, workflow, job, step, line, head, status
+):
+    # GitHub keeps the first base in the event when main moves on.
+    repo = tmp_path / "repo"
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COV", "GIT_", "PYTEST"))}
+    identity = ("-c", "user.name=Test", "-c", "user.email=fixture", "-c", "commit.gpgsign=false")
+
+    def git(*args):
+        command = ["git", "-c", "core.autocrlf=false", *identity, *args]
+        result = subprocess.run(command, cwd=repo, env=env, capture_output=True, check=True)
+        return result.stdout.decode().strip()
+
+    def commit(name, content):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(content, encoding="utf-8", newline="\n")
+        git("add", "--all")
+        git("commit", "--quiet", "--message", "Change")
+        return git("rev-parse", "HEAD")
+
+    repo.mkdir()
+    git("init", "--quiet", "--initial-branch=main")
+    for name in ("patch_checks.py", "slim_tests.py"):
+        script = (ROOT / "scripts/ci" / name).read_text(encoding="utf-8")
+        commit(f"scripts/ci/{name}", script)
+    commit("tests/ci/test_lossless_contract.py", TINY_TEST)
+    older = commit("tokenpak/module.py", "print()\n")
+    git("switch", "--quiet", "--create", "feature")
+    heads = {"feature": commit("tokenpak/module.py", "print(1)\n")}
+    git("switch", "--quiet", "main")
+    heads["main"] = commit("tokenpak/other.py", "print()\n")
+    git("merge", "--quiet", "--no-ff", "--message", "Merge", "feature")
+    report = {
+        "tokenpak/module.py": {
+            "executed_lines": [1],
+            "missing_lines": [],
+            "excluded_lines": [],
+            "summary": {"num_statements": 1},
+        }
+    }
+    (repo / "coverage-combined.json").write_text(json.dumps({"files": report}))
+    event = {"pull_request": {"base": {"sha": older}, "head": {"sha": heads["feature"]}}}
+    (tmp_path / "event.json").write_text(json.dumps(event))
+    (run,) = [
+        item["run"]
+        for item in _load(workflow)["jobs"][job]["steps"]
+        if item.get("name", "").startswith(step)
+    ]
+    env |= {
+        "GITHUB_EVENT_PATH": str(tmp_path / "event.json"),
+        "HEAD_SHA": heads[head],
+        "PATH": os.pathsep.join([os.path.dirname(sys.executable), env["PATH"]]),
+        "RUNNER_TEMP": runner.as_posix(),
+    }
+    result = subprocess.run(
+        [BASH, "-e", "-c", "\n".join(run.splitlines()[line:])],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == status, result.stderr.decode()
