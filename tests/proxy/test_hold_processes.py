@@ -188,8 +188,16 @@ class _Home:
         return started
 
     def rows(self, statement: str, *values: object) -> list[tuple]:
-        with closing(sqlite3.connect(self.db, timeout=WAIT)) as conn, conn:
-            return conn.execute(statement, values).fetchall()
+        until = time.monotonic() + 5
+        while True:
+            try:
+                with closing(sqlite3.connect(self.db, timeout=WAIT)) as conn, conn:
+                    return conn.execute(statement, values).fetchall()
+            except sqlite3.OperationalError as exc:
+                # In a virtual environment on Windows, a killed proxy ends a moment after its launcher.
+                if "disk I/O" not in str(exc) or time.monotonic() > until:
+                    raise
+            time.sleep(0.05)
 
     def status(self, session: str) -> list[str]:
         """The state of each hold of this session, the oldest first."""
