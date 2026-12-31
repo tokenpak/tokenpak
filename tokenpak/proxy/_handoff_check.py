@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import tempfile
 import time
@@ -110,13 +111,17 @@ def handoff_name(session_id: str) -> str:
 
 
 def written_at(path: Path, content: Optional[bytes]) -> Optional[float]:
-    """When TokenPak wrote this automatic handoff, or ``None`` if that is not known.
+    """When TokenPak wrote this automatic handoff, or ``None`` if it did not or nobody knows.
 
-    The later one counts of the time in the file and the time of the file.
+    The name of the file must be the one of the session in it. A record without text has no
+    session. The later one counts of the time in the file and the time of the file.
     """
     try:
-        made = json.loads(content or b"")["pak"]["source"]["created_at"]
-        when = datetime.fromisoformat(made.replace("Z", "+00:00"))
+        pak = json.loads(content or b"")["pak"]
+        if "omitted" not in pak:
+            if handoff_name(pak["reroute_metadata"]["source_session_id"]) != path.name:
+                return None
+        when = datetime.fromisoformat(pak["source"]["created_at"].replace("Z", "+00:00"))
         return max(when.timestamp(), path.lstat().st_mtime) if when.tzinfo else None
     except (OSError, ValueError, LookupError, TypeError, AttributeError, ArithmeticError):
         return None  # No text, no time in it, or a time that is no date.
@@ -146,14 +151,28 @@ def saved_bytes(path: Path) -> Optional[bytes]:
 
 
 def remove_unchanged(path: Path, before: Optional[bytes]) -> bool:
-    """Remove *path* if it still has the content *before*. Another process can be faster."""
+    """Remove *path* if it still has the content *before*. Another process can be faster.
+
+    It is read again under another name, so what a writer puts there meanwhile stays. The
+    name is one of ``remove_stale_files``, for the case that the process stops in between.
+    """
     if before is None or saved_bytes(path) != before:
         return False
+    aside = path.with_name(f"{_TEMPORARY}{secrets.token_hex(4)}.tmp")
     try:
-        path.unlink(missing_ok=True)
+        os.rename(path, aside)
+    except FileNotFoundError:
+        return True
     except (OSError, ValueError):
         return False
-    return True
+    if saved_bytes(aside) == before:
+        with contextlib.suppress(OSError):
+            aside.unlink()
+            return True
+    with contextlib.suppress(OSError):  # Back, but not over a file that is newer still.
+        if not path.exists():
+            os.rename(aside, path)
+    return False
 
 
 def _load(path: Path) -> dict[str, Any]:

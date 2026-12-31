@@ -975,7 +975,8 @@ def _look_at_automatic_handoffs() -> list[Target]:
         content = saved_bytes(path)
         written = written_at(path, content)
         if content is None or written is None:
-            targets.append(Target(_AUTOMATIC, path, UNVERIFIABLE, "its time is not readable"))
+            reason = "TokenPak did not write it, or its time is not readable"
+            targets.append(Target(_AUTOMATIC, path, UNVERIFIABLE, reason))
         elif time.time() - written < _AUTOMATIC_DAYS * 86_400:
             young += 1
         else:

@@ -28,6 +28,7 @@ from tokenpak.proxy.reroute import (
 from tokenpak.security.retention_policy import build_retention_redaction_policy
 
 KIND = "automatic_handoffs"
+SESSIONS = {handoff_name(name): name for name in ("s", "old", "young", "odd", "locked")}
 DOCS = Path(__file__).parents[2] / "docs"
 
 
@@ -48,7 +49,8 @@ def saved(home: Path, name: str, *, made: object, file_days: float) -> Path:
     if isinstance(made, (int, float)):
         when = datetime.fromtimestamp(time.time() - made * DAY, timezone.utc)
         made = when.isoformat().replace("+00:00", "Z")
-    pak = {"title": "t", "source": {"created_at": made}, "reroute_metadata": {}}
+    session = {"source_session_id": SESSIONS.get(Path(name).name, "")}
+    pak = {"title": "t", "source": {"created_at": made}, "reroute_metadata": session}
     path = home / "paks" / "handoffs" / "checked" / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"pak": pak, "seed_prompt": "text"}), encoding="utf-8")
@@ -193,6 +195,64 @@ def test_a_newer_handoff_after_the_look_stays(home, capsys, monkeypatch):
     monkeypatch.setattr(cleanup, "_do", write_first)
     [target] = run(capsys, apply=True, expect=1)
     assert target["outcome"] == "failed" and path.exists()
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_a_newer_handoff_in_the_last_moment_stays(home, capsys, monkeypatch, second):
+    """The proxy replaces the file between the last look and the deletion."""
+    path = saved(home, handoff_name("s"), made=99, file_days=99)
+    rename = os.rename
+
+    def write_first(source, target):
+        if Path(source) == path:
+            saved(home, path.name, made=0, file_days=0)
+        rename(source, target)
+        if second and Path(source) == path:
+            saved(home, path.name, made=1, file_days=1)
+
+    monkeypatch.setattr(os, "rename", write_first)
+    [target] = run(capsys, apply=True, expect=1)
+    assert target["outcome"] == "failed"
+    made = json.loads(path.read_bytes())["pak"]["source"]["created_at"]
+    age = (datetime.now(timezone.utc) - datetime.fromisoformat(made.replace("Z", "+00:00"))).days
+    assert age == int(second)  # Never the old one, and not the older one of the two new ones.
+
+
+def test_a_file_in_use_stays(home, capsys, monkeypatch):
+    path = saved(home, handoff_name("old"), made=99, file_days=99)
+    before = path.read_bytes()
+
+    def refuse(self, missing_ok=False):
+        raise PermissionError(13, "in use")
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    [target] = run(capsys, apply=True, expect=1)
+    assert target["outcome"] == "failed" and path.read_bytes() == before
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    "pak",
+    [
+        {"source": {"created_at": "2026-01-01T00:00:00Z"}},
+        {"reroute_metadata": {}, "source": {"created_at": "2026-01-01T00:00:00Z"}},
+        {
+            "reroute_metadata": {"source_session_id": "other"},
+            "source": {"created_at": "2026-01-01T00:00:00Z"},
+        },
+        {
+            "reroute_metadata": {"source_session_id": 5},
+            "source": {"created_at": "2026-01-01T00:00:00Z"},
+        },
+        {"reroute_metadata": [], "source": {"created_at": "2026-01-01T00:00:00Z"}},
+    ],
+)
+def test_a_file_of_a_person_with_such_a_name_stays(home, capsys, pak):
+    path = saved(home, handoff_name("s"), made=99, file_days=99)
+    path.write_text(json.dumps({"pak": pak}), encoding="utf-8")
+    os.utime(path, (1, 1))
+    [target] = run(capsys, apply=True)
+    assert target["state"] == "unverifiable" and path.exists()
 
 
 @pytest.mark.parametrize("answer", ["y\n", "\n"])
