@@ -20,7 +20,9 @@ nowhere else.
 from __future__ import annotations
 
 import json
+import math
 import re
+from contextlib import suppress
 from itertools import islice
 from json import decoder, scanner
 from typing import Any, Callable, Optional
@@ -61,7 +63,8 @@ def _set_max(d: ProtocolDirective, v: Optional[str]) -> None:
     # $X.YY -> max_cost_usd
     if v.startswith("$"):
         try:
-            d.max_cost_usd = float(v[1:])
+            cost = float(v[1:])
+            d.max_cost_usd = None if cost == math.inf else cost  # That is no limit.
         except ValueError:
             pass
         return
@@ -78,6 +81,21 @@ def _set_max(d: ProtocolDirective, v: Optional[str]) -> None:
         d.max_tokens = int(float(v))
     except ValueError:
         pass
+
+
+def _reads_limit(v: Optional[str]) -> bool:
+    found = TIPDirective()
+    with suppress(OverflowError):
+        _set_max(found, v)
+    return found.max_tokens is not None or found.max_cost_usd is not None
+
+
+def _unread(text: str) -> str:
+    """What TokenPak cannot read, for the answer: short and without secrets."""
+    from tokenpak.security.dlp import DLPScanner
+
+    said = re.sub(r"[^\x20-\x7e]+", " ", DLPScanner(mode="redact").redact(text)).strip()
+    return said if len(said) <= 40 else f"{said[:37]}..."
 
 
 def _set_estimate(d: ProtocolDirective, v: Optional[str]) -> None:
@@ -125,6 +143,7 @@ DIRECTIVE_REGISTRY: dict[str, tuple[Callable[[ProtocolDirective, Optional[str]],
 # segment, allowing only leading whitespace before the bracket. Capture the inside.
 _DIRECTIVE_RE = re.compile(r"^\s*\[(?:TPK|TIP):([^\]]*)\]\s*", re.IGNORECASE)
 _TIP_RE = _DIRECTIVE_RE
+_MORE_RE = re.compile(r"(?:\[(?:TPK|TIP):[^\]]*\]\s*)+", re.IGNORECASE)
 
 # Tokenize key=value pairs inside the directive body. Values can be:
 # - bare alphanumerics ("once", "on", "1m_tokens")
@@ -163,6 +182,10 @@ def parse_directive(text: str) -> tuple[Optional[ProtocolDirective], str]:
     for kv in _KV_RE.finditer(inside):
         key = kv.group("key").lower()
         val = kv.group("qval") or kv.group("sval") or kv.group("bval")
+        if re.search(r"(?:^|\W)max", key):  # A doubtful limit is a limit.
+            read = key == "max" and _reads_limit(val)
+            said = "max=" if key == "max" and not val else kv.group()
+            directive.unread_max = "" if read else directive.unread_max or _unread(said)
         handler = DIRECTIVE_REGISTRY.get(key)
         if handler is None:
             directive.unknown_keys.append(key)
@@ -175,6 +198,10 @@ def parse_directive(text: str) -> tuple[Optional[ProtocolDirective], str]:
             directive.unknown_keys.append(f"{key}=parse_error")
 
     remainder = text[m.end() :]
+    if (directive.allow_scope or directive.bypass) and (more := _MORE_RE.match(remainder)):
+        # Nothing reads a second directive.
+        if not directive.unread_max and re.search(r"\bmax", more.group(), re.IGNORECASE):
+            directive.unread_max = _unread(more.group())
     directive.bare = not human_text(remainder)
     return directive, remainder
 

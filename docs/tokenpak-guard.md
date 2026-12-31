@@ -467,7 +467,12 @@ then more text, nothing is sent and the hold ends. A `max` there approves nothin
 what you approve in your other messages. An approval (`allow`, `bypass`, `yes`) and `reroute=skip`
 do not count: send them as a message of their own.
 
-Unknown directives are gracefully ignored (warning row in the audit log) so future TokenPak Protocol revisions remain backwards-compatible.
+An approval with a `max` that TokenPak cannot read, such as `max=5$` or `max=100k`, sends nothing. The same
+is true when the `max` is in a second `[TPK: ...]` behind the first one. The answer names that value, and
+an approval with a correct `max` sends the request. Without an approval, such a `max` has no effect on a new
+request: only your other limits count.
+
+Unknown directives other than a `max` are gracefully ignored (warning row in the audit log) so future TokenPak Protocol revisions remain backwards-compatible.
 
 ### Examples
 

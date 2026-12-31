@@ -182,6 +182,7 @@ class TIPDirective:
     bypass: bool = False
     max_cost_usd: Optional[float] = None
     max_tokens: Optional[int] = None
+    unread_max: str = ""  # a limit that TokenPak cannot read, short and without secrets
     estimate_only: bool = False
     cancel: bool = False
     reroute_skip: bool = False

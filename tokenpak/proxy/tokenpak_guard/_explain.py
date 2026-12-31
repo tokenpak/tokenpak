@@ -469,6 +469,8 @@ def _limit_text(record: Mapping[str, Any]) -> str:
     money = limit["counts"] == "cost_usd"
     if limit["kind"] == "directive" and money and compared is None:
         checked = f"{name} cannot be checked here."
+        if limit["setting"] not in (None, "max"):
+            checked = f"TokenPak cannot read the limit '{limit['setting']}' of your directive."
         return checked + (_NOT_WITH_IT if state == HARD_STOP else "")
     said = {
         WARNING: f"{name} is reached.",

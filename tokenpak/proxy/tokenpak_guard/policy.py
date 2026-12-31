@@ -1310,6 +1310,17 @@ def decide(
                 ),
             )
 
+    # An approval with a limit that nobody can read must not send without a limit.
+    if tip and tip.unread_max and (tip.allow_scope or tip.bypass or context_soft_approved):
+        return PreflightDecision(
+            decision="block",
+            reason="tip_limit_unreadable",
+            requires_approval=True,
+            threshold_hit="tip_ceiling",
+            risk=estimate,
+            _limit=_explain.Limit("directive", "cost_usd", "directive", None, None, tip.unread_max),
+        )
+
     # Persistent grants retain their context-percent scope. One-request
     # approvals also release the legacy soft bands, after all hard caps.
     context_scope = tip is not None and bool(

@@ -200,7 +200,8 @@ def _note_limits(
     with contextlib.suppress(Exception):  # Only the text depends on it.
         said = with_limits(since, approvals.limits_of_hold(hold))
         if said is not None:
-            decision = compare(_synthetic_decision(hold).risk, cfg, tip=limits_of(said))
+            risk = _synthetic_decision(hold).risk
+            decision = compare(risk, cfg, tip=limits_of(said), context_soft_approved=True)
             above = decision.threshold_hit == "tip_ceiling"
             hold._set_since = (said, decision if above else None)
 
@@ -2062,6 +2063,8 @@ def _admit_final(
             expired_input = late_pending.projected_tokens
         if window and est.projected_input_tokens <= expired_input + window * 0.1:
             tip_directive = tip_directive or TIPDirective(allow_scope="once")
+            if tip_directive.unread_max and not _tip_acts(tip_directive):
+                tip_directive = replace(tip_directive, allow_scope="once")
         else:
             earlier_hold_expired = True
             approvals.remember_reply(approval_key, late_reply_hash)

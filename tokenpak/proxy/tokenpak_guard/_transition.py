@@ -377,12 +377,13 @@ def limits_of(tip: Optional[TIPDirective], *, estimate: bool = False) -> Optiona
     if tip is None:
         return None
     asks = estimate and tip.estimate_only
-    if tip.max_cost_usd is None and tip.max_tokens is None and not asks:
+    if tip.max_cost_usd is None and tip.max_tokens is None and not (asks or tip.unread_max):
         return None
     return TIPDirective(
         raw=tip.raw,
         max_cost_usd=tip.max_cost_usd,
         max_tokens=tip.max_tokens,
+        unread_max=tip.unread_max,
         estimate_only=asks,
         limit_only=True,
     )
@@ -410,6 +411,7 @@ def with_limits(
         tip,
         max_cost_usd=lower(tip.max_cost_usd, limits.max_cost_usd),
         max_tokens=lower(tip.max_tokens, limits.max_tokens),
+        unread_max=tip.unread_max or ("" if own else limits.unread_max),
         estimate_only=tip.estimate_only or limits.estimate_only,
         limit_only=tip.limit_only or not acts,
     )

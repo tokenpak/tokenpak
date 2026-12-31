@@ -487,7 +487,9 @@ def test_above_a_limit_since_the_question(cfg, api, low, form):  # noqa: F811
         same = ("uncertain_input_tokens", "output_allowance_tokens", "sent")
         assert [error["explanation"][name] for name in same] == [held[name] for name in same]
     message = json.loads(client.say(ASK).response_body)["spend_guard"]["message"]
-    assert "\nThe held request is not within the limit that you set.\nReply 'no' to" in message
+    assert (
+        "\nThe held request will not be sent with the limit that you set.\nReply 'no' to" in message
+    )
     assert "yes" not in message and "allow=once" not in message
     assert client.say("no").kind == "cancel"
     assert client.send([("user", [f"{HIGH} {BIG}"])]).kind in ("forward", "forward_modified")
@@ -596,6 +598,7 @@ def test_a_directive_with_a_limit_and_no_estimate_stays_as_it_is(cfg):  # noqa: 
     assert json.loads(row[0]) == {
         "max_cost_usd": 2.0,
         "max_tokens": None,
+        "unread_max": "",
         "estimate_only": False,
     }
     hold = PendingStore(cfg.audit_db_path).get_by_id(held.pending_id)

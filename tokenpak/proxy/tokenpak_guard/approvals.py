@@ -20,7 +20,7 @@ from .pending import HELD_ROUTE, _asked, _close_hold, _forget
 __all__: list[str] = []
 
 #: What of a directive restricts a later approval.
-_LIMITS = ("max_cost_usd", "max_tokens", "estimate_only")
+_LIMITS = ("max_cost_usd", "max_tokens", "unread_max", "estimate_only")
 
 
 def scope_key(session: str, model: str, headers: dict[str, str]) -> str:

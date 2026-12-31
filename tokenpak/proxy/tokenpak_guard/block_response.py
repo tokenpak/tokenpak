@@ -192,7 +192,8 @@ def _replies_above(pending: PendingRequest) -> str:
     """What works for a hold that the user's own limit stops, or nothing for another hold."""
     _, refusal = getattr(pending, "_set_since", None) or (None, None)
     if refusal is not None:  # The lowest limit counts, so only a new request gets another one.
-        return _own_limit_replies(_explain.enough(refusal), once=False)
+        unread = refusal.reason == "tip_limit_unreadable"
+        return _own_limit_replies(_explain.enough(refusal), once=unread)
     found = _explain.enough(None, pending)
     return _own_limit_replies(found, once=True) if found else ""
 
@@ -251,6 +252,8 @@ def block(
             )
             + ". Review this new estimate and reply yes to approve this request."
         )
+    if decision.reason == "tip_limit_unreadable":
+        limits = None  # An approval with a limit that TokenPak can read releases the hold.
     if decision.threshold_hit == "tip_ceiling" and limits is None:
         message = (
             "TokenPakGuard blocked this request before provider send.\n"
@@ -591,7 +594,7 @@ def estimate_only(
     if held is not None:
         above = _replies_above(held)
         after = (
-            f"\nThe held request is not within the limit that you set.\n{above}"
+            f"\nThe held request will not be sent with the limit that you set.\n{above}"
             if above
             else f"\n{_AFTER_ESTIMATE}"
         )

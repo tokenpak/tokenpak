@@ -112,7 +112,7 @@ def _tip_record(tip: Any) -> dict[str, Any]:
 
     from .directive import _KV_RE, DIRECTIVE_REGISTRY
 
-    fields = asdict(tip)
+    fields = {**asdict(tip), "unread_max": None}  # ``unknown_keys`` and ``raw`` tell of it.
     names = [f"{name}=parse_error" for name in DIRECTIVE_REGISTRY]
     others = {name for name in tip.unknown_keys if isinstance(name, str)} - set(names)
     fields["unknown_keys"] = [name for name in tip.unknown_keys if name not in others]
