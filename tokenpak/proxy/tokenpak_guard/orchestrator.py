@@ -2008,6 +2008,7 @@ def _admit_final(
 
     try:
         from .rolling_caps import (
+            _get_agents_for_window,
             _preview_rolling_caps,
             check_rolling_caps_and_admit,
             record_session_agent,
@@ -2023,6 +2024,7 @@ def _admit_final(
                 )
         elif cap_check is None:
             record_session_agent(session_id, _agent(headers))
+            _get_agents_for_window(cfg.rolling_caps_window_seconds)  # Forgets the older ones.
         else:
             breach, admission_ticket = check_rolling_caps_and_admit(
                 **cap_check, session_id=session_id

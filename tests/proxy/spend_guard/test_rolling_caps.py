@@ -7,10 +7,13 @@ the rolling-cap design.
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
 from tests.proxy.spend_guard.conftest import insert_request
+from tokenpak.core import config_loader
+from tokenpak.proxy.spend_guard import rolling_caps as rc
 from tokenpak.proxy.spend_guard.rolling_caps import (
     CapBreach,
     RollingCapsConfig,
@@ -293,3 +296,37 @@ def test_rolling_cap_zero_value_means_disabled(tmp_monitor_db):
         monitor_db_path=tmp_monitor_db,
     )
     assert breach is None
+
+
+# ----- the agents of the sessions while the caps are off -----
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_an_agent_of_a_session_is_forgotten_after_the_window(
+    recording_proxy, tmp_path, monkeypatch, enabled
+):
+    """Else each session of an agent stays in memory until the proxy stops."""
+    settings = {"spend_guard": {"rolling_caps": {"enabled": enabled, "window_seconds": 7200}}}
+    (tmp_path / "config.json").write_text(json.dumps(settings))
+    monkeypatch.setattr(config_loader, "_config", None)  # The proxy read the file at its start.
+    now = time.time()
+    seen = {"old": ("builder", now - 7300), "recent": ("builder", now - 7000)}
+    monkeypatch.setattr(rc, "_SESSION_AGENT", seen)
+    recording_proxy._intercept_hosts = {"api.anthropic.com"}
+    response = recording_proxy.send(
+        "POST",
+        "https://api.anthropic.com/v1/messages",
+        {
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        {
+            "x-api-key": "synthetic",
+            "X-TokenPak-Session": "new",
+            "X-TokenPak-Agent": "planner",
+        },
+    )
+    assert (response.status, len(recording_proxy.received)) == (200, 1)
+    agents = {session: agent for session, (agent, _) in rc._SESSION_AGENT.items()}
+    assert agents == {"recent": "builder", "new": "planner"}
