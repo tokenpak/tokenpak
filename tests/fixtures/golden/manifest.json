@@ -1,0 +1,22 @@
+[
+  "regression/payloads/01_small_chat.json",
+  "regression/payloads/02_large_chat.json",
+  "regression/payloads/03_code_block.json",
+  "regression/payloads/04_system_prompt.json",
+  "regression/payloads/05_tool_calls.json",
+  "regression/payloads/06_mixed_content.json",
+  "regression/payloads/07_json_heavy.json",
+  "regression/payloads/08_markdown.json",
+  "regression/payloads/09_multilingual.json",
+  "regression/payloads/10_edge_cases.json",
+  "regression/payloads/11_repeated_content.json",
+  "fixtures/anthropic_messages_request.json",
+  "fixtures/anthropic_messages_response.json",
+  "fixtures/codex_responses_request.json",
+  "fixtures/codex_responses_response.json",
+  "fixtures/google_generate_request.json",
+  "fixtures/google_generate_response.json",
+  "fixtures/openai_chat_request.json",
+  "fixtures/openai_chat_response.json",
+  "fixtures/json_response_messages.json"
+]
