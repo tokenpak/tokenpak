@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 
 from tokenpak.companion import _active_refs, _sqlite
 from tokenpak.companion.budget import gate
-from tokenpak.companion.codex import journal_hook
+from tokenpak.companion.codex import _context_notice, journal_hook
 from tokenpak.companion.config import journal_write_dir
 from tokenpak.status.binding import ENV, current_session, valid_session, write_session
 
@@ -117,6 +117,11 @@ def _refuse(event: str, message: str) -> int:
     print(json.dumps({"hookSpecificOutput": answer}))
     _say(message)
     return 2
+
+
+def _shows_cost() -> bool:
+    """The setting for what a prompt holds and costs, also for a nearly full conversation."""
+    return _setting("TOKENPAK_COMPANION_SHOW_COST", "1") not in _OFF
 
 
 def _rules_additional_context() -> str:
@@ -214,10 +219,12 @@ def _user_prompt_submit(payload: dict[str, Any]) -> int:
         if spent / budget > 0.5:
             share = f"  budget {spent / budget:.0%}"
         wrong = problem and f"{problem}, so more than the budget can be used"
-    if wrong:
+    nearly_full = _context_notice.message(payload, usage) if _shows_cost() else ""
+    shown = "\n".join(f"tokenpak: {text}" for text in (wrong, nearly_full) if text)
+    if shown:
         # Codex shows this text. It does not show stderr when a hook ends with 0.
-        print(json.dumps({"systemMessage": f"tokenpak: {wrong}"}))
-    if _setting("TOKENPAK_COMPANION_SHOW_COST", "1") not in _OFF:
+        print(json.dumps({"systemMessage": shown}))
+    if _shows_cost():
         _say(
             f"tokenpak: ~{tokens:,} tokens  est ${cost:.4f}"
             + (f" ({model})" if model else "")
@@ -318,7 +325,8 @@ def _stop(payload: dict[str, Any]) -> int:
     usage, _ = _usage(payload)
     if budget := gate.daily_budget()[0]:
         _show_budget(budget)
-    if _setting("TOKENPAK_COMPANION_SHOW_COST", "1") not in _OFF:
+    if _shows_cost():
+        _context_notice.turn_ended(payload, usage)
         tokens = usage.context_tokens if usage else 0
         _say(f"tokenpak: session closeout (~{tokens:,} tokens)")
     return 0

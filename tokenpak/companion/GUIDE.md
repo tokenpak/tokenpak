@@ -115,7 +115,7 @@ profile, `.env`, or CI environment.  Values are read once at launch via
 | `TOKENPAK_COMPANION_JOURNAL_DIR` | `~/.tokenpak/companion` | Directory for journal database, budget database, and capsule storage. |
 | `TOKENPAK_COMPANION_HOOKS` | `1` | Enable/disable the `UserPromptSubmit` hook pipeline (token estimation, cost journaling, budget gate). |
 | `TOKENPAK_COMPANION_MCP` | `1` | Enable/disable the MCP server. When disabled, no MCP tools are injected. |
-| `TOKENPAK_COMPANION_SHOW_COST` | `1` | Print per-prompt token and cost estimates to stderr (visible in Claude Code TUI). |
+| `TOKENPAK_COMPANION_SHOW_COST` | `1` | Print per-prompt token and cost estimates to stderr (visible in Claude Code TUI). In Codex, also say [when a conversation is nearly full](#when-a-codex-conversation-is-nearly-full). |
 | `TOKENPAK_COMPANION_PRUNE_THRESHOLD` | `50000` | Token count above which the hook suggests calling `prune_context`. |
 
 ### Profile presets
@@ -313,6 +313,23 @@ The MCP server of the companion offers the same fields as a status line of Codex
 - `session-cost` shows dollars or credits if Codex reports them. `cache-saved` stays
   empty, because Codex reports no figures for a single request.
 - With `--no-alt-screen`, Codex shows only one line of the footer.
+
+### When a Codex conversation is nearly full
+
+In a session that `tokenpak codex` started, TokenPak tells you when the conversation holds
+80% of the tokens that Codex can use for it, and again at 90%. You see each text once, with
+your next prompt. After Codex shortened the conversation, both can come again.
+
+The numbers are the ones that Codex wrote for the last answer (tested with the records of
+Codex 0.180.0). TokenPak does not use the limits of a provider for this text.
+
+- It stops nothing, sends nothing and sets no limit. Codex still decides when it shortens
+  the conversation.
+- Nothing moves to a new session without your yes.
+- There is no text if TokenPak is not certain. Examples are a missing number, another model
+  than in the last answer, a fork, a resumed session, a turn that you stopped, or a
+  conversation that Codex just shortened. It can come again after the next answer.
+- `TOKENPAK_COMPANION_SHOW_COST=0` switches it off, together with the cost lines.
 
 ## Permission tiers and launcher defaults
 

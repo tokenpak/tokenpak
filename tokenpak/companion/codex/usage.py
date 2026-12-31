@@ -34,6 +34,8 @@ class SessionUsage:
     session_id: str
     context_tokens: int
     cached_tokens: int
+    #: How full Codex says the window is, see ``_context_notice.py``. None: not certain.
+    context: dict[str, Any] | None = None
 
 
 def _add(totals: dict[str, dict[str, Any]], answer: dict[str, Any]) -> str:
@@ -88,7 +90,11 @@ def record_usage(transcript: str, *, lock_wait_ms: int = 1000) -> SessionUsage |
         return None
     # After a compaction, only the total says what the session holds.
     tokens = max(last["total_tokens"], last["input_tokens"] + last["output_tokens"])
-    return SessionUsage(state["session"], tokens, last["cached_input_tokens"])
+    # A longer file goes on behind this place. An older TokenPak moves the place alone.
+    context = state["context"]
+    if state["partial"] or (context and context["tokens"] != last["total_tokens"]):
+        context = None
+    return SessionUsage(state["session"], tokens, last["cached_input_tokens"], context)
 
 
 def _store(

@@ -23,7 +23,8 @@ TOKENPAK_COMPANION_JOURNAL_DIR  Journal/capsule storage (default: <TOKENPAK_HOME
                                 i.e. ~/.tpk/companion/ — see journal_write_dir())
 TOKENPAK_COMPANION_HOOKS        Enable hook pipeline (default: 1)
 TOKENPAK_COMPANION_MCP          Enable MCP server (default: 1)
-TOKENPAK_COMPANION_SHOW_COST    Show cost estimates in TUI (default: 1)
+TOKENPAK_COMPANION_SHOW_COST    Show cost estimates in TUI (default: 1), and in Codex
+                                also say when a conversation is nearly full
 TOKENPAK_COMPANION_PRUNE_THRESHOLD  Token count above which pruning is suggested (default: 50000)
 TOKENPAK_COMPANION_MEMORY_DIRS  Extra memory/knowledge directories to ingest lessons
                                 from (default: none).  OS-pathsep- or comma-separated
