@@ -104,6 +104,8 @@ def test_what_a_person_made_or_confirmed_stays(home, capsys):
             "my-handoff.pak.json",
             f"copy-{name}",
             name.replace(".pak.json", " (2).pak.json"),
+            name.replace(".pak.json", ".20261101.pak.json"),
+            name.replace(".pak.json", ".cleanup.pak.json"),
             f"transfers/{name}",
             f"transfers/transfer_{'a' * 16}.json",
             f"../{name}",  # Of a version that did not check it.
@@ -243,6 +245,7 @@ def test_a_stop_between_the_two_steps_loses_nothing(home, capsys, monkeypatch, n
     assert left != path and [item["path"] for item in read_saved_handoffs(path.parent)] == [
         str(left)
     ]
+    assert [item["path"] for item in read_saved_handoffs(path.parent, "s")] == [str(left)]
     found = run(capsys, apply=True)
     assert [item["outcome"] for item in found] == ["" if newer else "done"]
     assert left.exists() == newer

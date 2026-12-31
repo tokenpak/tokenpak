@@ -32,10 +32,9 @@ OMITTED_REASON = "handoff_omitted_by_credential_check"
 _PERSONAL = frozenset({"email", "phone"})
 _ESCAPE = re.compile(r"(?<!\\)\\{1,64}(?:u([0-9A-Fa-f]{4})|/)")
 
-_ASIDE = re.compile(r"\.[0-9a-f]{8}(?=\.pak\.json$)")  # What remove_unchanged puts into a name.
-_AUTOMATIC_NAME = re.compile(
-    r"reroute_[0-9a-f]{64}(\.[0-9a-f]{8})?\.pak\.json"
-)  # See handoff_name.
+# As handoff_name makes it, and the other name that remove_unchanged gives for a moment.
+_ASIDE = re.compile(r"\.tpk-cleanup-[0-9a-f]{8}(?=\.pak\.json$)")
+_AUTOMATIC_NAME = re.compile(r"reroute_[0-9a-f]{64}(\.tpk-cleanup-[0-9a-f]{8})?\.pak\.json")
 _TEMPORARY = ".tpk-handoff-"
 _TEMPORARY_NAME = re.compile(rf"{re.escape(_TEMPORARY)}[a-z0-9_]{{8}}\.tmp")  # As mkstemp makes it.
 
@@ -173,7 +172,7 @@ def remove_unchanged(path: Path, before: Optional[bytes]) -> bool:
     if before is None or saved_bytes(path) != before:
         return False
     name = _ASIDE.sub("", path.name).removesuffix(".pak.json")
-    aside = path.with_name(f"{name}.{secrets.token_hex(4)}.pak.json")
+    aside = path.with_name(f"{name}.tpk-cleanup-{secrets.token_hex(4)}.pak.json")
     try:
         os.rename(path, aside)
     except FileNotFoundError:
@@ -249,7 +248,7 @@ def _changed(path: Path) -> float:
 def read_saved_handoffs(folder: Path, session_id: str = "") -> Iterator[dict[str, Any]]:
     """The saved handoffs, newest first, or only the one of the session *session_id*."""
     for path in sorted(folder.glob("reroute_*.pak.json"), key=_changed, reverse=True):
-        if not session_id or path.name == handoff_name(session_id):
+        if not session_id or _ASIDE.sub("", path.name) == handoff_name(session_id):
             yield _load(path)
 
 
