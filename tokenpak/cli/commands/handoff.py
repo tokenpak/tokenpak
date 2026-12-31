@@ -157,8 +157,8 @@ def handoff_cmd(args: argparse.Namespace) -> None:
         invalid_refs = [r for r in h.context_refs if r.valid is False]
         if invalid_refs:
             print(f"⚠️  Handoff {h.id[:8]}… received with {len(invalid_refs)} missing ref(s)")
-            for ref in invalid_refs:
-                print(f"   ✗ [{ref.type}] {ref.path}")
+            for missing in invalid_refs:
+                print(f"   ✗ [{missing.type}] {missing.path}")
         else:
             print(f"✅ Handoff {h.id[:8]}… received — {len(h.context_refs)} ref(s) validated")
 

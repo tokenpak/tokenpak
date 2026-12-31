@@ -272,7 +272,7 @@ def _apply(
         info = payload.get("info")
         total = _usage(info.get("total_token_usage")) if isinstance(info, dict) else None
         last = _usage(info.get("last_token_usage")) if isinstance(info, dict) else None
-        if total is None or last is None:
+        if not isinstance(info, dict) or total is None or last is None:
             if info is not None or "info" not in payload:
                 state["context"] = None  # A form that this reader does not know.
             return  # Only the rate limits, or such a form.
@@ -296,7 +296,7 @@ def _apply(
         state["total"], state["last"], state["record"] = total, last, None
 
 
-def _inherited(event: dict, state: dict[str, Any]) -> bool:
+def _inherited(event: dict[str, Any], state: dict[str, Any]) -> bool:
     ordinal = event.get("ordinal")
     return (type(ordinal) is int and ordinal < state["own_from"]) or (
         state["forked"] and not state["current"]

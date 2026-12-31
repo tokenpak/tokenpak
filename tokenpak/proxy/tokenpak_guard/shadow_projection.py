@@ -575,8 +575,8 @@ def _visible_suffix_is_low_density_ascii(
 
 def _is_named(route: ShadowRouteSpec) -> bool:
     """True when the route says whose request it is. Only the window can be unknown."""
-    names = (route.name, route.provider, route.model, route.field)
-    names += (route.client, route.profile, route.session)
+    model = (route.name, route.provider, route.model, route.field)
+    names = (*model, route.client, route.profile, route.session)
     return all(isinstance(name, str) and name.strip() for name in names)
 
 

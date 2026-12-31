@@ -172,7 +172,8 @@ class TokenPakGuardBlockPayload:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "TokenPakGuardBlockPayload":
-        err = payload.get("error") if isinstance(payload.get("error"), Mapping) else payload
+        given = payload.get("error")
+        err: Mapping[str, Any] = given if isinstance(given, Mapping) else payload
         err_type = str(err.get("type") or ERR_TOKENPAK_GUARD_BLOCKED)
         return cls(
             error_type=err_type,

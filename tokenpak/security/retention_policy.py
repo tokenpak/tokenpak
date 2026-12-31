@@ -1751,7 +1751,7 @@ def _credential_rules(*values: Any, keys_only: bool, relaxed: bool = False) -> l
 
 def _checked_for_others(
     *values: Any,
-    labels: Collection[str] = (),
+    labels: Collection[Any] = (),
     what: str,
     refuse_keys: bool = True,
     relaxed: bool = False,

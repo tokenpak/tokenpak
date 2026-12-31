@@ -3824,7 +3824,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_question_audit: list[Any] = []
         _sg_approval_used = ""  # What to say when this request used up an approval or a hold.
         _sg_outcome_decision = None  # authoritative Phase 3 decision carried into durable admit
-        _sg_ctx = None
+        _sg_ctx: Any = None
         _sg_custom_evaluate = None
         # What a replaced evaluate may send, for the request as it arrived.
         _sg_first: Any = None
@@ -6192,8 +6192,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 )
                                 _err_body = _raw_err if _new_err_body is None else _new_err_body
                                 self.send_header("Content-Length", str(len(_err_body)))
-                                for _rk, _rv in _guard_warning.items():
-                                    self.send_header(_rk, _rv)
+                                for _name, _text in _guard_warning.items():
+                                    self.send_header(_name, _text)
                                 self.end_headers()
                                 self.wfile.write(_err_body)
                             else:
@@ -6280,11 +6280,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     self._send_token_count_source_headers(resp.headers)
                                 # Always disable nginx buffering for streaming
                                 self.send_header("X-Accel-Buffering", "no")
-                                for _rk, _rv in {
+                                for _name, _text in {
                                     **_reroute_response_headers,
                                     **_guard_warning,
                                 }.items():
-                                    self.send_header(_rk, _rv)
+                                    self.send_header(_name, _text)
                                 self.end_headers()
 
                                 sse_content_encoding = resp.headers.get("content-encoding", "")
@@ -6574,8 +6574,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         self.send_header("X-Tokenpak-Cache-Prefix-Hash", _ph)
                 if _is_token_count_path and 200 <= resp.status_code < 300:
                     self._send_token_count_source_headers(resp.headers)
-                for _rk, _rv in {**_reroute_response_headers, **_guard_warning}.items():
-                    self.send_header(_rk, _rv)
+                for _name, _text in {**_reroute_response_headers, **_guard_warning}.items():
+                    self.send_header(_name, _text)
                 try:
                     self.end_headers()
                 except OSError as _write_exc:
