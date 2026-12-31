@@ -209,14 +209,21 @@ def test_an_earlier_approval_does_not_count_again(cfg, earlier):  # noqa: F811
     assert not ContextApprovals(store.path).active(scope_key("s", "gpt-6.3-astra", {}))
 
 
-def test_a_long_loop_of_directives_ends(cfg):  # noqa: F811
-    """Each turn that goes away needs a new look, so there is a limit."""
+@pytest.mark.timeout(120)
+def test_a_long_loop_of_directives_is_read_once(cfg):  # noqa: F811
+    """The number of turns that go away has no limit, and a long request is not slow."""
     result = {"role": "tool", "tool_call_id": "1", "content": "r"}
     alone = {"role": "user", "content": NOTE}
-    body = json.dumps({"messages": [result, alone] * 5_000}).encode()
+    first = {"role": "user", "content": f"{SKIP} Look."}
+    body = json.dumps({"messages": [first, *[result, alone] * 5_000]}).encode()
     started = time.monotonic()
     outcome = evaluate(body, "gpt-6.3-astra", "s", {}, config=off(cfg))
-    assert 0 < body.count(b"[T") - outcome.body.count(b"[T") <= 20
+    assert (
+        outcome.body
+        == json.dumps(
+            {"messages": [{"role": "user", "content": "Look."}, *[result] * 5_000]}
+        ).encode()
+    )
     assert time.monotonic() - started < 20
 
 

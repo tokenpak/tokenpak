@@ -332,16 +332,18 @@ def test_a_message_with_only_directives_gets_no_pause(
     assert r.sent == []
 
 
-def test_a_skip_of_an_earlier_question_does_not_count_again(rig):
+@pytest.mark.parametrize("times", [1, 10, 12])
+def test_a_skip_of_an_earlier_question_does_not_count_again(rig, times):
     """The message with only a directive goes away, and the earlier one skips no pause."""
     r = rig()
     body = _request("[TPK: reroute=skip] Look at the file.")
-    call = {"id": "1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
-    body["messages"] += [
-        {"role": "assistant", "content": None, "tool_calls": [call]},
-        {"role": "tool", "tool_call_id": "1", "content": "r"},
-        {"role": "user", "content": "[TPK: reason=private]"},
-    ]
+    for name in map(str, range(times)):
+        call = {"id": name, "type": "function", "function": {"name": "f", "arguments": "{}"}}
+        body["messages"] += [
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": name, "content": "r"},
+            {"role": "user", "content": "[TPK: reason=private]"},
+        ]
     assert _error(r.post(body))["type"] == ERR_REROUTE_RECOMMENDED
     assert r.sent == []
 

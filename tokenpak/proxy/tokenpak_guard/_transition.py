@@ -14,7 +14,8 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, replace
-from typing import Any, Optional
+from itertools import chain
+from typing import Any, Iterator, Optional
 
 from tokenpak.core import shared_json
 
@@ -33,7 +34,6 @@ _REFUSED_RESULT = (
     " the user said:\n"
 )
 _REFUSED = "[Tool call refused by user] "
-_MOST_TURNS = 10  # Each one reads the request again.
 _DURING_WORK = "The user sent a new message while you were working:\n"
 _DURING_WORK_END = (
     "\n\nThis is how Claude Code surfaces messages the user sends mid-turn \u2014 within the"
@@ -161,6 +161,46 @@ def _history(view: dict[str, Any]) -> list[Any]:
     return []
 
 
+def _read_parts(index: int, item: Any, digest: hashlib._Hash) -> Iterator[Part]:
+    """The parts of the message *item*, if it is from the user. *digest* gets what they say."""
+    from .usage_anchor import _add
+
+    if not isinstance(item, dict) or item.get("role") != "user":
+        return
+    content = item.get("content")
+    blocks = list(enumerate(content)) if isinstance(content, list) else [(-1, content)]
+    frames = _framed(content) if isinstance(content, list) else {}
+    for number, block in blocks:
+        kind = block.get("type", "text") if isinstance(block, dict) else "text"
+        tip = None
+        text: Optional[str] = None
+        media = False
+        framed, refusals = frames.get(number, ("", ()))
+        marked = False
+        if kind in ("text", "input_text"):
+            typed = _typed(block)
+            if not typed:
+                continue
+            tip, rest = _directives(framed or typed)
+            text, marked = rest.strip(), tip is not None
+            if framed:
+                tip = stricter(tip)
+                # A "no" and a directive alone are read without the words of the client.
+                if not (_normalize(text) in _NEGATIVE or tip and not text):
+                    text = typed.replace(framed.strip(), text) if tip else typed
+            # A text of the client counts as it came, with its directives. Without them a new
+            # one would be a part of a question in front of it, and it would be lost.
+            if name := typed if framed else text:
+                digest.update(f"t{len(name)}:{name}".encode("utf-8", "surrogatepass"))
+        elif kind == "tool_result":
+            digest.update(f"r{block.get('tool_use_id')}:".encode("utf-8", "surrogatepass"))
+        else:
+            media = True
+            digest.update(b"m:")
+            _add(digest, block)
+        yield Part(index, number, text, tip, media, framed or None, refusals, marked)
+
+
 def read_turn(body: bytes) -> Turn:
     """Read the newest user turn of a request, in one pass over it.
 
@@ -189,8 +229,6 @@ def read_turn(body: bytes) -> Turn:
             break
         elif role or not isinstance(item, dict) or kind.endswith("_output"):
             newest = False  # Codex can also send a call without a result behind the text.
-    from .usage_anchor import _add
-
     before = hashlib.sha256()
     for name in ("previous_response_id", "conversation"):
         if view.get(name) is not None:
@@ -209,41 +247,8 @@ def read_turn(body: bytes) -> Turn:
     keys: list[str] = []
     digest = hashlib.sha256(b"user turn")
     for index in range(start, len(history)):
-        item = history[index]
-        if not isinstance(item, dict) or item.get("role") != "user":
-            continue
-        content = item.get("content")
-        blocks = list(enumerate(content)) if isinstance(content, list) else [(-1, content)]
-        frames = _framed(content) if isinstance(content, list) else {}
-        for number, block in blocks:
-            kind = block.get("type", "text") if isinstance(block, dict) else "text"
-            tip = None
-            text: Optional[str] = None
-            media = False
-            framed, refusals = frames.get(number, ("", ()))
-            marked = False
-            if kind in ("text", "input_text"):
-                typed = _typed(block)
-                if not typed:
-                    continue
-                tip, rest = _directives(framed or typed)
-                text, marked = rest.strip(), tip is not None
-                if framed:
-                    tip = stricter(tip)
-                    # A "no" and a directive alone are read without the words of the client.
-                    if not (_normalize(text) in _NEGATIVE or tip and not text):
-                        text = typed.replace(framed.strip(), text) if tip else typed
-                # A text of the client counts as it came, with its directives. Without them a new
-                # one would be a part of a question in front of it, and it would be lost.
-                if name := typed if framed else text:
-                    digest.update(f"t{len(name)}:{name}".encode("utf-8", "surrogatepass"))
-            elif kind == "tool_result":
-                digest.update(f"r{block.get('tool_use_id')}:".encode("utf-8", "surrogatepass"))
-            else:
-                media = True
-                digest.update(b"m:")
-                _add(digest, block)
-            parts.append(Part(index, number, text, tip, media, framed or None, refusals, marked))
+        for part in _read_parts(index, history[index], digest):
+            parts.append(part)
             keys.append(digest.copy().hexdigest())
     return Turn(tuple(parts), tuple(keys), before.hexdigest(), newest, conversation, results)
 
@@ -368,6 +373,22 @@ def without_directives(text: str, words: str = "") -> str:
     return text[:start] + text[start + count :]
 
 
+def _turns_before(body: bytes, end: int) -> Iterator[tuple[Part, ...]]:
+    """The parts of each user turn in front of the message *end*, the nearest first."""
+    history = _history(guard_view(shared_json.read(body, "replace")))
+    users: list[int] = []
+    for index in range(end - 1, -2, -1):
+        item = history[index] if index >= 0 else None
+        role = item.get("role") if isinstance(item, dict) else None
+        if role == "user":
+            users.append(index)
+        elif users and role not in ("system", "developer"):
+            digest = hashlib.sha256()
+            found = (_read_parts(number, history[number], digest) for number in reversed(users))
+            yield tuple(chain.from_iterable(found))
+            users = []
+
+
 def strip_turn(body: bytes, turn: Turn) -> bytes:
     """The request without the control directives in its newest user turn.
 
@@ -379,16 +400,12 @@ def strip_turn(body: bytes, turn: Turn) -> bytes:
     too, as in the request that the client sends without that turn. A directive of it that
     stayed could count again, for example a ``reroute=skip``.
     """
-    for _ in range(_MOST_TURNS):
-        body = _strip_one_turn(body, turn)
-        goes_on = turn.results or not turn.newest
-        if not (goes_on and turn.parts and all(part.text == "" for part in turn.parts)):
-            break
-        turn = read_turn(body)
-    return body
-
-
-def _strip_one_turn(body: bytes, turn: Turn) -> bytes:
+    if turn.parts and (turn.results or not turn.newest):
+        groups = [turn.parts]
+        earlier = _turns_before(body, turn.parts[0].message)
+        while groups[-1] and all(part.text == "" for part in groups[-1]):
+            groups.append(next(earlier, ()))
+        turn = replace(turn, parts=tuple(chain.from_iterable(reversed(groups))))
     marked = [part for part in turn.parts if part.marked]
     if not marked:
         return body
