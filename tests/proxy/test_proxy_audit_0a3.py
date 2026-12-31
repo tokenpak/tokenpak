@@ -1282,17 +1282,19 @@ def _aws_key() -> str:
 
 def test_redact_mode_keeps_thinking_signatures_and_valid_json(tmp_path, monkeypatch, sink):
     key = _aws_key()
+    value = "hunter2" + "Xy7" * 4
+    password = f"password = '{value}'"  # A complete key there would refuse.
     request = {
         "model": "claude-sonnet-4-6",
         "max_tokens": 16,
         "messages": [
-            {"role": "user", "content": f"deploy with {key} please"},
+            {"role": "user", "content": f"deploy with {key} and {password} please"},
             {
                 "role": "assistant",
                 "content": [
                     {
                         "type": "thinking",
-                        "thinking": f"user sent {key}",
+                        "thinking": f"user sent {password}",
                         "signature": "c2lnbmF0dXJl+/==",
                     },
                     {"type": "redacted_thinking", "data": f"opaque{key}"},
@@ -1307,7 +1309,7 @@ def test_redact_mode_keeps_thinking_signatures_and_valid_json(tmp_path, monkeypa
         status, _, _ = _request(port, "POST", "/v1/messages", body=raw, headers=_MODEL_HEADERS)
     assert status == 200
     sent = json.loads(sink.requests[0][3])
-    assert key not in sent["messages"][0]["content"]
+    assert not any(secret in sent["messages"][0]["content"] for secret in (key, value))
     assistant = sent["messages"][1]["content"]
     assert assistant[0] == request["messages"][1]["content"][0]
     assert assistant[1] == request["messages"][1]["content"][1]

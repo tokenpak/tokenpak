@@ -129,6 +129,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp
 
+from tokenpak.core import shared_json
 from tokenpak.core._dlp_mode import _INVALID_DLP_MODE
 from tokenpak.core.runtime._proxy_port import selected_port
 
@@ -599,6 +600,28 @@ async def _forward_request(request: Request, target_url: str) -> Response:
         except Exception:
             pass
 
+    # Classify route and byte-preservation contract before running any body transform
+    from .config import COMPILATION_MODE as _DEFAULT_COMP_MODE
+    from .headers import _merge_repeated_header_items
+    from .passthrough import _classify_route
+    from .route_policy import is_byte_exact_request
+
+    _req_headers = dict(_merge_repeated_header_items(request.headers))
+    _route_class = _classify_route(request.url.path, _req_headers)
+    _comp_mode = str(
+        getattr(ps, "compilation_mode", None)
+        or os.environ.get("TOKENPAK_COMPILATION_MODE")
+        or os.environ.get("TOKENPAK_MODE")
+        or _DEFAULT_COMP_MODE
+    )
+    _byte_exact = is_byte_exact_request(
+        route=_route_class,
+        headers=_req_headers,
+        target_url=target_url,
+        compilation_mode=_comp_mode,
+        should_intercept_host=should_log,
+    )
+
     # Route detection
     if should_log and is_messages and body:
         try:
@@ -622,29 +645,7 @@ async def _forward_request(request: Request, target_url: str) -> Response:
         if not is_streaming and ("streamGenerateContent" in target_url or "alt=sse" in target_url):
             is_streaming = True
 
-        # Classify route and byte-preservation contract before running any body transform
         from functools import partial as _partial
-
-        from .config import COMPILATION_MODE as _DEFAULT_COMP_MODE
-        from .headers import _merge_repeated_header_items
-        from .passthrough import _classify_route
-        from .route_policy import is_byte_exact_request
-
-        _req_headers = dict(_merge_repeated_header_items(request.headers))
-        _route_class = _classify_route(request.url.path, _req_headers)
-        _comp_mode = str(
-            getattr(ps, "compilation_mode", None)
-            or os.environ.get("TOKENPAK_COMPILATION_MODE")
-            or os.environ.get("TOKENPAK_MODE")
-            or _DEFAULT_COMP_MODE
-        )
-        _byte_exact = is_byte_exact_request(
-            route=_route_class,
-            headers=_req_headers,
-            target_url=target_url,
-            compilation_mode=_comp_mode,
-            should_intercept_host=should_log,
-        )
 
         # Run pipeline in thread pool (sync code, must not block event loop)
         (
@@ -679,12 +680,13 @@ async def _forward_request(request: Request, target_url: str) -> Response:
             )
 
             scanner = DLPScanner(mode=dlp_mode)
+            encoding = shared_json.encoding(body)
             try:
-                decoded = body.decode("utf-8")
+                decoded = body.decode(encoding)
                 valid_utf8 = True
             except UnicodeDecodeError:
                 valid_utf8 = False
-                decoded = body.decode("utf-8", errors="replace")
+                decoded = body.decode(encoding, errors="replace")
             if dlp_mode == "warn":
                 findings = scanner.scan_request_text(decoded)
                 if findings:
@@ -707,8 +709,11 @@ async def _forward_request(request: Request, target_url: str) -> Response:
                         },
                         status_code=403,
                     )
-                redacted = scanner._redact_request_text(decoded)
-                remaining = scanner.scan_request_text(redacted)
+                redacted, remaining = scanner._redact_and_check(decoded)
+                # An address in a name stays only where the request can change.
+                remaining = remaining or scanner.scan_request_text(
+                    redacted, _redacted=not _byte_exact
+                )
                 if remaining:
                     return JSONResponse(
                         {

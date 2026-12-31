@@ -305,7 +305,7 @@ def test_an_empty_setting_is_refused_like_an_empty_variable(
     assert config_loader.get("security.dlp_mode", None, "TOKENPAK_DLP_MODE", str) is None
 
 
-def _websocket(monkeypatch, body: dict) -> tuple[list, list]:
+def _websocket(monkeypatch, body: dict | str | bytes) -> tuple[list, list]:
     """The closes of the socket and the bodies for the provider."""
     closed: list[tuple[int, str]] = []
     sent: list[bytes] = []
@@ -322,7 +322,7 @@ def _websocket(monkeypatch, body: dict) -> tuple[list, list]:
         request = SimpleNamespace(path="/ws", headers=dict(HEADERS))
 
         async def recv(self):
-            return json.dumps(body)
+            return json.dumps(body) if isinstance(body, dict) else body
 
         async def send(self, _data):
             raise AssertionError("nothing to send")
@@ -347,7 +347,9 @@ def test_websocket(monkeypatch, caplog):
         assert rule in caplog.text and secret not in caplog.text
 
 
-def _async_server(monkeypatch, body: dict) -> tuple:
+def _async_server(
+    monkeypatch, body: dict | bytes, headers: dict | None = None, path: str = "/v1/messages"
+) -> tuple:
     """The answer, if the async server refuses, and the bodies for the provider."""
     from starlette.requests import Request
 
@@ -361,12 +363,15 @@ def _async_server(monkeypatch, body: dict) -> tuple:
             raise RuntimeError("no provider here")
 
     async def receive():
-        return {"type": "http.request", "body": json.dumps(body).encode()}
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        return {"type": "http.request", "body": data}
 
     monkeypatch.setattr(server_async, "_client", Client)
     monkeypatch.setattr(server_async, "_record_telemetry", lambda *a, **k: None)
-    scope = {"type": "http", "method": "POST", "path": "/v1/messages", "query_string": b""}
-    request = Request({**scope, "headers": [(b"content-type", b"application/json")]}, receive)
+    scope = {"type": "http", "method": "POST", "path": path, "query_string": b""}
+    given = {"content-type": "application/json", **(headers or {})}
+    raw = [(name.lower().encode(), value.encode()) for name, value in given.items()]
+    request = Request({**scope, "headers": raw}, receive)
     state = SimpleNamespace(
         request_hook=None, telemetry_events=[], session={}, traces=[], monitor=None
     )
@@ -375,7 +380,7 @@ def _async_server(monkeypatch, body: dict) -> tuple:
     # The provider is not there. What it would get is what counts.
     with contextlib.suppress(Exception):
         answer = asyncio.run(
-            server_async._forward_request(request, "https://api.anthropic.com/v1/messages")
+            server_async._forward_request(request, f"https://api.anthropic.com{path}")
         )
     return answer, sent[:1]
 

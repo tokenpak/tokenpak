@@ -46,6 +46,7 @@ from tokenpak.security.dlp import (
     DLPScanner,
     InvalidDLPModeError,
     _is_fixed_key,
+    _json_names,
     _span,
     high_confidence_rule_ids,
     resolve_dlp_mode,
@@ -1874,7 +1875,8 @@ def check_transfer_allowed(
             rule_ids = tuple(sorted({f.rule_id for f in findings}))
             if may_redact:
                 redacted = scanner._redact_request_text(text)
-                remaining = scanner.scan_request_text(redacted)
+                remaining = scanner._scan_names(_json_names(text) or [])
+                remaining = remaining or scanner.scan_request_text(redacted)
                 if remaining:
                     return TransferDecision(
                         allowed=False,
@@ -1934,7 +1936,8 @@ def check_transfer_allowed(
         redacted = scanner._redact_request_text(text)
         if redacted != text:
             before_findings = scanner.scan_request_text(text)
-            remaining = scanner.scan_request_text(redacted)
+            remaining = scanner._scan_names(_json_names(text) or [])
+            remaining = remaining or scanner.scan_request_text(redacted)
             if remaining:
                 return TransferDecision(
                     allowed=False,

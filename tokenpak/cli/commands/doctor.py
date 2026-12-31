@@ -1791,6 +1791,7 @@ def run_doctor(
 
     # The checks of the values name a wrong number, which stops this import.
     with contextlib.suppress(ValueError):
+        from tokenpak.proxy._retention_policy import _unread_settings_file
         from tokenpak.proxy.config import get_dlp_mode
 
         level = "pass"
@@ -1800,6 +1801,12 @@ def run_doctor(
             level, dlp_mode = "fail", f"{exc} The proxy refuses each request."
         if os.environ.get("TOKENPAK_DLP_ENABLED", "1") == "0":
             level, dlp_mode = "warn", "off (TOKENPAK_DLP_ENABLED=0)"
+        elif unread := _unread_settings_file():
+            level = "warn"
+            dlp_mode += (
+                f" — the settings file cannot be read: {unread}. So this mode counts for a proxy that"
+                " starts now. A running proxy keeps the mode that it read before, if there was one"
+            )
         elif dlp_mode == "block-keys":
             dlp_mode += (
                 " — refuses complete provider keys and private keys. Passwords, bearer tokens,"

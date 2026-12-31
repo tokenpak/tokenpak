@@ -72,6 +72,23 @@ def read(body: bytes, errors: str | None = None) -> Any:
     return value
 
 
+def encoding(body: bytes) -> str:
+    """How to decode the body to the text that ``json.loads`` reads.
+
+    UTF-16 or UTF-32 when ``json.loads`` reads an object or a list as that, else UTF-8. With
+    a byte order mark at the start it is ``utf-8-sig``: the text of a body with the mark in
+    it is not JSON.
+    """
+    found = json.detect_encoding(body)
+    if not found.startswith("utf-8"):
+        try:
+            if not isinstance(json.loads(body), (dict, list)):
+                return "utf-8"
+        except (ValueError, RecursionError):
+            return "utf-8"
+    return found
+
+
 def _is_plain(body: bytes) -> bool:
     """Whether each way to decode the body gives the same text."""
     try:

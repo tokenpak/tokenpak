@@ -1544,18 +1544,6 @@ def _is_session_name(value: object) -> bool:
 _DLP_MAX_OTHER_BODY = 8 * 1024 * 1024
 
 
-def _json_encoding(body: bytes) -> str:
-    """UTF-16 or UTF-32 when ``json.loads`` reads the body as that, else UTF-8."""
-    encoding = json.detect_encoding(body)
-    if not encoding.startswith("utf-8"):
-        try:
-            if isinstance(json.loads(body), (dict, list)):
-                return encoding
-        except (ValueError, RecursionError):
-            pass
-    return "utf-8"
-
-
 def _is_scanned_text(body: bytes) -> bool:
     """Whether the secret scan reads this body of a request that is not for a model.
 
@@ -1565,7 +1553,7 @@ def _is_scanned_text(body: bytes) -> bool:
     if len(body) > _DLP_MAX_OTHER_BODY:
         logger.warning("tokenpak.dlp: a body of %d bytes is too long to scan", len(body))
         return False
-    if _json_encoding(body) != "utf-8":
+    if not shared_json.encoding(body).startswith("utf-8"):
         return True
     try:
         return "\0" not in body.decode("utf-8")
@@ -1581,6 +1569,7 @@ class _DLPResult(NamedTuple):
     invalid_mode: bool = False  # True when configured scanner mode is unknown/malformed.
     refused: list[Any] = []  # The findings for which the mode refuses the request.
     hint: str = ""  # What ``block-keys`` adds to the warning of a request that it permits.
+    no_json: bool = False  # ``redact`` found something in a body that is not JSON.
 
     @property
     def only_warns(self) -> bool:
@@ -1591,6 +1580,13 @@ class _DLPResult(NamedTuple):
         from tokenpak.security.dlp import _key_refusal
 
         return _key_refusal(self.refused) if self.mode == "block-keys" else other
+
+
+#: Where a finding is that is still there after the redaction.
+_NOT_REDACTED = (
+    "in a place that redaction does not change, such as the name of a JSON field or a signed "
+    "thinking block"
+)
 
 
 def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
@@ -1607,18 +1603,22 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
     redacted: bytes | None = None
     error = ""
     invalid_mode = False
+    no_json = False
     try:
-        from tokenpak.security.dlp import DLPScanner, resolve_dlp_mode
+        from tokenpak.security.dlp import DLPScanner, _json_names, resolve_dlp_mode
 
         mode = resolve_dlp_mode(read_config_file=True)
         scanner = DLPScanner(mode)
         scanner._clean = clean
         mode = scanner.mode
-        text = body.decode(_json_encoding(body), errors="replace")
+        text = body.decode(shared_json.encoding(body), errors="replace")
         if mode == "redact" and may_redact:
-            new_text = scanner._redact_request_text(text)
-            if new_text != text:
-                redacted = new_text.encode("utf-8")
+            scanner._clean = set()  # An earlier scan in another mode had other rules.
+            new_text, findings = scanner._redact_and_check(text)
+            refused = findings
+            no_json = bool(findings) and _json_names(text) is None
+            if new_text != text and not findings:
+                redacted = new_text.encode("utf-8")  # Without a byte order mark.
         else:
             findings = scanner.scan_request_text(text)
             refused, hint = scanner._refusals(text, findings)
@@ -1626,7 +1626,16 @@ def _dlp_scan(body: bytes, clean: set[str], *, may_redact: bool) -> _DLPResult:
         error = type(exc).__name__
         if error == "InvalidDLPModeError":
             invalid_mode = True
-    return _DLPResult(mode, findings, redacted, error, invalid_mode, refused, hint)
+    return _DLPResult(mode, findings, redacted, error, invalid_mode, refused, hint, no_json)
+
+
+def _settings_file_note() -> str:
+    """What each refusal of the scan adds while the settings file cannot be read."""
+    with suppress(Exception):  # The module of the scan can be what failed.
+        from tokenpak.security.dlp import _settings_file_note as note
+
+        return note()
+    return ""
 
 
 def _warn_of_unknown_reroute_mode() -> None:
@@ -3178,6 +3187,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
     def _refuse_for_dlp(self, error: dict[str, Any]) -> None:
         """Answer 403. Not for use in an ``except`` block, see :func:`_dlp_scan`."""
+        error = {**error, "message": error["message"] + _settings_file_note()}
         payload = json.dumps({"error": error}).encode()
         self.send_response(403)
         self.send_header("Content-Type", "application/json")
@@ -3224,7 +3234,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         """
         from tokenpak.proxy.reroute import OMITTED_REASON, checked_decision
 
-        text = body.decode("utf-8", errors="replace")
+        text = body.decode(shared_json.encoding(body), errors="replace")
         session = hash(decision.session_id)
         decision = checked_decision(
             decision,
@@ -3342,7 +3352,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 "guard evaluation contains a secret. Nothing was sent. Remove the secret "
                 "and send a new request."
             )
-            + ("" if evaluated else " No approval was used."),
+            + ("" if evaluated else " No approval was used.")
+            + _settings_file_note(),
             status=403,
             evaluated=evaluated,
             rule_ids=[f.rule_id for f in scan.refused],
@@ -4268,7 +4279,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             _may_redact = _route_plan.permits(Transform.DLP_REDACT)
             _route_kind = "byte-exact route" if _is_byte_preserved else "no-redaction route"
             _dlp = _dlp_scan(body, _clean, may_redact=_may_redact)
-            if (
+            if _dlp.no_json or (
                 _dlp.redacted is not None
                 and not _is_unbounded_dlp_target
                 and _canonical_guard_model(_dlp.redacted, target_url, strict=True)[1]
@@ -4279,7 +4290,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 _route_kind = "request that is not one JSON object"
                 _dlp = _dlp_scan(body, _clean, may_redact=False)
             if _reroute_handoff is not None and _dlp.mode != "redact":
-                _dlp_scanned = (body.decode("utf-8", errors="replace"), _dlp.findings)
+                _dlp_text = body.decode(shared_json.encoding(body), errors="replace")
+                _dlp_scanned = (_dlp_text, _dlp.findings)
             if _dlp.error:
                 if _dlp.invalid_mode:
                     log_safely(
@@ -4337,7 +4349,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         " or TOKENPAK_DLP_ENABLED=0 to disable)"
                     ),
                 )
-            elif _dlp.mode == "redact" and _may_redact:
+            elif _dlp.mode == "redact" and _may_redact and not _dlp.findings:
                 # Redacts JSON string values, so the body stays valid
                 # JSON and thinking blocks keep their signatures.
                 if _dlp.redacted is not None:
@@ -4348,24 +4360,31 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 # In-place redaction is forbidden: on a byte-exact route
                 # re-serializing would break OAuth/cache/billing
                 # fidelity. Scan both raw and decoded JSON strings and
-                # block with HTTP 403 and recovery steps.
+                # block with HTTP 403 and recovery steps. The same for a
+                # finding that is still there after the redaction.
                 if _dlp.findings:
                     from tokenpak.security.dlp import _warn_findings
 
+                    _where = f"on a {_route_kind} where body redaction is prohibited"
+                    if _may_redact:
+                        _where = f"{_NOT_REDACTED}. Nothing was sent"
                     log_safely(
                         _warn_findings,
                         _dlp_log.getLogger(__name__),
                         _dlp.findings,
-                        action=f"detected on {_route_kind}; request blocked",
+                        action=(
+                            f"detected {_NOT_REDACTED}; request blocked"
+                            if _may_redact
+                            else f"detected on {_route_kind}; request blocked"
+                        ),
                     )
                     self._refuse_for_dlp(
                         {
                             "type": "dlp_block_byte_exact" if _is_byte_preserved else "dlp_block",
                             "message": (
                                 f"Request blocked by DLP scanner: "
-                                f"{len(_dlp.findings)} secret(s) detected on a "
-                                f"{_route_kind} where body redaction is "
-                                "prohibited. Rewind or edit your message to "
+                                f"{len(_dlp.findings)} secret(s) detected {_where}. "
+                                "Rewind or edit your message to "
                                 "remove secrets, start a new session, or change "
                                 "mode (TOKENPAK_DLP_MODE=warn)."
                             ),
@@ -5009,7 +5028,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         {
                             "type": "dlp_block_byte_exact" if _is_byte_preserved else "dlp_block",
                             "message": (
-                                "Request blocked by post-transform DLP scanner "
+                                f"Request blocked by post-transform DLP scanner: a secret is "
+                                f"{_NOT_REDACTED}. Nothing was sent."
+                                if _route_plan.permits(Transform.DLP_REDACT)
+                                else "Request blocked by post-transform DLP scanner "
                                 "on a route where redaction is disallowed."
                             ),
                             "rule_ids": [f.rule_id for f in _post_dlp.findings],

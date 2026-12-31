@@ -21,6 +21,7 @@ from contextlib import suppress
 from typing import Any, Callable, Dict
 from urllib.parse import urlparse
 
+from tokenpak.core import shared_json
 from tokenpak.proxy.config import (
     COMPILATION_MODE,
     UPSTREAM_ROUTES,
@@ -193,9 +194,10 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
                 if raw_bytes:
                     dlp = DLPScanner(dlp_mode)
                     dlp_mode = dlp.mode
-                    dlp_text = raw_bytes.decode("utf-8", errors="replace")
+                    dlp_text = raw_bytes.decode(shared_json.encoding(raw_bytes), "replace")
                     if dlp_mode == "redact" and not ws_byte_exact:
-                        redacted = dlp._redact_request_text(dlp_text)
+                        redacted, dlp_findings = dlp._redact_and_check(dlp_text)
+                        dlp_refused = dlp_findings
                         if redacted != dlp_text:
                             raw_bytes = redacted.encode("utf-8")
                             req_data = json.loads(raw_bytes)

@@ -2174,8 +2174,9 @@ def test_malformed_transformed_model_edge_cases_fail_closed(
         assert sent_model != "user@example.com"
         assert seen_admit_models == [sent_model]
 
-        # Fail-closed 402 if ONLY the final post-transform DLP redaction pass yields malformed JSON
+        # Fail-closed 403 if ONLY the final post-transform DLP redaction pass yields malformed JSON
         # (initial DLP pass runs normally so the transform hook succeeds and final DLP executes).
+        # The scan refuses it before the guard: nobody can tell its names from its values.
         orig_redact = _DlpCls._redact_request_text
         final_dlp_corrupted = {"count": 0}
 
@@ -2198,7 +2199,8 @@ def test_malformed_transformed_model_edge_cases_fail_closed(
                 timeout=5.0,
             )
         assert final_dlp_corrupted["count"] == 1
-        assert r_bad_dlp.status_code == 402
+        assert r_bad_dlp.status_code == 403
+        assert r_bad_dlp.json()["error"]["type"] == "dlp_block"
         assert len(seen_admit_models) == 1
         assert len(captured3) == 1
     finally:

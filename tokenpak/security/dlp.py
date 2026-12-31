@@ -15,7 +15,10 @@ or DLPScanner constructor):
                          block; every other finding only gives a warning, and so does a key
                          in a field with which the provider signs in to an MCP server
   block                — refuses transfer / raises DLPBlockError on detected secrets
-  redact               — replaces matches with [REDACTED:rule_id] (blocks on byte-exact routes)
+  redact               — replaces matches with [REDACTED:rule_id] (blocks on byte-exact routes,
+                         and on a secret in the name of a JSON field, which it does not change;
+                         an address or a telephone number in a name stays). It never sends a key
+                         for which block-keys refuses the request
   warn                 — logs findings, permits transfer without modifying text
 
 Unknown scanner modes are rejected fail-closed and never silently fall back to
@@ -63,6 +66,8 @@ Public API:
 Environment variables:
   TOKENPAK_DLP_MODE      block-keys|block|redact|warn
                          (default: block-keys; unknown and empty values fail closed)
+                         Without it, security.dlp_mode of the settings file counts. While that
+                         file cannot be read, the mode read before counts, or else block.
   TOKENPAK_DLP_PII_EMAIL 1|0                (default: on in redact mode only)
 """
 
@@ -83,10 +88,11 @@ import os
 import re
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Mapping
+from collections import Counter, OrderedDict
+from collections.abc import Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from tokenpak.core._dlp_mode import (
     DEFAULT_DLP_MODE as DEFAULT_DLP_MODE,
@@ -105,8 +111,27 @@ logger = logging.getLogger(__name__)
 
 HIGH_CONFIDENCE_SEVERITIES: frozenset[str] = frozenset({"critical", "high"})
 
-_FILE_MODE_CACHE_LOCK = threading.Lock()
-_FILE_MODE_CACHE: Tuple[str, int, int, object] | None = None
+
+class _FileMode(NamedTuple):
+    """What the last look at the settings file gave."""
+
+    #: The path, time and size of it and of each file that was passed over, and whether that
+    #: one is damaged. ``None``: the next look reads them in any case.
+    files: Optional[List[Tuple[str, int, int, bool]]] = None
+    #: The value in the file, ``None`` without one. With an *error*, the mode that counts.
+    mode: object = None
+    #: Why a file cannot be read, without its content.
+    error: str = ""
+    #: The path of that file.
+    unread: str = ""
+
+
+#: An editor can lock the file, or leave it empty or half written, for a moment.
+_SECOND_LOOK_SECONDS = 0.1
+#: A mode that is gone from a file counts until nobody has changed the file for this time.
+_SETTLED_NS = 2_000_000_000
+_FILE_MODE_LOCK = threading.Lock()
+_file_mode = _FileMode()
 
 
 def _extract_config_dlp_mode(config: Mapping[str, Any]) -> object:
@@ -120,31 +145,128 @@ def _extract_config_dlp_mode(config: Mapping[str, Any]) -> object:
     return None
 
 
-def _configured_dlp_mode_from_file() -> object:
-    """Return ``security.dlp_mode`` from the active config file, cached by stat."""
-    global _FILE_MODE_CACHE
-    try:
-        from tokenpak.core.config_loader import config_read_path, read_file
+#: From the mode that permits most to the one that permits least. ``redact`` replaces or
+#: refuses each key for which ``block-keys`` refuses (:meth:`DLPScanner._keys_left`).
+_BY_STRICTNESS = ("warn", "block-keys", "redact", "block")
 
-        path = config_read_path()
-    except Exception:
-        return None
+
+def _stricter(mode: object, other: str) -> object:
+    """The one of two modes that permits less. A wrong *mode* stays: it refuses each request."""
     try:
-        st = path.stat()
-    except OSError:
-        return None
-    key = (str(path), st.st_mtime_ns, st.st_size)
-    with _FILE_MODE_CACHE_LOCK:
-        if _FILE_MODE_CACHE is not None and _FILE_MODE_CACHE[:3] == key:
-            return _FILE_MODE_CACHE[3]
+        valid = normalize_dlp_mode(DEFAULT_DLP_MODE if mode is None else mode)
+    except InvalidDLPModeError:
+        return mode
+    return max(valid, other, key=_BY_STRICTNESS.index)
+
+
+def _look_at_settings_file(last: _FileMode) -> _FileMode:
+    """*last* while the file is the same, or what it says now.
+
+    Only the file that TokenPak uses gives the mode. If TokenPak passed over a damaged
+    ``config.json`` of an older version for it, nobody knows which mode that one had. So the
+    stricter one counts: the mode of the file in use, or the one for a file that cannot be
+    read.
+
+    A program can empty a file and then write it in parts. So a mode that is gone counts
+    until the file is settled. Then the user took it out.
+    """
+    files = None
+    mode: object = None
+    known = False
+    before = ""
+    with suppress(InvalidDLPModeError):
+        before = normalize_dlp_mode(last.mode)
+    unread = "the TokenPak home"
     try:
-        data = read_file(path)
-    except Exception:
-        return None
-    value = _extract_config_dlp_mode(data) if isinstance(data, Mapping) else None
-    with _FILE_MODE_CACHE_LOCK:
-        _FILE_MODE_CACHE = (*key, value)
-    return value
+        from tokenpak import _paths
+        from tokenpak.core.config_loader import read_file
+
+        in_effect, passed_over = _paths._config_files()
+        if in_effect is None:
+            return _FileMode()  # Without a file, the default counts.
+        stats = [(p, p.stat(), damaged) for p, damaged in [(in_effect, False), *passed_over]]
+        files = [(str(p), st.st_mtime_ns, st.st_size, damaged) for p, st, damaged in stats]
+        if files == last.files:
+            return last
+        unread = str(in_effect)
+        mode = _extract_config_dlp_mode(read_file(in_effect))
+        now = time.time_ns()
+        changed, *others = (abs(now - mtime) < _SETTLED_NS for _, mtime, _, _ in files)
+        known = mode is not None or not changed
+        unread = next((name for name, _, _, damaged in files if damaged), "")
+        if not unread:
+            if before and not known:
+                return last
+            if before and any(others):  # The file in use can be one of them, now empty.
+                return last._replace(mode=_stricter(mode, before))
+            return _FileMode(files, mode)
+        if not known:
+            files = None
+        error = "damaged or locked"
+    except (FileNotFoundError, NotADirectoryError):
+        return _FileMode()
+    except Exception as exc:
+        error = type(exc).__name__
+        if not isinstance(exc, ValueError):  # Not damaged: it can be free at the next look.
+            files = None
+    before = before or "block"
+    return _FileMode(files, _stricter(mode, before) if known else before, error, unread)
+
+
+def _configured_dlp_mode_from_file() -> object:
+    """``security.dlp_mode`` of the active settings file. ``None`` without the file or the name.
+
+    A file that is there and cannot be read never means the default. Then the mode that this
+    process read before counts until the file can be read again, or else ``block``.
+    """
+    global _file_mode
+    last = _file_mode
+    now = _look_at_settings_file(last)
+    if (now.error and not last.error) or (now.mode is None and last.mode is not None):
+        time.sleep(_SECOND_LOOK_SECONDS)
+        now = _look_at_settings_file(last)
+    with _FILE_MODE_LOCK:
+        before, _file_mode = _file_mode, now
+    if bool(now.error) != bool(before.error):
+        with suppress(Exception):  # A log handler that fails does not change the mode.
+            if now.error:
+                logger.warning(
+                    "tokenpak.dlp: the settings file cannot be read (%s). Until it can be read "
+                    "again, the mode of the secret scan is %s. `tokenpak doctor` names the file.",
+                    now.error,
+                    _shown_mode(now.mode),
+                )
+            else:
+                logger.warning("tokenpak.dlp: the settings file can be read again, or is gone")
+    return now.mode
+
+
+def _shown_mode(mode: object) -> str:
+    """The name of a valid mode. Another value of a settings file can be anything, so it does
+    not go into a log or an answer."""
+    try:
+        return normalize_dlp_mode(mode)
+    except InvalidDLPModeError:
+        return "(not valid)"
+
+
+def _unread_settings_file() -> str:
+    """The settings file that cannot be read, with the class of the error, or ``""``."""
+    looked = _file_mode
+    if not looked.error or "TOKENPAK_DLP_MODE" in os.environ:
+        return ""
+    return f"{looked.unread} ({looked.error})"
+
+
+def _settings_file_note() -> str:
+    """What each refusal adds while the settings file cannot be read, or ``""``."""
+    if not _unread_settings_file():
+        return ""
+    return (
+        " The settings file of TokenPak cannot be read, so the mode "
+        f"{_shown_mode(_file_mode.mode)} counts until it can be read again. "
+        "`tokenpak doctor` names the file and the error."
+    )
 
 
 def resolve_dlp_mode(
@@ -160,7 +282,8 @@ def resolve_dlp_mode(
       1. Explicit *mode* argument (when not ``None``)
       2. ``TOKENPAK_DLP_MODE`` environment variable (when present)
       3. ``security.dlp_mode`` from *config* (or active config file when
-         ``read_config_file=True``)
+         ``read_config_file=True``, see :func:`_configured_dlp_mode_from_file`
+         for a file that cannot be read)
       4. :data:`DEFAULT_DLP_MODE` (``"block-keys"``)
 
     Raises :class:`InvalidDLPModeError` on any unknown or malformed value.
@@ -241,6 +364,10 @@ class _Rule:
     accept: Optional[Callable[["re.Match[str]"], bool]] = None
     # The pattern takes a limited part of a long value. The rest goes as well.
     long_values: bool = False
+    # It finds data about a person, not a secret.
+    personal: bool = False
+    # Only the name before the key shows that it is one, also the name of a JSON field.
+    by_name: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +657,11 @@ _PEM = (
 )
 
 
+# After a key of a known length, up to three marks can follow: `_<key>_`, `**<key>--`.
+# More of the same alphabet makes it another text.
+_KEY_END = r"(?=[_\-]{0,3}(?![0-9A-Za-z_\-]))"
+
+
 # Patterns written from public specifications — NOT copied from gitleaks source.
 # See module docstring for licensing rationale.
 # A format of a vendor comes before the general names, so its name is in the
@@ -542,7 +674,7 @@ _RULES: List[_Rule] = [
         # A signed address for one file holds the ID of a temporary key, but not the key.
         re.compile(
             _START
-            + r"(?:AKIA|(?<!X-Amz-Credential=)(?:ASIA|ABIA|ACCA))[0-9A-Z]{16}(?![A-Za-z0-9_])"
+            + r"(?:AKIA|(?<!X-Amz-Credential=)(?:ASIA|ABIA|ACCA))[0-9A-Z]{16}(?=_{0,3}(?![A-Za-z0-9_]))"
         ),
         "critical",
         needles=(b"AKIA", b"ASIA", b"ABIA", b"ACCA"),
@@ -559,6 +691,7 @@ _RULES: List[_Rule] = [
         needles=(b"aws_secret", b"secret_access_key", b"secretaccesskey"),
         fold=True,
         requires=(b"=:",),
+        by_name=True,
     ),
     # Cryptographic key blocks
     _Rule(
@@ -620,7 +753,7 @@ _RULES: List[_Rule] = [
     _Rule(
         "google-api-key",
         "Google API Key",
-        re.compile(_START + r"AIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])"),
+        re.compile(_START + r"AIza[0-9A-Za-z_\-]{35}" + _KEY_END),
         "critical",
         needles=(b"AIza",),
         requires=(b"z",),
@@ -644,7 +777,12 @@ _RULES: List[_Rule] = [
     _Rule(
         "sendgrid-key",
         "SendGrid API Key",
-        re.compile(_START + r"SG\.[0-9A-Za-z._\-]{22,1024}(?<![.\-])"),
+        # A complete key can end in "-". Any other text ends before it.
+        re.compile(
+            _START
+            + rf"SG\.(?:[0-9A-Za-z_\-]{{22}}\.[0-9A-Za-z_\-]{{43}}{_KEY_END}(?![_\-]{{0,3}}\.\w)"
+            + r"|[0-9A-Za-z._\-]{22,1024}(?<![.\-]))"
+        ),
         "high",
         needles=(b"SG.",),
         requires=(b"G",),
@@ -771,6 +909,7 @@ _RULES: List[_Rule] = [
         "critical",
         digits=True,
         requires=(b"-",),
+        personal=True,
     ),
     _Rule(
         "email",
@@ -797,6 +936,7 @@ _RULES: List[_Rule] = [
         ),
         "medium",
         opt_in=True,
+        personal=True,
     ),
     _Rule(
         "phone",
@@ -805,8 +945,10 @@ _RULES: List[_Rule] = [
         re.compile(r"\b[0-9]{3}[-. ][0-9]{3}[-. ][0-9]{4}\b"),
         "low",
         digits=True,
+        personal=True,
     ),
 ]
+_PERSONAL_RULES = frozenset(rule.rule_id for rule in _RULES if rule.personal)
 
 #: Keys with a fixed format. The other high-confidence rules often match an example value.
 _FIXED_KEY_RULES = frozenset(
@@ -823,6 +965,12 @@ _FIXED_KEY_RULES = frozenset(
         "slack-token",
         "stripe-secret-key",
     }
+)
+_KEY_RULES = [rule for rule in _RULES if rule.rule_id in _FIXED_KEY_RULES]
+_BY_NAME_RULES = [rule for rule in _KEY_RULES if rule.by_name]
+#: A name of a JSON field that can show a key.
+_NAMES_A_KEY = re.compile(
+    "(?ai)" + "|".join(needle.decode() for rule in _BY_NAME_RULES for needle in rule.needles)
 )
 #: Text that reads like a file name: words and numbers with "-" or "_" between them. The last
 #: two forms are for ``GitLab``, ``OAuth2``, ``OpenAI`` and ``macOS``. Each word fits one form only, or
@@ -1077,8 +1225,11 @@ _NOT_REFUSED = (
 # ---------------------------------------------------------------------------
 
 
-# String fields that hold opaque provider data, which redaction would corrupt.
-_OPAQUE_JSON_FIELDS = frozenset({"encrypted_content"})
+# How often a request is redacted at most, see ``DLPScanner._redact_and_check``.
+_MAX_REDACTIONS = 3
+# A block that the provider signed: its fields, the last one with the signature or the
+# encrypted text. A change of one of them makes the provider refuse the request.
+_SIGNED_BLOCKS = {"thinking": ("thinking", "signature"), "redacted_thinking": ("data",)}
 # What the provider needs to sign in to an MCP server for the user.
 _MCP_SERVER_LISTS = ("mcp_servers", "tools")
 _MCP_SERVER_FIELDS = frozenset({"authorization_token", "authorization", "headers"})
@@ -1167,14 +1318,162 @@ def _unique_json_object(pairs: List[Any]) -> Dict[str, Any]:
     return result
 
 
-def _strict_json(text: str) -> Any:
+def _strict_json(text: str, objects: Callable[[List[Any]], Any] = _unique_json_object) -> Any:
     """The JSON *text*, or :class:`ValueError` if writing it again would change it."""
     return json.loads(
         text,
         parse_constant=_refuse_json_constant,
         parse_float=_finite_json_float,
-        object_pairs_hook=_unique_json_object,
+        object_pairs_hook=objects,
     )
+
+
+class _JsonPairs(List[Any]):
+    """The names and values of a JSON object, also those of a repeated name."""
+
+
+def _unique_json_pairs(pairs: List[Any]) -> _JsonPairs:
+    _unique_json_object(pairs)
+    return _JsonPairs(pairs)
+
+
+#: An escape in a JSON text, the rest up to the next one or the end of its string, and the
+#: colon after that end. The strings of a JSON text without errors are read in step.
+_JSON_ESCAPE = re.compile(r'(?s)\\.[^"\\]*(?:"[ \t\n\r]*(:)?)?')
+#: The name of a JSON field without an escape. A scan of the JSON text reads it as it is.
+_PLAIN_NAME = re.compile(r'"([^"\\]*)"[ \t\n\r]*:')
+
+
+def _fields(value: Any) -> Dict[str, Any]:
+    """The fields of a JSON object, or ``{}`` for another value. A repeated name is not in it:
+    nobody knows which one of the two a reader takes."""
+    if not isinstance(value, _JsonPairs):
+        return value if isinstance(value, dict) else {}
+    fields = dict(value)
+    if len(fields) < len(value):
+        seen = Counter(name for name, _ in value)
+        fields = {name: entry for name, entry in fields.items() if seen[name] == 1}
+    return fields
+
+
+def _entries(value: Any) -> List[Any]:
+    """The entries of a JSON list. ``[]`` for another value."""
+    return value if isinstance(value, list) and not isinstance(value, _JsonPairs) else []
+
+
+def _kept_fields(parsed: Any) -> Dict[int, Set[str]]:
+    """The fields of a request that the provider needs as they are, by the ``id`` of the
+    object they are in: signed thinking, encrypted content and the sign-in to an MCP server.
+
+    They count only where a provider puts them. The input or the result of a tool, or the
+    metadata of a request, can have the same names, and a secret there is like any other.
+    """
+    kept: Dict[int, Set[str]] = {}
+    request = _fields(parsed)
+    for place in _MCP_SERVER_LISTS:
+        for server in _entries(request.get(place)):
+            if _fields(server).get("type") in ("url", "mcp"):
+                kept[id(server)] = set(_MCP_SERVER_FIELDS)
+    opaque: List[Any] = []
+    for item in _entries(request.get("input")):  # The reasoning of OpenAI, and its summary.
+        opaque += [item, *_entries(_fields(item).get("content"))]
+    batch = [_fields(entry).get("params") for entry in _entries(request.get("requests"))]
+    for part in (request, *batch):
+        for message in map(_fields, _entries(_fields(part).get("messages"))):
+            if message.get("role") != "assistant":
+                continue
+            for block in _entries(message.get("content")):
+                fields = _fields(block)
+                kind = str(fields.get("type"))
+                signed = [fields.get(name) for name in _SIGNED_BLOCKS.get(kind, ())]
+                if signed and signed[-1] and all(isinstance(value, str) for value in signed):
+                    kept[id(block)] = set(_SIGNED_BLOCKS[kind])
+                opaque.append(block)
+                if kind.endswith("_tool_result") and kind != "mcp_tool_result":
+                    # The answer of a tool of the provider, such as its web search.
+                    answer = fields.get("content")
+                    opaque += [answer, *_entries(answer)]
+    for value in opaque:
+        if isinstance(_fields(value).get("encrypted_content"), str):
+            kept.setdefault(id(value), set()).add("encrypted_content")
+    return kept
+
+
+def _json_names(text: str) -> Optional[List[str]]:
+    """Each name of a field in the JSON request *text*, also a repeated one. ``None`` if the
+    text is not JSON: then nobody can tell a name from a value."""
+    try:
+        parsed = json.loads(text, object_pairs_hook=_JsonPairs)
+    except (ValueError, RecursionError):
+        return None
+    return list(_request_texts(parsed, names=True))
+
+
+def _request_texts(parsed: Any, *, names: bool) -> Iterator[str]:
+    """Each name in a JSON request, or else each text, but not in the :func:`_kept_fields`."""
+    kept = _kept_fields(parsed)
+    stack: List[Any] = [parsed]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if not names:
+                yield node
+        elif isinstance(node, _JsonPairs):
+            keep = kept.get(id(node), ())
+            for name, value in node:
+                if names:
+                    yield name
+                if name not in keep:
+                    stack.append(value)
+        elif isinstance(node, list):
+            stack.extend(node)
+
+
+def _counts_in_a_name(finding: DLPMatch) -> bool:
+    """Whether a finding inside the name of a JSON field refuses a request: only a complete
+    key or another secret.
+
+    ``redact`` does not change a name, so it can only refuse. But the names of a client are
+    often paths. A version in one, such as ``python@3.12`` before ``.rb``, reads as an
+    address, and some file names read as the start of a key.
+    """
+    if finding.rule_id in _FIXED_KEY_RULES:
+        return finding._is_key
+    return finding.rule_id not in _PERSONAL_RULES
+
+
+#: A string in a JSON text without errors, and the colon after it if it is a name.
+_JSON_STRING = re.compile(r'(?s)"[^"\\]*(?:\\.[^"\\]*)*"(?:[ \t\n\r]*(:))?')
+
+
+def _in_a_name(text: str, spans: Iterable[Tuple[int, int]]) -> List[bool]:
+    """For each of the *spans* of the JSON *text*, whether it is inside the name of a field.
+
+    The spans of one rule are in order. So this goes forward through both lists, and back
+    only at the start of the next rule.
+    """
+    names = [found.span() for found in _JSON_STRING.finditer(text) if found[1]]
+    inside: List[bool] = []
+    number = 0
+    for start, end in spans:
+        while number and names[number - 1][1] > start:
+            number -= 1
+        while number < len(names) and names[number][1] <= start:
+            number += 1
+        inside.append(number < len(names) and names[number][0] <= start and end <= names[number][1])
+    return inside
+
+
+def _redact_by_name(name: str, value: str) -> str:
+    """The *value* of a JSON field without a complete key that only the *name* shows."""
+    before = f'{json.encoder.encode_basestring(name)}: "'
+    text = before + value
+    for rule in _BY_NAME_RULES:
+        for match in _rule_matches(rule, text, _Haystack(text)):
+            start, end = _span(rule, match)
+            if start == len(before) and _is_fixed_key(rule.rule_id, text[start:end], text[end:]):
+                return f"[REDACTED:{rule.rule_id}]{text[end:]}"
+    return value
 
 
 class DLPScanner:
@@ -1206,6 +1505,9 @@ class DLPScanner:
         self.pii_email: bool = bool(pii_email)
         # Texts without a finding. The scans of one request can share the set.
         self._clean: Optional[Set[str]] = None
+        # In a request, a key that only the name of its field shows is replaced. An export
+        # with one is refused.
+        self._is_request = False
         self._rules: List[_Rule] = [
             rule
             for rule in _RULES
@@ -1240,67 +1542,82 @@ class DLPScanner:
             )
         return found
 
-    def scan_request_text(self, text: str) -> List[DLPMatch]:
-        """Scan raw *text* and decoded JSON string values without mutating *text*.
+    def _scan_members(self, text: str) -> List[DLPMatch]:
+        """The findings in the names and values of the JSON *text* together. Inside a name,
+        only those that count there."""
+        found = self.scan(text)
+        if all(map(_counts_in_a_name, found)):
+            return found
+        inside = _in_a_name(text, ((f.start, f.end) for f in found))
+        return [f for f, skip in zip(found, inside) if not skip or _counts_in_a_name(f)]
+
+    def scan_request_text(self, text: str, *, _redacted: bool = False) -> List[DLPMatch]:
+        """Scan raw *text* and decoded JSON names and string values without mutating *text*.
 
         Catches secrets encoded with JSON Unicode escapes (e.g. ``\\u0041KIA...``),
         including values hidden under earlier duplicate JSON object keys, while
-        preserving byte-exact wire payloads and skipping opaque fields (thinking
-        blocks, ``encrypted_content``, MCP server credentials) just like
-        :meth:`_redact_request_text`.
+        preserving byte-exact wire payloads and skipping what the provider needs
+        (:func:`_kept_fields`) just like :meth:`_redact_request_text`.
+
+        A name can also say that the text next to it is a secret. So if a name has an escape,
+        the names and texts of all objects are scanned together once more, without escapes.
+        Inside such a name, only a secret counts (:func:`_counts_in_a_name`), and in a
+        *_redacted* JSON text the same is true for each name.
         """
-        findings = self.scan(text)
+        findings = self._scan_members(text) if _redacted else self.scan(text)
         if "\\" not in text:
             # No backslash escapes are present; return the base raw-text scan
             # without a duplicate JSON parse.
             return findings
-
-        class _JsonObjectPairs(list):
-            """Preserve duplicate JSON object keys without collapsing values."""
-
         try:
-            parsed = json.loads(text, object_pairs_hook=_JsonObjectPairs)
+            parsed = json.loads(text, object_pairs_hook=_JsonPairs)
         except (ValueError, RecursionError):
             return findings
-        if not isinstance(parsed, (_JsonObjectPairs, list)):
+        if not isinstance(parsed, list):
             return findings
         seen = {(f.rule_id, f.match_text, f._is_key) for f in findings}
-        servers: Set[int] = set()
-        if isinstance(parsed, _JsonObjectPairs):
-            for k, entries in parsed:
-                if k in _MCP_SERVER_LISTS and isinstance(entries, list):
-                    servers.update(map(id, entries))
-        clean = set() if self._clean is None else self._clean
+        kept = _kept_fields(parsed)
+        escaped = ":" in _JSON_ESCAPE.findall(text)
+        plain = set(_PLAIN_NAME.findall(text)) if escaped else set()
+        quoted = json.encoder.encode_basestring
+        names: List[str] = []
+        members: List[str] = []
+        parts: List[str] = []
         stack: List[Any] = [parsed]
         while stack:
             node = stack.pop()
-            if isinstance(node, _JsonObjectPairs):
-                node_type = None
-                for k, v in node:
-                    if k == "type":
-                        node_type = v
-                if node_type in ("thinking", "redacted_thinking"):
-                    continue
-                kept = _OPAQUE_JSON_FIELDS
-                if id(node) in servers and node_type in ("url", "mcp"):
-                    kept |= _MCP_SERVER_FIELDS
-                values = [v for k, v in node if k not in kept]
+            if isinstance(node, _JsonPairs):
+                keep = kept.get(id(node), ())
+                values = [v for k, v in node if k not in keep]
+                if escaped:
+                    names += (k for k, _ in node if k not in plain)
+                    for k, v in node:
+                        is_text = isinstance(v, str) and k not in keep
+                        members.append(f"{quoted(k)}: {quoted(v) if is_text else 0}")
+                    members.append("")
             else:
                 values = list(node)
             for value in values:
                 if isinstance(value, str):
-                    if value in clean:
-                        continue
-                    matches = self.scan(value)
-                    if not matches:
-                        clean.add(value)
-                    for match in matches:
-                        sig = (match.rule_id, match.match_text, match._is_key)
-                        if sig not in seen:
-                            seen.add(sig)
-                            findings.append(match)
-                elif isinstance(value, (_JsonObjectPairs, list)):
+                    parts.append(value)
+                elif isinstance(value, list):
                     stack.append(value)
+        clean = set() if self._clean is None else self._clean
+        more = self._scan_names(names)
+        for part in parts:
+            if part in clean:
+                continue
+            matches = self.scan(part)
+            if not matches:
+                clean.add(part)
+            more += matches
+        if escaped:
+            more += self._scan_members(",\n".join(members))
+        for match in more:
+            sig = (match.rule_id, match.match_text, match._is_key)
+            if sig not in seen:
+                seen.add(sig)
+                findings.append(match)
         return findings
 
     def _refusals(self, text: str, findings: List[DLPMatch]) -> Tuple[List[DLPMatch], str]:
@@ -1309,6 +1626,10 @@ class DLPScanner:
         """
         if self.mode != "block-keys":
             return ([] if self.mode == "warn" else findings), ""
+        return self._refused_keys(text, findings)
+
+    def _refused_keys(self, text: str, findings: List[DLPMatch]) -> Tuple[List[DLPMatch], str]:
+        """:meth:`_refusals` of ``block-keys``."""
         keys = [finding for finding in findings if finding._is_key]
         hint = _NOT_REFUSED
         if not keys:
@@ -1336,11 +1657,18 @@ class DLPScanner:
         start offset). Replacement is applied end-to-start to preserve
         character offsets.
         """
+        return self._redact(text, names_stay=False)
+
+    def _redact(self, text: str, *, names_stay: bool) -> str:
+        """:meth:`redact`. With *names_stay*, for JSON text, but not inside the name of a field."""
         # Sorted by start only: on a tie the earlier rule's placeholder wins.
         spans = sorted(
             ((*_span(rule, m), f"[REDACTED:{rule.rule_id}]") for rule, m in self._matches(text)),
             key=lambda span: span[0],
         )
+        if spans and names_stay:
+            inside = _in_a_name(text, (span[:2] for span in spans))
+            spans = [span for span, skip in zip(spans, inside) if not skip]
         if not spans:
             return text
 
@@ -1367,13 +1695,11 @@ class DLPScanner:
         """Redact a request body, keeping it valid JSON when it is JSON.
 
         A JSON object or array is parsed and each string value is redacted on
-        its own, so a placeholder never replaces JSON syntax. Thinking blocks
-        (``"type": "thinking"`` or ``"redacted_thinking"``) are left as they
-        are: the provider checks their ``signature`` against the ``thinking``
-        or ``data`` text. Opaque ``encrypted_content`` values (OpenAI
-        reasoning items) are kept as well, and so is the sign-in of an MCP
-        server that the provider calls. Object keys, numbers and literals
-        are kept. The result is re-serialized only when something was
+        its own, so a placeholder never replaces JSON syntax. Only for a key that
+        the name of its field shows, a request reads the name too. What the
+        provider needs as it is (:func:`_kept_fields`) stays: it checks the
+        ``signature`` of a thinking block against its text. Object keys,
+        numbers and literals are kept. The result is re-serialized only when something was
         redacted. Text that is not a JSON object or array, and JSON that
         re-serializing would change beyond the redaction (``NaN``,
         ``Infinity``, a number too large for a float, a repeated key), is
@@ -1385,27 +1711,29 @@ class DLPScanner:
             return self.redact(text)
         if not isinstance(parsed, (dict, list)):
             return self.redact(text)
-        sign_ins = {(id(parsed[a][n]), name) for a, n, name in _mcp_sign_ins(parsed)}
+        kept = _kept_fields(parsed)
+        clean = () if self._clean is None else self._clean
         changed = False
         stack: List[Any] = [parsed]
         while stack:
             node = stack.pop()
             if isinstance(node, dict):
-                if node.get("type") in ("thinking", "redacted_thinking"):
-                    continue
-                items = [
-                    (k, v)
-                    for k, v in node.items()
-                    if k not in _OPAQUE_JSON_FIELDS and (id(node), k) not in sign_ins
-                ]
+                keep = kept.get(id(node), ())
+                items = [(k, v) for k, v in node.items() if k not in keep]
             else:
                 items = list(enumerate(node))
             for key, value in items:
                 if isinstance(value, str):
-                    redacted = self.redact(value)
+                    redacted = value
+                    if self._is_request and isinstance(key, str) and _NAMES_A_KEY.search(key):
+                        redacted = _redact_by_name(key, value)
+                    if redacted not in clean:
+                        redacted = self.redact(redacted)
                     if redacted != value:
                         node[key] = redacted
                         changed = True
+                    elif self._clean is not None:
+                        self._clean.add(value)
                 elif isinstance(value, (dict, list)):
                     stack.append(value)
         if not changed:
@@ -1418,6 +1746,86 @@ class DLPScanner:
             # cannot be written as UTF-8; keep it as its escape.
             out = json.dumps(parsed, ensure_ascii=True, allow_nan=False)
         return out
+
+    def _redact_and_check(self, text: str) -> Tuple[str, List[DLPMatch]]:
+        """The redacted request *text*, and what is still in it, for which it must not go out.
+
+        The names of the fields are read first, and stay as they are. A secret in one refuses
+        the text (:func:`_counts_in_a_name`). If nobody can tell the names from the values,
+        each finding does.
+
+        What stands next to a placeholder can read as a secret of its own, so the result is
+        redacted again, a few times at most. The last look is the one of ``block-keys``.
+        """
+        if self._clean is None:
+            self._clean = set()
+        self._is_request = True
+        given, names = text, _json_names(text)
+        names_now = names
+        left = self.scan(text) if names is None else self._scan_names(names)
+        if left or names is None:
+            return text, left
+        for _ in range(_MAX_REDACTIONS):
+            before, text = text, self._redact_request_text(text)
+            if text != before:
+                names_now = _json_names(text)
+                if names_now is not None and names_now != names:
+                    # JSON that was redacted as text, also an address in a name.
+                    text = self._redact(before, names_stay=True)
+                    names_now = _json_names(text)
+            left = self._left_in_request_text(text)
+            if not left or text == before:
+                break
+        if not left and names_now != names:
+            left = self.scan(given)  # A finding went over the end of a value into a name.
+        return text, left or self._keys_left(text)
+
+    def _keys_left(self, text: str) -> List[DLPMatch]:
+        """The complete keys for which ``block-keys`` refuses the request *text*.
+
+        It reads the text as a whole, also what ``redact`` keeps for the provider: a signed
+        thinking block with a key cannot change, so it cannot go out.
+        """
+        scanner = DLPScanner("block-keys", pii_email=False)
+        scanner._rules = _KEY_RULES
+        scanner._clean = set(self._clean or ())
+        return scanner._refused_keys(text, scanner.scan_request_text(text))[0]
+
+    def _scan_names(self, names: List[str]) -> List[DLPMatch]:
+        """The findings in the names of the fields that count there, each name read alone."""
+        clean = set() if self._clean is None else self._clean
+        left: List[DLPMatch] = []
+        for name in dict.fromkeys(names):
+            if name not in clean:
+                found = self.scan(name)
+                left += filter(_counts_in_a_name, found)
+                if not found:  # Else the same text can be a value, where each finding counts.
+                    clean.add(name)
+        return left
+
+    def _left_in_request_text(self, text: str) -> List[DLPMatch]:
+        """What ``redact`` promises to replace and is still in *text*, which
+        :meth:`_redact_request_text` returned: next to a placeholder, or behind an escape in
+        JSON that was redacted as text.
+
+        Like the redaction, it reads each value alone. It does not read again a value that
+        the redaction noted in ``_clean``. The names were read before.
+        """
+        as_text = False
+        parsed: Any = None
+        try:
+            parsed = _strict_json(text, _unique_json_pairs)
+            as_text = not isinstance(parsed, list)
+        except (ValueError, RecursionError):
+            as_text = True
+            with suppress(ValueError, RecursionError):
+                parsed = json.loads(text, object_pairs_hook=_JsonPairs)
+        clean = self._clean or ()
+        parts = dict.fromkeys(_request_texts(parsed, names=False))
+        left = [match for part in parts if part not in clean for match in self.scan(part)]
+        if as_text and text not in clean:
+            left += self.scan(text) if parsed is None else self._scan_members(text)
+        return left
 
     def high_confidence_findings(self, text: str) -> List[DLPMatch]:
         """Return findings whose severity is in :data:`HIGH_CONFIDENCE_SEVERITIES`."""

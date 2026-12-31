@@ -657,7 +657,9 @@ def test_what_redaction_leaves_alone_does_not_stop_an_approval(proxy, monkeypatc
     server = {"type": "url", "url": "https://mcp.example", "name": "m"}
     held = _claude(_LONG)
     held["mcp_servers"] = [{**server, "authorization_token": secret}]
-    thinking = {"type": "thinking", "thinking": f"token {secret}", "signature": "s"}
+    value = "hunter2" + "Xy7" * 4
+    password = f"password = '{value}'"  # A complete key there would refuse.
+    thinking = {"type": "thinking", "thinking": f"user sent {password}", "signature": "s"}
     held["messages"] += [
         {"role": "assistant", "content": [thinking, {"type": "text", "text": "ok"}]},
         {"role": "user", "content": "go on"},
