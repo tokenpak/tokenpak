@@ -179,28 +179,14 @@ jobs:
           python -m pip install mypy==2.5.0
           python -I -B "$RUNNER_TEMP/pr-base/scripts/ci/patch_checks.py" types
 
+  # This suite installs its own dependencies and consumes no matrix artifacts.
   coverage-gate:
-    name: Integration and coverage required
+    name: Full package coverage
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write  # Upload to Codecov without a stored token
-    needs: [integration, chaos]
-    # Without this, a failed suite skips the gate, and GitHub counts a skipped
-    # job as passed where the check is required.
-    if: ${{ !cancelled() }}
-
     steps:
-      - name: Require successful integration and chaos tests
-        env:
-          INTEGRATION: ${{ needs.integration.result }}
-          CHAOS: ${{ needs.chaos.result }}
-        run: |
-          if [ "$INTEGRATION:$CHAOS" != "success:success" ]; then
-            echo "::error::Integration tests: $INTEGRATION, chaos tests: $CHAOS. The coverage gate needs both to succeed."
-            exit 1
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 2
@@ -267,3 +253,23 @@ jobs:
           path: coverage-combined.xml
           if-no-files-found: ignore
           retention-days: 30
+
+  integration-required:
+    name: Integration and coverage required
+    needs: [integration, chaos, coverage-gate]
+    # A skipped required check can count as passing. Verify every result.
+    if: ${{ always() }}
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all three suites to pass
+        env:
+          INTEGRATION: ${{ needs.integration.result }}
+          CHAOS: ${{ needs.chaos.result }}
+          COVERAGE: ${{ needs.coverage-gate.result }}
+        run: |
+          if [ "$INTEGRATION:$CHAOS:$COVERAGE" != "success:success:success" ]; then
+            echo "::error::Integration $INTEGRATION, chaos $CHAOS, coverage $COVERAGE. All three must pass."
+            exit 1
+          fi

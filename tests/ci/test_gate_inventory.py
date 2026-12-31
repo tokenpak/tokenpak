@@ -508,6 +508,7 @@ def assert_inventory_failure_propagates(workflow: dict) -> None:
         "frozen_root_dependencies",
         "frozen_optional_integrations",
         "pr_python",
+        "push_python",
         *JOB_NAMES,
     }
     checkout, root_result, optional_result, final = required["steps"]
@@ -561,7 +562,8 @@ esac
         expected_env[f"SELECTED_{job.upper()}"] = f"${{{{ needs.changes.outputs.run_{job} }}}}"
         expected_env[f"RESULT_{job.upper()}"] = f"${{{{ needs.{job}.result }}}}"
     expected_env["RESULT_FULL_PYTHON"] = (
-        "${{ github.event_name == 'pull_request' && needs.pr_python.result || needs.full_python.result }}"
+        "${{ github.event_name == 'pull_request' && needs.pr_python.result || "
+        "github.event_name == 'push' && needs.push_python.result || needs.full_python.result }}"
     )
     assert final["env"] == expected_env
 

@@ -171,10 +171,10 @@ jobs:
       - name: Run slim install smoke
         run: bash scripts/slim-install-smoke.sh
 
-  # The required PR workflow owns the unit matrix on pull requests.
+  # The risk-selected workflow owns both automatic events.
   test:
-    name: Python tests on push or dispatch
-    if: ${{ github.event_name != 'pull_request' }}
+    name: Manual Python tests
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     permissions:
       contents: read
       id-token: write

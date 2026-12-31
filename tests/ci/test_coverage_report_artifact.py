@@ -12,12 +12,15 @@ from tests.ci._bash import workflow_bash
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/integration.yml"
 REPORT = "coverage-combined.xml"
 BASH = workflow_bash()
+RESULTS = ("success", "failure", "cancelled", "skipped", "")
 
 
 def test_coverage_gate_preserves_the_report_on_failure() -> None:
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     gate = workflow["jobs"]["coverage-gate"]
-    results, checkout, setup, install, coverage, patch, codecov, artifact = gate["steps"]
+    required = workflow["jobs"]["integration-required"]
+    (results,) = required["steps"]
+    checkout, setup, install, coverage, patch, codecov, artifact = gate["steps"]
     assert artifact == {
         "name": "Preserve failed combined coverage report",
         "if": (
@@ -44,17 +47,25 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
 
     assert set(workflow) == {"name", "on", "concurrency", "permissions", "jobs"}
     assert gate == {
-        "name": "Integration and coverage required",
+        "name": "Full package coverage",
         "runs-on": "ubuntu-latest",
         "permissions": {"contents": "read", "id-token": "write"},
-        "needs": ["integration", "chaos"],
-        "if": "${{ !cancelled() }}",
         "steps": gate["steps"],
+    }
+    assert required == {
+        "name": "Integration and coverage required",
+        "runs-on": "ubuntu-latest",
+        "permissions": {},
+        "timeout-minutes": "5",
+        "needs": ["integration", "chaos", "coverage-gate"],
+        "if": "${{ always() }}",
+        "steps": [results],
     }
     assert set(results) == {"name", "env", "run"}
     assert results["env"] == {
         "INTEGRATION": "${{ needs.integration.result }}",
         "CHAOS": "${{ needs.chaos.result }}",
+        "COVERAGE": "${{ needs.coverage-gate.result }}",
     }
     assert checkout == {
         "uses": checkout["uses"],
@@ -102,15 +113,18 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-@pytest.mark.parametrize("chaos", ["success", "failure", "cancelled", "skipped", ""])
-@pytest.mark.parametrize("integration", ["success", "failure", "cancelled", "skipped", ""])
-def test_coverage_gate_fails_when_a_suite_did_not_succeed(integration, chaos) -> None:
+@pytest.mark.parametrize(
+    ("integration", "chaos", "coverage"),
+    [(a, b, "success") for a in RESULTS for b in RESULTS]
+    + [("success", "success", c) for c in RESULTS if c != "success"],
+)
+def test_coverage_gate_fails_when_a_suite_did_not_succeed(integration, chaos, coverage) -> None:
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    step = workflow["jobs"]["coverage-gate"]["steps"][0]
+    step = workflow["jobs"]["integration-required"]["steps"][0]
     result = subprocess.run(
         [BASH, "-e", "-c", step["run"]],
-        env={**os.environ, "INTEGRATION": integration, "CHAOS": chaos},
+        env={**os.environ, "INTEGRATION": integration, "CHAOS": chaos, "COVERAGE": coverage},
         capture_output=True,
         text=True,
     )
-    assert result.returncode == int((integration, chaos) != ("success", "success"))
+    assert result.returncode == int((integration, chaos, coverage) != ("success",) * 3)

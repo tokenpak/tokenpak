@@ -25,11 +25,33 @@ def test_pull_request_adds_matrix_to_selected_partition(monkeypatch, tmp_path, p
     outputs = tmp_path / "outputs"
     args = ["--base", "a" * 40, "--head", "b" * 40, "--output-json", str(dest)]
     assert classifier.main(args) == 0
-    push = json.loads(dest.read_text())["selections"]
-    assert not push["full_python"]
+    default = json.loads(dest.read_text())["selections"]
+    assert not default["full_python"]
+    assert classifier.main([*args, "--push"]) == 0
+    assert json.loads(dest.read_text())["selections"] == {
+        **default,
+        "full_python": path.startswith("tokenpak/"),
+    }
     assert classifier.main([*args, "--pull-request", "--github-output", str(outputs)]) == 0
-    assert json.loads(dest.read_text())["selections"] == {**push, "full_python": True}
+    assert json.loads(dest.read_text())["selections"] == {**default, "full_python": True}
     assert "run_full_python=true" in outputs.read_text().splitlines()
+
+
+def test_push_includes_the_unit_paths_and_all_risk_selections():
+    paths = _load("ci.yml")["on"]["push"]["paths"]
+    assert set(paths) == set(classifier.PUSH_UNIT_PATHS)
+    for pattern in paths + ["packaging/other", ".github/workflows/release.yml"]:
+        path = pattern.replace("**", "subfolder/example.py")
+        for status, old, new in [
+            ("A", None, path),
+            ("D", None, path),
+            ("R", path, "docs/usage.md"),
+            ("R", "docs/usage.md", path),
+        ]:
+            changes = [classifier.ChangedPath(status, new, old)]
+            previous = classifier.classify_changes(changes)["selections"]
+            got = classifier.classify_changes(changes, push=True)["selections"]
+            assert got == {**previous, "full_python": True}
 
 
 def test_pr_verifier_refuses_an_omitted_or_skipped_matrix(monkeypatch):
@@ -65,6 +87,10 @@ def _assert_matrix(workflow):
         'elif [[ "${{ github.event_name }}" == "pull_request" ]]; then\n  classifier_args+=(--pull-request)'
         in classify["run"]
     )
+    assert (
+        'elif [[ "${{ github.event_name }}" == "push" ]]; then\n  classifier_args+=(--push)'
+        in classify["run"]
+    )
     assert "full_python" in workflow["jobs"]["ci_required"]["needs"]
     job = workflow["jobs"]["full_python"]
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
@@ -80,7 +106,7 @@ def _assert_matrix(workflow):
     assert job == {
         "name": "Full Python matrix (${{ matrix.python-version }})",
         "needs": "changes",
-        "if": "${{ always() && github.event_name != 'pull_request' && needs.changes.outputs.run_full_python == 'true' }}",
+        "if": "${{ always() && github.event_name == 'workflow_dispatch' && needs.changes.outputs.run_full_python == 'true' }}",
         "runs-on": "ubuntu-latest",
         "timeout-minutes": "150",
         "strategy": {"fail-fast": "false", "matrix": {"python-version": versions}},
@@ -128,7 +154,10 @@ def test_pr_matrix_rejects_a_weaker_job(change):
 
 
 SHARED = "./.github/workflows/python-unit.yml"
-PR_RESULT = "${{ github.event_name == 'pull_request' && needs.pr_python.result || needs.full_python.result }}"
+PR_RESULT = (
+    "${{ github.event_name == 'pull_request' && needs.pr_python.result || "
+    "github.event_name == 'push' && needs.push_python.result || needs.full_python.result }}"
+)
 
 
 def _load(filename):
@@ -138,8 +167,7 @@ def _load(filename):
 
 
 def _assert_callers(risk, ci):
-    # CI still handles the instrumented push and manual runs. The PR matrix
-    # belongs to the required aggregate, even for a docs-only pull request.
+    # Manual CI keeps its matrix. Automatic events use the required aggregate.
     trigger = {
         "branches": ["main", "develop"],
         "paths": [
@@ -166,8 +194,8 @@ def _assert_callers(risk, ci):
         "permissions": {"contents": "read"},
     }
     assert ci["jobs"]["test"] == {
-        "name": "Python tests on push or dispatch",
-        "if": "${{ github.event_name != 'pull_request' }}",
+        "name": "Manual Python tests",
+        "if": "${{ github.event_name == 'workflow_dispatch' }}",
         "permissions": {"contents": "read", "id-token": "write"},
         "uses": SHARED,
     }
@@ -177,11 +205,21 @@ def _assert_callers(risk, ci):
         "permissions": {"contents": "read", "id-token": "write"},
         "uses": SHARED,
     }
+    assert risk["on"]["push"] == {"branches": ["main", "develop"]}
+    assert risk["jobs"]["push_python"] == {
+        "name": "Push Python",
+        "needs": "changes",
+        "if": "${{ always() && github.event_name == 'push' && needs.changes.outputs.run_full_python == 'true' }}",
+        "permissions": {"contents": "read", "id-token": "write"},
+        "uses": SHARED,
+    }
     required = risk["jobs"]["ci_required"]
-    assert {"pr_python", "full_python"} <= set(required["needs"])
+    assert {"pr_python", "push_python", "full_python"} <= set(required["needs"])
     assert required["steps"][-1]["env"]["RESULT_FULL_PYTHON"] == PR_RESULT
-    for workflow in (risk, ci):
-        assert sum(job.get("uses") == SHARED for job in workflow["jobs"].values()) == 1
+    for workflow, names in ((risk, {"pr_python", "push_python"}), (ci, {"test"})):
+        assert {
+            name for name, job in workflow["jobs"].items() if job.get("uses") == SHARED
+        } == names
 
 
 def test_single_instrumented_matrix_supplies_pr_evidence():
@@ -227,6 +265,10 @@ def test_single_instrumented_matrix_supplies_pr_evidence():
         lambda risk, ci: risk["pr_python"].update(secrets="inherit"),
         lambda risk, ci: risk["pr_python"].update(uses="./.github/workflows/other.yml"),
         lambda risk, ci: risk["pr_python"].update({"if": "false"}),
+        lambda risk, ci: risk["push_python"].update({"if": "true"}),
+        lambda risk, ci: risk["push_python"].update(secrets="inherit"),
+        lambda risk, ci: risk["ci_required"]["needs"].remove("push_python"),
+        lambda risk, ci: ci["test"].update({"if": "${{ github.event_name != 'pull_request' }}"}),
         lambda risk, ci: risk["ci_required"]["needs"].remove("pr_python"),
         lambda risk, ci: risk["ci_required"]["steps"][-1]["env"].update(
             RESULT_FULL_PYTHON="success"

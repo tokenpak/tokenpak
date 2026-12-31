@@ -130,6 +130,8 @@ jobs:
             classifier_args+=(--force-full-conservative)
           elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
             classifier_args+=(--pull-request)
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            classifier_args+=(--push)
           fi
           python3 scripts/ci/classify_changes.py \
             --base "${{ steps.range.outputs.base }}" \
@@ -359,11 +361,21 @@ jobs:
       id-token: write
     uses: ./.github/workflows/python-unit.yml
 
-  # Push and dispatch keep the existing risk-selected, uninstrumented suite.
+  # A push needs one matrix for the union of CI paths and risk selections.
+  push_python:
+    name: Push Python
+    needs: changes
+    if: ${{ always() && github.event_name == 'push' && needs.changes.outputs.run_full_python == 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/python-unit.yml
+
+  # Keep the explicit risk-selection rehearsal independent of coverage uploads.
   full_python:
     name: Full Python matrix (${{ matrix.python-version }})
     needs: changes
-    if: ${{ always() && github.event_name != 'pull_request' && needs.changes.outputs.run_full_python == 'true' }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && needs.changes.outputs.run_full_python == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
@@ -804,6 +816,7 @@ jobs:
       - python_proxy
       - full_python
       - pr_python
+      - push_python
       - integration_chaos
       - determinism_benchmarks
       - packaging_dependencies
@@ -858,7 +871,7 @@ jobs:
           SELECTED_PYTHON_PROXY: ${{ needs.changes.outputs.run_python_proxy }}
           RESULT_PYTHON_PROXY: ${{ needs.python_proxy.result }}
           SELECTED_FULL_PYTHON: ${{ needs.changes.outputs.run_full_python }}
-          RESULT_FULL_PYTHON: ${{ github.event_name == 'pull_request' && needs.pr_python.result || needs.full_python.result }}
+          RESULT_FULL_PYTHON: ${{ github.event_name == 'pull_request' && needs.pr_python.result || github.event_name == 'push' && needs.push_python.result || needs.full_python.result }}
           SELECTED_INTEGRATION_CHAOS: ${{ needs.changes.outputs.run_integration_chaos }}
           RESULT_INTEGRATION_CHAOS: ${{ needs.integration_chaos.result }}
           SELECTED_DETERMINISM_BENCHMARKS: ${{ needs.changes.outputs.run_determinism_benchmarks }}

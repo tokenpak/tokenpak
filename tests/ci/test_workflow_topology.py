@@ -100,7 +100,7 @@ def test_every_selectable_job_uses_a_job_level_condition() -> None:
     for name in JOB_NAMES:
         job = jobs[name]
         assert job["needs"] == "changes"
-        guard = "github.event_name != 'pull_request' && " if name == "full_python" else ""
+        guard = "github.event_name == 'workflow_dispatch' && " if name == "full_python" else ""
         assert job["if"] == (
             "${{ always() && " + guard + "needs.changes.outputs.run_" + name + " == 'true' }}"
         )
@@ -115,6 +115,7 @@ def test_aggregator_depends_on_and_verifies_every_job() -> None:
         "frozen_root_dependencies",
         "frozen_optional_integrations",
         "pr_python",
+        "push_python",
         *JOB_NAMES,
     }
 
@@ -124,7 +125,10 @@ def test_aggregator_depends_on_and_verifies_every_job() -> None:
         assert env[f"SELECTED_{key}"] == f"${{{{ needs.changes.outputs.run_{name} }}}}"
         expected = f"${{{{ needs.{name}.result }}}}"
         if name == "full_python":
-            expected = "${{ github.event_name == 'pull_request' && needs.pr_python.result || needs.full_python.result }}"
+            expected = (
+                "${{ github.event_name == 'pull_request' && needs.pr_python.result || "
+                "github.event_name == 'push' && needs.push_python.result || needs.full_python.result }}"
+            )
         assert env[f"RESULT_{key}"] == expected
     assert job["steps"][-1]["run"] == "python3 scripts/ci/verify_selected_jobs.py"
 
@@ -1199,7 +1203,7 @@ def test_release_check_jobs_fetch_the_comparison_history() -> None:
     jobs = _workflow()["jobs"]
 
     for name, job in jobs.items():
-        if name == "pr_python":
+        if name in {"pr_python", "push_python"}:
             assert job["uses"] == "./.github/workflows/python-unit.yml"
             called = WORKFLOWS / "python-unit.yml"
             job = yaml.load(called.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"][
