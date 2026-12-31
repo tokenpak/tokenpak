@@ -31,7 +31,7 @@ class TestFilePathRE:
         assert m.group("path").startswith("~/")
 
     def test_windows_path(self):
-        m = FILE_PATH_RE.search(r"C:\Users\alice\docs\report.txt")
+        m = FILE_PATH_RE.search(r"C:\project\docs\report.txt")
         assert m is not None
 
     def test_no_match_on_plain_word(self):

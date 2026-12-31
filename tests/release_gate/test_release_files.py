@@ -263,6 +263,11 @@ def test_gitleaks_reports_a_clean_package_as_clean(tmp_path, capsys) -> None:
     assert "no finding" in capsys.readouterr().out
 
 
+# A new line, a tab and other characters as source code, JSON and links write them.
+ESCAPES = ["\\n", "\\t", "\\r", "\\r\\n", "\\\\n", "\\x0a", "\\u000a", "\\u003c", "\\0", "\\012"]
+ESCAPES += ["\\033[1m", "\\x1b[0;32m", "\\u001B[0m", "\\e[1m", "\x1b[1m", "%20", "%0A", "%3C"]
+
+
 def _has_address(text: str) -> bool:
     findings, _ = check.check_entries([("wheel", "tokenpak/x.py", text.encode())])
     assert findings in ([], [("wheel", "tokenpak/x.py", 1, "e-mail address")])
@@ -290,9 +295,17 @@ def test_an_address_at_any_domain_is_found(domain) -> None:
         "\\t{}",
     ):
         assert _has_address(text.format(address)), text
+    for escape in ESCAPES:
+        assert _has_address(f'"Ask:{escape}{address}{escape}now"'), escape
     assert _has_address(f"{PERSON}+x@{domain}") and _has_address(f"?to={PERSON}%40{domain}")
     # An exception in the same line does not hide it.
     assert _has_address(f"{ALLOWED[0]} {address}") and _has_address(f"{address},{ALLOWED[1]}")
+
+
+def test_an_address_with_an_escape_is_found() -> None:
+    domain = "m\u00fcnchen.de"
+    for text in (f"{PERSON}@{domain}", f"\u00e9lise@{domain}", f"{PERSON}\\u0040{domain}"):
+        assert _has_address(json.dumps(text)) and _has_address(json.dumps(json.dumps(text)))
 
 
 def test_only_the_whole_address_of_the_project_is_an_exception() -> None:
@@ -301,8 +314,7 @@ def test_only_the_whole_address_of_the_project_is_an_exception() -> None:
     assert _has_address("git" + "@corp.pt")
 
 
-@pytest.mark.parametrize(
-    "text",
+NO_PERSON = (
     [*ALLOWED, *(f'("{address}").' for address in ALLOWED)]
     + ["you" + "@mail.example.org", "you" + "@corp.test", "ssh://git" + "@corp.pt/project"]
     + [f"icon@{name}" for name in ("2x.png", "1.5x-dark.min.svg", "3x.jpeg")]
@@ -313,10 +325,16 @@ def test_only_the_whole_address_of_the_project_is_an_exception() -> None:
         "BLOCK_ID" + "@vN.tpkb",
         "{name}@{host}.com",
         "@@ -1 +1 @@",
-    ],
+    ]
 )
+
+
+@pytest.mark.parametrize("text", NO_PERSON)
 def test_no_address_of_a_person(text) -> None:
     assert not _has_address(text)
+    # The letter of an escape is not a part of the word after it or before it.
+    for escape in ESCAPES:
+        assert not _has_address(f'"Ask:{escape}{text}{escape}now"'), escape
 
 
 HOME, USERS = "home", "Users"
@@ -366,6 +384,7 @@ def test_a_private_home_folder_is_found(root) -> None:
         "_jroe",
         "user1",
         "user.roe",
+        "alice",
         "alice-roe",
         "foobar",
     ]
@@ -375,7 +394,7 @@ def test_a_private_home_folder_is_found(root) -> None:
 
 @pytest.mark.parametrize("root", ROOTS)
 def test_a_neutral_home_folder_is_none(root) -> None:
-    names = ["user", "you", "me", "Alice", "foo", "O'Neil", "runner", "tmp", "Public"]
+    names = ["user", "you", "me", "foo", "O'Neil", "runner", "tmp", "Public"]
     for text in [f'HOME = "{root}{name}{after}' for name in names for after in AFTER]:
         assert not safety.scan_text("tokenpak/x.py", text), text
     for name in ("<user>", "{name}", "$USER", "%USERNAME%", "...", "*", "(.+)", "[^/]+", '"'):
@@ -384,9 +403,22 @@ def test_a_neutral_home_folder_is_none(root) -> None:
 
 @pytest.mark.parametrize("root", [ROOTS[0], ROOTS[1], ROOTS[6]])
 def test_a_private_home_folder_in_json_is_found(root) -> None:
-    text = json.dumps({"home": f"{root}jroe"})
-    assert safety.scan_text("tokenpak/x.json", text)
-    assert safety.scan_text("tokenpak/x.json", json.dumps({"inner": text}))
+    # Letters outside ASCII become escapes, also at the start of the name.
+    for name in ("jroe", "\u00e9lise", "J\u00fcrgen", "\u674e", "\U00020bb7", "user\u00e9"):
+        text = json.dumps({"home": f"{root}{name}", "next": 1})
+        assert safety.scan_text("tokenpak/x.json", text), name
+        assert safety.scan_text("tokenpak/x.json", json.dumps({"inner": text})), name
+    for name in ("u1234", "u00e9x", "xaden"):
+        assert safety.scan_text("tokenpak/x.py", f'HOME = r"{root}{name}"'), name
+
+
+@pytest.mark.parametrize("root", [ROOTS[0], ROOTS[1], ROOTS[6]])
+def test_a_neutral_home_folder_in_json_is_none(root) -> None:
+    for name in ("user", "<user>", "\u2026", "\u2026/x", "{name}", ""):
+        assert not safety.scan_text("tokenpak/x.json", json.dumps({"home": root + name})), name
+    # Some programs write < and > as escapes too.
+    text = json.dumps({"home": f"{root}<user>"}).replace("<", "\\u003c").replace(">", "\\u003e")
+    assert not safety.scan_text("tokenpak/x.json", text)
 
 
 @pytest.mark.parametrize("archive", ["wheel", "source"])

@@ -47,7 +47,7 @@ class Finding:
 # a placeholder such as <user>, {name}, $USER or ... does not start with a letter.
 # The names here belong to nobody: examples, accounts of CI and folders of a system.
 _HOME_NAME = (
-    r"(?!(?i:user|you|name|me|alice|foo|O['\u2019]Neil|runner|runneradmin|workspace|actions"
+    r"(?!(?i:user|you|name|me|foo|O['\u2019]Neil|runner|runneradmin|workspace|actions"
     r"|tmp|public|default|shared)(?![\w-]|\.\w))\w"
 )
 
@@ -483,6 +483,25 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: str) -> None:
     tf.extractall(dest)
 
 
+def _forms(spec: PatternSpec, line: str) -> tuple[str, ...]:
+    """The texts to search for one line. For a home folder, escapes also count as the
+    letters that they stand for, because JSON writes the letters of many names so."""
+    if "home-path" not in spec.label or not re.search(r"\\[ux]", line):
+        return (line,)
+    # After an escaped backslash, the escape is certain. Elsewhere the text can also
+    # be a folder such as u1234, so the line counts with the escape and without it.
+    sure = re.sub(
+        r"(?<!\\)((?:\\\\)+)\\u([0-9a-fA-F]{4})", lambda m: m[1] + chr(int(m[2], 16)), line
+    )
+    every = re.sub(
+        r"\\+(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))", lambda m: chr(int(m[1] or m[2], 16)), sure
+    )
+    # A rare letter has two escapes. This makes one letter of them.
+    return tuple(
+        text.encode("utf-16", "surrogatepass").decode("utf-16", "replace") for text in (sure, every)
+    )
+
+
 def scan_text(path: str, text: str, patterns=None, profile: str = "release") -> list[Finding]:
     compiled = patterns if patterns is not None else compiled_patterns(profile)
     findings: list[Finding] = []
@@ -490,7 +509,7 @@ def scan_text(path: str, text: str, patterns=None, profile: str = "release") -> 
     for spec, rx in compiled:
         masked = mask_content(spec, path, text)
         for idx, line in enumerate(masked.split("\n")):
-            if rx.search(line):
+            if any(rx.search(form) for form in _forms(spec, line)):
                 findings.append(
                     Finding(
                         path=path,

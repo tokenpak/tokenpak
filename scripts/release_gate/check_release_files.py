@@ -24,6 +24,7 @@ import tempfile
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -53,11 +54,15 @@ REFUSED = re.compile(
     r")"
 )
 
-# An address at any domain. A decorator is none: nothing stands before its @, or only
-# the letter of an escape such as \n, which is why a name does not start after a backslash.
-MAIL = re.compile(
-    r"(?<!\\)\w[\w.%+-]{0,63}@(?:[^\W_][\w-]{0,62}\.)+(?:xn--[\w-]+|[^\W\d_]{2,})(?![^\W_])"
+# An escape in source code or JSON, with one or more backslashes, and the color code
+# of a terminal. Its letters are not a part of the word that follows.
+ESCAPE = re.compile(
+    r"(?i:\\+(?:033|x1b|u001b|e)|\x1b)\[[0-9;]*[A-Za-z]"
+    r"|\\+(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|[0-7]{1,3}|[abefnrtv])"
 )
+
+# An address at any domain. A decorator is none: nothing stands before its @.
+MAIL = re.compile(r"\w[\w.%+-]{0,63}@(?:[^\W_][\w-]{0,62}\.)+(?:xn--[\w-]+|[^\W\d_]{2,})(?![^\W_])")
 
 # The only exceptions. Each one is a whole word: the addresses of the project, a Git
 # remote, the domains that are reserved for examples, the name of an image with its
@@ -113,6 +118,11 @@ def read_archives(folder: Path) -> list[tuple[str, str, bytes | None]]:
     return entries
 
 
+def _plain(line: str) -> str:
+    """The line with the characters that its escapes stand for, or a space."""
+    return ESCAPE.sub(lambda m: chr(int(m[1] or m[2] or "20", 16)), unquote(line))
+
+
 def check_entries(entries: list) -> tuple[list[tuple[str, str, int, str]], list]:
     """The findings of the names and the texts, and the texts for the key scan."""
     findings, texts, seen = [], [], set()
@@ -137,9 +147,9 @@ def check_entries(entries: list) -> tuple[list[tuple[str, str, int, str]], list]
             continue
         texts.append((kind, name, text))
         for number, line in enumerate(text.split("\n"), 1):
-            line = line.replace("%40", "@")  # the @ in a link
-            if "@" in line and MAIL.search(NOT_OF_A_PERSON.sub(" ", line)):
-                findings.append((kind, name, number, "e-mail address"))
+            if "@" in line or "40" in line:  # %40 and \u0040 are an @ too
+                if MAIL.search(NOT_OF_A_PERSON.sub(" ", _plain(line))):
+                    findings.append((kind, name, number, "e-mail address"))
     return findings, texts
 
 
