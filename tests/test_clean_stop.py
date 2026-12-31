@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import faulthandler
 import http.client
+import io
 import json
 import os
 import shutil
@@ -120,6 +121,19 @@ class _Request(threading.Thread):
             connection.close()
 
 
+class _Output(io.StringIO):
+    """What a command says. The provider goes on when the command says that it waits."""
+
+    def __init__(self, go_on: threading.Event) -> None:
+        super().__init__()
+        self.go_on = go_on
+
+    def write(self, text: str) -> int:
+        if "finishes its running requests" in text:
+            self.go_on.set()
+        return super().write(text)
+
+
 def _tokenpak(*words: str) -> int:
     args = cli.build_parser().parse_args(list(words))
     return args.func(args)
@@ -133,10 +147,11 @@ def _rows(proxy: ProxyProc) -> list[tuple[int, int]]:
         connection.close()
 
 
-def test_stop_lets_a_running_answer_finish(proxy, provider, capsys):
+def test_stop_lets_a_running_answer_finish(proxy, provider, monkeypatch):
     request = _Request(proxy.port)
     assert provider.began.wait(30)
-    threading.Timer(1.5, provider.go_on.set).start()
+    output = _Output(provider.go_on)
+    monkeypatch.setattr(sys, "stdout", output)
 
     assert _tokenpak("stop") == 0
 
@@ -146,7 +161,7 @@ def test_stop_lets_a_running_answer_finish(proxy, provider, capsys):
     assert b"message_stop" in request.answer
     assert _rows(proxy) == [(200, WORDS)]
     assert not (proxy.home / "proxy.pid").exists()
-    said = capsys.readouterr().out
+    said = output.getvalue()
     assert "The proxy finishes its running requests (at most 50 seconds)..." in said
     assert "Proxy stopped (PID " in said
 
