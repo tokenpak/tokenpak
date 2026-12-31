@@ -1382,11 +1382,12 @@ EXPECTED_BENCHMARK_WORKFLOW = {
         "schedule": [{"cron": "37 7 * * *"}],
     },
     "concurrency": {"group": "benchmarks-${{ github.ref }}", "cancel-in-progress": "true"},
-    "permissions": {"contents": "read", "pull-requests": "write"},
+    "permissions": {"contents": "read"},
     "jobs": {
         "benchmark": {
             "name": "Compile Latency (Python 3.12)",
             "runs-on": "ubuntu-latest",
+            "permissions": {"contents": "read", "pull-requests": "write"},
             "steps": [
                 {
                     "uses": "actions/checkout",

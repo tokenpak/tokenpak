@@ -21,8 +21,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# A job that needs more names it.
 permissions:
-  contents: write  # Required for creating releases
+  contents: read
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────
@@ -559,6 +560,8 @@ jobs:
   release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # Creates the release and uploads its files
     needs: [build, publish]
     # Std 12 §3.3 dispatch guard (parity with build/publish): only a real
     # tag-push event may create the GitHub Release. A dispatch-at-tag is

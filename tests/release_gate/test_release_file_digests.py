@@ -153,7 +153,7 @@ def check_release(workflow: dict) -> None:
     _action(upload, "pypa/gh-action-pypi-publish")
 
     release = jobs["release"]
-    assert set(release) - {"permissions"} == {"name", "runs-on", "needs", "if", "steps"}
+    assert set(release) == {"name", "runs-on", "permissions", "needs", "if", "steps"}
     assert release["needs"] == ["build", "publish"] and release["runs-on"] == "ubuntu-latest"
     assert "needs.build.result == 'success'" in release["if"]
     checkout, files, checksums, compare, version, notes, create = release["steps"]

@@ -16,15 +16,9 @@ concurrency:
   group: benchmarks-${{ github.ref }}
   cancel-in-progress: true
 
-# The "Post comment on PR" step uses a full-SHA pin for the v4 release line
-# which needs `pull-requests: write` to publish a benchmark summary back to
-# the PR. Without this, the step fails with "Resource not accessible by
-# integration" and tanks the whole job even though the actual benchmarks +
-# threshold checks pass. Read-only contents is sufficient — the workflow
-# only checks out the repo.
+# Read-only contents is sufficient — the workflow only checks out the repo.
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   health-contract:
@@ -66,6 +60,14 @@ jobs:
   benchmark:
     name: Compile Latency (Python 3.12)
     runs-on: ubuntu-latest
+    # The "Post comment on PR" step uses a full-SHA pin for the v4 release line
+    # which needs `pull-requests: write` to publish a benchmark summary back to
+    # the PR. Without this, the step fails with "Resource not accessible by
+    # integration" and tanks the whole job even though the actual benchmarks +
+    # threshold checks pass.
+    permissions:
+      contents: read
+      pull-requests: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
