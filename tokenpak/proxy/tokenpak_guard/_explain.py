@@ -510,7 +510,11 @@ def warning_headers(decision: Any) -> dict[str, str]:
     record = of_decision(decision, "yes")
     if record is None:
         return {}
-    return {"X-TokenPak-Guard-Notice": json.dumps(record, separators=(",", ":"))}
+    try:
+        value = json.dumps(record, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return {}  # Python writes no number of more than 4,300 digits.
+    return {"X-TokenPak-Guard-Notice": value}
 
 
 # ---------------------------------------------------------------------------

@@ -288,6 +288,11 @@ def test_zero_one_and_very_large_numbers():
         said = _explain.text(_explain.explanation(verdict.risk, "hard_stop", limit=verdict._limit))
         assert said.startswith("more than 999,999,999,999,999 estimated input + 4,096 reserved")
         assert len(said) < 600
+        # The header is left out, or it is one line that a program can read.
+        warned = PreflightDecision("warn", "projected_in_warn_band", False, risk=risk(huge))
+        for value in _explain.warning_headers(warned).values():
+            assert huge < 10**5_000 and value.isascii() and "\n" not in value
+            assert json.loads(value)["estimated_input_tokens"] == huge
     assert _explain._dollars(1e300) == "more than $999,999,999,999,999"
     assert _explain._dollars(1234.5) == "$1,234.50"
     assert _explain._dollars(0.0000675) == "$0.000068"
