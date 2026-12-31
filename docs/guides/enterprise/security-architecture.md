@@ -44,7 +44,7 @@ Client → [Is this client allowed?] → [Secret scan] → [TokenPakGuard] → P
 
 ## Records
 
-- `monitor.db` and `spend_guard.db` are SQLite files in the TokenPak home, unless a setting gives another place. On Linux and macOS, TokenPak makes this folder readable only for your user account.
+- `monitor.db` and `spend_guard.db` are SQLite files in the TokenPak home, unless a setting gives another place. On Linux and macOS, TokenPak makes this folder readable only for your user account. On Windows, the files inherit the access rights of the folder that they are in. The normal place is your user profile, which Windows closes to other standard accounts. If you put the TokenPak home in another place, set the rights of that folder yourself. `credentials.toml`, the signing key for handoffs and the records of failed requests get access rights of their own.
 - They are records for you and no proof for others: each person who can write to the files can change them.
 - They are not encrypted. Use the encryption of your disk.
 

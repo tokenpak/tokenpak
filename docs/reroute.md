@@ -257,6 +257,8 @@ The name of an automatic file has a digest of the session ID, not the ID, so eac
 
 TokenPak writes and reads checked files only in `<home>/paks/handoffs/checked/`, or in `checked` in the folder that you set. Versions up to 1.37.1 did not check handoffs. They wrote files in the folder above `checked` and cannot find the new files.
 
+`tokenpak cleanup --apply` deletes an automatic handoff 30 days after TokenPak wrote it. A later handoff of the same session starts the 30 days again. Without `--apply` the command only lists what can go. It looks only at the files that TokenPak names itself (`reroute_*.pak.json`) in `<home>/paks/handoffs/checked/`. Confirmed transfers, files that you made or renamed, links, files without a readable time and files in a folder that you set stay until you delete them.
+
 TokenPak leaves those older files untouched. Because they can contain credentials, `GET /v1/paks/handoffs` (in `older_files`) and the companion report only their count and location. Neither `latest` nor a session ID finds an older handoff. To use one, open the file yourself. To remove them, delete only the `reroute_*.pak.json` files in `<home>/paks/handoffs/` and replace any credentials they contained. Keep the `checked` folder. Run `tokenpak reroute status` to find it.
 
 `TOKENPAK_REROUTE_WRITE_HANDOFF=0` stops automatic files. TokenPak still checks a `seed_prompt` in the response. `tokenpak reroute pack --out` still writes the file you request if the check finds nothing. That file has the access rights you or the folder gave it.

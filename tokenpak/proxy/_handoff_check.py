@@ -19,6 +19,7 @@ import stat
 import tempfile
 import time
 from bisect import bisect_right
+from datetime import datetime
 from itertools import accumulate, chain
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -30,6 +31,7 @@ OMITTED_REASON = "handoff_omitted_by_credential_check"
 _PERSONAL = frozenset({"email", "phone"})
 _ESCAPE = re.compile(r"(?<!\\)\\{1,64}(?:u([0-9A-Fa-f]{4})|/)")
 
+_AUTOMATIC_NAME = re.compile(r"reroute_[0-9a-f]{64}\.pak\.json")  # As handoff_name makes it.
 _TEMPORARY = ".tpk-handoff-"
 _TEMPORARY_NAME = re.compile(rf"{re.escape(_TEMPORARY)}[a-z0-9_]{{8}}\.tmp")  # As mkstemp makes it.
 
@@ -105,6 +107,21 @@ def handoff_name(session_id: str) -> str:
     """The name of the automatic handoff file of a session. It does not show the ID."""
     digest = hashlib.sha256(session_id.encode("utf-8", "surrogatepass")).hexdigest()
     return f"reroute_{digest}.pak.json"
+
+
+def written_at(path: Path, content: Optional[bytes]) -> Optional[float]:
+    """When TokenPak wrote this automatic handoff, or ``None`` if that is not known.
+
+    The later one counts of the time in the file and the time of the file.
+    """
+    try:
+        made = json.loads(content or b"")["pak"]["source"]["created_at"]
+        when = datetime.fromisoformat(made.replace("Z", "+00:00"))
+        return max(when.timestamp(), path.lstat().st_mtime) if when.tzinfo else None
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, ArithmeticError):
+        return None  # No text, no time in it, or a time that is no date.
+    except RecursionError:
+        return None
 
 
 def omission_record(*, live_request: bool) -> dict[str, Any]:

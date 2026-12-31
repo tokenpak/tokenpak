@@ -752,7 +752,9 @@ def managed_stores(
             ("paks", "handoffs", "checked"),
             "yes_conversation_summaries",
             (
-                "No age limit. A later handoff of the same session replaces the file. If the check "
+                "`tokenpak cleanup --apply` deletes an automatic handoff (reroute_*.pak.json) 30 "
+                "days after TokenPak wrote it. Without this command it stays. A later handoff of "
+                "the same session replaces the file, and the 30 days start again. If the check "
                 "leaves the later one out, a record without text replaces the file, or the file goes."
             ),
             (
