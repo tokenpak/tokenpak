@@ -92,7 +92,7 @@ def shadow(case, prior, projection, baseline, disabled):
         baseline=baseline,
         projection=projection,
         previous=case.previous,
-        previous_route=case.previous_route.spec if case.previous_route else None,
+        previous_route=(case.previous_route or case.route).spec,
         prior_counts=prior,
         linked=case.linked,
         cache=case.cache,
