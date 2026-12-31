@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -44,6 +45,31 @@ EVENTS = frozenset(
         "stream_error",
     }
 )
+#: All that the session files of Codex 0.179.0 and 0.180.0 have. The others of them leave
+#: the conversation as it is, or only add to it. Any other record can change it.
+_KNOWN = frozenset(
+    {
+        "turn_context",
+        "token_usage_record",
+        "world_state",
+        "inter_agent_communication_metadata",
+        "event_msg/task_started",
+        "event_msg/task_complete",
+        "event_msg/token_count",
+        "event_msg/item_completed",
+        "event_msg/raw_response_completed",
+        *(f"event_msg/{name}" for name in EVENTS),
+        "response_item/additional_tools",
+        "response_item/agent_message",
+        "response_item/configuration_update",  # Only how long the model thinks.
+        "response_item/custom_tool_call",
+        "response_item/custom_tool_call_output",
+        "response_item/function_call",
+        "response_item/function_call_output",
+        "response_item/message",
+        "response_item/reasoning",
+    }
+)
 
 
 # -- While the session file is read --------------------------------------------
@@ -60,12 +86,14 @@ def counted(
     *last* is the usage of the answer, *total* the one of the session, and *info* is the
     record with both. *state* is the state of the reader before it stores this count.
     """
-    used, window, before = last["total_tokens"], info.get("model_context_window"), state["total"]
+    used, window = last["total_tokens"], info.get("model_context_window")
+    before = state["total"] or dict.fromkeys(last, 0)
     turn, model = state["current"].get("turn_id"), state["current"].get("model")
     provider = state["provider"]
     if type(window) is not int or not 0 < used <= window:
         return None
-    if any(name not in info["last_token_usage"] for name in _NEEDED):
+    counts = (info["last_token_usage"], info["total_token_usage"])
+    if any(name not in each for each in counts for name in _NEEDED):
         return None
     # An estimate of Codex itself has no input.
     if not last["input_tokens"] or used != last["input_tokens"] + last["output_tokens"]:
@@ -74,7 +102,7 @@ def counted(
     if state["record"] != last or state["record_of"] != [state["session"], turn, model]:
         return None
     # Another growth says that an answer is missing here.
-    if before and any(total[name] - before[name] != last[name] for name in last):
+    if any(total[name] - before[name] != last[name] for name in last):
         return None
     if not all(isinstance(fact, str) and fact for fact in (turn, model, provider)):
         return None
@@ -89,11 +117,19 @@ def counted(
     }
 
 
-def follow(state: dict[str, Any], name: object, payload: Mapping[str, Any]) -> None:
+def is_known(kind: str, name: str | None) -> bool:
+    """Whether *kind* and *name* are of a record that this reader knows."""
+    return (f"{kind}/{name}" if kind in ("event_msg", "response_item") else kind) in _KNOWN
+
+
+def follow(state: dict[str, Any], kind: object, payload: Mapping[str, Any]) -> None:
     """Drop the numbers when a record changes the conversation, the model or the route."""
     seen, gone = state["context"], False
-    if not isinstance(name, str):
+    name = payload.get("type") if kind in ("event_msg", "response_item") else kind
+    if not isinstance(kind, str) or not isinstance(name, str):
         unread(state)
+    elif not is_known(kind, name):
+        state["context"] = None
     elif name == "context_compacted":  # Of an older Codex, without a record of its own.
         compacted(state)
     elif name == "thread_settings_applied":
@@ -138,18 +174,24 @@ def session_started() -> None:
     """End the validity of each count in this launch.
 
     A resumed session can have another history, profile or route. Only its own next answer
-    says so. The steps that were shown stay noted.
+    says so. The files of the steps that were shown stay.
     """
     folder = (os.environ.get(ENV) or "").strip()
+    limit = time.monotonic() + 0.2  # For all notes together.
     for path in Path(folder).glob("context_notice_*.json") if folder else ():
+        while not _is_removed(path) and time.monotonic() < limit:
+            time.sleep(0.02)
+
+
+def _is_removed(path: Path) -> bool:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
         try:
-            with _locked(path, 1.0):
-                note = _read(path)
-                note.pop("turn", None)
-                _write(path, note)
+            os.truncate(path, 0)  # Windows does not delete a file that a reader has open.
         except OSError:
-            with contextlib.suppress(OSError):
-                path.unlink()
+            return False
+    return True
 
 
 def turn_ended(payload: Mapping[str, Any], usage: SessionUsage | None) -> None:
@@ -160,8 +202,10 @@ def turn_ended(payload: Mapping[str, Any], usage: SessionUsage | None) -> None:
     """
     path, turn = _path(payload, usage), payload.get("turn_id")
     if path is not None and valid_session(turn):
-        with contextlib.suppress(OSError), _locked(path):
-            _write(path, {**_read(path), "turn": turn})
+        from tokenpak.status._footer_config import replace_text
+
+        with contextlib.suppress(OSError):
+            replace_text(path, json.dumps({"file": path.name, "turn": turn}), wait=0.2)
 
 
 def message(payload: Mapping[str, Any], usage: SessionUsage | None) -> str:
@@ -177,15 +221,14 @@ def message(payload: Mapping[str, Any], usage: SessionUsage | None) -> str:
         or seen["next"] not in ("", payload.get("turn_id"))
     ):
         return ""
+    # An empty file says that a step was shown. It is not in the note, which can go.
+    shown = {each: path.with_suffix(f".{seen['compacted']}.{each}") for each in _STEPS}
     try:
-        with _locked(path):  # Two prompts at the same time do not show the same step.
-            note = _read(path)
-            told = note.get("step", 0) if note.get("compacted") == seen["compacted"] else 0
-            if note.get("turn") != seen["turn"] or step <= told:
-                return ""
-            _write(path, {**note, "compacted": seen["compacted"], "step": step})
+        if _ended_turn(path) != seen["turn"] or any(shown[s].exists() for s in _STEPS if s > step):
+            return ""
+        shown[step].open("x").close()  # Only one of two prompts at the same time can do this.
     except OSError:
-        return ""  # Without the note, the text would come with each prompt.
+        return ""  # Shown before. Or nobody can note it, and the text would come each time.
     return (
         f"this conversation is nearly full. After the last answer, Codex counted {used:,} of "
         f"{window:,} tokens. Codex shortens the conversation itself when it must. You can also "
@@ -207,23 +250,9 @@ def _path(payload: Mapping[str, Any], usage: SessionUsage | None) -> Path | None
     return Path(folder) / f"context_notice_{session}.json"
 
 
-def _locked(path: Path, seconds: float = 0.2) -> contextlib.AbstractContextManager[Path]:
-    from tokenpak.core.atomic_config_io import locked
-
-    return locked(path, timeout=seconds, state_dir=path.parent)
-
-
-def _read(path: Path) -> dict[str, Any]:
+def _ended_turn(path: Path) -> object:
     from tokenpak.status._footer_state import _read_json_dict
 
     note = _read_json_dict(path) or {}
     # Some disks do not tell upper from lower case in a file name.
-    if note.get("file") != path.name or type(note.get("step", 0)) is not int:
-        return {}
-    return note
-
-
-def _write(path: Path, note: dict[str, Any]) -> None:
-    from tokenpak.status._footer_config import replace_text
-
-    replace_text(path, json.dumps({**note, "file": path.name}), wait=0.2)
+    return note.get("turn") if note.get("file") == path.name else None

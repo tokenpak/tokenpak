@@ -321,7 +321,8 @@ In a session that `tokenpak codex` started, TokenPak tells you when the conversa
 your next prompt. After Codex shortened the conversation, both can come again.
 
 The numbers are the ones that Codex wrote for the last answer (tested with the records of
-Codex 0.180.0). TokenPak does not use the limits of a provider for this text.
+Codex 0.180.0). TokenPak does not use the limits of a provider for this text. A Codex
+version that does not write a usage record for each answer never shows it.
 
 - It stops nothing, sends nothing and sets no limit. Codex still decides when it shortens
   the conversation.

@@ -51,6 +51,7 @@ _CONTEXT_EVENTS = {name.encode() for name in _context_notice.EVENTS}
 _CONTENT_RECORD = re.compile(
     rb'^\s*\{(?:\s*"(?:timestamp|ordinal)"\s*:\s*(?:"[^"\\]*"|[0-9]+)\s*,)*'
     rb'\s*"type"\s*:\s*"(?:(response_item|compacted|world_state)"'
+    rb'(?:\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([^"\\]+)")?'
     rb'|event_msg"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([^"\\]+)")'
 )
 # A turn starts and gets its context within a few records. A fork needs the
@@ -154,11 +155,14 @@ def read_transcript(
 
         def skip(line: bytes) -> bool:
             content = _CONTENT_RECORD.match(line)
-            if content is not None and content[2] not in _EVENTS:
-                if content[1] == b"compacted":
+            if content is not None and content[3] not in _EVENTS:
+                kind, name = content[1] or b"event_msg", content[2] or content[3] or b""
+                if kind == b"compacted":
                     _context_notice.compacted(state)
+                elif not _context_notice.is_known(kind.decode(), name.decode(errors="replace")):
+                    state["context"] = None
                 # Without the notice, a record that cannot be read here is no error.
-                if strict or not state["session"] or content[2] not in _CONTEXT_EVENTS:
+                if strict or not state["session"] or content[3] not in _CONTEXT_EVENTS:
                     return True
             if len(line) > MAX_LINE_BYTES:
                 _context_notice.unread(state)
@@ -227,7 +231,7 @@ def _apply(
     if kind == "compacted":  # In a form that the quick check does not know.
         _context_notice.compacted(state)
         return
-    _context_notice.follow(state, payload.get("type") if kind == "event_msg" else kind, payload)
+    _context_notice.follow(state, kind, payload)
     if kind == "turn_context":
         if state["forked"] and payload.get("turn_id") not in state["own_turns"]:
             state["current"] = {}
