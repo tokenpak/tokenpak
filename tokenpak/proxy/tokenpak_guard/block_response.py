@@ -43,11 +43,10 @@ from typing import TYPE_CHECKING
 from tokenpak import _json_output
 
 from . import _explain
-from .contracts import PendingRequest, PreflightDecision, RiskEstimate
+from .contracts import PendingRequest, PreflightDecision, RiskEstimate, TIPDirective
 from .session_state import LEDGER_ADVICE
 
 if TYPE_CHECKING:
-    from .contracts import TIPDirective
     from .rolling_caps import CapBreach
 
 # Stable error.type strings — agents key on these. Single source of truth.

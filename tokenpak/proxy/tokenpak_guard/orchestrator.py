@@ -206,8 +206,8 @@ def _note_limits(
     with contextlib.suppress(Exception):  # Only the text depends on it.
         said = with_limits(approvals.limits_of_hold(hold), again)
         if said is not None:
-            risk = risk or _synthetic_decision(hold).risk
-            decision = compare(risk, cfg, tip=limits_of(said), context_soft_approved=True)
+            size = risk or _held_risk(hold)
+            decision = compare(size, cfg, tip=limits_of(said), context_soft_approved=True)
             above = decision.threshold_hit == "tip_ceiling"
             hold._set_since = (said, decision if above else None)
 
@@ -1958,6 +1958,7 @@ def _admit_final(
         _maybe_expire_pending(store)
     late_reply_hash = ctx.late_reply_hash
     earlier_hold_expired = False
+    late_limit = None
     eval_body = final_body
     reply_at = ctx.reply_at
 
@@ -2106,6 +2107,9 @@ def _admit_final(
                 tip_directive = replace(tip_directive, allow_scope="once")
         else:
             earlier_hold_expired = True
+            late_limit = _explain.of_late_approval(
+                expired_input, window, est.projected_input_tokens
+            )
             approvals.remember_reply(approval_key, late_reply_hash)
             tip_directive = with_limits(limits_of(tip_directive), ctx.limits)
     tip_directive = with_limits(tip_directive, ctx.since, framed=True)
@@ -2257,7 +2261,7 @@ def _admit_final(
                 reason="earlier_hold_expired",
                 requires_approval=True,
                 risk=est,
-                _limit=_explain.of_late_approval(expired_input, window, est.projected_input_tokens),
+                _limit=late_limit,
             )
         elif (
             decision.reason == "projected_exceeds_context_window_percent"
@@ -2828,14 +2832,14 @@ def _repeat_block(recent: PendingRequest) -> bytes:
     return build_block(decision, recent)
 
 
-def _synthetic_decision(recent: PendingRequest) -> PreflightDecision:
-    """Reconstruct a minimal PreflightDecision for anti-loop block responses."""
+def _held_risk(recent: PendingRequest) -> RiskEstimate:
+    """The size of a held request, as its hold has it."""
     tokens, output = recent.projected_tokens, 0
     known = recent.projected_input_tokens
     # An earlier version stored only the sum.
     if type(tokens) is int and type(known) is int and 0 <= known <= tokens:
         tokens, output = known, tokens - known
-    risk = RiskEstimate(
+    return RiskEstimate(
         model=recent.model,
         current_context_tokens=0,
         request_tokens=0,
@@ -2845,12 +2849,16 @@ def _synthetic_decision(recent: PendingRequest) -> PreflightDecision:
         cache_hit_ratio=0.0,
         rates={},
     )
+
+
+def _synthetic_decision(recent: PendingRequest) -> PreflightDecision:
+    """Reconstruct a minimal PreflightDecision for anti-loop block responses."""
     return PreflightDecision(
         decision="block",
         reason="anti_loop_cache",
         requires_approval=True,
         threshold_hit="anti_loop",
-        risk=risk,
+        risk=_held_risk(recent),
     )
 
 

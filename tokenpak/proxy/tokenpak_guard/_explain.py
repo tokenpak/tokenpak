@@ -183,7 +183,9 @@ def of_directive(
     tip: Any, tokens: int, cost: int | float, *, tokens_ok: bool, priced: bool
 ) -> Limit | None:
     """The ``max`` that the request exceeds, or that cannot be checked. *cost* in micro-dollars."""
-    value, compared, counts = tip.max_tokens, tokens, "input_and_output_tokens"
+    value: int | float | None = tip.max_tokens
+    compared: int | float | None = tokens
+    counts = "input_and_output_tokens"
     try:
         if tokens_ok:
             value, compared, counts = tip.max_cost_usd, _usd(cost) if priced else None, "cost_usd"
@@ -352,8 +354,9 @@ def _checked(found: Any) -> dict[str, Any] | None:
         return None
     numbers = {name: _count(found.get(name)) for name in _COUNTS}
     tokens, output = numbers["estimated_input_tokens"], numbers["output_allowance_tokens"]
-    if None not in (tokens, output) and numbers["projected_total_tokens"] != tokens + output:
-        numbers["projected_total_tokens"] = None
+    if tokens is not None and output is not None:
+        if numbers["projected_total_tokens"] != tokens + output:
+            numbers["projected_total_tokens"] = None
     uncertain = numbers["uncertain_input_tokens"]
     if uncertain is not None and (tokens is None or uncertain > tokens):
         numbers["uncertain_input_tokens"] = None
@@ -625,10 +628,8 @@ def reservation_help(
 # ---------------------------------------------------------------------------
 
 
-def _add(answer: Any, record: dict[str, Any]) -> None:
+def _add(answer: dict[str, Any], record: dict[str, Any]) -> None:
     """The record as a new field, and its text behind the first line of the message."""
-    if not isinstance(answer, dict):
-        return
     answer[FIELD] = record
     message = answer.get("message")
     if isinstance(message, str):
@@ -816,12 +817,15 @@ _ROW_END = {
 }
 
 
-def shown_events(conn: sqlite3.Connection, rows: Iterable[Mapping[str, Any]]) -> list[dict]:
+def shown_events(
+    conn: sqlite3.Connection, rows: Iterable[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
     """Audit rows with the record and its text. The ``extra_json`` of a row is not shown.
 
     A damaged row, or one of another version, keeps its other fields and drops no other row.
     """
-    events, names = [], []
+    events: list[dict[str, Any]] = []
+    names: list[str] = []
     for row in rows:
         event, name = dict(row), None
         try:
@@ -831,8 +835,8 @@ def shown_events(conn: sqlite3.Connection, rows: Iterable[Mapping[str, Any]]) ->
             event[FIELD] = None
         event["text"] = None
         # The form of ``ReservationStore.begin_request``.
-        own = isinstance(name, str) and re.fullmatch(r"tpc_[0-9a-f]{32}", name)
-        names.append(name if own else "")
+        own = re.fullmatch(r"tpc_[0-9a-f]{32}", name) if isinstance(name, str) else None
+        names.append(own.group() if own else "")
         events.append(event)
     waiting = [
         (event[FIELD], name)

@@ -14,7 +14,7 @@ from contextlib import closing
 import pytest
 
 from tokenpak.proxy.tokenpak_guard import _explain, orchestrator, usage_anchor
-from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, scope_key
+from tokenpak.proxy.tokenpak_guard.approvals import ContextApprovals, ReplyClaimLost, scope_key
 from tokenpak.proxy.tokenpak_guard.audit import flush_audit_queue
 from tokenpak.proxy.tokenpak_guard.contracts import RiskEstimate, TIPDirective
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore, reset_schema_cache_for_testing
@@ -359,6 +359,22 @@ def test_words_at_a_refused_tool_call_count_in_a_later_request(cfg):  # noqa: F8
     assert client.say("yes").kind == "block"
 
 
+@pytest.mark.parametrize(
+    ("question", "words", "kind"),
+    [((BIG,), LOW, "block"), ((BIG,), ASK, "estimate"), ((LOW, BIG), "Hm.", "replay")],
+    ids=["limit", "estimate", "only in the question"],
+)
+def test_a_hold_without_the_record_of_its_question(cfg, question, words, kind):  # noqa: F811
+    """An earlier version stored it. The held request shows where the reply starts."""
+    client = Client(cfg, "messages", "one message, each")
+    client.ask(*question)
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db, db:
+        db.execute("UPDATE pending_requests SET expired_question = NULL")
+        db.execute("DELETE FROM expired_approval_uses")
+    client.say(words)
+    assert client.say("yes").kind == kind
+
+
 # --- An expired hold, and a "yes" that was used -----------------------------------------------
 
 
@@ -592,6 +608,44 @@ def test_a_refused_approval_has_a_row(cfg, reply):  # noqa: F811
         "[TPK: max=1_tokens] yes": 1,
         None: 0,
     }.get(reply)
+
+
+def test_an_approval_that_another_request_used_first_after_the_end_of_the_hold(cfg, monkeypatch):  # noqa: F811
+    """Between the check and the claim, the hold can end. The row says the same as the answer."""
+    client = Client(cfg)
+    held = client.ask()
+    real, late = orchestrator.time.time, [0.0]
+    monkeypatch.setattr(orchestrator.time, "time", lambda: real() + late[0])
+
+    def lost(*_args, **_kwargs):
+        late[0] = 700
+        raise ReplyClaimLost
+
+    monkeypatch.setattr(ContextApprovals, "consume_held", lost)
+    outcome = client.say("[TPK: allow=once] go")
+    error = json.loads(outcome.response_body)["error"]
+    assert (outcome.body, error["reason"]) == (None, "pending_hold_expired")
+    assert flush_audit_queue()
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT * FROM spend_guard_audit ORDER BY id DESC").fetchone()
+        [shown] = _explain.shown_events(db, [row])
+    assert (row["event_type"], row["pending_id"]) == ("pending_expired", held.pending_id)
+    assert shown["explanation"] == error["explanation"]
+
+
+def test_a_closed_question_behind_a_transform_is_not_held_again(rig, monkeypatch):  # noqa: F811
+    """The hold has the changed request, so only the check behind the transform finds it."""
+    monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")
+    monkeypatch.setenv("TOKENPAK_REROUTE_ENABLED", "0")
+    r = rig(_replace_history("x" * 100_000))
+    held = _error(r.post(_request()))["pending_id"]
+    question = _request()
+    question["messages"].append({"role": "user", "content": "no"})
+    assert r.post(question).status_code == 200
+    again = _error(r.post(_request()))
+    assert again["pending_id"] == held and r.sent == []
+    assert "the same request was held and closed a moment ago." in again["message"]
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["built-in", "wrapped"])
