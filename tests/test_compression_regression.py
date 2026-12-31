@@ -11,6 +11,7 @@ Usage:
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,7 +26,7 @@ def load_baselines():
     """Load baseline compression ratios"""
     if not BASELINES_PATH.exists():
         return {}
-    with open(BASELINES_PATH) as f:
+    with open(BASELINES_PATH, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -48,13 +49,39 @@ def get_payload_files():
 
 def compress_payload(pipeline, payload):
     """Compress a payload using the compression pipeline"""
+    if not isinstance(payload.get("messages"), list) or not payload["messages"]:
+        raise ValueError("Missing input messages")
+    messages = pipeline.run(payload["messages"]).messages
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("Missing output messages")
+    return messages
+
+
+def test_pipeline_errors_are_failures():
+    def broken(_messages):
+        raise RuntimeError("synthetic failure")
+
     try:
-        if "messages" in payload:
-            result = pipeline.run(payload["messages"])
-            return result.messages
-    except Exception as e:
-        pytest.skip(f"Compression error: {e}")
-    return None
+        with pytest.raises(RuntimeError, match="synthetic failure"):
+            compress_payload(SimpleNamespace(run=broken), {"messages": [{"role": "user"}]})
+    except pytest.skip.Exception:
+        pytest.fail("The compression test skipped an exception")
+
+
+@pytest.mark.parametrize("result", [None, [], {}, "missing"])
+def test_pipeline_must_return_messages(result):
+    pipeline = SimpleNamespace(run=lambda _: SimpleNamespace(messages=result))
+    with pytest.raises(ValueError, match="output"):
+        compress_payload(pipeline, {"messages": [{"role": "user"}]})
+    with pytest.raises(ValueError, match="input"):
+        compress_payload(pipeline, {})
+
+
+def test_corpus_and_baselines_match(request):
+    names = {p.stem for p in get_payload_files()}
+    assert names
+    if not request.config.getoption("--update-baselines"):
+        assert names == set(load_baselines())
 
 
 class TestCompressionRegression:
@@ -100,7 +127,7 @@ class TestCompressionRegression:
         # Warmup: each payload's content must reach seen_count >= 2 before
         # the InstructionTable can compress. Two passes is the minimum.
         for payload_file in get_payload_files():
-            with open(payload_file) as f:
+            with open(payload_file, encoding="utf-8") as f:
                 payload = json.load(f)
             messages = payload.get("messages")
             if not messages:
@@ -127,7 +154,7 @@ class TestCompressionRegression:
         payload_name = payload_file.stem
 
         # Load payload
-        with open(payload_file) as f:
+        with open(payload_file, encoding="utf-8") as f:
             payload = json.load(f)
 
         # Compute original size
@@ -135,8 +162,6 @@ class TestCompressionRegression:
 
         # Compress
         compressed = compress_payload(pipeline, payload)
-        if compressed is None:
-            pytest.skip("Compression failed")
 
         # Compute current ratio
         compressed_size = compute_payload_size(compressed)
@@ -183,7 +208,7 @@ class TestCompressionRegression:
                 print(f"\n✓ {payload_name}: {current_ratio:.1%} (baseline {baseline_ratio:.1%})")
         else:
             # First time seeing this payload
-            pytest.skip(f"No baseline for {payload_name}. Run with --update-baselines first.")
+            pytest.fail(f"Missing compression baseline for {payload_name}.")
 
 
 def pytest_addoption(parser):
@@ -209,15 +234,11 @@ if __name__ == "__main__":
         payload_name = payload_file.stem
         print(f"Processing {payload_name}...", end=" ")
 
-        with open(payload_file) as f:
+        with open(payload_file, encoding="utf-8") as f:
             payload = json.load(f)
 
         original_size = compute_payload_size(payload)
         compressed = compress_payload(pipeline, payload)
-
-        if compressed is None:
-            print("❌ Compression failed")
-            continue
 
         compressed_size = compute_payload_size(compressed)
         ratio = (original_size - compressed_size) / original_size if original_size > 0 else 0
