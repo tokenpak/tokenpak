@@ -197,6 +197,17 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     )
     p_res.set_defaults(func=cmd_context_store_resolve)
 
+    p_withdraw = storesub.add_parser(
+        "withdraw", help="Withdraw an object: revoke the grant of its writer and remove its text"
+    )
+    p_withdraw.add_argument("--store", required=True, help="Path to SQLite ctx store file")
+    p_withdraw.add_argument("--sha256", required=True, help="Object SHA-256 digest, or ctx:// link")
+    owner = p_withdraw.add_mutually_exclusive_group(required=True)
+    owner.add_argument("--writer", help="Writer that stored the object with `put` or `hook`")
+    owner.add_argument("--scope", help="Scope file of an object stored with `context view --store`")
+    p_withdraw.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_withdraw.set_defaults(func=cmd_context_store_withdraw)
+
     p_eval = commands.add_parser(
         "eval", help="Run multi-arm paired cluster-bootstrap fidelity and cost gates"
     )
@@ -669,6 +680,41 @@ def cmd_context_store_resolve(args: Any) -> int:
     except HandoffCodecError as exc:
         return _store_error(exc)
     sys.stdout.buffer.write(raw)
+    return 0
+
+
+#: What became of the text of a withdrawn object.
+_WITHDRAWN = {
+    "removed": "Its text is removed from the store.",
+    "kept": "The same text stays in the store: another writer or a signed handoff shares it.",
+    "log": "Another program reads the store now. When it has ended, the next use of the store "
+    "removes the text.",
+}
+
+
+def cmd_context_store_withdraw(args: Any) -> int:
+    from tokenpak.context import ContextStore, HandoffCodecError
+    from tokenpak.proxy.context_advice import parse_json
+    from tokenpak.proxy.context_recovery import _scope
+
+    digest = args.sha256.removeprefix("ctx://")
+    try:
+        try:
+            writer = args.writer if args.scope is None else _scope(parse_json(_read(args.scope)))
+        except (AttributeError, OSError, RecursionError, TypeError, ValueError):
+            raise HandoffCodecError("invalid_scope", "the scope file is not valid") from None
+        if not Path(args.store).is_file():  # A withdrawal never creates a store.
+            raise HandoffCodecError("not_resolvable", "artifact unavailable or unauthorized")
+        valid, text = ContextStore(Path(args.store))._withdraw(digest, writer)
+        if not valid:
+            detail = "nothing to withdraw: it was withdrawn before, or its time is over"
+            raise HandoffCodecError("already_ended", detail)
+    except HandoffCodecError as exc:
+        return _store_error(exc)
+    if args.json:
+        print(json.dumps({"sha256": digest, "withdrawn": True, "text": text}, indent=2))
+    else:
+        print(f"withdrawn {digest}. {_WITHDRAWN[text]}")
     return 0
 
 

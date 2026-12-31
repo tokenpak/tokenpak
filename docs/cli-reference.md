@@ -784,6 +784,26 @@ TokenPak Context Toolkit: validate handoff codebooks/schemas, manage content-add
 - `packcheck`
   - `--json` — Emit JSON output
 - `store`
+  - `put` — Store a file in the content-addressed ctx:// store
+    - `--store` — Path to SQLite ctx store file
+    - `--file` — File whose bytes to store
+    - `--writer` — Writer agent identifier
+    - `--recipient` — Authorized recipient (repeatable)
+    - `--kind` — Chunk kind label (default: artifact)
+    - `--summary` — One-line Tier-0 manifest summary (default: )
+    - `--ttl` — TTL in seconds (default: 86400)
+    - `--json` — Emit JSON output
+  - `resolve` — Tier-1 selective pull of one chunk by SHA-256
+    - `--store` — Path to SQLite ctx store file
+    - `--sha256` — Object SHA-256 digest
+    - `--recipient` — Requesting recipient agent identifier
+    - `--max-bytes` — Maximum allowed chunk size in bytes (default: 16384)
+  - `withdraw` — Withdraw an object: revoke the grant of its writer and remove its text
+    - `--store` — Path to SQLite ctx store file
+    - `--sha256` — Object SHA-256 digest, or ctx:// link
+    - `--writer` — Writer that stored the object with `put` or `hook`
+    - `--scope` — Scope file of an object stored with `context view --store`
+    - `--json` — Emit JSON output
 - `eval`
   - `--input` — JSON file with reference, repeat, and candidates arms
   - `--draws` — Bootstrap draws (default 2000) (default: 2000)

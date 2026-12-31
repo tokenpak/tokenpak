@@ -842,7 +842,11 @@ def managed_stores(
                 "alone is stored. TOKENPAK_DLP_MODE=warn and TOKENPAK_DLP_ENABLED=0 switch the "
                 "check off. Objects of earlier versions keep what they have."
             ),
-            "Revoke grants, or stop TokenPak and delete the file.",
+            (
+                "`tokenpak context store withdraw --store FILE --sha256 ID --writer NAME` removes an "
+                "object (`--scope FILE` for one of `context view --store`). The Python library "
+                "withdraws a signed handoff (`revoke_handoff`). Or stop TokenPak and delete the file."
+            ),
         ),
         _entry(
             "proxy_logs",

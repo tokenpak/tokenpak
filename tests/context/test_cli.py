@@ -4,9 +4,15 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import time
+from contextlib import closing
 from pathlib import Path
 
+import pytest
+
 from tokenpak._cli_core import build_parser
+from tokenpak.context import ContextStore
 
 
 def test_cli_context_status_and_packcheck(capsys) -> None:
@@ -91,6 +97,140 @@ def test_cli_context_store_errors_are_one_line(tmp_path: Path, capsys) -> None:
         out, error = capsys.readouterr()
         assert out == "" and json.loads(error)["error"] == code
     assert not missing.parent.exists()  # A lookup creates nothing.
+
+
+TEXT = "the green umbrella is in the hall"
+
+
+@pytest.fixture
+def store(tmp_path: Path, capsys, monkeypatch):
+    """Run `context store ...` on one store: the code, the output and the error."""
+    monkeypatch.chdir(tmp_path)
+
+    def run(*words: str, file: str = "ctx.db"):
+        args = build_parser().parse_args(["context", *words, "--store", file])
+        code = args.func(args)
+        out, error = capsys.readouterr()
+        assert words[1] != "withdraw" or TEXT not in out + error
+        return code, out, error
+
+    return run
+
+
+def stored(run, text: str = TEXT, writer: str = "a", *options: str) -> str:
+    Path("in.txt").write_text(text, encoding="utf-8")
+    words = ("store", "put", "--file", "in.txt", "--recipient", "b", "--json", *options)
+    code, out, _ = run(*words, "--writer", writer)
+    assert code == 0
+    return json.loads(out)["sha256"]
+
+
+def text_is_there() -> bool:
+    """Also in a free page or in the log of the database."""
+    return any(TEXT.encode() in path.read_bytes() for path in Path().glob("ctx.db*"))
+
+
+def withdraw(run, digest: str, *owner: str, **options):
+    owner = owner or ("--writer", "a")
+    return run("store", "withdraw", "--sha256", digest, *owner, **options)
+
+
+def error_of(result) -> str:
+    code, out, error = result
+    assert (code, out) == (1, "")
+    return json.loads(error)["error"]
+
+
+def test_a_withdrawn_object_is_gone(store) -> None:
+    digest = stored(store, TEXT, "a", "--summary", TEXT)
+    assert text_is_there()
+    code, out, error = withdraw(store, digest)
+    assert (code, error) == (0, "") and "Its text is removed from the store." in out
+    assert not text_is_there()
+    read = store("store", "resolve", "--sha256", digest, "--recipient", "b")
+    assert error_of(read) == "not_resolvable"
+    assert error_of(withdraw(store, digest)) == "already_ended"
+    assert stored(store) == digest and text_is_there()  # The same text can be shared again.
+    code, out, _ = withdraw(store, f"ctx://{digest}", "--writer", "a", "--json")
+    assert (code, json.loads(out)) == (0, {"sha256": digest, "withdrawn": True, "text": "removed"})
+    assert not text_is_there()
+
+
+def test_what_cannot_be_withdrawn_ends_with_an_error(store, tmp_path) -> None:
+    digest = stored(store)
+    assert error_of(withdraw(store, "0" * 64)) == "not_resolvable"
+    assert error_of(withdraw(store, digest[:12])) == "not_resolvable"
+    assert error_of(withdraw(store, digest, "--writer", "c")) == "revoke_not_writer"
+    assert error_of(withdraw(store, digest, "--writer", "b")) == "revoke_not_writer"  # A reader.
+    assert error_of(withdraw(store, digest, "--writer", " ")) == "invalid_writer"
+    assert text_is_there()
+    assert error_of(withdraw(store, digest, file="none/ctx.db")) == "not_resolvable"
+    assert not (tmp_path / "none").exists()  # A withdrawal creates nothing.
+    Path("bad.db").write_bytes(b"not a database" * 100)
+    assert error_of(withdraw(store, digest, file="bad.db")) == "store_unavailable"
+    for owner in ((), ("--writer", "a", "--scope", "x")):
+        with pytest.raises(SystemExit) as wrong:
+            store("store", "withdraw", "--sha256", digest, *owner)
+        assert wrong.value.code == 2
+
+
+def test_an_object_after_its_end_is_no_withdrawal(store) -> None:
+    digest = stored(store, TEXT, "a", "--ttl", "1")
+    time.sleep(1.1)
+    assert error_of(withdraw(store, digest)) == "already_ended"
+    assert not text_is_there()
+
+
+def test_a_text_of_two_writers_stays_until_both_withdraw(store) -> None:
+    digest = stored(store)
+    assert stored(store, writer="c") == digest
+    code, out, _ = withdraw(store, digest)
+    assert code == 0 and "The same text stays in the store" in out and text_is_there()
+    assert store("store", "resolve", "--sha256", digest, "--recipient", "b")[0] == 0
+    assert error_of(withdraw(store, digest)) == "already_ended"
+    assert "removed" in withdraw(store, digest, "--writer", "c")[1] and not text_is_there()
+
+
+def test_a_text_that_a_signed_handoff_shares_stays(store) -> None:
+    digest = stored(store)
+    options = {"writer": "a", "recipients": ["b"], "grant_id": "m"}
+    ContextStore(Path("ctx.db")).put(TEXT.encode(), **options, claim_only=True)
+    code, out, _ = withdraw(store, digest, "--writer", "a", "--json")
+    assert (code, json.loads(out)["text"]) == (0, "kept") and text_is_there()
+
+
+def test_an_object_only_of_a_signed_handoff_is_not_touched(store) -> None:
+    options = {"writer": "a", "recipients": ["b"], "grant_id": "m", "claim_only": True}
+    entry = ContextStore(Path("ctx.db")).put(TEXT.encode(), **options)
+    assert error_of(withdraw(store, entry.sha256)) == "not_resolvable" and text_is_there()
+
+
+def test_a_reader_delays_the_removal_and_the_answer_says_so(store) -> None:
+    digest = stored(store)
+    with closing(sqlite3.connect("ctx.db", isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT count(*) FROM ctx_objects").fetchone() == (1,)
+        code, out, _ = withdraw(store, digest)
+        assert code == 0 and "Another program reads the store now." in out and text_is_there()
+    assert error_of(withdraw(store, digest)) == "already_ended"
+    assert not text_is_there()
+
+
+def test_a_stored_view_is_withdrawn_with_its_scope(store) -> None:
+    scope = {"workspace": "repo", "revision": "r", "session": "s", "recipient": "b"}
+    Path("scope.json").write_text(json.dumps(scope), encoding="utf-8")
+    Path("other.json").write_text(json.dumps({**scope, "session": "t"}), encoding="utf-8")
+    Path("bad.json").write_text(json.dumps(sorted(scope)), encoding="utf-8")
+    Path("source.txt").write_text(f"{TEXT}\n" * 3, encoding="utf-8")
+    code, out, _ = store("view", "source.txt", "--scope", "scope.json")
+    link = json.loads(out)["reference"]
+    assert code == 0 and text_is_there()
+    assert error_of(withdraw(store, link, "--scope", "other.json")) == "revoke_not_writer"
+    for name in ("bad.json", "source.txt", "none.json"):
+        assert error_of(withdraw(store, link, "--scope", name)) == "invalid_scope"
+    assert text_is_there()
+    assert withdraw(store, link, "--scope", "scope.json")[0] == 0
+    assert not text_is_there()
 
 
 def test_cli_context_eval_and_route_eval(tmp_path: Path, capsys) -> None:

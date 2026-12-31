@@ -1429,6 +1429,14 @@ class ContextStore:
 
     def revoke(self, digest: str, *, writer: str, now: Optional[float] = None) -> None:
         """End the grant of *writer*. The grants of other writers do not change."""
+        self._withdraw(digest, writer, now)
+
+    def _withdraw(self, digest: str, writer: str, now: Optional[float] = None) -> tuple[bool, str]:
+        """End the grant of *writer*: whether it was still valid, and where the text is now.
+
+        ``kept``: another writer or a signed handoff shares the same text. ``log``: another
+        process reads the store, so the text goes with a later call. Else ``removed``.
+        """
         ts = _check.moment(time.time() if now is None else now)
         _check.text(writer, "invalid_writer")
         unknown = f"{digest} is not resolvable"
@@ -1445,15 +1453,21 @@ class ContextStore:
             if not own:
                 detail = f"{writer!r} has no grant for this object"
                 raise self._refusal(conn, "revoke", writer, digest, ts, "revoke_not_writer", detail)
+            valid = any(_grant_active(grant, grants, _real(ts)) for grant in own)
             for grant in grants:
                 if grant.writer == writer:
                     grant.revoked_at = grant.revoked_at or ts
             _save_grants(conn, digest, grants, _real(ts))
-            if not any(_grant_active(grant, grants, _real(ts)) for grant in grants):
+            shared = any(_grant_active(grant, grants, _real(ts)) for grant in grants)
+            if not shared:
                 self._remove(conn, "sha256=?", digest)
             self._audit(conn, "revoke", writer, digest, "revoked", ts)
             conn.execute("COMMIT")
             self._write_back(conn)
+            shared = shared or bool(
+                conn.execute("SELECT 1 FROM ctx_scoped_blobs WHERE sha256=?", (digest,)).fetchone()
+            )
+        return valid, "kept" if shared else "log" if self._log_has_pages() else "removed"
 
     def manifest(
         self, digests: Iterable[str], *, recipient: str, now: Optional[float] = None

@@ -273,6 +273,17 @@ def _render_command(
             if sub_flag_lines:
                 lines.extend(sub_flag_lines)
 
+            # Actions of a subcommand, such as `context store put`
+            for action in sub_parser._actions:
+                if not isinstance(action, argparse._SubParsersAction):
+                    continue
+                for choice in action._choices_actions:
+                    lines.append(f"  - `{choice.dest}` — {choice.help}")
+                    for flag in action.choices[choice.dest]._actions:
+                        fl = _format_action(flag)
+                        if fl:
+                            lines.append(f"    {fl}")
+
         lines.append("")
 
     supplemental = _COMMAND_SUPPLEMENTAL_DOCS.get(name)
