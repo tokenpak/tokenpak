@@ -48,6 +48,7 @@ from typing import Any, Callable, Optional
 
 from tokenpak import _paths
 
+from . import _explain
 from .contracts import (
     PreflightDecision,
     RiskEstimate,
@@ -1046,6 +1047,25 @@ def _effective_warn_tokens(cfg: SpendGuardConfig, model_max_context_tokens: Opti
     return model_max_context_tokens * numerator // denominator
 
 
+def _warn_limit(
+    cfg: SpendGuardConfig, window: Optional[int], cost: int | float, tokens: int, batch: bool
+) -> Optional[_explain.Limit]:
+    """The warning level that a request reached. The one in dollars comes first."""
+    if cfg.warn_cost_usd > 0 and cost >= _micros(cfg.warn_cost_usd):
+        return _explain.of_setting(cfg, "warn_cost_usd", cost)
+    level = _effective_warn_tokens(cfg, window)
+    numerator, denominator = _WARN_CONTEXT_RATIO
+    return _explain.of_setting(
+        cfg,
+        "warn_tokens",
+        tokens,
+        value=level,
+        window=window,
+        percent=None if level == cfg.warn_tokens else 100 * numerator // denominator,
+        batch=batch,
+    )
+
+
 def _user_fixed_limits(
     cfg: SpendGuardConfig, model: str, window: Optional[int]
 ) -> tuple[Optional[int], Optional[int]]:
@@ -1196,6 +1216,12 @@ def decide(
             model_max_context_tokens * cfg.hard_stop_context_window_percent / 100.0
         )
 
+    # How the texts name what a hard stop by tokens compares.
+    hard_part: dict[str, Any] = {
+        "batch": one is not estimate,
+        "left_out": "uncertain_input" if uncertain else "",
+    }
+
     # 1. Context-window-% hard stop — canonical absolute ceiling.
     #    No TPK/Yes/bypass crosses it. Fires before any TPK processing.
     if pct_hard_stop_tokens is not None and input_tokens - uncertain >= pct_hard_stop_tokens:
@@ -1209,6 +1235,14 @@ def decide(
                 f" projected_input={input_tokens}"
             ),
             risk=estimate,
+            _limit=_explain.of_setting(
+                cfg,
+                "hard_stop_context_window_percent",
+                input_tokens - uncertain,
+                value=pct_hard_stop_tokens,
+                window=model_max_context_tokens,
+                **hard_part,
+            ),
         )
 
     # 2. Legacy hard-block bands. Dollar plane only engages when the
@@ -1222,6 +1256,12 @@ def decide(
             requires_approval=False,
             threshold_hit=f"hard_block_cost_usd>={cfg.hard_block_cost_usd}",
             risk=estimate,
+            _limit=_explain.of_setting(
+                cfg,
+                "hard_block_cost_usd",
+                _readable_micros(estimate),
+                left_out="allowance" if estimate.unreadable_input_tokens else "",
+            ),
         )
     # Token-band hard-block fires only when the model context is unknown
     # (otherwise the context-window-% hard stop above is the ceiling). The
@@ -1239,6 +1279,9 @@ def decide(
             requires_approval=False,
             threshold_hit=f"hard_block_tokens>={hard_tokens}",
             risk=estimate,
+            _limit=_explain.of_setting(
+                cfg, "hard_block_tokens", tokens - uncertain, value=hard_tokens, **hard_part
+            ),
         )
 
     # 5a. Session-cumulative dollar defense (legacy; opt-in by default).
@@ -1254,6 +1297,12 @@ def decide(
                     f" running={session_running_cost_usd:.2f}"
                 ),
                 risk=estimate,
+                _limit=_explain.of_setting(
+                    cfg,
+                    "session_block_cost_usd",
+                    session_total_after,
+                    used=_micros(session_running_cost_usd),
+                ),
             )
 
     # Persistent grants retain their context-percent scope. One-request
@@ -1281,6 +1330,9 @@ def decide(
                     tip.max_cost_usd is None
                     or (priced and cost_without <= _micros(tip.max_cost_usd))
                 ),
+                _limit=_explain.of_directive(
+                    tip, total_tokens, cost, tokens_ok=tokens_ok, priced=priced
+                ),
             )
         context_scope = tip.bypass or not tip.limit_only
 
@@ -1295,7 +1347,10 @@ def decide(
 
     # 4. Context-window-% soft block (canonical). An operator can set it above
     #    the hard stop; then an allowance asks at the hard stop.
+    pct_setting = "default_context_window_percent"
     if pct_block_tokens is not None and pct_hard_stop_tokens is not None and uncertain:
+        if pct_hard_stop_tokens < pct_block_tokens:
+            pct_setting = "hard_stop_context_window_percent"
         pct_block_tokens = min(pct_block_tokens, pct_hard_stop_tokens)
     over = pct_block_tokens is not None and input_tokens >= pct_block_tokens
     approved = over
@@ -1311,6 +1366,14 @@ def decide(
             ),
             risk=estimate,
             held_by_encrypted_reasoning=input_tokens - encrypted < (pct_block_tokens or 0),
+            _limit=_explain.of_setting(
+                cfg,
+                pct_setting,
+                input_tokens,
+                value=pct_block_tokens,
+                window=model_max_context_tokens,
+                batch=one is not estimate,
+            ),
         )
 
     # 5a'. The hard dollar stop, reached only with the allowance.
@@ -1324,6 +1387,7 @@ def decide(
             threshold_hit=f"hard_block_cost_usd>={cfg.hard_block_cost_usd}",
             risk=estimate,
             held_by_encrypted_reasoning=cost_without < _micros(cfg.hard_block_cost_usd),
+            _limit=_explain.of_setting(cfg, "hard_block_cost_usd", cost),
         )
 
     # 5b. Legacy dollar block band (opt-in).
@@ -1337,6 +1401,7 @@ def decide(
             threshold_hit=f"block_cost_usd>={cfg.block_cost_usd}",
             risk=estimate,
             held_by_encrypted_reasoning=cost_without < _micros(cfg.block_cost_usd),
+            _limit=_explain.of_setting(cfg, "block_cost_usd", cost),
         )
 
     # 5c. Legacy token-band block — advisory fallback. Engaged only when
@@ -1345,9 +1410,13 @@ def decide(
     #     or with a limit that the user set for a GPT-5 or later model. An
     #     uncertain part that reaches the user's hard stop asks here too.
     hold_tokens: Optional[int] = effective_block_tokens
+    hold_setting = (
+        "block_tokens" if effective_block_tokens == derived_block_tokens else "hard_block_tokens"
+    )
     if pct_block_tokens is not None:
         hold_tokens = min((n for n in (user_hold, user_hard) if n is not None), default=None)
         threshold_source = "block_tokens" if hold_tokens == user_hold else "hard_block_tokens"
+        hold_setting = threshold_source
     over = hold_tokens is not None and tokens >= hold_tokens
     approved = approved or over
     if over and not request_soft_approved:
@@ -1361,6 +1430,9 @@ def decide(
             ),
             risk=estimate,
             held_by_encrypted_reasoning=tokens - encrypted < (hold_tokens or 0),
+            _limit=_explain.of_setting(
+                cfg, hold_setting, tokens, value=hold_tokens, batch=one is not estimate
+            ),
         )
 
     if context_scope:
@@ -1384,6 +1456,7 @@ def decide(
             threshold_hit="warn_band",
             risk=estimate,
             approved=approved,
+            _limit=_warn_limit(cfg, model_max_context_tokens, cost, tokens, one is not estimate),
         )
 
     # 7. Allow

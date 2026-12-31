@@ -12,7 +12,7 @@ import math
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING as _TYPE_CHECKING
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 if _TYPE_CHECKING:
     from .usage_anchor import _Question
@@ -121,6 +121,10 @@ class PreflightDecision:
     approved: bool = False  # Only an approval released this request.
     # Without its encrypted reasoning, the request stays below the limit that held it.
     held_by_encrypted_reasoning: bool = False
+    # For the text of the answer only, see ``_explain``: the limit that was compared and
+    # the last measured input.
+    _limit: Any = field(default=None, repr=False, compare=False)
+    _measured: Optional[int] = field(default=None, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------

@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from tokenpak import _json_output
 from tokenpak.proxy.safe_log import log_safely
 
+from . import _explain
 from ._transition import (
     as_typed,
     limits_of,
@@ -220,6 +221,7 @@ def _uncertain_response(hold: Optional[PendingRequest], *, unnamed: bool = False
         "requires_approval": False,
         "retryable": True,
         "recovery_status": "user_action_required",
+        _explain.FIELD: _explain.without_numbers(),
     }
     if unnamed:
         error["message"] = (
@@ -273,6 +275,7 @@ def _expired_hold_response(pending: PendingRequest) -> GuardOutcome:
             "requires_approval": False,
             "retryable": True,
             "recovery_status": "user_action_required",
+            _explain.FIELD: _explain.without_numbers(),
         }
     }
     return GuardOutcome(
@@ -354,15 +357,12 @@ class InboundGuardContext:
     seen_at: float = 0.0
     #: The request of an expired hold came again without a change.
     retry: bool = False
-    #: Names the send in the audit row of its approval. See ``named``.
+    #: Names the send in the audit row of its approval or warning. See ``named``.
     request_id: str = ""
 
     def named(self, request_id: Optional[str]) -> InboundGuardContext:
-        """The context with the ID of its send, when that send can be an approved one.
-
-        A request without an approval gets no audit row, so it needs no copy.
-        """
-        if not request_id or not (self.scope_replay or self.late_pending or self.tip_directive):
+        """The context with the ID of its send, for the audit row of an approval or a warning."""
+        if not request_id:
             return self
         return replace(self, request_id=request_id)
 
@@ -422,8 +422,9 @@ def _cancel_incomplete_outcome(reason: str, *, pending_id: Optional[str] = None)
                     "pending_id": pending_id,
                     "message": (
                         "Cannot cleanly cancel: revocation was incomplete or an "
-                        "unreadable open hold remains in this session."
+                        "unreadable open hold remains in this session. This message was not sent."
                     ),
+                    _explain.FIELD: _explain.without_numbers(),
                 }
             }
         ).encode("utf-8"),
@@ -438,6 +439,9 @@ def _already_settled_outcome(reason: str, pending_id: str) -> GuardOutcome:
 
     HTTP 402 (not 409, which SDKs auto-retry into a false cancel).
     """
+    # After an approval, the result of the send is not known here.
+    unsent = ("hold_already_transferred", "hold_already_cancelled")
+    sent = "no" if reason in unsent else "unknown"
     return GuardOutcome(
         kind="block",
         response_body=json.dumps(
@@ -447,8 +451,14 @@ def _already_settled_outcome(reason: str, pending_id: str) -> GuardOutcome:
                     "reason": reason,
                     "pending_id": pending_id,
                     "message": (
-                        "Held request was already transferred or settled and cannot be cancelled."
+                        "Held request was already transferred or settled and cannot be cancelled. "
+                        + (
+                            "TokenPakGuard did not send it."
+                            if sent == "no"
+                            else "It is unknown whether the held request was sent."
+                        )
                     ),
+                    _explain.FIELD: _explain.without_numbers(sent=sent),
                 }
             }
         ).encode("utf-8"),
@@ -1519,6 +1529,9 @@ def _refuse_rolling_cap(
         if est.unreadable_input_tokens or encrypted or prior_count is not None
         else build_rolling_cap_block(breach)
     )
+    response_body = _explain.describe_rolling_cap(
+        response_body, breach, est, measured=prior_count, cfg=cfg
+    )
     return GuardOutcome(
         kind="block",
         response_body=response_body,
@@ -1552,7 +1565,7 @@ def _refuse_limit(
         projected_cost=est.projected_cost_usd,
         projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
         tip=tip,
-        extra=None if hard else {"cause": _cause(body)},
+        extra=_explain.for_audit(decision, **({} if hard else {"cause": _cause(body)})),
     )
     return GuardOutcome(
         kind=kind,
@@ -2052,6 +2065,7 @@ def _admit_final(
             request_soft_approved=scope_replay is not None
             and (tip_directive is None or tip_directive.allow_scope not in ("15m", "session")),
         )
+        _explain.remember_measured(decision, prior_count)
 
         # ── [TPK: estimate=on] short-circuit BEFORE persistent-grant redemption
         # so an estimate-only check never decrements a persistent grant's budget.
@@ -2084,7 +2098,11 @@ def _admit_final(
             decision.decision in ("allow", "warn") or decision.requires_approval
         ):
             decision = PreflightDecision(
-                decision="block", reason="earlier_hold_expired", requires_approval=True, risk=est
+                decision="block",
+                reason="earlier_hold_expired",
+                requires_approval=True,
+                risk=est,
+                _limit=_explain.of_late_approval(expired_input, window, est.projected_input_tokens),
             )
         elif (
             decision.reason == "projected_exceeds_context_window_percent"
@@ -2102,6 +2120,7 @@ def _admit_final(
             # A subagent cannot end the grant of the user.
             if grant_helps and approvals.redeem(approval_key, est, keep=bool(subagent)):
                 decision = without_context
+                _explain.remember_measured(decision, prior_count)
                 _audit(
                     cfg,
                     "context_grant_bypass",
@@ -2239,6 +2258,8 @@ def _admit_final(
                     projected_tokens=int(est.projected_input_tokens)
                     + int(est.projected_output_tokens),
                     tip=tip_directive,
+                    # The row comes before the send.
+                    extra=_explain.for_audit(decision, "unknown", **(send or {})),
                 )
             # Even with TPK-bypass we audit (allow path with tip_directive set).
             # An invalid or refused directive approves nothing, so it is no bypass.
@@ -2291,7 +2312,7 @@ def _admit_final(
         if ctx.unanswered is not None:
             # A late yes to the first question must not meet a hold that the user never saw.
             return _held_response(ctx.unanswered)
-        cause = {"cause": "retry" if ctx.retry else _cause(body)}
+        cause = _explain.for_audit(decision, cause="retry" if ctx.retry else _cause(body))
         # A hold that nobody can answer would only stop its session.
         if subagent or not session_id or thread_of(headers) is None:
             _audit(
@@ -2608,11 +2629,14 @@ def _one_request_tip(tip: Optional[TIPDirective]) -> bool:
 def _repeat_block(recent: PendingRequest) -> bytes:
     """Preserve a live hold's breakdown without estimating the request again."""
     decision = _synthetic_decision(recent)
-    if recent.status == "pending" and recent.block_response:
+    if recent.status != "pending":
+        # A "yes" would only open a new hold.
+        return build_block(replace(decision, requires_approval=False), recent)
+    if recent.block_response:
         try:
             payload = json.loads(recent.block_response)
             error = payload["error"]
-            if isinstance(error, dict) and "input_breakdown" in error:
+            if isinstance(error, dict) and ("input_breakdown" in error or _explain.FIELD in error):
                 error["reason"] = decision.reason
                 error["threshold_hit"] = decision.threshold_hit
                 return _json_output.dumps(payload).encode()
@@ -2623,12 +2647,17 @@ def _repeat_block(recent: PendingRequest) -> bytes:
 
 def _synthetic_decision(recent: PendingRequest) -> PreflightDecision:
     """Reconstruct a minimal PreflightDecision for anti-loop block responses."""
+    tokens, output = recent.projected_tokens, 0
+    known = recent.projected_input_tokens
+    # An earlier version stored only the sum.
+    if type(tokens) is int and type(known) is int and 0 <= known <= tokens:
+        tokens, output = known, tokens - known
     risk = RiskEstimate(
         model=recent.model,
         current_context_tokens=0,
         request_tokens=0,
-        projected_input_tokens=recent.projected_tokens,
-        projected_output_tokens=0,
+        projected_input_tokens=tokens,
+        projected_output_tokens=output,
         projected_cost_usd=recent.projected_cost_usd,
         cache_hit_ratio=0.0,
         rates={},

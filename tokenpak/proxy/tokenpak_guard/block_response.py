@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING
 
 from tokenpak import _json_output
 
+from . import _explain
 from .contracts import PendingRequest, PreflightDecision, RiskEstimate
 from .session_state import LEDGER_ADVICE
 
@@ -191,14 +192,35 @@ def block(
         "The configured limit cannot be overridden by approval. "
         "Reduce the request or wait for usage to fall below the limit."
     )
+    state = _explain.APPROVAL if decision.requires_approval else _explain.HARD_STOP
+    # A repeated request is not estimated again, so the numbers of its hold count.
+    repeats = decision.reason == "anti_loop_cache" and pending is not None
+    stored = pending if repeats else None
+    closed = repeats and not decision.requires_approval
+    if closed:
+        state = _explain.BLOCKED
+        message = (
+            "TokenPakGuard blocked this request before provider send, because the same request "
+            "was held and closed a moment ago.\n"
+            "Send the request again in 30 seconds to get a new question.\n"
+            "Or put '[TPK: allow=once]' in front of it to send it once."
+        )
     if (
         decision.reason == "earlier_hold_expired"
         and decision.requires_approval
         and pending is not None
     ):
+        # Without a known context window, there is no limit for the growth.
+        limit = getattr(decision, "_limit", None)
+        grew = limit is None or limit.value is not None
         message = (
-            "The earlier hold expired and this request grew by more than 10% of the model "
-            "context window. Review this new estimate and reply yes to approve this request."
+            "The earlier hold expired"
+            + (
+                " and this request grew by more than 10% of the model context window"
+                if grew
+                else ""
+            )
+            + ". Review this new estimate and reply yes to approve this request."
         )
     if decision.reason == "tip_dollar_limit_unavailable":
         message += (
@@ -221,13 +243,14 @@ def block(
             "expires_at": pending.expires_at if pending else None,
             "requires_approval": decision.requires_approval,
             "approval_prompt": "Proceed? Yes / No" if decision.requires_approval else None,
-            "retryable": decision.requires_approval,
+            "retryable": decision.requires_approval or closed,
             "recovery_status": "user_action_required"
-            if decision.requires_approval
+            if decision.requires_approval or closed
             else "operator_action_required",
         }
     }
     _describe_input(payload["error"], risk, prior_count, decision)
+    _explain.describe(payload["error"], decision, state, measured=prior_count, hold=stored)
     return _json_output.dumps(payload).encode()
 
 
@@ -304,6 +327,7 @@ def block_subagent(
         }
     }
     _describe_input(payload["error"], risk, prior_count, decision)
+    _explain.describe(payload["error"], decision, _explain.BLOCKED, measured=prior_count)
     return _json_output.dumps(payload).encode()
 
 
@@ -315,7 +339,8 @@ def hard_block(decision: PreflightDecision, *, prior_count: int | None = None) -
             "type": ERR_HARD_BLOCKED,
             "message": (
                 "TokenPakGuard hard-blocked this request. The projected "
-                "cost or token count exceeds the immutable hard-block ceiling."
+                "cost or token count exceeds the immutable hard-block ceiling.\n"
+                f"{_explain.hard_stop_help(decision)}"
             ),
             "reason": decision.reason,
             "threshold_hit": decision.threshold_hit,
@@ -329,6 +354,7 @@ def hard_block(decision: PreflightDecision, *, prior_count: int | None = None) -
         }
     }
     _describe_input(payload["error"], risk, prior_count, decision)
+    _explain.describe(payload["error"], decision, _explain.HARD_STOP, measured=prior_count)
     return _json_output.dumps(payload).encode()
 
 
@@ -350,8 +376,8 @@ def block_store_unavailable(
                 "TokenPakGuard blocked this request before provider send, "
                 "but could not persist it for later approval (the guard "
                 "state store is unavailable). Reply-to-approve is not "
-                "possible for this request. Repair the guard state store, "
-                "or prepend '[TPK: allow=once]' to bypass once."
+                "possible for this request. Repair the guard state store, then "
+                "send the request again. '[TPK: allow=once]' needs the store too."
             ),
             "reason": decision.reason,
             "threshold_hit": decision.threshold_hit,
@@ -367,6 +393,7 @@ def block_store_unavailable(
         }
     }
     _describe_input(payload["error"], risk, prior_count, decision)
+    _explain.describe(payload["error"], decision, _explain.BLOCKED, measured=prior_count)
     return _json_output.dumps(payload).encode()
 
 
@@ -405,6 +432,7 @@ def block_session_identity_unavailable(
         }
     }
     _describe_input(payload["error"], risk, prior_count, decision)
+    _explain.describe(payload["error"], decision, _explain.BLOCKED, measured=prior_count)
     return _json_output.dumps(payload).encode()
 
 
@@ -426,6 +454,7 @@ def pending_waiting(pending: PendingRequest) -> bytes:
             "recovery_status": "user_action_required",
         }
     }
+    _explain.describe(payload["error"], None, _explain.APPROVAL, hold=pending)
     return _json_output.dumps(payload).encode()
 
 
@@ -469,6 +498,7 @@ def reprompt(pending: PendingRequest, *, not_approved: bool = False) -> bytes:
             "recovery_status": "user_action_required",
         }
     }
+    _explain.describe(payload["error"], None, _explain.APPROVAL, hold=pending)
     return _json_output.dumps(payload).encode()
 
 
@@ -485,6 +515,7 @@ def estimate_only(risk: RiskEstimate, *, prior_count: int | None = None) -> byte
         }
     }
     _describe_input(payload["spend_guard"], risk, prior_count)
+    _explain.describe_estimate(payload["spend_guard"], risk, prior_count)
     return _json_output.dumps(payload).encode()
 
 

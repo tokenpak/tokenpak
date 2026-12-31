@@ -1,0 +1,575 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Why a request got a warning, a pause or a stop, and whether something was sent.
+
+The policy names the limit that it compared (:class:`Limit`). :func:`explanation` puts it with
+the numbers of the estimate into one record for programs, and :func:`text` says the same in
+plain words. What is not known is None in the record and "unknown" in the text, never 0.
+
+Nothing here decides, counts or reads a request again, and a failure here changes no decision.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass
+from decimal import Decimal
+from typing import Any
+
+from .contracts import _usd
+
+__all__: list[str] = []
+
+#: The field of an answer and of an audit row that has the record.
+FIELD = "explanation"
+
+WARNING = "warning"
+APPROVAL = "approval_required"
+HARD_STOP = "hard_stop"  # No approval releases the request.
+BLOCKED = "blocked"  # Nobody can answer here, or a check was not possible.
+ESTIMATE = "estimate"
+
+USER, BUILT_IN, DIRECTIVE = "user_setting", "built_in", "directive"
+
+_LARGEST_SHOWN = 10**15
+_ROLLING = "rolling_caps_"
+
+
+@dataclass(frozen=True)
+class Limit:
+    """The limit that applied. ``compared`` is the number that reached it."""
+
+    kind: str  # context_window_percent, tokens, cost, session_cost, directive, late_approval, …
+    counts: str  # input_tokens, input_and_output_tokens, cache_read_tokens or cost_usd
+    source: str  # user_setting, built_in, directive or unknown
+    value: int | float | None
+    compared: int | float | None = None
+    setting: str | None = None
+    scope: str = "request"  # or largest_request_of_batch, session, agent, all_agents
+    leaves_out: str | None = None  # What a hard stop does not count: a part of uncertain size.
+    already_used: int | float | None = None
+    percent: int | float | None = None
+    window_tokens: int | None = None
+    window_seconds: int | None = None
+
+
+# ---------------------------------------------------------------------------
+# Numbers
+# ---------------------------------------------------------------------------
+
+
+def _count(value: Any) -> int | None:
+    """A number of tokens, or None. A bool, a fraction and a negative number are no count."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return value if type(value) is int and value >= 0 else None
+
+
+def _amount(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value if value >= 0 else None
+
+
+def _shown(count: int | None) -> str:
+    if count is None:
+        return "unknown"
+    return f"{count:,}" if count < _LARGEST_SHOWN else f"more than {_LARGEST_SHOWN - 1:,}"
+
+
+def _dollars(value: int | float | None) -> str:
+    """An amount with all its decimals, at least two. The guard counts whole micro-dollars."""
+    if value is None:
+        return "unknown"
+    if value >= _LARGEST_SHOWN:
+        return f"more than ${_LARGEST_SHOWN - 1:,}"
+    whole, _, rest = f"{Decimal(repr(value)):,.6f}".partition(".")
+    return f"${whole}.{rest.rstrip('0').ljust(2, '0')}"
+
+
+def _number(value: Any) -> str:
+    """A percentage as the user wrote it."""
+    return f"{value:g}" if isinstance(value, float) else str(value)
+
+
+# ---------------------------------------------------------------------------
+# The limit
+# ---------------------------------------------------------------------------
+
+
+def _source(cfg: Any, name: str) -> str:
+    """Whether the user set this limit, as ``has_user_limit`` of the settings sees it."""
+    if getattr(cfg, f"user_{name}", None) is not None or name in cfg.explicit_limits:
+        return USER
+    if name == "warn_tokens" and cfg.warn_tokens_explicit:
+        return USER
+    # A new object of settings would look for the home folder on the disk.
+    return BUILT_IN if getattr(cfg, name) == cfg.__dataclass_fields__[name].default else USER
+
+
+def of_setting(
+    cfg: Any,
+    name: str,
+    compared: int | float,
+    *,
+    value: int | float | None = None,
+    window: int | None = None,
+    percent: int | float | None = None,
+    batch: bool = False,
+    left_out: str = "",
+    used: int | float | None = None,
+) -> Limit | None:
+    """The limit of one setting. None if these settings do not show it.
+
+    For a limit in dollars, *compared* and *used* are in micro-dollars.
+    """
+    try:
+        # A hold above the built-in hard stop raises it, so the hold is what the user set.
+        if (
+            name == "hard_block_tokens"
+            and _source(cfg, "block_tokens") == USER
+            and cfg.hard_block_tokens == cfg.block_tokens
+            and not cfg.user_hard_block_tokens
+            and name not in cfg.explicit_limits
+        ):
+            name = "block_tokens"
+        cost = name.endswith("_cost_usd")
+        if name.endswith("_percent"):
+            kind, counts, percent = "context_window_percent", "input_tokens", getattr(cfg, name)
+        elif name == "session_block_cost_usd":
+            kind, counts = "session_cost", "cost_usd"
+        else:
+            kind = "cost" if cost else "tokens"
+            counts = "cost_usd" if cost else "input_and_output_tokens"
+        scope = "largest_request_of_batch" if batch and not cost else "request"
+        return Limit(
+            kind=kind,
+            counts=counts,
+            source=_source(cfg, name),
+            value=getattr(cfg, name) if value is None else value,
+            compared=_usd(compared) if cost else compared,
+            setting=name,
+            scope="session" if kind == "session_cost" else scope,
+            leaves_out=left_out or None,
+            already_used=None if used is None else _usd(used),
+            percent=percent,
+            window_tokens=window if percent is not None else None,
+        )
+    except Exception:
+        return None
+
+
+def of_directive(
+    tip: Any, tokens: int, cost: int | float, *, tokens_ok: bool, priced: bool
+) -> Limit | None:
+    """The ``max`` that the request exceeds, or that cannot be checked. *cost* in micro-dollars."""
+    value, compared, counts = tip.max_tokens, tokens, "input_and_output_tokens"
+    try:
+        if tokens_ok:
+            value, compared, counts = tip.max_cost_usd, _usd(cost) if priced else None, "cost_usd"
+    except OverflowError:
+        return None
+    return Limit("directive", counts, DIRECTIVE, value, compared, setting="max")
+
+
+def of_late_approval(earlier: int, window: int | None, now: int) -> Limit:
+    """How large a request can be for an approval that comes after the end of its hold."""
+    value = int(earlier + window * 0.1) if window else None
+    return Limit("late_approval", "input_tokens", BUILT_IN, value, now, window_tokens=window)
+
+
+def of_rolling_cap(breach: Any, cfg: Any = None) -> Limit | None:
+    """The limit for the use in the last hours, of one agent or of all."""
+    dimension = str(getattr(breach, "cap_dimension", ""))
+    scope, _, what = dimension.removeprefix("per_").partition("_")
+    if scope not in ("agent", "fleet") or not what:
+        return None
+    name = f"per_{scope}_max_{what}"
+    try:
+        named = _ROLLING + name in cfg.explicit_fleet_caps
+        source = USER if named else _source(cfg, _ROLLING + name)
+    except AttributeError:
+        source = "unknown"
+    cost = what == "cost_usd"
+    number = _amount if cost else _count
+    used, added = number(breach.used), number(breach.projected_add)
+    total = None if used is None or added is None else used + added
+    return Limit(
+        kind="rolling_cap",
+        counts=what if cost or what.startswith("cache") else "input_and_output_tokens",
+        source=source,
+        value=number(breach.cap),
+        compared=round(total, 6) if isinstance(total, float) else total,
+        setting=f"rolling_caps.per_{scope}.max_{what}",
+        scope="agent" if scope == "agent" else "all_agents",
+        already_used=used,
+        window_seconds=breach.window_seconds,
+    )
+
+
+# ---------------------------------------------------------------------------
+# The record
+# ---------------------------------------------------------------------------
+
+
+def explanation(
+    risk: Any,
+    state: str,
+    *,
+    limit: Limit | None = None,
+    measured: int | None = None,
+    sent: str = "no",
+    output: int | None = None,
+) -> dict[str, Any]:
+    """The record for a program. ``output`` replaces the reserved output of the estimate."""
+    tokens = _count(getattr(risk, "projected_input_tokens", None))
+    reserved = _count(getattr(risk, "projected_output_tokens", None) if output is None else output)
+    parts = [
+        _count(getattr(risk, name, 0) if risk is not None else None)
+        for name in ("unreadable_input_tokens", "encrypted_reasoning_tokens")
+    ]
+    uncertain = None if None in parts else sum(part or 0 for part in parts)
+    if tokens is None or uncertain is None or uncertain > tokens:
+        uncertain = None
+    record = None
+    if limit is not None:
+        record = asdict(limit)
+        for name in ("value", "compared", "already_used", "percent"):
+            record[name] = _amount(record[name])
+    return {
+        "state": state,
+        "sent": sent,
+        "last_measured_input_tokens": _count(measured),
+        "estimated_input_tokens": tokens,
+        "uncertain_input_tokens": uncertain,
+        "output_allowance_tokens": reserved,
+        "projected_total_tokens": None if tokens is None or reserved is None else tokens + reserved,
+        "limit": record,
+    }
+
+
+def _of_hold(pending: Any, state: str) -> dict[str, Any]:
+    """The record that is stored with a hold, else what its row has."""
+    try:
+        found = json.loads(pending.block_response)["error"][FIELD]
+        if set(found) >= {"limit", "projected_total_tokens"}:
+            return {**found, "state": state, "sent": "no"}
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        pass  # An earlier version stored this hold, or its answer is gone.
+    record = explanation(None, state)
+    total = _count(getattr(pending, "projected_tokens", None))
+    tokens = _count(getattr(pending, "projected_input_tokens", None))
+    record["projected_total_tokens"] = total
+    if total is not None and tokens is not None and tokens <= total:
+        record["estimated_input_tokens"] = tokens
+        record["output_allowance_tokens"] = total - tokens
+    return record
+
+
+# ---------------------------------------------------------------------------
+# The text
+# ---------------------------------------------------------------------------
+
+
+def _limit_name(limit: Mapping[str, Any]) -> str:
+    """The limit as the subject of a sentence."""
+    kind, value, setting = limit["kind"], limit["value"], limit["setting"]
+    whose = {USER: "Your", BUILT_IN: "The built-in"}.get(limit["source"], "The")
+    money = limit["counts"] == "cost_usd"
+    size = _dollars(value) if money else f"{_shown(_count(value))}-token"
+    level = "warning level" if str(setting).startswith("warn_") else "limit"
+    if limit["percent"] is not None:
+        what = "input tokens" if limit["counts"] == "input_tokens" else "tokens"
+        return (
+            f"{whose} {level} of {_number(limit['percent'])}% of the context window"
+            f" ({_shown(_count(value))} {what})"
+        )
+    if kind == "directive":
+        return f"The {size} limit of your directive"
+    if kind == "rolling_cap":
+        who = "one agent" if limit["scope"] == "agent" else "all agents"
+        cached = " of cached input" if limit["counts"] == "cache_read_tokens" else ""
+        seconds = _shown(_count(limit["window_seconds"]))
+        return f"{whose} {size} limit{cached} for {who} in {seconds} seconds ({setting})"
+    if kind == "session_cost":
+        return f"{whose} {size} limit for one session ({setting})"
+    return f"{whose} {size} {level}{' for one request' if money else ''} ({setting})"
+
+
+def _limit_text(record: Mapping[str, Any]) -> str:
+    """What the limit did, with the number that reached it where the sum does not show it."""
+    limit, state = record["limit"], record["state"]
+    if state == ESTIMATE:
+        return ""
+    if limit is None:
+        return {
+            WARNING: "The warning level that was reached is unknown.",
+            APPROVAL: "This request requires approval. The limit that applied is unknown.",
+        }.get(state, "The limit that applied is unknown.")
+    value, compared, used = limit["value"], limit["compared"], limit["already_used"]
+    if limit["kind"] == "late_approval":
+        if value is None:
+            return (
+                "TokenPak does not know the context window of this model, so the late approval"
+                " does not count."
+            )
+        return f"The late approval counts for up to {_shown(_count(value))} input tokens."
+    name = _limit_name(limit)
+    money = limit["counts"] == "cost_usd"
+    if limit["kind"] == "directive" and money and compared is None:
+        return f"{name} cannot be checked here."
+    said = {
+        WARNING: f"{name} is reached.",
+        APPROVAL: f"{name} requires approval.",
+        HARD_STOP: f"{name} stops this request.",
+    }.get(state, f"{name} stopped this request.")
+    show = _dollars if money else lambda number: _shown(_count(number))
+    if limit["kind"] in ("rolling_cap", "session_cost"):
+        if used is not None and compared is not None:
+            added = round(compared - used, 6) if money else compared - used
+            unit = "" if money else " tokens"
+            said += (
+                f"\n{show(used)} already counted + {show(added)} for this request"
+                f" = {show(compared)}{unit}."
+            )
+    elif money and compared is not None:
+        without = " without the allowance" if limit["leaves_out"] else ""
+        said += f"\nThe estimated cost is {show(compared)}{without}."
+    if limit["scope"] == "largest_request_of_batch" and compared is not None:
+        what = "input" if limit["counts"] == "input_tokens" else "input and output"
+        said += f"\nThe largest request of this batch has {show(compared)} estimated {what} tokens."
+    return said
+
+
+def _sum_text(record: Mapping[str, Any]) -> str:
+    tokens, output = record["estimated_input_tokens"], record["output_allowance_tokens"]
+    total = record["projected_total_tokens"]
+    if tokens is None and output is None:
+        if total is None:
+            return "The estimated input and the reserved output are unknown."
+        return f"{_shown(total)} projected total tokens."
+    return (
+        f"{_shown(tokens)} estimated input + {_shown(output)} reserved output"
+        f" = {_shown(total)} projected total tokens."
+    )
+
+
+_SENT = {
+    "yes": "The request was sent.",
+    "no": "Nothing was sent.",
+}
+
+
+def text(record: Mapping[str, Any]) -> str:
+    """The same facts in short lines."""
+    measured, uncertain = record["last_measured_input_tokens"], record["uncertain_input_tokens"]
+    unit = {None: "", 0: "", 1: " token"}
+    said = [
+        _sum_text(record),
+        _limit_text(record),
+        ""
+        if record["state"] == ESTIMATE  # Its own text says it.
+        else _SENT.get(record["sent"], "It is unknown whether the request was sent."),
+        f"Last measured input: {_shown(measured)}{unit.get(measured, ' tokens')}."
+        " Uncertain part of the input:"
+        f" {_shown(uncertain) if uncertain != 0 else 'none'}{unit.get(uncertain, ' tokens')}.",
+    ]
+    return "\n".join(line for line in said if line)
+
+
+def hard_stop_help(decision: Any) -> str:
+    """What works after a hard stop. No approval does."""
+    limit = getattr(decision, "_limit", None)
+    batch = bool(getattr(getattr(decision, "risk", None), "_largest", ()))
+    ways = ["make the request smaller"]
+    if not batch:
+        ways.append("start a new session")
+    # Above its context window, the model itself refuses the request.
+    if limit is None or limit.percent is None or limit.percent < 100:
+        ways.append("raise this limit in the TokenPakGuard settings")
+    said = " or ".join([", ".join(ways[:-1]), ways[-1]] if len(ways) > 1 else ways)
+    return f"An approval cannot release it. To go on, {said}."
+
+
+# ---------------------------------------------------------------------------
+# The answers
+# ---------------------------------------------------------------------------
+
+
+def _add(answer: Any, record: dict[str, Any]) -> None:
+    """The record as a new field, and its text behind the first line of the message."""
+    if not isinstance(answer, dict):
+        return
+    answer[FIELD] = record
+    message = answer.get("message")
+    if isinstance(message, str):
+        first, *rest = message.split("\n", 1)
+        answer["message"] = "\n".join([first, text(record), *rest])
+
+
+def describe(
+    answer: Any,
+    decision: Any,
+    state: str,
+    *,
+    measured: int | None = None,
+    hold: Any = None,
+) -> None:
+    """Explain the answer to a decision. With *hold* its stored numbers count."""
+    try:
+        if hold is not None:
+            record = _of_hold(hold, state)
+        else:
+            limit = getattr(decision, "_limit", None)
+            risk = getattr(decision, "risk", None)
+            record = explanation(risk, state, limit=limit, measured=measured)
+        _add(answer, record)
+    except Exception:
+        pass  # The answer stays as it was. It is a refusal in any case.
+
+
+def describe_estimate(answer: Any, risk: Any, measured: int | None) -> None:
+    """Explain the answer to a question for the estimate."""
+    try:
+        _add(answer, explanation(risk, ESTIMATE, measured=measured))
+    except Exception:
+        pass
+
+
+def describe_rolling_cap(
+    raw: bytes,
+    breach: Any,
+    risk: Any,
+    *,
+    measured: int | None = None,
+    cfg: Any = None,
+    output: int | None = None,
+) -> bytes:
+    """*raw*, the answer for a rolling cap, with the record and the text."""
+    try:
+        payload = json.loads(raw)
+        limit = of_rolling_cap(breach, cfg)
+        state = HARD_STOP if limit is not None else BLOCKED
+        record = explanation(risk, state, limit=limit, measured=measured, output=output)
+        _add(payload["error"], record)
+        return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode()
+    except Exception:
+        return raw
+
+
+def without_numbers(state: str = BLOCKED, sent: str = "no") -> dict[str, Any]:
+    """The record of an answer that has no estimate, such as a check that failed."""
+    return explanation(None, state, sent=sent)
+
+
+def remember_measured(decision: Any, measured: int | None) -> None:
+    """Keep the last measured input for an answer that is written later."""
+    try:
+        decision._measured = measured
+    except AttributeError:
+        pass
+
+
+def of_decision(decision: Any, sent: str) -> dict[str, Any] | None:
+    """The record of a verdict for the audit row, or None if it says nothing."""
+    try:
+        state = {
+            "warn": WARNING,
+            "hard_block": HARD_STOP,
+            "block": APPROVAL if decision.requires_approval else HARD_STOP,
+        }[decision.decision]
+        measured = getattr(decision, "_measured", None)
+        limit = getattr(decision, "_limit", None)
+        return explanation(decision.risk, state, limit=limit, measured=measured, sent=sent)
+    except Exception:
+        return None  # Another kind of verdict, such as one of a replaced evaluator.
+
+
+def for_audit(decision: Any, sent: str = "no", **fields: Any) -> dict[str, Any]:
+    """The extra fields of an audit row, with the record of its decision."""
+    record = of_decision(decision, sent)
+    return {**fields, FIELD: record} if record is not None else fields
+
+
+def warning_headers(decision: Any) -> dict[str, str]:
+    """The header with a warning, for the answer of the provider to the request."""
+    if getattr(decision, "decision", None) != "warn":
+        return {}
+    record = of_decision(decision, "yes")
+    if record is None:
+        return {}
+    return {"X-TokenPak-Guard-Notice": json.dumps(record, separators=(",", ":"))}
+
+
+# ---------------------------------------------------------------------------
+# The audit rows, for a display
+# ---------------------------------------------------------------------------
+
+
+def _answered(raw: Any) -> bool:
+    """Whether the record of a request has a complete answer of the provider."""
+    try:
+        return json.loads(raw)["response_complete"] is True
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return False
+
+
+def _sent_states(conn: sqlite3.Connection, names: Iterable[str]) -> dict[str, str]:
+    """What the durable records say about the send of each request. Reads only."""
+    wanted = sorted({name for name in names if name})
+    if not wanted:
+        return {}
+    try:
+        rows = conn.execute(
+            "SELECT r.request_id, c.state, c.workload_json FROM budget_reservations r "
+            "JOIN budget_guard_coverage c "
+            "ON c.reservation_id = r.reservation_id AND c.ledger_key = r.ledger_key "
+            f"WHERE r.request_id IN ({','.join('?' * len(wanted))})",
+            wanted,
+        ).fetchall()
+    except sqlite3.Error:
+        return {}  # No durable reservations.
+    found: dict[str, set[str]] = {}
+    for name, state, answer in rows:
+        # A request without its usage or a complete answer can have failed on its way.
+        if state == "recorded" or _answered(answer):
+            sent = "yes"
+        else:
+            sent = "no" if state == "unsent" else "unknown"
+        found.setdefault(name, set()).add(sent)
+    # A client can use a name twice.
+    return {name: states.pop() for name, states in found.items() if len(states) == 1}
+
+
+def shown_events(conn: sqlite3.Connection, rows: Iterable[Mapping[str, Any]]) -> list[dict]:
+    """Audit rows with the record and its text. The ``extra_json`` of a row is not shown."""
+    events, names = [], []
+    for row in rows:
+        event = dict(row)
+        try:
+            extra = json.loads(event.pop("extra_json", "") or "{}")
+            record, name = extra.get(FIELD), extra.get("request_id")
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            record = name = None
+        event[FIELD] = record if isinstance(record, dict) else None
+        names.append(name if isinstance(name, str) else "")
+        events.append(event)
+    open_names = [
+        name
+        for event, name in zip(events, names, strict=True)
+        if event[FIELD] and event[FIELD].get("sent") == "unknown"
+    ]
+    states = _sent_states(conn, open_names)
+    for event, name in zip(events, names, strict=True):
+        record = event[FIELD]
+        try:
+            if record and record["sent"] == "unknown":
+                record["sent"] = states.get(name, "unknown")
+            event["text"] = text(record) if record else None
+        except (KeyError, TypeError, ValueError):
+            event[FIELD] = event["text"] = None  # Another version wrote it.
+    return events

@@ -13,6 +13,7 @@ from tokenpak.core import shared_json
 from tokenpak.proxy._failed_send import NOT_SENT_EXCEPTIONS as _NOT_SENT_EXCEPTIONS
 from tokenpak.proxy._failed_send import was_not_processed as _was_not_processed
 
+from . import _explain
 from .contracts import GuardOutcome, _cost, _micros, _usd
 from .reservation import (
     Projection,
@@ -307,15 +308,26 @@ class RequestAccounting:
             payload = {
                 "error": {
                     "type": "tokenpak_spend_guard_reservation_blocked",
-                    "message": "Concurrent reserved and recorded usage would exceed the configured cap.",
+                    "message": "Concurrent reserved and recorded usage would exceed the configured cap.\n"
+                    "An approval cannot release it. Wait until other requests end or older use "
+                    "leaves the time window, or make the request smaller.",
                     **asdict(breach),
                     "retryable": True,
                     "approval_prompt_available": False,
                 }
             }
+            if prior_count is None:
+                prior_count = getattr(precomputed_decision, "_measured", None)
             return GuardOutcome(
                 kind="block",
-                response_body=json.dumps(payload, allow_nan=False).encode(),
+                response_body=_explain.describe_rolling_cap(
+                    json.dumps(payload, allow_nan=False).encode(),
+                    breach,
+                    est,
+                    measured=prior_count,
+                    cfg=self.config,
+                    output=output,
+                ),
                 http_status=402,
                 audit_event="reservation_block",
             )

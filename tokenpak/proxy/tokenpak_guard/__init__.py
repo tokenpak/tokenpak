@@ -45,6 +45,7 @@ from typing import Any
 
 from tokenpak.proxy.safe_log import log_safely
 
+from . import _explain
 from ._context_window import get_model_max_context
 from .contracts import (
     GuardOutcome,
@@ -111,7 +112,8 @@ def _state_busy_outcome(exc: Exception, retries: int) -> "GuardOutcome":
                 f"persisted through {retries + 1} evaluation "
                 f"{'attempt' if retries == 0 else 'attempts'}). This "
                 "is a local infrastructure fault, NOT a spend or budget "
-                "block — no spend threshold was evaluated or exceeded. The "
+                "block — no spend threshold was evaluated or exceeded. "
+                "Nothing was sent. The "
                 "request was blocked before provider send and is safe to "
                 "retry as-is in a few seconds."
             ),
@@ -139,6 +141,7 @@ def _state_busy_outcome(exc: Exception, retries: int) -> "GuardOutcome":
                 "contention on the guard state store's disk, not a Spend "
                 "Guard policy problem."
             ),
+            _explain.FIELD: _explain.without_numbers(),
         }
     }
     return GuardOutcome(
@@ -199,6 +202,7 @@ def _unmeasured_outcome(limit: str, exc: Exception) -> "GuardOutcome":
         "retryable": True,
         "recovery_status": "retry_safe" if busy else "operator_action_required",
         "recovery_actions": actions,
+        _explain.FIELD: _explain.without_numbers(),
     }
     if busy:
         error["retry_after_seconds"] = _STATE_BUSY_RETRY_AFTER_SEC
@@ -234,8 +238,8 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
                 "request, so it was blocked before provider send (fail "
                 "closed). This is a local guard-state fault, NOT a spend or "
                 "budget block — no spend threshold was evaluated or "
-                "exceeded. No allow/stop prompt is available because no "
-                "pending request could be recorded."
+                "exceeded. Nothing was sent. No allow/stop prompt is available "
+                "because no pending request could be recorded."
             ),
             "reason": "spend_guard_state_unavailable",
             "failure_kind": "spend_guard_internal_error",
@@ -263,6 +267,7 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
                 "emergency; auto-proceed is unsafe while spend cannot be "
                 "verified."
             ),
+            _explain.FIELD: _explain.without_numbers(),
         }
     }
     return GuardOutcome(
