@@ -19,6 +19,13 @@ When a client sends a request to the TokenPak proxy:
 5. You release the held request by replying `yes` (or `no` to cancel), or by re-sending the request with a leading `[TPK: allow=once max=$X]` directive.
 6. At the hard-stop threshold, the request **cannot** be released or bypassed.
 
+These steps are for model requests (messages, chat completions, completions, responses and
+`generateContent`) and for Anthropic batches. TokenPakGuard does not check other requests, for
+example embeddings, token counts, cached contents, images, files, OpenAI and Google batches, and
+addresses that TokenPak does not know. They go out without a hold and without a row in
+`monitor.db`, and no limit counts them, also when the provider charges for them. The
+[secret scan](guides/enterprise/security-architecture.md#content-of-requests) still reads their text.
+
 ---
 
 ## Defaults
