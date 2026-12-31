@@ -794,7 +794,8 @@ def _sent_states(conn: sqlite3.Connection, names: Iterable[str]) -> dict[str, st
         return {}
     try:
         rows = conn.execute(
-            "SELECT coverage_id, state, workload_json FROM budget_guard_coverage "
+            "SELECT coverage_id, state, workload_json "  # nosec B608 - only placeholders
+            "FROM budget_guard_coverage "
             f"WHERE coverage_id IN ({','.join('?' * len(wanted))})",
             wanted,
         ).fetchall()
