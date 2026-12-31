@@ -16,6 +16,7 @@ import shlex
 import socket
 import sys
 from contextlib import redirect_stdout
+from importlib.util import find_spec
 from pathlib import Path
 
 MARK = "where is my green umbrella"
@@ -124,7 +125,6 @@ def the_other_stores(home: Path) -> None:
     from tokenpak import _paths
     from tokenpak.context.store import ContextStore
     from tokenpak.debug import capture
-    from tokenpak.orchestration.dispatch.ledger.db import RunLedger
     from tokenpak.orchestration.handoff import HandoffManager
     from tokenpak.proxy import reroute
     from tokenpak.telemetry.error_logger import ErrorLogger
@@ -134,7 +134,10 @@ def the_other_stores(home: Path) -> None:
     reroute.persist_handoff_pak({"title": MARK}, MARK, reroute.load_reroute_config(), "one")
     HandoffManager().create_handoff("one", "two", what_was_done=MARK)
     ContextStore(home / "ctx_store.db").put(MARK.encode(), writer="one", recipients=["two"])
-    RunLedger()
+    if find_spec("pydantic"):  # the dispatch extra
+        from tokenpak.orchestration.dispatch.ledger.db import RunLedger
+
+        RunLedger()
     for mode in (capture.CaptureMode.ENCRYPTED, capture.CaptureMode.HASH_ONLY):
         capture.capture("one", question(), {}, mode=mode)
     ErrorLogger().log_error("one", ValueError(MARK))

@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing, suppress
+from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
@@ -85,7 +86,6 @@ def test_a_new_store_without_a_line_is_found() -> None:
 def test_the_policy_gives_the_real_places(home, tmp_path, monkeypatch) -> None:
     """The place of each store with text is the one that its writer uses."""
     from tokenpak.companion import _titles
-    from tokenpak.orchestration.dispatch.ledger import db as dispatch_db
     from tokenpak.proxy import execution_ledger, reroute
 
     def places() -> dict[str, Path]:
@@ -106,7 +106,10 @@ def test_the_policy_gives_the_real_places(home, tmp_path, monkeypatch) -> None:
     assert {name: places()[name] for name in expected} == expected
     assert reroute.load_reroute_config().resolved_handoff_dir() == expected["handoffs"]
     assert _titles.title_state_path(companion, "a").parent == expected["session_titles"]
-    assert home.joinpath(*dispatch_db._LEDGER_DB_PARTS) == expected["dispatch_runs"]
+    if find_spec("pydantic"):  # the dispatch extra
+        from tokenpak.orchestration.dispatch.ledger import db as dispatch_db
+
+        assert home.joinpath(*dispatch_db._LEDGER_DB_PARTS) == expected["dispatch_runs"]
     assert execution_ledger._db_path() == expected["execution_ledger"]
 
     # A setting moves the store and the line.
