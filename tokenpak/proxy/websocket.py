@@ -258,7 +258,8 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
                     final_dlp = DLPScanner(dlp_mode)
                     final_text = compressed_body.decode("utf-8")
                     if dlp_mode == "redact":
-                        refuse = final_dlp._redact_and_check(final_text)[0] != final_text
+                        redacted, left = final_dlp._redact_and_check(final_text)
+                        refuse = bool(left) or redacted != final_text
                     else:
                         found = final_dlp.scan_request_text(final_text)
                         refuse = bool(final_dlp._refusals(final_text, found)[0])
