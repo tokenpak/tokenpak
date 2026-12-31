@@ -1049,6 +1049,8 @@ def test_every_external_github_release_download_is_digest_verified_before_use() 
                 observed.add((workflow.name, job_name, step.get("name", "")))
 
     assert observed == {
+        ("release.yml", "build", "Install gitleaks"),
+        ("release-rehearsal.yml", "build-artifacts", "Install gitleaks"),
         ("risk-selected-ci.yml", "trust_baseline", "Install gitleaks"),
         ("secret-scan.yml", "gitleaks", "Install gitleaks"),
     }

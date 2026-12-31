@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The last check of the wheel and the source archive stops each kind of file and text
+that must not be published, says only where it is, and stops when it cannot check.
+"""
+
+import io
+import shutil
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from scripts.release_gate import check_release_files as check
+from scripts.release_gate.public_safety_scan import scan_text
+
+INFO = "tokenpak-1.0.0.dist-info"
+SOURCE = "tokenpak-1.0.0"
+MARKER = "leaked-marker"
+PERSON = "jane.roe"
+# Addresses that may be in the files: of the project, for an example, of a Git remote.
+ALLOWED = [f"{name}@{place}" for name, place in (("hello", "tokenpak.ai"), ("you", "example.com"))]
+ALLOWED += ["git" + "@github.com:tokenpak/tokenpak.git"]
+# Stands in for gitleaks: it writes a finding for each file with the marker.
+STAND_IN = """
+import json, pathlib, sys
+value = lambda name: sys.argv[sys.argv.index(name) + 1]
+assert "detect" in sys.argv and "--redact" in sys.argv and pathlib.Path(value("--config")).is_file()
+found = [
+    {"File": str(path), "RuleID": "marker", "StartLine": number}
+    for path in pathlib.Path(value("--source")).iterdir()
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+    if "leaked-marker" in line
+]
+pathlib.Path(value("--report-path")).write_text(json.dumps(found), encoding="utf-8")
+"""
+
+
+def _wheel(files: dict) -> bytes:
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for name, content in files.items():
+            if content is None:
+                link = zipfile.ZipInfo(name)
+                link.external_attr = 0o120777 << 16
+                archive.writestr(link, "target")
+            else:
+                archive.writestr(name, content)
+    return data.getvalue()
+
+
+def _source(files: dict) -> bytes:
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as archive:
+        for name, content in files.items():
+            item = tarfile.TarInfo(name)
+            if name.endswith("/"):
+                item.type = tarfile.DIRTYPE
+                archive.addfile(item)
+            elif content is None:
+                item.type, item.linkname = tarfile.SYMTYPE, "target"
+                archive.addfile(item)
+            else:
+                item.size = len(content)
+                archive.addfile(item, io.BytesIO(content))
+    return data.getvalue()
+
+
+def _dist(folder: Path, wheel: dict | None = None, source: dict | None = None) -> Path:
+    dist = folder / "dist"
+    dist.mkdir()
+    package = {"tokenpak/__init__.py": b"VERSION = 1\n"}
+    wheel = {**package, f"{INFO}/METADATA": b"Name: tokenpak\n", **(wheel or {})}
+    source = {
+        f"{SOURCE}/": b"",
+        **{f"{SOURCE}/{name}": content for name, content in package.items()},
+        f"{SOURCE}/README.md": " or ".join(ALLOWED).encode(),
+        f"{SOURCE}/tokenpak.egg-info/PKG-INFO": ALLOWED[-1].encode(),
+        **(source or {}),
+    }
+    (dist / "tokenpak-1.0.0-py3-none-any.whl").write_bytes(_wheel(wheel))
+    (dist / "tokenpak-1.0.0.tar.gz").write_bytes(_source(source))
+    return dist
+
+
+def _run(folder: Path, dist: Path, program: str = STAND_IN) -> int:
+    (folder / "stand_in.py").write_text(program, encoding="utf-8")
+    return check.main([str(dist)], program=(sys.executable, str(folder / "stand_in.py")))
+
+
+def test_expected_files_pass(tmp_path, capsys) -> None:
+    assert _run(tmp_path, _dist(tmp_path)) == 0
+    assert "no finding" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("archive", ["wheel", "source"])
+@pytest.mark.parametrize(
+    ("name", "content", "kind"),
+    [
+        ("tokenpak/_internal/plan.md", b"x\n", "refused file name"),
+        ("tokenpak/.codex/config.toml", b"x\n", "refused file name"),
+        ("tokenpak/credentials.json", b"{}\n", "refused file name"),
+        ("tokenpak/.credentials.json", b"{}\n", "refused file name"),
+        ("tokenpak/Auth.json", b"{}\n", "refused file name"),
+        ("tokenpak/data/oauth_creds.json", b"{}\n", "refused file name"),
+        ("tokenpak/.env", b"x\n", "refused file name"),
+        ("tokenpak/.env.local", b"x\n", "refused file name"),
+        ("tokenpak/id_ed25519", b"x\n", "refused file name"),
+        ("tokenpak/tls.pem", b"x\n", "refused file name"),
+        ("tokenpak/monitor.db", b"x\n", "refused file name"),
+        ("tokenpak/monitor.db-wal", b"x\n", "refused file name"),
+        ("tokenpak/monitor.db.corrupt-1", b"x\n", "refused file name"),
+        ("tokenpak/session.jsonl", b"{}\n", "refused file name"),
+        ("tokenpak/proxy.log", b"x\n", "refused file name"),
+        ("tokenpak/cli.py.bak", b"x\n", "refused file name"),
+        ("tokenpak/more.zip", b"x\n", "refused file name"),
+        ("notes/plan.md", b"x\n", "unexpected place"),
+        ("tokenpak/../plan.md", b"x\n", "unexpected place"),
+        ("tokenpak/data.txt", "caf\u00e9".encode("latin-1"), "not readable as text"),
+        ("tokenpak/data.txt", b"x" * 5000 + b"\xff\n", "not readable as text"),
+        ("tokenpak/data.txt", b"text\0text\n", "not readable as text"),
+        ("tokenpak/link.py", None, "link or device"),
+        ("tokenpak/__INIT__.py", b"x\n", "second file with this name"),
+        (
+            "tokenpak/team.md",
+            f"a\nask {PERSON}@mail.corp-one.com now\n".encode(),
+            "team.md:2: e-mail",
+        ),
+        ("tokenpak/team.md", f"{PERSON}@corp-one.co.uk\n".encode(), "team.md:1: e-mail"),
+        ("tokenpak/key.py", b"a\nb\nleaked-marker\n", "key.py:3: key: marker"),
+    ],
+)
+def test_each_finding_stops_the_release(tmp_path, capsys, archive, name, content, kind) -> None:
+    place = name if archive == "wheel" else f"{SOURCE}/{name}"
+    assert _run(tmp_path, _dist(tmp_path, **{archive: {place: content}})) == 1
+    output = capsys.readouterr().out
+    assert kind in output and "::error::" in output
+    for text in ("corp-one", MARKER):
+        assert text not in output
+
+
+@pytest.mark.parametrize("name", ["leak.txt", "../leak.txt", f"{SOURCE}/leak.txt", "/leak.txt"])
+def test_a_file_beside_the_package_stops_the_release(tmp_path, capsys, name) -> None:
+    assert _run(tmp_path, _dist(tmp_path, source={name: b"x\n"})) == 1
+    assert "unexpected place" in capsys.readouterr().out
+
+
+def test_an_empty_folder_with_a_refused_name_stops_the_release(tmp_path) -> None:
+    dist = _dist(tmp_path, source={f"{SOURCE}/tokenpak/_internal/": b""})
+    assert _run(tmp_path, dist) == 1
+
+
+def test_a_key_is_found_in_the_data_folder_of_the_wheel(tmp_path, capsys) -> None:
+    files = {f"{INFO}/{name}": MARKER.encode() for name in ("METADATA", "RECORD")}
+    assert _run(tmp_path, _dist(tmp_path, wheel=files)) == 1
+    output = capsys.readouterr().out
+    assert "METADATA:1: key" in output and "RECORD:1: key" in output
+
+
+def test_a_name_cannot_write_a_command_for_the_workflow(tmp_path, capsys) -> None:
+    dist = _dist(tmp_path, source={f"{SOURCE}/a\n::set-output name=x::y": b"x\n"})
+    assert _run(tmp_path, dist) == 1
+    assert "\n::set-output" not in capsys.readouterr().out
+
+
+def _no_wheel(dist: Path) -> None:
+    next(dist.glob("*.whl")).unlink()
+
+
+def _no_source(dist: Path) -> None:
+    next(dist.glob("*.tar.gz")).unlink()
+
+
+def _two_wheels(dist: Path) -> None:
+    shutil.copy(next(dist.glob("*.whl")), dist / "tokenpak-2.0.0-py3-none-any.whl")
+
+
+def _hidden_file(dist: Path) -> None:
+    (dist / ".notes").write_text("x")
+
+
+def _damaged_wheel(dist: Path) -> None:
+    next(dist.glob("*.whl")).write_bytes(b"no archive")
+
+
+def _short_source(dist: Path) -> None:
+    path = next(dist.glob("*.tar.gz"))
+    path.write_bytes(path.read_bytes()[:60])
+
+
+def _empty_wheel(dist: Path) -> None:
+    next(dist.glob("*.whl")).write_bytes(_wheel({}))
+
+
+def _empty_source(dist: Path) -> None:
+    next(dist.glob("*.tar.gz")).write_bytes(_source({}))
+
+
+def _no_folder(dist: Path) -> None:
+    shutil.rmtree(dist)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _no_wheel,
+        _no_source,
+        _two_wheels,
+        _hidden_file,
+        _damaged_wheel,
+        _short_source,
+        _empty_wheel,
+        _empty_source,
+        _no_folder,
+    ],
+)
+def test_files_that_cannot_be_checked_stop_the_release(tmp_path, capsys, change) -> None:
+    dist = _dist(tmp_path)
+    change(dist)
+    assert _run(tmp_path, dist) == 2
+    assert "were not checked" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        "",  # no report
+        "raise SystemExit(1)",
+        STAND_IN + "raise SystemExit(1)",
+        STAND_IN.replace("json.dumps(found)", "''"),
+        STAND_IN.replace("json.dumps(found)", "'null'"),
+        STAND_IN.replace("json.dumps(found)", "'[{}]'"),
+    ],
+)
+def test_a_failed_key_scan_stops_the_release(tmp_path, capsys, program) -> None:
+    assert _run(tmp_path, _dist(tmp_path), program) == 2
+    assert "gitleaks did not finish" in capsys.readouterr().out
+
+
+def test_a_missing_key_scanner_stops_the_release(tmp_path) -> None:
+    assert check.main([str(_dist(tmp_path))], program=(str(tmp_path / "none"),)) == 2
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="needs gitleaks")
+def test_gitleaks_reads_each_file_of_the_archives(tmp_path, capsys) -> None:
+    """With the real program: its default rules leave out the data folder of a wheel."""
+    value = "gh" + "p_" + "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    files = {name: f"x = {value}\n".encode() for name in (f"{INFO}/METADATA", "tokenpak/a.svg")}
+    assert check.main([str(_dist(tmp_path, wheel=files))]) == 1
+    output = capsys.readouterr().out
+    assert "METADATA:1: key" in output and "a.svg:1: key" in output
+    assert value not in output
+
+
+@pytest.mark.parametrize("separator", ["\\", "\\\\", "/"])
+@pytest.mark.parametrize(
+    ("name", "found"), [("jroe", True), ("user", False), ("<user>", False), ("%USERNAME%", False)]
+)
+def test_the_path_scan_knows_windows(separator, name, found) -> None:
+    text = separator.join(["see C:", "Users", name, "project"])
+    assert bool(scan_text("tokenpak/x.py", text)) is found

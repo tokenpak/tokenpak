@@ -60,6 +60,15 @@ RELEASE_PATTERN_SPECS: tuple[PatternSpec, ...] = (
     ),
     PatternSpec(
         "private-path",
+        "private-windows-home-path",
+        # Also with doubled backslashes, as in JSON and in source code.
+        r"(?<![a-z0-9])[a-z]:(?:\\{1,4}|/)Users(?:\\{1,4}|/)"
+        r"(?!(?:<user>|user|you|name|me|alice|O'Neil|runner|runneradmin|public|default)(?![a-z0-9._-]))"
+        r"[a-z0-9._-]+",
+        re.IGNORECASE,
+    ),
+    PatternSpec(
+        "private-path",
         "vault-path",
         # The documented vault-index default directory ("/vault/.tokenpak"
         # under a home directory) is product surface, not a private-path
@@ -90,7 +99,7 @@ BASELINE_EXTRA_PATTERN_SPECS: tuple[PatternSpec, ...] = (
     PatternSpec(
         "personal-identifier",
         "personal-email-domain",
-        r"\b[A-Za-z0-9._%+-]+@(?:gmail|yahoo|hotmail|outlook|icloud|protonmail|pm\.me)\.[A-Za-z]{2,}\b",
+        r"\b[A-Za-z0-9._%+-]+@(?:(?:gmail|yahoo|hotmail|outlook|icloud|protonmail)\.[A-Za-z]{2,}|pm\.me)\b",
         re.IGNORECASE,
     ),
     PatternSpec("credential", "aws-access-key-shape", r"\bAKIA[0-9A-Z]{16}\b"),

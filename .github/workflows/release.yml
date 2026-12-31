@@ -297,6 +297,10 @@ jobs:
     # otherwise (re)create a GitHub Release + artifacts for an already-promoted
     # tag with no tag-push event and no second human gate. Parity with publish.
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    # The jobs that use the files compare them with these digests, so that the
+    # files that are published are the files that this job checked.
+    outputs:
+      sha256sums: ${{ steps.sums.outputs.text }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -455,12 +459,38 @@ jobs:
           fi
           echo "✅  byte-identical across umask 022 and umask 002 rebuilds"
 
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: "8.18.4"
+          GITLEAKS_SHA256: "ba6dbb656933921c775ee5a2d1c13a91046e7952e9d919f9bac4cec61d628e7d"
+        run: |
+          set -euo pipefail
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL "$url" -o /tmp/gitleaks.tar.gz
+          printf '%s  %s\n' "$GITLEAKS_SHA256" /tmp/gitleaks.tar.gz | sha256sum --check -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Scan the release files
+        # The leak scan job reads its own build. These checks read the files that
+        # are uploaded, and stop before the upload. They refuse a file at an
+        # unexpected place or with a refused name (_internal/, logins, databases),
+        # e-mail addresses, keys, internal names and private paths.
+        run: |
+          set -euo pipefail
+          python scripts/release_gate/check_release_files.py dist/
+          python scripts/release_gate/check_release_leaks.py --dist dist/
+          python scripts/release_gate/public_safety_scan.py --dist dist/ --profile release
+
       - name: Generate checksums (outside dist/)
+        id: sums
         run: |
           # SHA256SUMS lives at repo root, NEVER inside dist/.
           # See dist-purity contract on the build job.
           ( cd dist && sha256sum -- *.whl *.tar.gz ) > SHA256SUMS
           cat SHA256SUMS
+          { echo "text<<SUMS_END"; cat SHA256SUMS; echo "SUMS_END"; } >> "$GITHUB_OUTPUT"
 
       - name: Upload dist artifact (wheels + sdist only)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -500,6 +530,16 @@ jobs:
         with:
           name: checksums
           path: .
+      - name: Compare the files with the digests of the build
+        env:
+          SUMS: ${{ needs.build.outputs.sha256sums }}
+        run: |
+          set -euo pipefail
+          found="$(cd dist && sha256sum -- *.whl *.tar.gz)"
+          if [ -z "$SUMS" ] || [ "$found" != "$SUMS" ] || [ "$(cat SHA256SUMS)" != "$SUMS" ]; then
+            echo "::error::These are not the files that the build job checked, or it gave no digests."
+            exit 1
+          fi
       - name: Check the archives against their guides and the last public wheel
         run: bash scripts/release/check_dist_docs.sh artifact-docs-manifest.json
       - name: Upload documentation manifest
@@ -553,6 +593,17 @@ jobs:
         with:
           name: checksums
           path: .
+
+      - name: Compare the files with the digests of the build
+        env:
+          SUMS: ${{ needs.build.outputs.sha256sums }}
+        run: |
+          set -euo pipefail
+          found="$(cd dist && sha256sum -- *.whl *.tar.gz)"
+          if [ -z "$SUMS" ] || [ "$found" != "$SUMS" ] || [ "$(cat SHA256SUMS)" != "$SUMS" ]; then
+            echo "::error::These are not the files that the build job checked, or it gave no digests."
+            exit 1
+          fi
 
       - name: Extract version from tag
         id: version
@@ -708,6 +759,17 @@ jobs:
           fi
           echo "Pre-publish dist/ purity OK:"
           ls -la dist/
+
+      - name: Compare the files with the digests of the build
+        env:
+          SUMS: ${{ needs.build.outputs.sha256sums }}
+        run: |
+          set -euo pipefail
+          found="$(cd dist && sha256sum -- *.whl *.tar.gz)"
+          if [ -z "$SUMS" ] || [ "$found" != "$SUMS" ]; then
+            echo "::error::These are not the files that the build job checked, or it gave no digests."
+            exit 1
+          fi
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
