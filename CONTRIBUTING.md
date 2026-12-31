@@ -79,8 +79,14 @@ tokenpak --version
 ```bash
 make hooks   # install hooks into .git/hooks/
 # Hooks: ruff lint+format, trailing-whitespace, end-of-file-fixer,
-#        check-yaml, check-toml, check-json, detect-secrets
+#        check-yaml, check-toml, check-json, gitleaks
 ```
+
+The secret scan of a pull request uses the rules and exceptions of its base
+commit. If it finds a made-up example, first try an example that does not look
+like a key. If you need an exception, add it to `.gitleaksignore` in a pull
+request of its own. After that one is merged, merge the main branch into your
+first pull request. Do not rebase, because the exception names the commit.
 
 ### Project Structure
 

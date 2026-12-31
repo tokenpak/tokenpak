@@ -16,15 +16,9 @@ concurrency:
   group: benchmarks-${{ github.ref }}
   cancel-in-progress: true
 
-# The "Post comment on PR" step uses a full-SHA pin for the v4 release line
-# which needs `pull-requests: write` to publish a benchmark summary back to
-# the PR. Without this, the step fails with "Resource not accessible by
-# integration" and tanks the whole job even though the actual benchmarks +
-# threshold checks pass. Read-only contents is sufficient — the workflow
-# only checks out the repo.
+# Read-only contents is sufficient — the workflow only checks out the repo.
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   health-contract:
@@ -62,10 +56,19 @@ jobs:
         with:
           name: health-contract-inputs-python-${{ matrix.python-version }}
           path: health-contract-inputs.sha256
+          retention-days: 30
 
   benchmark:
     name: Compile Latency (Python 3.12)
     runs-on: ubuntu-latest
+    # The "Post comment on PR" step uses a full-SHA pin for the v4 release line
+    # which needs `pull-requests: write` to publish a benchmark summary back to
+    # the PR. Without this, the step fails with "Resource not accessible by
+    # integration" and tanks the whole job even though the actual benchmarks +
+    # threshold checks pass.
+    permissions:
+      contents: read
+      pull-requests: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -153,6 +156,7 @@ jobs:
             artifacts/benchmark-summary.json
             docs/BENCHMARKS.md
             comparison/
+          retention-days: 30
 
       # Save as new baseline when merging to main
       - name: Save baseline (main branch only)
@@ -163,6 +167,7 @@ jobs:
           path: comparison/reference.json
           if-no-files-found: error
           overwrite: true
+          retention-days: 30
 
       - name: Fail on a failed benchmark run
         if: ${{ !cancelled() }}

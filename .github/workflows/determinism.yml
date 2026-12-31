@@ -15,6 +15,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   determinism:
     name: Determinism run ${{ matrix.run }}
@@ -69,3 +72,4 @@ jobs:
         with:
           name: determinism-run-${{ matrix.run }}
           path: test-results/
+          retention-days: 30

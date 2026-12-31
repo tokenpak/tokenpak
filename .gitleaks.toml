@@ -6,6 +6,51 @@
 [extend]
 useDefault = true
 
+# Key and login values that the default rules do not find. Each prefix is one
+# that the scanner in tokenpak/security/dlp.py also knows. The entropy keeps
+# placeholders such as a row of "x" out. tests/ci/test_secret_rules.py makes
+# values of each form and checks that they are found.
+[[rules]]
+id = "anthropic-value"
+description = "Anthropic API key or login value"
+regex = '''\bsk-ant-[A-Za-z0-9_-]{40,}'''
+entropy = 3.5
+keywords = ["sk-ant-"]
+
+[[rules]]
+id = "openai-value"
+description = "OpenAI, OpenRouter or similar API key"
+regex = '''\bsk-(?:(?:proj|svcacct|admin|live|or-v1)-[A-Za-z0-9_-]{40,}|[A-Za-z0-9]{32,})'''
+entropy = 3.5
+keywords = ["sk-"]
+
+[[rules]]
+id = "google-value"
+description = "Google API key, client secret or login value"
+regex = '''\b(?:AIza[A-Za-z0-9_-]{35}|GOCSPX-[A-Za-z0-9_-]{28}|ya29\.[A-Za-z0-9_-]{50,})'''
+entropy = 3.5
+keywords = ["aiza", "gocspx-", "ya29."]
+
+[[rules]]
+id = "service-value"
+description = "Key of xAI, Groq, Hugging Face or a Stripe webhook"
+regex = '''\b(?:(?:xai-|gsk_)[A-Za-z0-9]{50,}|hf_[A-Za-z0-9]{30,}|whsec_[A-Za-z0-9+/=]{24,})'''
+entropy = 3.5
+keywords = ["xai-", "gsk_", "hf_", "whsec_"]
+
+[[rules]]
+id = "aws-secret-value"
+description = "AWS secret access key"
+regex = '''(?i)secret_?(?:access_?)?key[\\'"]{0,3}\s*[=:]\s*[\\'"]{0,3}[a-z0-9/+=]{40}(?:[^a-z0-9/+=]|$)'''
+entropy = 4.3
+keywords = ["secret"]
+
+[[rules]]
+id = "private-key-base64"
+description = "Private key block in base64"
+regex = '''LS0tLS1CRUdJTi[A-Za-z0-9+/]{40}'''
+keywords = ["ls0tls1crudjti"]
+
 [allowlist]
 description = "Public digest for a locked wheel."
 regexes = [

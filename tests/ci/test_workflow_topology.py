@@ -1049,6 +1049,8 @@ def test_every_external_github_release_download_is_digest_verified_before_use() 
                 observed.add((workflow.name, job_name, step.get("name", "")))
 
     assert observed == {
+        ("release.yml", "build", "Install gitleaks"),
+        ("release-rehearsal.yml", "build-artifacts", "Install gitleaks"),
         ("risk-selected-ci.yml", "trust_baseline", "Install gitleaks"),
         ("secret-scan.yml", "gitleaks", "Install gitleaks"),
     }
@@ -1380,11 +1382,12 @@ EXPECTED_BENCHMARK_WORKFLOW = {
         "schedule": [{"cron": "37 7 * * *"}],
     },
     "concurrency": {"group": "benchmarks-${{ github.ref }}", "cancel-in-progress": "true"},
-    "permissions": {"contents": "read", "pull-requests": "write"},
+    "permissions": {"contents": "read"},
     "jobs": {
         "benchmark": {
             "name": "Compile Latency (Python 3.12)",
             "runs-on": "ubuntu-latest",
+            "permissions": {"contents": "read", "pull-requests": "write"},
             "steps": [
                 {
                     "uses": "actions/checkout",
@@ -1468,6 +1471,7 @@ EXPECTED_BENCHMARK_WORKFLOW = {
                         "artifacts/benchmark-summary.json\n"
                         "docs/BENCHMARKS.md\n"
                         "comparison/\n",
+                        "retention-days": "30",
                     },
                 },
                 {
@@ -1481,6 +1485,7 @@ EXPECTED_BENCHMARK_WORKFLOW = {
                         "path": "comparison/reference.json",
                         "if-no-files-found": "error",
                         "overwrite": "true",
+                        "retention-days": "30",
                     },
                 },
                 {

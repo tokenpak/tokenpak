@@ -10,7 +10,6 @@ classes such as ``private-home-path`` or ``internal-task-id-shape``.
 from __future__ import annotations
 
 import argparse
-import codecs
 import os
 import re
 import subprocess
@@ -44,6 +43,14 @@ class Finding:
     text: str
 
 
+# A home folder of a person, with anything or nothing after the name. The name of
+# a placeholder such as <user>, {name}, $USER or ... does not start with a letter.
+# The names here belong to nobody: examples, accounts of CI and folders of a system.
+_HOME_NAME = (
+    r"(?!(?i:user|you|name|me|foo|O['\u2019]Neil|runner|runneradmin|workspace|actions"
+    r"|tmp|public|default|shared)(?![\w-]|\.\w))\w"
+)
+
 RELEASE_PATTERN_SPECS: tuple[PatternSpec, ...] = (
     PatternSpec(
         "bot-fleet-alias",
@@ -55,8 +62,14 @@ RELEASE_PATTERN_SPECS: tuple[PatternSpec, ...] = (
     PatternSpec(
         "private-path",
         "private-home-path",
-        r"/(?:home|Users)/(?!<user>(?:/|$)|user(?:/|$)|runner(?:/|$)|workspace(?:/|$)|actions(?:/|$)|tmp(?:/|$))"
-        r"[A-Za-z0-9._-]+(?:/|$)",
+        r"/(?:home|Users)(?:\\*/)+" + _HOME_NAME,
+    ),
+    PatternSpec(
+        "private-path",
+        "private-windows-home-path",
+        # Also with doubled backslashes, as in JSON and in source code.
+        r"(?:(?<![a-z0-9])[a-z]:/+|\\+)Users[\\/]+" + _HOME_NAME,
+        re.IGNORECASE,
     ),
     PatternSpec(
         "private-path",
@@ -90,7 +103,7 @@ BASELINE_EXTRA_PATTERN_SPECS: tuple[PatternSpec, ...] = (
     PatternSpec(
         "personal-identifier",
         "personal-email-domain",
-        r"\b[A-Za-z0-9._%+-]+@(?:gmail|yahoo|hotmail|outlook|icloud|protonmail|pm\.me)\.[A-Za-z]{2,}\b",
+        r"\b[A-Za-z0-9._%+-]+@(?:(?:gmail|yahoo|hotmail|outlook|icloud|protonmail)\.[A-Za-z]{2,}|pm\.me)\b",
         re.IGNORECASE,
     ),
     PatternSpec("credential", "aws-access-key-shape", r"\bAKIA[0-9A-Z]{16}\b"),
@@ -364,23 +377,21 @@ def _git_root(root: str) -> str | None:
     return os.path.abspath(raw.strip())
 
 
-def looks_binary(abspath: str) -> bool:
+def looks_binary(abspath: str, rel: str) -> bool:
+    """True for a file that is not scanned. Unless its type says so, the log names it."""
     ext = os.path.splitext(abspath)[1].lower()
     if ext in _BINARY_EXT:
         return True
     try:
         with open(abspath, "rb") as fh:
-            chunk = fh.read(4096)
-    except OSError:
-        return True
-    if b"\x00" in chunk:
-        return True
-    decoder = codecs.getincrementaldecoder("utf-8")()
-    try:
-        decoder.decode(chunk, final=False)
-    except UnicodeDecodeError:
-        return True
-    return False
+            content = fh.read()
+        content.decode("utf-8")
+        readable = b"\x00" not in content
+    except (UnicodeDecodeError, OSError):
+        readable = False
+    if not readable:
+        print(f"::warning file={rel}::Not scanned: this file cannot be read as text.")
+    return not readable
 
 
 def collect_tree(root: str, prefix_strip: str = "") -> list[ScanFile]:
@@ -395,7 +406,7 @@ def collect_tree(root: str, prefix_strip: str = "") -> list[ScanFile]:
             rel = os.path.relpath(abspath, rel_base).replace(os.sep, "/")
             if prefix_strip and rel.startswith(prefix_strip):
                 rel = rel[len(prefix_strip) :]
-            if is_excluded(rel) or looks_binary(abspath):
+            if is_excluded(rel) or looks_binary(abspath, rel):
                 continue
             out.append(ScanFile(relpath=rel, abspath=abspath))
     return out
@@ -415,7 +426,7 @@ def collect_git_tracked(root: str) -> list[ScanFile]:
         if not rel:
             continue
         abspath = root_path / rel
-        if not abspath.is_file() or is_excluded(rel) or looks_binary(str(abspath)):
+        if not abspath.is_file() or is_excluded(rel) or looks_binary(str(abspath), rel):
             continue
         out.append(ScanFile(relpath=rel.replace(os.sep, "/"), abspath=str(abspath)))
     return out
@@ -431,7 +442,7 @@ def collect_paths(root: str, paths: list[str]) -> list[ScanFile]:
         if Path(rel).suffix and Path(rel).suffix not in TEXT_SUFFIXES:
             continue
         abspath = root_path / rel
-        if not abspath.is_file() or looks_binary(str(abspath)):
+        if not abspath.is_file() or looks_binary(str(abspath), rel):
             continue
         out.append(ScanFile(relpath=rel, abspath=str(abspath)))
     return out
@@ -469,7 +480,27 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: str) -> None:
         target = os.path.abspath(os.path.join(dest, member.name))
         if not (target == dest_abs or target.startswith(dest_abs + os.sep)):
             raise SystemExit(f"error: unsafe path in archive: {member.name!r}")
-    tf.extractall(dest)
+    # Without the permissions in the archive: with them, a file could be unreadable here.
+    tf.extractall(dest, filter="data")
+
+
+def _forms(spec: PatternSpec, line: str) -> tuple[str, ...]:
+    """The texts to search for one line. For a home folder, escapes also count as the
+    letters that they stand for, because JSON writes the letters of many names so."""
+    if "home-path" not in spec.label or not re.search(r"\\[ux]", line):
+        return (line,)
+    # After an escaped backslash, the escape is certain. Elsewhere the text can also
+    # be a folder such as u1234, so the line counts with the escape and without it.
+    sure = re.sub(
+        r"(?<!\\)((?:\\\\)+)\\u([0-9a-fA-F]{4})", lambda m: m[1] + chr(int(m[2], 16)), line
+    )
+    every = re.sub(
+        r"\\+(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))", lambda m: chr(int(m[1] or m[2], 16)), sure
+    )
+    # A rare letter has two escapes. This makes one letter of them.
+    return tuple(
+        text.encode("utf-16", "surrogatepass").decode("utf-16", "replace") for text in (sure, every)
+    )
 
 
 def scan_text(path: str, text: str, patterns=None, profile: str = "release") -> list[Finding]:
@@ -479,7 +510,7 @@ def scan_text(path: str, text: str, patterns=None, profile: str = "release") -> 
     for spec, rx in compiled:
         masked = mask_content(spec, path, text)
         for idx, line in enumerate(masked.split("\n")):
-            if rx.search(line):
+            if any(rx.search(form) for form in _forms(spec, line)):
                 findings.append(
                     Finding(
                         path=path,
@@ -500,6 +531,7 @@ def scan_files(files: list[ScanFile], patterns=None, profile: str = "release") -
             with open(sf.abspath, encoding="utf-8") as fh:
                 content = fh.read()
         except (UnicodeDecodeError, OSError):
+            print(f"::warning file={sf.relpath}::Not scanned: this file cannot be read as text.")
             continue
         findings.extend(scan_text(sf.relpath, content, compiled))
     return findings

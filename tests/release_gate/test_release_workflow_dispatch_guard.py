@@ -117,7 +117,7 @@ def test_publish_still_excludes_prereleases():
 def _check_release_files(source: str) -> None:
     """The package files wait for nothing of the manifest, which gets no more rights."""
     workflow = yaml.safe_load(source)
-    assert workflow["permissions"] == {"contents": "write"}
+    assert workflow["permissions"] == {"contents": "read"}
     assert not {"env", "defaults"} & set(workflow)
     names = ("docs-gate", "publish", "release", "release-manifest")
     gate, publish, release, attach = (workflow["jobs"][name] for name in names)
@@ -133,7 +133,8 @@ def _check_release_files(source: str) -> None:
         "if-no-files-found": "ignore",
     }
     assert publish["needs"] == ["build", "docs-gate"] and publish.get("environment") == "pypi"
-    assert set(release) == {"name", "runs-on", "needs", "if", "steps"}
+    assert set(release) == {"name", "runs-on", "permissions", "needs", "if", "steps"}
+    assert release["permissions"] == {"contents": "write"}
     assert release["needs"] == ["build", "publish"] and "manifest" not in str(release)
     assert release["steps"][-1]["with"]["files"].split() == [
         "dist/*.whl",
@@ -182,7 +183,7 @@ def test_the_release_gets_the_documentation_manifest():
         ("    needs: [build, docs-gate]\n", "    needs: [build]\n"),
         ("    environment: pypi\n", ""),
         ("docs.sh artifact-docs-manifest.json\n", "docs.sh artifact-docs-manifest.json || true\n"),
-        ("  contents: write  #", "  packages: write\n  contents: write  #"),
+        ("      contents: write  #", "      packages: write\n      contents: write  #"),
         (
             "    needs: [publish, release]\n",
             "    needs: [publish, release]\n    continue-on-error: true\n",
