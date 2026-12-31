@@ -17,11 +17,19 @@ import tempfile
 import tokenize
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 PRAGMA = re.compile(rb"pragma[:\s]?\s*no\s*cover", re.I)
 HUNK = re.compile(rb"^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@", re.M)
+NEW_FILE = re.compile(rb"^@@ -0,0 ", re.M)
+LAYOUT = {tokenize.COMMENT, tokenize.DEDENT, tokenize.INDENT, tokenize.NL}
 Changes = dict[str, set[int]]
 Error = tuple[str, int, str, str]
+
+
+class Statement(NamedTuple):
+    lines: range
+    words: tuple[str, ...]
 
 
 def git(*args: str) -> bytes:
@@ -40,8 +48,30 @@ def parents() -> tuple[str, str]:
     return base, head
 
 
+def blob(revision: str, name: str) -> bytes:
+    return git("cat-file", "blob", f"{revision}:{name}")
+
+
+def statements(source: bytes) -> list[Statement]:
+    """Each statement or header with its lines and its words, without comments."""
+    result: list[Statement] = []
+    words: list[str] = []
+    first = 0
+    for token in tokenize.tokenize(io.BytesIO(source).readline):
+        if token.type == tokenize.ENCODING:
+            if token.string != "utf-8":  # Another codec can hide a line end from Git
+                raise ValueError("Unsupported source encoding")
+        elif token.type == tokenize.NEWLINE:
+            result.append(Statement(range(first, token.end[0] + 1), tuple(words)))
+            words = []
+        elif token.type not in LAYOUT:
+            first = first if words else token.start[0]
+            words.append(token.string)
+    return result
+
+
 def changed_lines(base: str) -> Changes:
-    """Added and replaced lines, and the line above a deletion within a statement."""
+    """Added and replaced lines, and each statement that a deletion alone has changed."""
     diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color")
     files = git(*diff, "--name-only", "-z", "--diff-filter=ACMT", base, "HEAD", "--", "tokenpak")
     result: Changes = {}
@@ -51,11 +81,15 @@ def changed_lines(base: str) -> Changes:
             continue
         patch = git(*diff, "--text", "--unified=0", base, "HEAD", "--", name)
         lines: set[int] = set()
-        first = first_lines(git("cat-file", "blob", f"HEAD:{name}"))
-        for start, count in ((int(a), int(b or b"1")) for a, b in HUNK.findall(patch)):
-            lines.update(range(start, start + count))
-            if not count and start in first and first[start] == first.get(start + 1):
-                lines.add(start)
+        for first, count in HUNK.findall(patch):
+            lines.update(range(int(first), int(first) + int(count or b"1")))
+        if not NEW_FILE.search(patch):
+            # Without an added line, a deletion can still shorten a statement or
+            # turn text into code. Such a statement did not exist before.
+            before = Counter(statement.words for statement in statements(blob(base, name)))
+            kept = [s for s in statements(blob("HEAD", name)) if lines.isdisjoint(s.lines)]
+            new = Counter(statement.words for statement in kept) - before
+            lines.update(s.lines.start for s in kept if s.words in new)
         if lines:
             result[name] = lines
     return result
@@ -73,19 +107,7 @@ def first_lines(source: bytes) -> dict[int, int]:
 
     Coverage names code that spans several lines by its first line alone.
     """
-    result: dict[int, int] = {}
-    layout = {tokenize.COMMENT, tokenize.DEDENT, tokenize.INDENT, tokenize.NL}
-    first = 0
-    for token in tokenize.tokenize(io.BytesIO(source).readline):
-        if token.type == tokenize.ENCODING:
-            if token.string != "utf-8":  # Another codec can hide a line end from Git
-                raise ValueError("Unsupported source encoding")
-        elif token.type == tokenize.NEWLINE:
-            result.update(dict.fromkeys(range(first, token.end[0] + 1), first))
-            first = 0
-        elif not first and token.type not in layout:
-            first = token.start[0]
-    return result
+    return {line: s.lines.start for s in statements(source) for line in s.lines}
 
 
 def shared_lines(source: bytes, first: dict[int, int]) -> set[int]:
@@ -152,9 +174,12 @@ def constant_guards(nodes: list[ast.AST]) -> set[str]:
                 other.add(name)
             case ast.Attribute(attr=name, ctx=ast.Store() | ast.Del()):
                 other.add(name)
-            case ast.Constant(value="TYPE_CHECKING") | ast.keyword(arg="TYPE_CHECKING"):
+            case (
+                ast.Constant(value="TYPE_CHECKING" | "typing" as name)
+                | ast.keyword(arg="TYPE_CHECKING" | "typing" as name)
+            ):
                 if node not in exported:  # For example setattr() or globals().update()
-                    other.add("TYPE_CHECKING")
+                    other.add(name)
             case ast.alias() | ast.keyword():
                 pass
             case _:  # Functions, classes, arguments, handlers and match patterns
@@ -215,7 +240,7 @@ def check_coverage(changes: Changes, report: Path) -> bool:
         excluded = set(data["excluded_lines"])
         if executed & missing or len(executed | missing) != data["summary"]["num_statements"]:
             raise ValueError("Inconsistent report")
-        source = git("cat-file", "blob", f"HEAD:{path}")
+        source = blob("HEAD", path)
         if b"\r" in source.replace(b"\r\n", b""):
             raise ValueError("Git and Python count these lines differently")
         first = first_lines(source)

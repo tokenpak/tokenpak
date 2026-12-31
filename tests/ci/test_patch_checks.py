@@ -19,7 +19,7 @@ EXISTING = (NAME, 2, "return-value", "Incorrect result")
 def test_only_distributed_python_is_measured(monkeypatch):
     def diff(*args):
         if args[0] == "cat-file":
-            assert args == ("cat-file", "blob", f"HEAD:{NAME}")
+            assert args[1] == "blob" and args[2] in (f"HEAD:{NAME}", f"{RANGE[0]}:{NAME}")
             return b"run()\n" * 9
         assert args[0] == "diff" and "--no-renames" in args
         assert args[-3:-1] == ("HEAD", "--")
@@ -36,21 +36,57 @@ def test_only_distributed_python_is_measured(monkeypatch):
     assert gates.changed_lines(RANGE[0]) == {NAME: {1, 4, 5}}
 
 
+CALL = "first()\nsecond(\n    1,\n    2,\n)\nthird()\n"
+TEXT = 'def f():\n    """\n    run()\n    """\n'
+
+
 @pytest.mark.parametrize(
-    "position,expected",
-    [(0, {}), (1, {}), (2, {NAME: {2}}), (3, {NAME: {3}}), (4, {}), (5, {})],
-    ids=["file-start", "before", "first-line", "inside", "after", "file-end"],
+    "before,after,expected",
+    [
+        (CALL, CALL.replace("    2,\n", ""), {2}),
+        (CALL, CALL.replace("first()\n", ""), None),
+        (CALL, CALL.replace("third()\n", ""), None),
+        (CALL.replace("    2,\n", "    # Two\n    2,\n"), CALL, None),
+        (CALL + "third()\n", CALL, None),
+        (TEXT, TEXT.replace('    """\n', ""), {2}),
+        (TEXT + "run()\n", TEXT.replace('    """\n', "") + "run()\n", {2, 3}),
+        (TEXT, TEXT.replace('    """\n', "    # Text\n"), {2, 3, 4}),
+        ("value = \\\n    1\nrun()\n", "    1\nrun()\n".lstrip(), {1}),
+        (None, "run()\n", {1}),
+        ("", "run()\n", {1}),
+    ],
+    ids=[
+        "argument",
+        "statement-before",
+        "statement-after",
+        "comment",
+        "duplicate",
+        "text-to-code",
+        "text-to-known-code",
+        "text-to-code-with-an-added-line",
+        "continued-line",
+        "new-file",
+        "empty-file",
+    ],
 )
-def test_a_deletion_within_a_statement_changes_it(monkeypatch, position, expected):
-    # Git gives no added line here. The statement on lines 2 to 4 is still a new one.
-    source = b"first()\nsecond(\n    1,\n)\nthird()\n"
-    answers = {"cat-file": source, "diff": b"@@ -9 +%d,0 @@\n-old\n" % position}
+def test_a_deletion_can_change_a_statement(monkeypatch, tmp_path, before, after, expected):
+    # Use Git itself. It gives no added line for most of these changes.
+    monkeypatch.chdir(tmp_path)
+    identity = ("-c", "user.name=Test", "-c", "user.email=fixture")
+    settings = ("-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", *identity)
 
-    def reply(*args):
-        return NAME.encode() + b"\0" if "--name-only" in args else answers[args[0]]
+    def git(*args):
+        subprocess.run(["git", *settings, *args], check=True, capture_output=True, timeout=25)
 
-    monkeypatch.setattr(gates, "git", reply)
-    assert gates.changed_lines(RANGE[0]) == expected
+    module = tmp_path / NAME
+    module.parent.mkdir()
+    git("init", "--quiet")
+    for source in (before, after):
+        if source is not None:
+            module.write_bytes(source.encode())
+        git("add", "--all")
+        git("commit", "--quiet", "--allow-empty", "--message", "Change")
+    assert gates.changed_lines("HEAD~1") == ({NAME: expected} if expected else {})
 
 
 def test_coverage_requires_every_measured_change(monkeypatch, tmp_path):
@@ -174,6 +210,11 @@ GUARDED = STANDARD + "if TYPE_CHECKING:\n    from a import B\n"
         ),
         pytest.param(
             GUARDED + 'globals()["TYPE_CHECKING"] = True\n', set(), id="new-value-by-string"
+        ),
+        pytest.param(
+            "import typing\nglobals()['typing'] = run()\nif typing.TYPE_CHECKING:\n    import a\n",
+            set(),
+            id="new-module-by-string",
         ),
         pytest.param(
             "import typing\nsetattr(typing, 'TYPE_CHECKING', True)\n"
