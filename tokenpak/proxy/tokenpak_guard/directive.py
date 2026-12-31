@@ -204,9 +204,9 @@ def _parse_one(text: str) -> tuple[Optional[ProtocolDirective], str]:
         key = kv.group("key").lower()
         val = kv.group("qval") or kv.group("sval") or kv.group("bval")
         if re.search(r"(?:^|\W)max", key):  # A doubtful limit is a limit.
-            read = key == "max" and _reads_limit(val)
-            said = "max=" if key == "max" and not val else kv.group()
-            directive.unread_max = "" if read else directive.unread_max or said
+            if not (key == "max" and _reads_limit(val)):
+                said = "max=" if key == "max" and not val else kv.group()
+                directive.unread_max = directive.unread_max or said
         handler = DIRECTIVE_REGISTRY.get(key)
         if handler is None:
             directive.unknown_keys.append(key)

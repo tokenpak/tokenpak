@@ -33,6 +33,12 @@ UNREAD = {
     "max_tokens=5": "max_tokens=5",
     "max='five dollars'": "max='five dollars'",
 }
+#: With a correct one beside it, which can be for another unit. That one is an approval.
+BESIDE = {
+    "max=5$ max=100000_tokens": "max=5$",
+    "max=$5 max=100k": "max=100k",
+    "max=five max=$5": "max=five",
+}
 APPROVALS = [
     "[TPK: allow=once {0}]",
     "[TPK: allow=15m {0}] go",
@@ -60,11 +66,11 @@ def refused(outcome, named=None):
 
 @every_api
 @pytest.mark.parametrize("approval", APPROVALS)
-@pytest.mark.parametrize("limit", UNREAD)
+@pytest.mark.parametrize("limit", {**UNREAD, **BESIDE})
 def test_an_approval_of_a_hold(cfg, api, approval, limit):  # noqa: F811
     client = Client(cfg, api)
     client.ask()
-    offer = refused(client.say(approval.format(limit)), UNREAD[limit])
+    offer = refused(client.say(approval.format(limit)), {**UNREAD, **BESIDE}[limit])
     assert client.status == "pending"
     assert client.say(offer).kind == "replay" and client.status is None
     client.ask(f"{BIG} another")  # No grant is left for the next request.
@@ -160,7 +166,6 @@ def test_a_late_approval(cfg, monkeypatch):  # noqa: F811
         ("max=100000tokens", (None, 100_000)),
         ("max=100K_Tokens", (None, 100_000)),
         ("max=0.5m_tokens", (None, 500_000)),
-        ("max=five max=$5", (5.0, None)),
         ("max=$0", (0.0, None)),
         ("reason='max=five' max=$5", (5.0, None)),
     ],

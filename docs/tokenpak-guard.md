@@ -466,7 +466,8 @@ conversation with each message, so the next `yes` is a new reply. A client that 
 the same request for each `yes`. The answer then does not offer a `yes` that you used for another question, or the
 same `[TPK: allow=once]`. It offers an approval with a part of the hold ID, for example
 `[TPK: allow=once reason=1a2b3c4d]`. Copy it as it is. You can also write a `reason` of your own that you did not
-use before.
+use before. Behind the same question a `yes` counts again. TokenPak compares the words of the question for this,
+not the other fields of the request, such as `max_tokens`.
 
 ### Programmatic (`[TPK: ...]` directive)
 
@@ -511,12 +512,17 @@ then more text, nothing is sent and the hold ends. A `max` there approves nothin
 what you approve in your other messages. An approval (`allow`, `bypass`, `yes`) and `reroute=skip`
 do not count: send them as a message of their own.
 
-An approval with a `max` that TokenPak cannot read, such as `max=5$` or `max=100k`, sends nothing. The answer
-names that value, and an approval with a correct `max` sends the request. Without an approval, such a `max` has
-no effect on a new request: only your other limits count.
+An approval with a `max` that TokenPak cannot read, such as `max=5$` or `max=100k`, sends nothing, also when
+there is a second, correct `max` beside it. The answer names that value, and an approval with only a correct
+`max` sends the request. Without an approval, such a `max` has no effect on a new request: only your other
+limits count.
 
 Of more than one `[TPK: ...]` at the front, only the first one counts, with one exception: the `max` in each of
 them counts, and the lowest one is the limit.
+
+In a new request, TokenPak reads the directives at the front of the first and of the last text block of your newest
+message. One in a block between them has no effect, and it does not go out either. TokenPak reads and removes no
+directive in the `prompt` of a completions request or in an Anthropic batch: the provider gets it as you wrote it.
 
 Unknown directives other than a `max` are gracefully ignored (warning row in the audit log) so future TokenPak Protocol revisions remain backwards-compatible.
 

@@ -235,6 +235,14 @@ def test_the_path_of_a_store_can_be_a_key_too(store) -> None:
     assert error_of(result) == "store_unavailable" and KEY not in result[2]
 
 
+def test_the_path_of_the_input_can_be_a_key_too(store) -> None:
+    words = ("store", "put", "--writer", "a", "--recipient", "b", "--file")
+    for path in (KEY, f"{KEY}/in.txt", "."):
+        result = store(*words, path)
+        assert error_of(result) == "unreadable_file" and KEY not in result[2]
+    assert not Path("ctx.db").exists()
+
+
 def test_a_withdrawal_reads_the_time_after_it_has_the_lock(store, monkeypatch) -> None:
     """While it waits, the time of the object can end."""
     digest, start = stored(store, TEXT, "a", "--ttl", "60"), time.time()

@@ -652,8 +652,11 @@ def _store_error(exc: Any) -> int:
 def cmd_context_store_put(args: Any) -> int:
     from tokenpak.context import ContextStore, HandoffCodecError
 
-    data = Path(args.file).read_bytes()
     try:
+        try:
+            data = Path(args.file).read_bytes()
+        except OSError:
+            raise HandoffCodecError("unreadable_file", "the input file cannot be read") from None
         entry = ContextStore(Path(args.store)).put(
             data,
             writer=args.writer,
