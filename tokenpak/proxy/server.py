@@ -2389,6 +2389,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from contextlib import closing as _closing_sg
 
             from tokenpak.proxy._guard_limit_rules import recent_model_limits
+            from tokenpak.proxy.tokenpak_guard._explain import shown_events
             from tokenpak.proxy.tokenpak_guard.policy import load_config as _sg_load_cfg
             from tokenpak.proxy.tokenpak_guard.request_accounting import _admission_config
 
@@ -2450,7 +2451,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if "spend_guard_audit" in tbls:
                             arows = aconn.execute(
                                 "SELECT ts, session_id, event_type, decision, reason, "
-                                "projected_tokens, projected_cost_usd "
+                                "projected_tokens, projected_cost_usd, extra_json "
                                 "FROM spend_guard_audit WHERE ts >= ? ORDER BY ts DESC LIMIT 200",
                                 (cutoff_ts,),
                             ).fetchall()
@@ -2467,8 +2468,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     counts["approvals"] += 1
                                 elif et in ("cancel", "cancel_no"):
                                     counts["cancels"] += 1
-                                if len(recent_events) < 20:
-                                    recent_events.append(dict(r))
+                            recent_events = shown_events(aconn, arows[:20])
                 except Exception:
                     pass
 
@@ -3837,6 +3837,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _removed_tokens = 0
         _reroute_pre_sg_body = body
         _reroute_response_headers: dict[str, str] = {}
+        _guard_warning: dict[str, str] = {}  # The header with a warning of TokenPakGuard.
         # Enforced reroute that waits for the check of the mandatory limits.
         _reroute_enforced: Any = None
         _reroute_pause = False
@@ -5471,6 +5472,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _sg_anchor_body = body
                         _sg_admit_model = _sg_guard_model
                         _pair_before = _estimate_pairs.before(self.headers, _sg_outcome_decision)
+                        if _sg_outcome.kind != "replay":
+                            from tokenpak.proxy.tokenpak_guard._explain import warning_headers
+
+                            _guard_warning = warning_headers(_sg_outcome_decision)
                         model = _logged_model
                     else:
                         if (
@@ -6260,7 +6265,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     self._send_token_count_source_headers(resp.headers)
                                 # Always disable nginx buffering for streaming
                                 self.send_header("X-Accel-Buffering", "no")
-                                for _rk, _rv in _reroute_response_headers.items():
+                                for _rk, _rv in {
+                                    **_reroute_response_headers,
+                                    **_guard_warning,
+                                }.items():
                                     self.send_header(_rk, _rv)
                                 self.end_headers()
 
@@ -6551,7 +6559,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         self.send_header("X-Tokenpak-Cache-Prefix-Hash", _ph)
                 if _is_token_count_path and 200 <= resp.status_code < 300:
                     self._send_token_count_source_headers(resp.headers)
-                for _rk, _rv in _reroute_response_headers.items():
+                for _rk, _rv in {**_reroute_response_headers, **_guard_warning}.items():
                     self.send_header(_rk, _rv)
                 try:
                     self.end_headers()
