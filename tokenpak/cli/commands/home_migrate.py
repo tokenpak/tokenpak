@@ -705,14 +705,15 @@ def _mend_context(dest: sqlite3.Connection) -> int:
         name: ", ".join(row[1] for row in dest.execute(f"PRAGMA table_info({name})"))
         for name in _CONTEXT_TABLES
     }
-    changed = 0
+    changed, now = 0, (time.time(),)
     # The bytes first, while it is still known which grants are missing. An object whose
     # grants *dest* knows can lack its bytes, because they were removed there at their end.
     changed += dest.execute(
         f"INSERT OR IGNORE INTO main.ctx_scoped_blobs ({cols['ctx_scoped_blobs']}) "
         f"SELECT {cols['ctx_scoped_blobs']} FROM _legacy.ctx_scoped_blobs WHERE sha256 IN ("
-        "SELECT digest FROM _legacy.ctx_scoped_grants AS theirs WHERE NOT EXISTS ("
-        f"SELECT 1 FROM main.ctx_scoped_grants AS ours WHERE {_SAME_GRANT}))"
+        "SELECT digest FROM _legacy.ctx_scoped_grants AS theirs WHERE expires_at > ? "
+        f"AND NOT EXISTS (SELECT 1 FROM main.ctx_scoped_grants AS ours WHERE {_SAME_GRANT}))",
+        now,
     ).rowcount
     for name in ("ctx_manifests", "ctx_scoped_grants"):
         changed += dest.execute(
@@ -748,7 +749,9 @@ def _mend_context(dest: sqlite3.Connection) -> int:
             "DELETE FROM main.ctx_scoped_blobs WHERE NOT EXISTS ("
             "SELECT 1 FROM main.ctx_scoped_grants AS g LEFT JOIN main.ctx_manifests AS m "
             "ON m.manifest_id = g.grant_id WHERE g.digest = main.ctx_scoped_blobs.sha256 "
-            "AND g.parent_grant_id = '' AND g.revoked_at IS NULL AND m.revoked_at IS NULL)"
+            "AND g.parent_grant_id = '' AND g.revoked_at IS NULL AND m.revoked_at IS NULL "
+            "AND g.expires_at > ?)",
+            now,
         )
     return changed
 

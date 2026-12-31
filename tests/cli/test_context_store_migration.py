@@ -377,6 +377,23 @@ def test_bytes_that_ended_in_the_new_home_do_not_return(homes) -> None:
     assert table(canonical, "ctx_scoped_blobs") == []
 
 
+@pytest.mark.parametrize("ended", [False, True])
+def test_the_bytes_of_an_ended_handoff_do_not_return(homes, monkeypatch, ended: bool) -> None:
+    """A handoff of the old home has the same bytes, and only its end removes them."""
+    legacy, canonical = homes
+    (digest,) = publish(legacy, "g", b"one")
+    shutil.copy(legacy / NAME, canonical / NAME)
+    assert publish(legacy, "short", b"one") == [digest]
+    as_before_1_42(homes)
+    revoke(canonical, "g")
+    assert table(canonical, "ctx_scoped_blobs") == []
+    monkeypatch.setattr(home_migrate.time, "time", lambda: NOW + 50 + 100 * ended)
+    assert migrate(homes)[0] == "MERGE"
+    found = [path for path in canonical.iterdir() if path.name.startswith(NAME)]
+    assert found and any(b"one" in path.read_bytes() for path in found) is not ended
+    assert (table(canonical, "ctx_scoped_blobs") == []) is ended
+
+
 def test_two_histories_of_handoffs_are_not_mixed(homes) -> None:
     legacy, canonical = homes
     digests = publish(legacy, "g", b"one")
