@@ -276,11 +276,14 @@ def test_a_disk_without_hard_links_keeps_the_newer_handoff(home, capsys, monkeyp
 def test_a_file_in_use_stays(home, capsys, monkeypatch):
     path = saved(home, handoff_name("old"), made=99, file_days=99)
     before = path.read_bytes()
+    remove, held = Path.unlink, [True]
 
-    def refuse(self, missing_ok=False):
-        raise PermissionError(13, "in use")
+    def refuse_once(self, missing_ok=False):
+        if held and held.pop():
+            raise PermissionError(13, "in use")
+        remove(self, missing_ok=missing_ok)
 
-    monkeypatch.setattr(Path, "unlink", refuse)
+    monkeypatch.setattr(Path, "unlink", refuse_once)
     [target] = run(capsys, apply=True, expect=1)
     assert target["outcome"] == "failed" and path.read_bytes() == before
     assert names(path) == [path.name]
