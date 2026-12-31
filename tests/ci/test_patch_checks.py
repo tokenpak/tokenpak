@@ -326,6 +326,23 @@ def test_code_without_a_result_uses_the_next_result(monkeypatch, tmp_path, body,
     assert gates.check_coverage({NAME: {line + 2}}, report) is ran
 
 
+@pytest.mark.parametrize(
+    "body,line",
+    [
+        ("if a:\n    if TYPE_CHECKING:\n        import a\nc()\n", 2),
+        ("if not a:\n    b()\nelse:\n    c()  # pragma: no cover\nc()\n", 3),
+        ("if not a:\n    b()\nelse:\n    text: str\nc()\n", 3),
+        ("c()\nif TYPE_CHECKING:\n    import a\n", 2),
+    ],
+    ids=["other-branch", "excluded-body", "declaration-body", "end"],
+)
+def test_only_a_result_in_the_same_block_counts(monkeypatch, tmp_path, body, line):
+    body = "".join(f"    {text}\n" for text in body.splitlines())
+    source = f"{STANDARD}def f(a, b, c):\n{body}f((), bool, bool)\n"
+    report = measure(monkeypatch, tmp_path, source)
+    assert not gates.check_coverage({NAME: {line + 2}}, report)
+
+
 def test_the_body_of_a_type_checking_block_needs_no_run(monkeypatch, tmp_path):
     source = f"{STANDARD}def f():\n    if TYPE_CHECKING:\n        import a\n    return 1\n"
     report = measure(monkeypatch, tmp_path, source)
@@ -333,9 +350,23 @@ def test_the_body_of_a_type_checking_block_needs_no_run(monkeypatch, tmp_path):
     assert not gates.check_coverage({NAME: {3}}, report)
 
 
+def test_blank_lines_and_comments_between_statements_need_no_run(monkeypatch, tmp_path):
+    source = f"{STANDARD}\n# Types\n\nif TYPE_CHECKING:\n    import a\n\nSTATE = None\n"
+    report = measure(monkeypatch, tmp_path, source)
+    assert gates.check_coverage({NAME: set(range(1, 9))}, report)
+    data = json.loads(report.read_bytes())
+    data["files"] = {n.replace("\\", "/"): entry for n, entry in data["files"].items()}
+    data["files"][NAME]["excluded_lines"] = [2, 3, 4, 5, 6]  # As coverage 7.18 can report
+    report.write_text(json.dumps(data))
+    assert gates.check_coverage({NAME: set(range(1, 9))}, report)
+
+
 def test_a_changed_docstring_needs_no_run(monkeypatch, tmp_path):
-    report = measure(monkeypatch, tmp_path, 'def f():\n    """Text."""\n    return 1\n')
-    assert gates.check_coverage({NAME: {2}}, report)
+    # Coverage leaves out all of a docstring that has an ellipsis on its own line.
+    source = 'def f():\n    """Text.\n\n    ...\n    """\n    return 1\n'
+    report = measure(monkeypatch, tmp_path, source)
+    assert gates.check_coverage({NAME: {2, 3, 4, 5}}, report)
+    assert not gates.check_coverage({NAME: {6}}, report)
 
 
 def test_a_guard_that_coverage_measures_must_run(monkeypatch, tmp_path):
@@ -363,6 +394,7 @@ def test_a_real_report_exempts_the_block_and_nothing_else(monkeypatch, tmp_path,
         line -= 1
     else:
         source += tail
+    source += "STATE = None\n"  # This line shows that the test of the block ran
     report = measure(monkeypatch, tmp_path, source)
     block = source.splitlines().index("if TYPE_CHECKING:") + 1
     assert gates.check_coverage({NAME: {block, block + 1}}, report)

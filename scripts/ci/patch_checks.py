@@ -28,6 +28,7 @@ Error = tuple[str, int, str, str]
 
 class Statement(NamedTuple):
     lines: range
+    column: int
     words: tuple[str, ...]
 
 
@@ -55,16 +56,17 @@ def statements(source: bytes) -> list[Statement]:
     """Each statement or header with its lines and its words, without comments."""
     result: list[Statement] = []
     words: list[str] = []
-    first = 0
+    first = column = 0
     for token in tokenize.tokenize(io.BytesIO(source).readline):
         if token.type == tokenize.ENCODING:
             if token.string != "utf-8":  # Another codec can hide a line end from Git
                 raise ValueError("Unsupported source encoding")
         elif token.type == tokenize.NEWLINE:
-            result.append(Statement(range(first, token.end[0] + 1), tuple(words)))
+            result.append(Statement(range(first, token.end[0] + 1), column, tuple(words)))
             words = []
         elif token.type not in LAYOUT:
-            first = first if words else token.start[0]
+            if not words:
+                first, column = token.start
             words.append(token.string)
     return result
 
@@ -226,6 +228,29 @@ def type_checking_lines(source: bytes) -> set[int]:
     return result
 
 
+def next_results(
+    changed: set[int], known: set[int], exempt: set[int], source: bytes
+) -> tuple[set[int], set[int]]:
+    """The lines that answer for changed code without a result, and code with no answer.
+
+    Coverage has no result for else, finally, global, a declaration in a function
+    or the test of a type-checking block. The next result in the same block answers
+    for it. The body of a type-checking block never runs.
+    """
+    answers: set[int] = set()
+    unproven: set[int] = set()
+    waiting: list[tuple[int, int]] = []  # Lines, each with the first column of its block
+    for (line, *_), column, words in statements(source):
+        unproven.update(start for start, block in waiting if column < block)
+        waiting = [(start, block) for start, block in waiting if column >= block]
+        if line in known:
+            answers.update([line] if waiting else [])
+            waiting = []
+        elif line in changed and (words[0] == "if" or line not in exempt):
+            waiting.append((line, column + (line not in exempt and words[-1] == ":")))
+    return answers, unproven.union(start for start, _ in waiting)
+
+
 def check_coverage(changes: Changes, report: Path) -> bool:
     entries = json.loads(report.read_bytes())["files"]
     if not isinstance(entries, dict):
@@ -250,24 +275,18 @@ def check_coverage(changes: Changes, report: Path) -> bool:
         if b"\r" in source.replace(b"\r\n", b""):
             raise ValueError("Git and Python count these lines differently")
         first = first_lines(source)
-        lines = lines | {first.get(line, line) for line in lines}
-        # Coverage has no result for some code, such as else, global or the test of a
-        # type-checking block. Use the next result. The body of that block never
-        # runs, and text alone, such as a docstring, does nothing. An excluded line
-        # has no result either, and a change to one is reported below.
+        # Blank lines, comments and text such as a docstring do nothing. Coverage can
+        # leave them out, for example the blank lines above a type-checking block.
+        text = {s.lines.start for s in statements(source) if all(w[-1] in "\"'" for w in s.words)}
+        lines = {
+            n for line in lines if first.get(line, 0) not in {0, *text} for n in (line, first[line])
+        }
         exempt = excluded & type_checking_lines(source)
-        known = executed | missing
-        waiting = False
-        for line, words in ((s.lines.start, s.words) for s in statements(source)):
-            if line not in known:
-                idle = words[0] != "if" if line in exempt else words[0][-1] in "\"'"
-                waiting |= line in lines and not idle
-            elif waiting:
-                lines.add(line)
-                waiting = False
+        borrowed, unproven = next_results(lines, executed | missing, exempt, source)
+        lines |= borrowed
         measured += len(lines & (executed | missing))
         flagged = lines & (missing | excluded | shared_lines(source, first))
-        for line in sorted(flagged - exempt):
+        for line in sorted(flagged - exempt | unproven):
             print(f"Uncovered or excluded change at {location(path, line)}")
             passed = False
     print(f"Checked {measured} changed executable statements.")
