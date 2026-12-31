@@ -14,6 +14,7 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -79,7 +80,7 @@ def _store_hold(
         ttl_seconds=ttl_seconds,
     )
     if held_route:
-        with sqlite3.connect(str(db_path)) as conn:
+        with closing(sqlite3.connect(str(db_path))) as conn:
             conn.execute(
                 "UPDATE pending_requests SET held_route = ? WHERE pending_id = ?",
                 (held_route, pending.pending_id),
@@ -128,7 +129,7 @@ def reader_rights(folder: Path, preview) -> dict:
 
 
 def _hold_row(db_path: Path, pending_id: str) -> dict:
-    with sqlite3.connect(str(db_path)) as conn:
+    with closing(sqlite3.connect(str(db_path))) as conn:
         conn.row_factory = sqlite3.Row
         return dict(
             conn.execute(
@@ -143,7 +144,7 @@ def _restore_hold_row(db_path: Path, row: dict) -> None:
     The commit removes the held request, so a changed status alone would leave a
     damaged row, which is refused before the transfer fence.
     """
-    with sqlite3.connect(str(db_path)) as conn:
+    with closing(sqlite3.connect(str(db_path))) as conn:
         conn.execute(
             f"UPDATE pending_requests SET {', '.join(f'{name} = :{name}' for name in row)} "
             "WHERE pending_id = :pending_id",
@@ -153,7 +154,7 @@ def _restore_hold_row(db_path: Path, row: dict) -> None:
 
 
 def _approval_count(db_path: Path) -> int:
-    with sqlite3.connect(str(db_path)) as conn:
+    with closing(sqlite3.connect(str(db_path))) as conn:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }

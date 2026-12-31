@@ -42,3 +42,8 @@ def _no_live_footer_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.delenv(_footer_config.ITEMS_ENV, raising=False)
     monkeypatch.setenv(_footer_config.PRESET_ENV, _footer_config.DEFAULT_PRESET)
+
+
+@pytest.fixture(autouse=True)
+def _close_stores_after_each_test(close_companion_stores):
+    """See :func:`close_companion_stores`."""

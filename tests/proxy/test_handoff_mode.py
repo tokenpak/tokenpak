@@ -396,6 +396,8 @@ def test_a_command_works_in_another_terminal(
     path.write_text(json.dumps({"spend_guard": guard, "reroute": section}), encoding="utf-8")
     own["TOKENPAK_CONFIG"] = str(path)
     monkeypatch.setenv("TOKENPAK_CREDS_ROUTER_ENABLED", "0")
+    # As in the fixture ``proxy``: the offer does not depend on the speed of the machine.
+    monkeypatch.setattr(held_route, "_RECOMMENDATION_SECONDS", 60.0)
 
     with monkeypatch.context() as here:
         for name, value in own.items():
@@ -800,7 +802,8 @@ def test_a_late_answer_keeps_neither_a_thread_nor_the_request(proxy, monkeypatch
 
 def test_two_holds_at_the_same_time_have_their_own_limits(proxy, monkeypatch):
     proxy.configure(handoff_mode="confirm")
-    monkeypatch.setattr(held_route, "_RECOMMENDATION_SECONDS", 5.0)
+    # One hold ends its own limit below; no busy machine uses up the limit of the other.
+    monkeypatch.setattr(held_route, "_RECOMMENDATION_SECONDS", 60.0)
     both = threading.Barrier(2, timeout=30)
     original = held_route._forecast
 
@@ -825,12 +828,16 @@ def test_two_holds_at_the_same_time_have_their_own_limits(proxy, monkeypatch):
 def test_loading_the_code_takes_no_time_from_the_first_recommendation(proxy, monkeypatch):
     error, _raw = proxy.hold(handoff_mode="confirm")
     monkeypatch.setattr(held_route, "_RECOMMENDATION_SECONDS", 2.0)
-    loaded = []
+    loaded, now = [], [1000.0]
+    # Only loading takes time here, so a busy machine cannot use up the limit.
+    monkeypatch.setattr(
+        reroute, "time", SimpleNamespace(perf_counter=lambda: now[0], time=time.time)
+    )
 
     def load(name):
         assert reroute._TIME_LIMIT.get() is None
         loaded.append(name)
-        time.sleep(0.5)
+        now[0] += 0.5
 
     monkeypatch.setattr(held_route, "import_module", load)
     assert ask_directly(error["pending_id"])["handoff"]["recommended"] is True

@@ -271,8 +271,8 @@ SLOW = [
     ' style="b"', " data-", ' id="0', "<p>", "<p ", "<script", "<script>", "</script", "<!--", "&lt;",
     '"image/png": "', '"image/png": "A', "sha512-", "a = 1  # b\n", "x = (\n", "def f():\n  '''a\n  b'''\n",
 ]  # fmt: skip
-if sys.version_info < (3, 12):  # Its own compiler gets slow with thousands of functions.
-    SLOW.remove("def f():\n  '''a\n  b'''\n")
+FUNCTIONS = "def f():\n  '''a\n  b'''\n"
+COMPILING = ("py-comment-density-reduction", "py-docstring-to-signature")
 TIMER = """
 import json, sys, time
 from tokenpak.compression.recipe_sdk import _apply_operations
@@ -291,9 +291,12 @@ for unit in units:
 @pytest.mark.parametrize("name", CASES)
 def test_time_grows_with_the_size_of_the_text(name):
     """In a child process, so that a hang is a failure and does not block the run."""
+    units = list(SLOW)
+    if name in COMPILING and sys.version_info < (3, 12):
+        units.remove(FUNCTIONS)  # The compiler of Python is slow there; see the next test.
     result = subprocess.run(
         [sys.executable, "-c", TIMER],
-        input=json.dumps([_operations(name), SLOW]),
+        input=json.dumps([_operations(name), units]),
         capture_output=True,
         text=True,
         timeout=40,
@@ -301,9 +304,40 @@ def test_time_grows_with_the_size_of_the_text(name):
     )
     assert result.returncode == 0, result.stderr
     rows = [json.loads(line) for line in result.stdout.splitlines()]
-    assert len(rows) == len(SLOW)
+    assert len(rows) == len(units)
     # Quadratic growth is a factor of four; short times are only noise.
     assert not [row for row in rows if row[1][2] > 0.5 and row[1][2] > 3.2 * row[1][1]]
+
+
+COMPARE = """
+import json, sys, time
+from tokenpak.compression.recipe_sdk import _apply_operations
+operations, text = json.load(sys.stdin)
+def best(call):
+    times = []
+    for _ in range(3):
+        start = time.perf_counter()
+        call()
+        times.append(time.perf_counter() - start)
+    return min(times)
+print(best(lambda: _apply_operations(text, operations)), best(lambda: compile(text, "x", "exec")))
+"""
+
+
+@pytest.mark.parametrize("name", COMPILING)
+def test_thousands_of_functions_take_a_few_times_as_long_as_the_compiler(name):
+    """Before Python 3.12 the compiler needs four times as long for twice as many functions."""
+    result = subprocess.run(
+        [sys.executable, "-c", COMPARE],
+        input=json.dumps([_operations(name), FUNCTIONS * 4000]),
+        capture_output=True,
+        text=True,
+        timeout=40,
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+    )
+    assert result.returncode == 0, result.stderr
+    recipe, compiler = map(float, result.stdout.split())
+    assert recipe < 0.5 + 10 * compiler
 
 
 @pytest.mark.parametrize("name", ["py-comment-density-reduction", "py-docstring-to-signature"])

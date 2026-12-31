@@ -216,8 +216,24 @@ class TestCircuitBreakerConfig:
 # ===========================================================================
 
 
+class _FakeClock:
+    """Time that passes only when a test says so, also on a busy computer."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 def _make_cb(
-    threshold: int = 3, recovery_timeout: float = 0.1, window: float = 60.0
+    threshold: int = 3,
+    recovery_timeout: float = 0.1,
+    window: float = 60.0,
+    clock: _FakeClock | None = None,
 ) -> CircuitBreaker:
     cfg = CircuitBreakerConfig(
         enabled=True,
@@ -225,7 +241,7 @@ def _make_cb(
         recovery_timeout=recovery_timeout,
         window_seconds=window,
     )
-    return CircuitBreaker("test-provider", cfg)
+    return CircuitBreaker("test-provider", cfg, clock=clock)
 
 
 class TestCircuitBreakerInitialState:
@@ -287,20 +303,22 @@ class TestCircuitBreakerClosedToOpen:
 
 class TestCircuitBreakerOpenToHalfOpen:
     def test_open_transitions_to_half_open_after_recovery_timeout(self):
-        cb = _make_cb(threshold=1, recovery_timeout=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(threshold=1, recovery_timeout=0.05, clock=clock)
         cb.record_failure()
         assert cb.state == CircuitState.OPEN
         # Before timeout — still rejected
         assert cb.allow_request() is False
         # After timeout — probe allowed
-        time.sleep(0.07)
+        clock.advance(0.07)
         assert cb.allow_request() is True
         assert cb.state == CircuitState.HALF_OPEN
 
     def test_half_open_allows_exactly_one_probe(self):
-        cb = _make_cb(threshold=1, recovery_timeout=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(threshold=1, recovery_timeout=0.05, clock=clock)
         cb.record_failure()
-        time.sleep(0.07)
+        clock.advance(0.07)
         # First call: allowed (probe)
         assert cb.allow_request() is True
         # Second call: rejected (probe already in flight)
@@ -309,9 +327,10 @@ class TestCircuitBreakerOpenToHalfOpen:
 
 class TestCircuitBreakerHalfOpen:
     def _make_half_open(self) -> CircuitBreaker:
-        cb = _make_cb(threshold=1, recovery_timeout=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(threshold=1, recovery_timeout=0.05, clock=clock)
         cb.record_failure()
-        time.sleep(0.07)
+        clock.advance(0.07)
         cb.allow_request()  # transitions to HALF_OPEN, sets probe_in_flight
         return cb
 
@@ -412,20 +431,22 @@ class TestOwnedProbeRelease:
 
 class TestCircuitBreakerRollingWindow:
     def test_old_failures_expire_from_window(self):
-        cb = _make_cb(threshold=5, recovery_timeout=60.0, window=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(threshold=5, recovery_timeout=60.0, window=0.05, clock=clock)
         cb.record_failure()
         cb.record_failure()
-        time.sleep(0.07)
+        clock.advance(0.07)
         # Old failures expired; new failure count is 1
         cb.record_failure()
         assert cb.status()["failures_in_window"] == 1
         assert cb.state == CircuitState.CLOSED  # below threshold of 5
 
     def test_failures_in_window_after_expiry_dont_trip(self):
-        cb = _make_cb(threshold=3, window=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(threshold=3, window=0.05, clock=clock)
         for _ in range(2):
             cb.record_failure()
-        time.sleep(0.07)
+        clock.advance(0.07)
         # The 2 old failures expire; add 2 more — still below threshold
         cb.record_failure()
         cb.record_failure()
@@ -473,9 +494,10 @@ class TestCircuitBreakerReset:
         assert cb.allow_request() is True
 
     def test_reset_from_half_open(self):
-        cb = _make_cb(threshold=1, recovery_timeout=0.05)
+        clock = _FakeClock()
+        cb = _make_cb(threshold=1, recovery_timeout=0.05, clock=clock)
         cb.record_failure()
-        time.sleep(0.07)
+        clock.advance(0.07)
         cb.allow_request()  # → HALF_OPEN
         cb.reset()
         assert cb.state == CircuitState.CLOSED
@@ -533,9 +555,10 @@ class TestCircuitBreakerRegistryOperations:
 
     def test_record_success_closes_half_open(self):
         cfg = CircuitBreakerConfig(enabled=True, failure_threshold=1, recovery_timeout=0.05)
-        reg = CircuitBreakerRegistry(config=cfg)
+        clock = _FakeClock()
+        reg = CircuitBreakerRegistry(config=cfg, clock=clock)
         reg.record_failure("google")
-        time.sleep(0.07)
+        clock.advance(0.07)
         reg.allow_request("google")  # → HALF_OPEN
         reg.record_success("google")
         assert reg.get_state("google") == CircuitState.CLOSED
@@ -1048,20 +1071,22 @@ class TestRateLimitCircuitBreakerUnit:
         assert cb.is_open() is False
 
     def test_old_429s_expire_from_window(self):
-        cb = RateLimitCircuitBreaker(window_sec=0.05, threshold=3, cooldown_sec=30)
+        clock = _FakeClock()
+        cb = RateLimitCircuitBreaker(window_sec=0.05, threshold=3, cooldown_sec=30, clock=clock)
         cb.record_429()
         cb.record_429()
-        time.sleep(0.07)
+        clock.advance(0.07)
         # Old entries expired; adding one more should not trip (count = 1, threshold = 3)
         cb.record_429()
         assert cb.is_open() is False
 
     def test_auto_closes_after_cooldown(self):
-        cb = RateLimitCircuitBreaker(window_sec=60, threshold=2, cooldown_sec=0.05)
+        clock = _FakeClock()
+        cb = RateLimitCircuitBreaker(window_sec=60, threshold=2, cooldown_sec=0.05, clock=clock)
         cb.record_429()
         cb.record_429()
         assert cb.is_open() is True
-        time.sleep(0.07)
+        clock.advance(0.07)
         assert cb.is_open() is False
 
     def test_reset_closes_open_circuit(self):

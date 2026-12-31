@@ -8,6 +8,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 from tokenpak.companion import _sqlite
@@ -153,7 +154,7 @@ def test_a_prompt_gets_one_line_and_its_text_stays_out(tmp_path):
     result = _run_hook(tmp_path, "private prompt body", store_state="with_entry")
     assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
     store = JournalStore(directory / "journal.db")  # Takes the waiting lines.
-    with sqlite3.connect(directory / "journal.db") as connection:
+    with closing(sqlite3.connect(directory / "journal.db")) as connection:
         rows = connection.execute(
             "SELECT content, metadata_json FROM entries WHERE entry_type = 'auto'"
         ).fetchall()

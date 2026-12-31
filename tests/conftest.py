@@ -25,6 +25,8 @@ Auto-applied by `_taxonomy_marker_for_path` based on test directory. Explicit
 fail collection with a teaching error message.
 """
 
+import sqlite3
+
 import pytest
 
 # Std 30 §5 / Std 02 §13 — directory -> taxonomy marker mapping
@@ -341,6 +343,39 @@ def _isolate_proxy_health():
         if monitor := modules.get("tokenpak.proxy.monitor"):
             patch.setattr(monitor, "_DB_LAST_DROP", None)
         yield
+
+
+@pytest.fixture
+def close_companion_stores():
+    """Close each database that a journal or budget store of the test opened.
+
+    A store keeps its connection for its lifetime and has no method to close it. A store
+    that a reference cycle holds keeps its files open until a later garbage collection.
+    """
+    from tokenpak.companion.budget.tracker import BudgetTracker
+    from tokenpak.companion.journal.store import JournalStore
+
+    opened = []
+
+    def tracked(connect):
+        def open_and_note(store):
+            connection = connect(store)
+            opened.append((store, connection))
+            return connection
+
+        return open_and_note
+
+    with pytest.MonkeyPatch.context() as patch:
+        for store_class in (BudgetTracker, JournalStore):
+            patch.setattr(store_class, "_connect", tracked(store_class._connect))
+        yield
+    for store, connection in opened:
+        try:
+            connection.close()
+        except sqlite3.ProgrammingError:  # Only its own thread can close it.
+            continue
+        if store._write_conn is connection:
+            store._write_conn = None  # A store that lives on opens a new one.
 
 
 def _taxonomy_marker_for_path(nodeid: str) -> str:

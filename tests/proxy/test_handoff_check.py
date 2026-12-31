@@ -17,6 +17,7 @@ import pytest
 
 from tokenpak.cli.commands.reroute import cmd_reroute_pack
 from tokenpak.companion.mcp import tools
+from tokenpak.core.runtime import _running_proxy
 from tokenpak.proxy import _handoff_check, reroute, server
 from tokenpak.security import DLPScanner
 
@@ -94,12 +95,39 @@ def read(path: Path) -> bytes:
             time.sleep(0.02)
 
 
+#: Files that were locked in :func:`assert_no_secret`. They are read after the server stops.
+locked: list[Path] = []
+
+
+def assert_no_secrets_in(kept: bytes) -> None:
+    assert [secret for secret in SECRETS if secret.encode() in kept] == []
+
+
 def assert_no_secret(tmp_path: Path, *texts: object) -> None:
     kept = "\n".join(str(text) for text in texts).encode()
+    # On Windows a proxy locks this file as long as it listens, so to wait does not help.
+    marker = _running_proxy.path(tmp_path / "home")
     for path in tmp_path.rglob("*"):
-        if path.is_file() and path.stat().st_size:  # Windows refuses to read an empty lock file.
-            kept += read(path)
-    assert [secret for secret in SECRETS if secret.encode() in kept] == []
+        if path.is_file():
+            try:
+                kept += path.read_bytes() if path == marker else read(path)
+            except PermissionError:
+                locked.append(path)
+    assert_no_secrets_in(kept)
+
+
+def assert_no_secret_in_locked_files() -> None:
+    """A file that still cannot be read fails here."""
+    paths, locked[:] = list(locked), []
+    assert_no_secrets_in(b"\n".join(path.read_bytes() for path in paths))
+
+
+@pytest.fixture(autouse=True)
+def read_locked_files_after_the_stop():
+    """Set up before the proxy of the test, so this ends after the proxy has stopped."""
+    locked.clear()
+    yield
+    assert_no_secret_in_locked_files()
 
 
 @pytest.fixture(autouse=True)
@@ -134,6 +162,22 @@ def assert_omitted(error: dict) -> None:
         assert "No handoff was made, because a check found a possible cred" in error["message"]
         assert "Start a new session with a short summary of your own, or" in error["message"]
     assert error["topic_drift"]["new_files"] == error["topic_drift"]["history_files"] == []
+
+
+def test_a_secret_in_the_locked_marker_of_a_proxy_is_found(recording_proxy, tmp_path):
+    marker = _running_proxy.path(tmp_path / "home")
+    fd = recording_proxy._home_sign._fd  # On Windows only the owner of the lock can write.
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, AWS.encode())
+    if os.name != "nt":  # The lock does not stop a reader.
+        with pytest.raises(AssertionError):
+            assert_no_secret(tmp_path)
+        return
+    assert_no_secret(tmp_path)
+    assert locked == [marker]
+    recording_proxy.stop()
+    with pytest.raises(AssertionError):
+        assert_no_secret_in_locked_files()
 
 
 @pytest.mark.parametrize("dlp", ["default", "warn", "redact", "block", "disabled"])
