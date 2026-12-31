@@ -276,6 +276,9 @@ def test_ordinary_names_and_texts_pass_as_they_are(home, monkeypatch) -> None:
     """A failure names the place and the number of the text."""
     wrong, texts = [], ordinary_texts()
     assert len(texts) > 200
+    # One store for all texts. Each call opens its own, and a system can allow only 1,024 open files.
+    store = app_endpoints._get_journal_store()
+    monkeypatch.setattr(app_endpoints, "_get_journal_store", lambda: store)
     for name, text in texts.items():
         metadata = {"see": [text], text: "x", "more": {"deep": text}}
         passes = post(text, "handoff", metadata=metadata)[0] == 200
