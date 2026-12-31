@@ -39,6 +39,9 @@ pytestmark = [pytest.mark.needs_proxy, pytest.mark.timeout(300)]
 
 ALLOW = "[TPK: allow=once] go"
 WAIT = 60  # Seconds for one step on a slow computer. No test waits this long if all is well.
+#: Refusals of a proxy that could not read or write its books at that moment, for example two
+#: proxies that make the same new store. Such a proxy asks no question and sends nothing.
+NOT_VERIFIED = {"guard_state_busy", "limit_unmeasurable", "spend_guard_state_unavailable"}
 
 #: Starts the proxy of the other process tests. It refuses each connection to another computer
 #: and to the default port, and can end the process at one point of an approval.
@@ -237,7 +240,25 @@ def ask(
     stream: bool = False,
     agent: str = "",
 ) -> tuple[int, bytes]:
-    """The answer of the proxy, or status 0 if the proxy ended without one."""
+    """The answer of the proxy, or status 0 if the proxy ended without one.
+
+    A proxy that could not verify the request gets it again, as from a user. The provider
+    counts each send of the held request, also one that such a proxy denies.
+    """
+    deadline = time.monotonic() + WAIT
+    while True:
+        status, answer = ask_once(proxy, session, messages, stream, agent)
+        if status not in (402, 503) or time.monotonic() > deadline:
+            return status, answer
+        error = json.loads(answer)["error"]
+        if error.get("pending_id") or error.get("reason") not in NOT_VERIFIED:
+            return status, answer
+        time.sleep(0.2)
+
+
+def ask_once(
+    proxy: ProxyProc, session: str, messages: list[dict[str, str]], stream: bool, agent: str
+) -> tuple[int, bytes]:
     body = {"model": "claude-sonnet-4-5", "max_tokens": 32, "messages": messages}
     headers = {"Content-Type": "application/json", "x-api-key": "synthetic"}
     headers["X-Claude-Code-Session-Id"] = session
