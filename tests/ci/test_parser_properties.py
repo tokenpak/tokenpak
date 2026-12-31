@@ -1,4 +1,4 @@
-"""Fast, deterministic contracts for the CLI and two provider payload formats."""
+"""Fast, deterministic contracts for the CLI and three provider payload formats."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pytest
 
 from tokenpak.cli.commands.compress_cmd import compress
 from tokenpak.proxy.adapters.anthropic_adapter import AnthropicAdapter
+from tokenpak.proxy.adapters.google_adapter import GoogleGenerativeAIAdapter
 from tokenpak.proxy.adapters.openai_chat_adapter import OpenAIChatAdapter
 
 # Release jobs also collect tests under the slim installation shape.
@@ -95,3 +96,39 @@ def test_message_content_blocks_preserve_their_tool_input(prompt, argument, stre
     adapter = AnthropicAdapter()
     canonical = adapter.normalize(json.dumps(request).encode())
     assert json.loads(adapter.denormalize(canonical)) == request
+
+
+@PROPERTIES
+@given(TEXT, VALUES, st.integers(min_value=0, max_value=8192))
+def test_google_context_injection_keeps_parts_and_rejects_truncated_input(prompt, value, cut):
+    call = {"name": "lookup", "args": {"item": value}}
+    request = {
+        "systemInstruction": {"parts": [{"text": "First"}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": prompt}]},
+            {"role": "model", "parts": [{"functionCall": call}]},
+        ],
+    }
+    body = json.dumps(request, ensure_ascii=False).encode()
+    adapter = GoogleGenerativeAIAdapter()
+    partial = body[: cut % len(body)]
+    assert adapter.inject_system_context(partial, "Next") == partial
+    updated = json.loads(adapter.inject_system_context(body, "Next"))
+    assert updated == {
+        **request,
+        "systemInstruction": {"parts": [{"text": "First"}, {"text": "Next"}]},
+    }
+
+
+@PROPERTIES
+@given(TEXT, st.integers(-(10**25), 10**25), st.integers(-400, 400))
+def test_compression_keeps_decimal_argument_spelling(prompt, coefficient, exponent):
+    # Passing a literal through a float can round it, turn it into infinity or
+    # underflow it to zero. Keep the original spelling even at those extremes.
+    number = f"{coefficient}.00e{exponent:+d}"
+    quoted = json.dumps(prompt, ensure_ascii=False)
+    source = '{ "query" : ' + quoted + ', "value" : ' + number + " }"
+    report = compress(source)
+    assert report.lossless
+    assert report.compressed == '{"query":' + quoted + ',"value":' + number + "}"
+    assert compress(report.compressed).compressed == report.compressed
