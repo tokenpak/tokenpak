@@ -19,6 +19,8 @@ from types import SimpleNamespace
 import pytest
 
 import tokenpak
+from scripts.eval import guard_cases as cases
+from scripts.eval import guard_projection as replay
 from tests.proxy.test_usage_anchor_forwarding import proxy_domain  # noqa: F401
 from tokenpak.proxy import monitor
 from tokenpak.proxy.tokenpak_guard import shadow_projection, usage_anchor
@@ -39,7 +41,8 @@ NEXT = {"type": "message", "role": "user", "content": "y" * 400}
 COUNTED = (240_000, 235_000, 333)
 CURRENT = 500_110  # The current estimate for the text, the encrypted item and the next question.
 
-ROUTE = ShadowRouteSpec("sample-route", "openai-codex", MODEL, "input", WINDOW)
+WHO = {"client": "codex", "profile": "work", "session": "thread-a"}
+ROUTE = ShadowRouteSpec("sample-route", "openai-codex", MODEL, "input", WINDOW, **WHO)
 
 
 def body(*items, model=MODEL, **more) -> bytes:
@@ -129,9 +132,8 @@ def test_a_first_encrypted_item_keeps_the_current_estimate(compare):
     assert kept(compare(previous=before, projection=anchored), "unsupported_suffix")
 
 
-@pytest.mark.parametrize("client", ["", "codex"])
-def test_the_same_client_profile_and_session_can_be_compared(compare, client):
-    route = replace(ROUTE, client=client, profile=client and "work", session=client and "one")
+def test_a_model_without_a_known_window_can_be_compared(compare):
+    route = replace(ROUTE, window=None)
     assert compare(route=route, previous_route=replace(route)).reason == "paired"
 
 
@@ -240,13 +242,46 @@ def test_without_complete_evidence_the_current_estimate_stays(compare, name):
     assert kept(compare(**changes), reason)
 
 
-@pytest.mark.parametrize("field", ["name", "provider", "field", "client", "profile", "session"])
-@pytest.mark.parametrize("before", ["another", ""])
-def test_a_count_of_another_route_client_profile_or_thread_is_no_evidence(compare, field, before):
-    route = replace(ROUTE, client="codex", profile="work", session="thread-a")
-    earlier = replace(route, **{field: before})
-    assert kept(compare(route=route, previous_route=earlier), "route_changed")
-    assert kept(compare(route=earlier, previous_route=route), "route_changed")
+NAMES = ["name", "provider", "field", "client", "profile", "session"]
+
+
+@pytest.mark.parametrize("field", NAMES)
+def test_a_count_of_another_route_client_profile_or_thread_is_no_evidence(compare, field):
+    other = replace(ROUTE, **{field: "another"})
+    assert kept(compare(previous_route=other), "route_changed")
+    assert kept(compare(route=other), "route_changed")
+
+
+@pytest.mark.parametrize("field", [*NAMES, "model"])
+@pytest.mark.parametrize("missing", ["", " ", None, 0, True], ids=str)
+def test_a_name_that_is_missing_is_not_the_same_as_another_one_that_is_missing(
+    compare, field, missing
+):
+    unnamed = replace(ROUTE, **{field: missing})
+    assert kept(compare(previous_route=unnamed), "route_unknown")
+    assert kept(compare(route=unnamed), "route_unknown")
+    assert kept(compare(route=unnamed, previous_route=unnamed), "route_unknown")
+
+
+@pytest.mark.parametrize("missing", ["route", "client", "profile", "session"])
+def test_the_report_does_not_fill_in_what_a_case_does_not_say(missing):
+    case = cases.continuation(cases.CHAT)
+    paired = replay.compare(case)
+    assert paired["reason"] == "paired" and paired["shadow"] < paired["baseline"]
+    if missing == "route":
+        unknown = replace(case, previous_route=None)
+    else:
+        route = replace(cases.CHAT, **{missing: ""})
+        unknown = replace(case, route=route, previous_route=route)
+    row = replay.compare(unknown)
+    assert (row["reason"], row["shadow"]) == ("route_unknown", paired["baseline"])
+    assert row["baseline"] == paired["baseline"]
+
+
+def test_each_case_of_the_report_that_goes_on_names_its_session():
+    for route in cases.ROUTES:
+        assert route.client and route.profile and route.session
+        assert cases.continuation(route).previous_route == route
 
 
 @pytest.mark.parametrize(
@@ -449,7 +484,7 @@ def test_decision_reservation_and_bill_use_the_current_estimate(
     model = json.loads(raw)["model"]
     anchored = usage_anchor.project(raw, model, "fixture")
     current = estimate(raw, model, projection=anchored).projected_input_tokens
-    route = ShadowRouteSpec("sample-route", "anthropic", model, "messages", 1_000)
+    route = ShadowRouteSpec("sample-route", "anthropic", model, "messages", 1_000, **WHO)
     previous, after = (shadow_projection.canonical_encode(json.loads(b)) for b in (before, raw))
     alternative = project_shadow(
         body=after,

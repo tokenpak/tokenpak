@@ -88,7 +88,8 @@ class ShadowRouteSpec:
     """Route identity and verified context-window metadata for shadow eval.
 
     A count of another client, profile or session is no evidence for this one, so
-    ``project_shadow`` pairs two requests only when all fields are the same.
+    ``project_shadow`` pairs two requests only when all fields are the same. A field
+    without a value is not known, so it is not the same as another one without a value.
     """
 
     name: str
@@ -572,6 +573,13 @@ def _visible_suffix_is_low_density_ascii(
     return bool(texts) and all(_is_low_density_ascii(t) for t in texts)
 
 
+def _is_named(route: ShadowRouteSpec) -> bool:
+    """True when the route says whose request it is. Only the window can be unknown."""
+    names = (route.name, route.provider, route.model, route.field)
+    names += (route.client, route.profile, route.session)
+    return all(isinstance(name, str) and name.strip() for name in names)
+
+
 def _complete_counts(counts: object) -> bool:
     """True only for the input, its cached part (or ``None``) and the output of one answer."""
     if type(counts) is not tuple or len(counts) != 3:
@@ -631,7 +639,9 @@ def project_shadow(
         return ShadowProjection(baseline, "rolled_back")
     if previous is None:
         return ShadowProjection(baseline, "cold")
-    if previous_route is not None and previous_route != route:
+    if previous_route is None or not (_is_named(previous_route) and _is_named(route)):
+        return ShadowProjection(baseline, "route_unknown")
+    if previous_route != route:
         reason = "model_changed" if previous_route.model != route.model else "route_changed"
         return ShadowProjection(baseline, reason)
     if prefix_continuity != "verified":
@@ -671,8 +681,6 @@ def project_shadow(
         return ShadowProjection(baseline, "invalid_payload")
     if encoded_prefix != previous or encoded_body != body:
         return ShadowProjection(baseline, "prefix_changed")
-    if previous_route is None:
-        return ShadowProjection(baseline, "route_unknown")
 
     prior_total = prior_counts[0]
     suffix_items = new[len(old) :]

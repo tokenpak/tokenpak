@@ -128,11 +128,11 @@ def test_measurements_report_denominators_bidirectional_safety_and_no_promotion(
         else:
             assert route["held_observations"] == 0
     for row in results["pairs"]:
-        # N2 + N3: only codex_observation rows may report unknown continuity,
+        # N2 + N3: only codex_observation rows have no known earlier route,
         # and zero fixtures may silently trip invalid_json / invalid_payload.
         assert row["reason"] not in ("invalid_json", "invalid_payload")
-        if row["source"] != "codex_observation":
-            assert row["reason"] != "prefix_continuity_unknown"
+        assert row["reason"] != "prefix_continuity_unknown"
+        assert (row["reason"] == "route_unknown") is (row["source"] == "codex_observation")
         if row["reason"] not in ("paired", "paired_with_new_opaque"):
             assert row["shadow"] == row["baseline"] and not row["changed"]
         assert (
@@ -229,7 +229,7 @@ def test_codex_observations_never_fabricate_cache_or_output_and_isolate_counterf
         assert pair["opaque"] == expected_opaque_chars[idx] // 4
         assert pair["label"] is None and pair["expected"] is None
         assert pair["baseline_band"] == "soft"
-        assert pair["reason"] == "prefix_continuity_unknown"
+        assert pair["reason"] == "route_unknown"
         assert pair["shadow"] == pair["baseline"]
 
         for field in (
@@ -343,6 +343,7 @@ def test_nested_lookalike_encrypted_content_in_tools_never_bypasses_suffix_bound
             previous=prev_bytes,
             usage=cases.MESSAGES.usage(10_000),
             cache="warm",
+            previous_route=cases.MESSAGES,
             prefix_continuity="verified",
         )
     )
@@ -391,6 +392,7 @@ def test_nested_lookalike_encrypted_content_in_tools_never_bypasses_suffix_bound
             usage=cases.MESSAGES.usage(prior),
             cache="warm",
             label=200_000,
+            previous_route=cases.MESSAGES,
             prefix_continuity="verified",
         )
     )
@@ -425,6 +427,7 @@ def test_nested_lookalike_encrypted_content_in_tools_never_bypasses_suffix_bound
             previous=cases.encode({"model": cases.CODEX.model, "input": resp_prev_items}),
             usage=cases.CODEX.usage(10_000),
             cache="warm",
+            previous_route=cases.CODEX,
             prefix_continuity="verified",
         )
     )
@@ -459,6 +462,7 @@ def test_malformed_or_non_anthropic_redacted_thinking_never_bypasses_suffix_boun
             previous=prev_bytes,
             usage=cases.MESSAGES.usage(10_000),
             cache="warm",
+            previous_route=cases.MESSAGES,
             prefix_continuity="verified",
         )
     )
@@ -488,6 +492,7 @@ def test_malformed_or_non_anthropic_redacted_thinking_never_bypasses_suffix_boun
                 previous=prev_bytes,
                 usage=cases.MESSAGES.usage(10_000),
                 cache="warm",
+                previous_route=cases.MESSAGES,
                 prefix_continuity="verified",
             )
         )
@@ -567,6 +572,7 @@ def test_malformed_or_non_anthropic_redacted_thinking_never_bypasses_suffix_boun
             previous=prev_bytes,
             usage=cases.MESSAGES.usage(10_000),
             cache="warm",
+            previous_route=cases.MESSAGES,
             prefix_continuity="verified",
         )
     )
@@ -668,6 +674,7 @@ def test_plain_turn_extra_keys_are_rejected_and_malformed_json_reports_invalid_j
         baseline=500,
         projection=None,
         previous=chat.previous,
+        previous_route=cases.CHAT.spec,
         prior_counts=(100, 50, 7),
         linked=True,
         cache="warm",
@@ -731,6 +738,7 @@ def test_mixed_density_alphanumeric_and_small_opaque_dense_suffix_stay_unclamped
             usage=cases.MESSAGES.usage(prior_b),
             cache="warm",
             label=200_000,
+            previous_route=cases.MESSAGES,
             prefix_continuity="verified",
         )
     )
@@ -748,6 +756,7 @@ def test_project_shadow_fail_safe_default_and_invalid_payload_safety():
         baseline=1056,
         projection=None,
         previous=chat.previous,
+        previous_route=cases.CHAT.spec,
         prior_counts=(800, 400, 7),
         linked=True,
         cache="warm",
@@ -767,6 +776,7 @@ def test_project_shadow_fail_safe_default_and_invalid_payload_safety():
         baseline=500,
         projection=None,
         previous=surrogate_prev,
+        previous_route=cases.CHAT.spec,
         prior_counts=(100, 50, 7),
         linked=True,
         cache="warm",
@@ -785,6 +795,7 @@ def test_project_shadow_fail_safe_default_and_invalid_payload_safety():
         baseline=500,
         projection=None,
         previous=deep_bytes,
+        previous_route=cases.CHAT.spec,
         prior_counts=(100, 50, 7),
         linked=True,
         cache="warm",

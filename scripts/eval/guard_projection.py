@@ -92,7 +92,7 @@ def shadow(case, prior, projection, baseline, disabled):
         baseline=baseline,
         projection=projection,
         previous=case.previous,
-        previous_route=(case.previous_route or case.route).spec,
+        previous_route=case.previous_route.spec if case.previous_route else None,
         prior_counts=prior,
         linked=case.linked,
         cache=case.cache,
@@ -116,12 +116,14 @@ def components(body, model, *, window=None, provider=""):
 
 
 def compare(case, disabled=frozenset()):
+    # The current estimate knows an earlier request by its session and model alone. Without
+    # the earlier route, the alternative gets no counts.
     route, previous = case.route, case.previous_route or case.route
     model, window = route.model, route.window
     # A repeated case with missing usage must not find an earlier run's anchor,
     # and the temporary fixture scope is cleaned up immediately on exit.
     scope = f"projection-fixture-{next(_SESSIONS)}"
-    prior = counts(previous, case.usage)
+    prior = counts(case.previous_route, case.usage)
     recorded = False
     try:
         if case.previous and case.linked is True and type(case.usage) is dict:
@@ -298,6 +300,7 @@ def codex_observation_sensitivity(disabled=frozenset()):
                 cache="warm",
                 linked=True,
                 label=None,
+                previous_route=cases.CODEX,  # Also an assumption: the same session.
                 prefix_continuity="verified",
             )
             sim_row = compare(sim_case, disabled)
