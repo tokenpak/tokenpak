@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_sum import sum_sql, total_sql
+from tokenpak.core._sqlite_wal import _use_wal
 from tokenpak.core._usage_facts import removed_sql
 from tokenpak.proxy.url_credentials import stored_address
 
@@ -562,23 +563,6 @@ def _close_db_connection() -> None:
 # ---------------------------------------------------------------------------
 # Monitor class
 # ---------------------------------------------------------------------------
-
-
-#: Seconds to repeat the switch to WAL. Two programs that open a new ledger need much less.
-_WAL_WAIT_S = 1.0
-
-
-def _use_wal(conn: sqlite3.Connection) -> None:
-    """Switch to WAL. SQLite does not wait here if another program writes at that moment."""
-    deadline = time.monotonic() + _WAL_WAIT_S
-    while True:
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            return
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc) or time.monotonic() >= deadline:
-                raise
-        time.sleep(0.02)
 
 
 def _apply_schema_migration(conn: sqlite3.Connection, ddl: str) -> None:
