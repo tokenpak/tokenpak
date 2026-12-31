@@ -1028,7 +1028,7 @@ def managed_stores(
             "settings_and_counters",
             "Settings, sign-ins, counters and state of TokenPak",
             (
-                "Settings: config.yaml and its old copy config.yaml.bak, config.json, "
+                "Settings: config.yaml and its old copies (config.yaml.bak, .bak2 ...), config.json, "
                 "budget_config.yaml, debug.json, fleet.yaml, "
                 "footer.json, goals.yaml, alert_settings.json, memory-optimization.json, "
                 "memory-optimization.preimage.json, pricing.json, routes.toml, routes.yaml, "

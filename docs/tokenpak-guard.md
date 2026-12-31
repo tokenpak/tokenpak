@@ -20,11 +20,14 @@ When a client sends a request to the TokenPak proxy:
 6. At the hard-stop threshold, the request **cannot** be released or bypassed.
 
 These steps are for model requests (messages, chat completions, completions, responses and
-`generateContent`) and for Anthropic batches. TokenPakGuard does not check other requests, for
-example embeddings, token counts, cached contents, images, files, OpenAI and Google batches, and
-addresses that TokenPak does not know. They go out without a hold and without a row in
-`monitor.db`, and no limit counts them, also when the provider charges for them. The
-[secret scan](guides/enterprise/security-architecture.md#content-of-requests) still reads their text.
+`generateContent`) and for other `POST` requests below `messages`, such as Anthropic batches.
+TokenPakGuard does not check other requests, for example embeddings, token counts, cached contents,
+images, files, OpenAI and Google batches, and other addresses that TokenPak does not know. What
+TokenPak sends of them goes out without a hold and without a row in `monitor.db`, and no limit
+counts it, also when the provider charges for it. By default, TokenPak answers a token count for
+Anthropic itself and sends nothing. The
+[secret scan](guides/enterprise/security-architecture.md#content-of-requests) still reads the text
+of these requests.
 
 ---
 
@@ -472,9 +475,9 @@ Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the firs
 
 TokenPak removes each directive at the front of a text in your newest message, also a second one, one that
 counts for nothing, and one in a request that is not held. A text that was only a directive goes away with it.
-If nothing of the message is left, the message in front of it counts as the newest.
+If nothing is left of a message behind a tool result, the message in front of it counts as the newest.
 The rest of the request keeps its bytes, also on a route that TokenPak does not change otherwise. TokenPak does
-not change the earlier messages. So when your client sends the conversation again, the model can see a directive
+not change the other earlier messages. So when your client sends the conversation again, the model can see a directive
 of an earlier message there. Do not write a secret in a `reason`.
 
 A message with only a directive, when no request is held, sends nothing. TokenPak answers it itself and asks

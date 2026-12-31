@@ -29,13 +29,22 @@ def test_the_guide_names_each_request_without_a_check(name, url):
     text = " ".join(_GUIDE.read_text(encoding="utf-8").split())
     start = text.find("TokenPakGuard does not check other requests")
     assert start >= 0
-    assert name in text[start : text.index("They go out without a hold", start)]
+    assert name in text[start : text.index("goes out without a hold", start)]
     assert not _is_guarded_target("POST", url)
 
 
 @pytest.mark.parametrize(
     "path",
-    ["messages", "messages/batches", "chat/completions", "completions", "responses"],
+    [
+        "messages",
+        "messages/batches",
+        "messages/a-new-name",
+        "chat/completions",
+        "completions",
+        "responses",
+    ],
 )
 def test_the_requests_that_the_guide_calls_checked_are_checked(path):
+    text = " ".join(_GUIDE.read_text(encoding="utf-8").split())
+    assert "for other `POST` requests below `messages`, such as Anthropic batches" in text
     assert _is_guarded_target("POST", "https://api.example.com/v1/" + path)
