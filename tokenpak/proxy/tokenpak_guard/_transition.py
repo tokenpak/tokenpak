@@ -192,7 +192,7 @@ def _read_parts(index: int, item: Any, digest: hashlib._Hash) -> Iterator[Part]:
             # one would be a part of a question in front of it, and it would be lost.
             if name := typed if framed else text:
                 digest.update(f"t{len(name)}:{name}".encode("utf-8", "surrogatepass"))
-        elif kind == "tool_result":
+        elif isinstance(block, dict) and kind == "tool_result":
             digest.update(f"r{block.get('tool_use_id')}:".encode("utf-8", "surrogatepass"))
         else:
             media = True
@@ -373,19 +373,16 @@ def without_directives(text: str, words: str = "") -> str:
     return text[:start] + text[start + count :]
 
 
-def _turns_before(body: bytes, end: int) -> Iterator[tuple[Part, ...]]:
-    """The parts of each user turn in front of the message *end*, the nearest first."""
-    history = _history(guard_view(shared_json.read(body, "replace")))
+def _user_turns(history: list[Any]) -> Iterator[list[int]]:
+    """The messages of each user turn, the newest first. What is behind them may go away."""
     users: list[int] = []
-    for index in range(end - 1, -2, -1):
+    for index in range(len(history) - 1, -2, -1):
         item = history[index] if index >= 0 else None
         role = item.get("role") if isinstance(item, dict) else None
         if role == "user":
-            users.append(index)
+            users.insert(0, index)
         elif users and role not in ("system", "developer"):
-            digest = hashlib.sha256()
-            found = (_read_parts(number, history[number], digest) for number in reversed(users))
-            yield tuple(chain.from_iterable(found))
+            yield users
             users = []
 
 
@@ -400,14 +397,7 @@ def strip_turn(body: bytes, turn: Turn) -> bytes:
     too, as in the request that the client sends without that turn. A directive of it that
     stayed could count again, for example a ``reroute=skip``.
     """
-    if turn.parts and (turn.results or not turn.newest):
-        groups = [turn.parts]
-        earlier = _turns_before(body, turn.parts[0].message)
-        while groups[-1] and all(part.text == "" for part in groups[-1]):
-            groups.append(next(earlier, ()))
-        turn = replace(turn, parts=tuple(chain.from_iterable(reversed(groups))))
-    marked = [part for part in turn.parts if part.marked]
-    if not marked:
+    if not any(part.marked for part in turn.parts):
         return body
     request = body.decode("utf-8", errors="replace")
     own = _load(request)
@@ -424,28 +414,36 @@ def strip_turn(body: bytes, turn: Turn) -> bytes:
     if isinstance(view.get("input"), str) and not view.get("messages"):
         strip(own, "input")
         return _remove(request, own, places)
-    left = turn.has_content or not turn.newest
-    drop: list[tuple[int, dict[str, Any]]] = []
-    for part in marked:
-        message = history[part.message]
-        holder = message if part.block < 0 else message["content"][part.block]
-        name = "content" if part.block < 0 else "text"
-        if isinstance(holder, str):
-            continue
-        strip(holder, name, part.framed or "")
-        for number in part.refusals:
-            strip(message["content"][number], "content", (part.framed or "").strip())
-        if not holder[name].strip() and (left or part is not turn.parts[-1]):
-            drop.append((part.message, holder))
     # A Gemini view only shares its text parts with the request.
     messages, field = (history, "content") if view is own else (_items(own["contents"]), "parts")
-    for index, holder in reversed(drop):
-        blocks = messages[index][field]
-        if isinstance(blocks, list):
-            number = next(n for n, block in enumerate(blocks) if block is holder)
-            places += _object(blocks.pop(number))
-        if not isinstance(blocks, list) or not blocks:
-            places += _object(messages.pop(index))
+    left = turn.has_content or not turn.newest
+    for number, users in enumerate(_user_turns(history)):
+        digest = hashlib.sha256()
+        found = (_read_parts(index, history[index], digest) for index in users)
+        parts = tuple(chain.from_iterable(found)) if number else turn.parts
+        drop: list[tuple[int, dict[str, Any]]] = []
+        for part in parts:
+            message = history[part.message]
+            holder = message if part.block < 0 else message["content"][part.block]
+            name = "content" if part.block < 0 else "text"
+            if not part.marked or isinstance(holder, str):
+                continue
+            strip(holder, name, part.framed or "")
+            for result in part.refusals:
+                strip(message["content"][result], "content", (part.framed or "").strip())
+            if not holder[name].strip() and (left or part is not turn.parts[-1]):
+                drop.append((part.message, holder))
+        gone = 0
+        for index, holder in reversed(drop):
+            blocks = messages[index][field]
+            if isinstance(blocks, list):
+                place = next(n for n, block in enumerate(blocks) if block is holder)
+                places += _object(blocks.pop(place))
+            if not isinstance(blocks, list) or not blocks:
+                places += _object(messages.pop(index))
+                gone += 1
+        if gone < len(users) or not (turn.results or not turn.newest):
+            break  # What is left is still the newest turn.
     return _remove(request, own, places)
 
 

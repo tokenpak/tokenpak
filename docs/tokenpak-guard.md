@@ -20,14 +20,13 @@ When a client sends a request to the TokenPak proxy:
 6. At the hard-stop threshold, the request **cannot** be released or bypassed.
 
 These steps are for model requests (messages, chat completions, completions, responses and
-`generateContent`) and for other `POST` requests below `messages`, such as Anthropic batches.
+`generateContent`) and for other `POST` requests below `messages`, such as a new Anthropic batch.
 TokenPakGuard does not check other requests, for example embeddings, token counts, cached contents,
-images, files, OpenAI and Google batches, and other addresses that TokenPak does not know. What
-TokenPak sends of them goes out without a hold and without a row in `monitor.db`, and no limit
-counts it, also when the provider charges for it. By default, TokenPak answers a token count for
-Anthropic itself and sends nothing. The
+images, files, the cancel of a batch, OpenAI and Google batches, and other addresses that TokenPak
+does not know. What TokenPak sends of them goes out without a hold and without a row in
+`monitor.db`, and no limit counts it, also when the provider charges for it. The
 [secret scan](guides/enterprise/security-architecture.md#content-of-requests) still reads the text
-of these requests.
+that goes out. By default, TokenPak answers a token count for Anthropic itself and sends nothing.
 
 ---
 

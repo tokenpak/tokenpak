@@ -209,6 +209,38 @@ def test_an_earlier_approval_does_not_count_again(cfg, earlier):  # noqa: F811
     assert not ContextApprovals(store.path).active(scope_key("s", "gpt-6.3-astra", {}))
 
 
+REMINDER = "<system-reminder>Today is Sunday.</system-reminder>"
+
+
+@pytest.mark.parametrize(
+    ("own", "left"),
+    [
+        ([{"role": "user", "content": f"{NOTE}{REMINDER}"}], [REMINDER]),
+        ([{"role": "user", "content": f"{REMINDER}{NOTE}"}], [REMINDER]),
+        ([{"role": "user", "content": REMINDER}, {"role": "user", "content": NOTE}], [REMINDER]),
+        ([{"role": "user", "content": NOTE}, {"role": "user", "content": REMINDER}], [REMINDER]),
+        (
+            [{"role": "user", "content": [{"type": "text", "text": t} for t in (REMINDER, NOTE)]}],
+            [[{"type": "text", "text": REMINDER}]],
+        ),
+    ],
+    ids=["behind", "in front", "message in front", "message behind", "own block"],
+)
+def test_an_earlier_message_keeps_its_bytes_when_background_text_stays(cfg, own, left):  # noqa: F811
+    """What is left of the newest message is still the newest message."""
+    call = {"id": "1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    front = [
+        {"role": "user", "content": f"{NOTE} Explain this."},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "1", "content": "r"},
+    ]
+    body = json.dumps({"messages": [*front, *own]}).encode()
+    for config in (cfg, off(cfg)):
+        outcome = evaluate(body, "gpt-6.3-astra", "s", {}, config=config)
+        sent = json.loads(outcome.body)["messages"]
+        assert sent[:3] == front and [item["content"] for item in sent[3:]] == left
+
+
 @pytest.mark.timeout(120)
 def test_a_long_loop_of_directives_is_read_once(cfg):  # noqa: F811
     """The number of turns that go away has no limit, and a long request is not slow."""

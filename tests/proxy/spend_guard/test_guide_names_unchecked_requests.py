@@ -20,6 +20,7 @@ _GOOGLE = "https://generativelanguage.googleapis.com/v1beta/"
         ("cached contents", _GOOGLE + "cachedContents"),
         ("images", "https://api.openai.com/v1/images/generations"),
         ("files", "https://api.openai.com/v1/files"),
+        ("the cancel of a batch", "https://api.anthropic.com/v1/messages/batches/b/cancel"),
         ("OpenAI and Google batches", "https://api.openai.com/v1/batches"),
         ("OpenAI and Google batches", _GOOGLE + "models/gemini-2.5-pro:batchGenerateContent"),
         ("addresses that TokenPak does not know", "https://api.openai.com/v1/unknown"),
@@ -46,5 +47,5 @@ def test_the_guide_names_each_request_without_a_check(name, url):
 )
 def test_the_requests_that_the_guide_calls_checked_are_checked(path):
     text = " ".join(_GUIDE.read_text(encoding="utf-8").split())
-    assert "for other `POST` requests below `messages`, such as Anthropic batches" in text
+    assert "for other `POST` requests below `messages`, such as a new Anthropic batch" in text
     assert _is_guarded_target("POST", "https://api.example.com/v1/" + path)
