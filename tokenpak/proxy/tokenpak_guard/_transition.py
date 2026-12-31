@@ -380,9 +380,9 @@ def _user_turns(history: list[Any]) -> Iterator[list[int]]:
         item = history[index] if index >= 0 else None
         role = item.get("role") if isinstance(item, dict) else None
         if role == "user":
-            users.insert(0, index)
+            users.append(index)
         elif users and role not in ("system", "developer"):
-            yield users
+            yield users[::-1]
             users = []
 
 

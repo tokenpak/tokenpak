@@ -246,6 +246,11 @@ def test_a_stop_between_the_two_steps_loses_nothing(home, capsys, monkeypatch, n
         str(left)
     ]
     assert [item["path"] for item in read_saved_handoffs(path.parent, "s")] == [str(left)]
+    later = saved(home, path.name, made=0, file_days=0)
+    for session in ("", "s"):  # The later one takes the place of the one that is left.
+        found = read_saved_handoffs(path.parent, session)
+        assert [item["path"] for item in found] == [str(later)]
+    later.unlink()
     found = run(capsys, apply=True)
     assert [item["outcome"] for item in found] == ["" if newer else "done"]
     assert left.exists() == newer

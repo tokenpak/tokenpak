@@ -248,7 +248,10 @@ def _changed(path: Path) -> float:
 def read_saved_handoffs(folder: Path, session_id: str = "") -> Iterator[dict[str, Any]]:
     """The saved handoffs, newest first, or only the one of the session *session_id*."""
     for path in sorted(folder.glob("reroute_*.pak.json"), key=_changed, reverse=True):
-        if not session_id or _ASIDE.sub("", path.name) == handoff_name(session_id):
+        name = _ASIDE.sub("", path.name)
+        if name != path.name and path.with_name(name).exists():
+            continue  # A stopped cleanup left it, and a later handoff took its place.
+        if not session_id or name == handoff_name(session_id):
             yield _load(path)
 
 

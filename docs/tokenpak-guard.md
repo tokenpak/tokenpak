@@ -26,7 +26,7 @@ images, files, the cancel of a batch, OpenAI and Google batches, and other addre
 does not know. What TokenPak sends of them goes out without a hold and without a row in
 `monitor.db`, and no limit counts it, also when the provider charges for it. The
 [secret scan](guides/enterprise/security-architecture.md#content-of-requests) still reads the text
-that goes out. By default, TokenPak answers a token count for Anthropic itself and sends nothing.
+that goes out.
 
 ---
 
