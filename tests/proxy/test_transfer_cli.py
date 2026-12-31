@@ -197,6 +197,7 @@ def test_the_preview_shows_the_total_of_the_held_session(home, cli, monkeypatch)
     _store, held = _store_hold(home.db)
     shown = previewed(cli, held.pending_id).out
     assert "$1.75" in shown and "new session starts its own total" in shown
+    assert "A session limit starts again there. Rolling limits continue." in shown
     data = json.loads(previewed(cli, held.pending_id, "--json").out)
     assert data["held_session_cost_usd"] == pytest.approx(1.75) and data["has_task"] is True
 
