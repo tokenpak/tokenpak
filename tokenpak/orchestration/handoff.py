@@ -188,6 +188,15 @@ def _write(path: Path, handoff: Handoff) -> None:
     _atomic_write(path, json.dumps(handoff.to_dict(), indent=2), mode=mode)
 
 
+def _checked_handoff(data: JsonObject) -> tuple[JsonObject, list[str]]:
+    """*data* as the other agent may get it, and the rules of the secrets replaced in it."""
+    from tokenpak.security.retention_policy import _checked_for_others
+
+    labels = [str(data["from_agent"]), str(data["to_agent"])]
+    [checked], replaced = _checked_for_others(data, labels=labels, what="handoff")
+    return checked, replaced
+
+
 def _changed_at(path: Path) -> float:
     """0 for a link without a target, or for a file that went in the meantime."""
     try:
@@ -246,7 +255,8 @@ class HandoffManager:
 
         Raises:
             ValueError: if from_agent or to_agent are empty or disallowed by
-                ``allowed_agents`` / ``REGISTERED_AGENTS`` when configured.
+                ``allowed_agents`` / ``REGISTERED_AGENTS`` when configured, or
+                if the handoff holds a credential that the scan mode refuses.
         """
         if not isinstance(from_agent, str) or not from_agent.strip():
             raise ValueError("from_agent must be a non-empty string")
@@ -279,6 +289,9 @@ class HandoffManager:
             summary=_generate_summary(what_was_done, whats_next, files),
             metadata=dict(metadata or {}),
         )
+        checked, replaced = _checked_handoff(handoff.to_dict())
+        if replaced:
+            handoff = Handoff.from_dict(checked)
         self._save(handoff)
         return handoff
 
@@ -571,8 +584,12 @@ class HandoffWire:
         self.created_at = time.time()
 
     def to_wire(self) -> str:
-        """Serialise to a JSON string (the "wire" format)."""
-        payload = {
+        """Serialise to a JSON string (the "wire" format).
+
+        Raises:
+            ValueError: if it holds a credential that the scan mode refuses.
+        """
+        payload: JsonObject = {
             "version": self.VERSION,
             "id": self.id,
             "from_agent": self.from_agent,
@@ -582,7 +599,7 @@ class HandoffWire:
             "created_at": self.created_at,
             "pack": self.pack.to_dict(),
         }
-        return json.dumps(payload)
+        return json.dumps(_checked_handoff(payload)[0])
 
     @classmethod
     def from_wire(cls, wire: str) -> "HandoffWire":

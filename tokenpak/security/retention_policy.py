@@ -32,6 +32,7 @@ from string import punctuation
 from typing import Any, Optional
 
 from tokenpak import _paths
+from tokenpak.core._dlp_mode import _CredentialRefused
 from tokenpak.core._guard_path import (
     resolve_configured_guard_db_path as resolve_configured_guard_db_path,
 )
@@ -792,7 +793,12 @@ def managed_stores(
                 "Expired handoffs are marked expired by `tokenpak cleanup --apply` (not "
                 "auto-deleted). They end after 24 hours by default."
             ),
-            "Stored as the agent gives them.",
+            (
+                "A handoff with a complete provider key is refused and not stored. In the default "
+                "mode a password alone is stored. TOKENPAK_DLP_MODE=warn and "
+                "TOKENPAK_DLP_ENABLED=0 switch the check off. Handoffs of earlier versions keep "
+                "what they have."
+            ),
             "Delete files in this folder.",
             _STAYS,
         ),
@@ -804,11 +810,16 @@ def managed_stores(
             ("paks",),
             "yes_packed_context",
             (
-                "No age limit: a Pak stays until you delete it. `retention.ttl` (default by "
-                "subtype) is a label that no program enforces. `privacy.class` is local_only by "
-                "default."
+                "No age limit: a Pak stays until you delete it. After the time of `pak create "
+                "--ttl` (seconds, hours, days or weeks) `pak export` refuses it. `retention.ttl` "
+                "(default by subtype) is a label that no program enforces."
             ),
-            "Local-only Paks carry privacy metadata inspected by transfer policy helpers.",
+            (
+                "`pak create` and `pak export` refuse a key. `pak import` does not look for one. "
+                "`privacy.class` is local_only in each Pak. It does not stop `pak export`, which "
+                "writes to a folder that you choose, and it does not stop you from sharing the "
+                "file. An unknown class stops `pak export`."
+            ),
             "Delete unneeded `.pak.json` files.",
         ),
         _entry(
@@ -826,8 +837,10 @@ def managed_stores(
                 "reader has ended and TokenPak uses the store again. Names, times and the audit stay."
             ),
             (
-                "Enforces recipient grant claims and audit-chain integrity. The text is stored as "
-                "it is given, without a check for credentials."
+                "Enforces recipient grant claims and audit-chain integrity. An object with a "
+                "complete provider key is refused and not stored. In the default mode a password "
+                "alone is stored. TOKENPAK_DLP_MODE=warn and TOKENPAK_DLP_ENABLED=0 switch the "
+                "check off. Objects of earlier versions keep what they have."
             ),
             "Revoke grants, or stop TokenPak and delete the file.",
         ),
@@ -1115,12 +1128,18 @@ def build_retention_redaction_policy(
                 "the alerts replace it in every text. The fingerprint sync replaces it in a message role "
                 "and in the model hint. `pak "
                 "create` and `pak export` refuse a provider key, a cloud key or a private key, "
-                "unless `--allow-secrets` is given, and warn of the others."
+                "unless `--allow-secrets` is given, and warn of the others. `pak export` also "
+                "refuses a Pak after the time of its `--ttl`, or with an unknown privacy class."
             ),
             "handoffs": (
                 "Session Reroute omits the handoff when the credential check finds a credential or "
-                "the scan fails. `tokenpak agent handoff` and the signed handoffs of the Python "
-                "library store the text as the agent gives it, without this check."
+                "the scan fails. `tokenpak agent handoff`, `tokenpak context store put`, `context "
+                "hook`, `context view --store` and the signed handoffs, HandoffWire, SharedVault "
+                "and team templates of the Python library refuse a complete provider key, like a "
+                "handoff note. TOKENPAK_DLP_MODE=block refuses each other secret too. With redact, "
+                "a handoff or a block of the SharedVault gets a mark in its place, and the others, "
+                "which must stay byte for byte, are refused. warn and TOKENPAK_DLP_ENABLED=0 "
+                "switch this check off."
             ),
             "workspaces": (
                 f"TOKENPAK_HOME sandboxes writes; legacy ~/{_paths.LEGACY_DIRNAME} homes are inventoried "
@@ -1655,6 +1674,52 @@ def _secrets_in(value: Any) -> set[tuple[str, bool]]:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     found = _secrets(_high_confidence_scanner(), text, by_chance=False)
     return found | _keys_in(value)
+
+
+def _credential_rules(*values: Any, keys_only: bool) -> list[str]:
+    """The rules of the secrets in *values*, also of a key between marks: ``__key__``.
+
+    In an object or a list, each name and text counts as it is, not as it is written in JSON.
+    """
+    scanner, found = _high_confidence_scanner(), set()
+    for value in values:
+        written = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        found |= {(match.rule_id, match._is_key) for match in scanner.scan_request_text(written)}
+        found |= _secrets_in(value)
+    return sorted({rule_id for rule_id, is_key in found if is_key or not keys_only})
+
+
+def _checked_for_others(
+    *values: Any, labels: Collection[str] = (), what: str, refuse_keys: bool = True
+) -> tuple[list[Any], list[str]]:
+    """*values* as another agent, client or person may get them, and the rules of what was
+    replaced in them. This is the one check for a note, a handoff and each other shared text.
+
+    The scan mode of the proxy decides. A complete key does not get through: a text with one is
+    refused, or without *refuse_keys* the key is replaced. ``block`` treats each other secret
+    like a key, and ``redact`` replaces it. ``warn`` and ``TOKENPAK_DLP_ENABLED=0`` keep each
+    text as it is. In *labels*, and in what must stay byte for byte, nothing is replaced: give
+    it there, and it is refused.
+    """
+    if os.environ.get("TOKENPAK_DLP_ENABLED", "1") == "0":
+        return list(values), []
+    mode = resolve_dlp_mode(read_config_file=True)
+    if mode == "warn":
+        return list(values), []
+    keys_only = mode == "block-keys"
+    checked, replaced = list(values), []
+    refused = _credential_rules(*labels, keys_only=keys_only) or (
+        refuse_keys and _credential_rules(*values, keys_only=mode != "block")
+    )
+    if not refused and (replaced := _credential_rules(*values, keys_only=keys_only)):
+        checked = [_redact_export_value(value) for value in values]
+        refused = _credential_rules(*checked, keys_only=keys_only)
+    if refused:
+        raise _CredentialRefused(
+            f"The {what} holds a credential ({', '.join(refused)}). Nothing was stored. "
+            f"Remove it and send the {what} again."
+        )
+    return checked, replaced
 
 
 def _holds_credential(text: str) -> bool:

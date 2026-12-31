@@ -110,7 +110,7 @@ def build_pak_parser(sub: Any) -> None:
     p_create.add_argument("--title", default="", help="Pak title (default: directory name)")
     p_create.add_argument("--objective", default="", help="Pak objective (free-form)")
     p_create.add_argument("--summary", default="", help="Pak summary (free-form)")
-    p_create.add_argument("--ttl", default="", help="Pak TTL hint (free-form, e.g. '7d')")
+    p_create.add_argument("--ttl", default="", help="End of `pak export` (e.g. '7d'), or a note")
     p_create.add_argument(
         "--continuation-notes",
         default="",
@@ -365,6 +365,18 @@ def _pak_texts(place: str, node: Any) -> Iterator[tuple[str, str]]:
             yield from _pak_texts(place or key, value)
 
 
+def _without_files(payload: Any) -> Any:
+    """A Pak without the text of its files, which is the largest part and was read before."""
+    anchors = payload.get("anchors") if isinstance(payload, dict) else None
+    if not isinstance(anchors, list):
+        return payload
+    rest = [
+        {**a, "content": ""} if isinstance(a, dict) and isinstance(a.get("content"), str) else a
+        for a in anchors
+    ]
+    return {**payload, "anchors": rest}
+
+
 def _narrow(text: str) -> str:
     """UTF-16 *text* as plain text: a run of zero bytes was a zero character, a single one goes."""
     return re.sub("\0(\0?)\0*", r"\1", text)
@@ -379,20 +391,61 @@ def _shown(text: str) -> str:
     return display_field(redact(redact(_narrow(redact(text))).replace("\0", "")))
 
 
+#: A ``--ttl`` with a clear end. Not ``6m``: that can be minutes or months.
+_TTL = re.compile(r"(?ai)\s*([1-9]\d{0,4})\s*(s|h|d|w|(?:second|hour|day|week)s?)\s*")
+_TTL_UNITS = {"s": "seconds", "h": "hours", "d": "days", "w": "weeks"}
+
+
+def _not_for_export(payload: dict[str, Any], destination: str) -> str:
+    """Why this Pak is not exported: its privacy class is unknown, or its ``--ttl`` is over."""
+    from datetime import datetime, timedelta, timezone
+
+    from tokenpak.proxy._retention_policy import check_transfer_allowed
+
+    privacy = payload.get("privacy") or {}
+    privacy_class = privacy.get("class", "local_only") if isinstance(privacy, dict) else privacy
+    if not check_transfer_allowed(
+        "", destination=destination, recipient_scope="export", privacy_class=str(privacy_class)
+    ).allowed:
+        return f"this Pak has an unknown privacy class: {_shown(str(privacy_class))}."
+    source = payload.get("source")
+    created = isinstance(source, dict) and source.get("created_at") or payload.get("created_at")
+    span = _TTL.fullmatch(str(payload.get("ttl_hint") or payload.get("ttl") or ""))
+    if span is None:
+        return ""
+    try:
+        start = datetime.fromisoformat(str(created))
+        start = start if start.tzinfo else start.replace(tzinfo=timezone.utc)
+        length = timedelta(**{_TTL_UNITS[span[2][0].lower()]: int(span[1])})
+        end = (start + length).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return ""  # No time that can be read.
+    if end > datetime.now(timezone.utc):
+        return ""
+    return f"this Pak ended on {end:%Y-%m-%d %H:%M} UTC (--ttl {span[0].strip()})."
+
+
 def _pak_refused(command: str, args: Any, payload: Any) -> bool:
-    """Say why this Pak is not written: a wrong scanner mode, or a key in *payload*.
+    """Say why this Pak is not written: a wrong scanner mode, a Pak that is not for export, or
+    a key in *payload*.
 
     What only looks like a secret gives a warning.
     """
     from tokenpak.proxy._retention_policy import (
         _dlp_mode_error,
         _high_confidence_scanner,
+        _keys_in,
     )
 
     error = _dlp_mode_error()
     if error is not None:
         print(f"✗ tokenpak pak {command} — {error} Nothing was written.", file=sys.stderr)
         return True
+    if command == "export" and isinstance(payload, dict):
+        reason = _not_for_export(payload, str(getattr(args, "output", "")))
+        if reason:
+            print(f"✗ tokenpak pak export — {reason} Nothing was written.", file=sys.stderr)
+            return True
     if getattr(args, "allow_secrets", False):
         return False
     scanner = _high_confidence_scanner()
@@ -408,6 +461,13 @@ def _pak_refused(command: str, args: Any, payload: Any) -> bool:
             for match in scanner.scan_request_text(form):
                 item = (_shown(place), match.rule_id)
                 found[item] = found.get(item, False) or match._is_key
+            for rule, is_key in _keys_in(form):  # Also between marks, or in JSON in a text.
+                if is_key:
+                    found[(_shown(place), rule)] = True
+    if not any(found.values()):  # The name can be some levels above the key.
+        for rule, is_key in _keys_in(_without_files(payload)):
+            if is_key:
+                found[("the Pak", rule)] = True
     keys = [item for item, is_key in found.items() if is_key]
     if keys:
         print(f"✗ tokenpak pak {command} — keys found. Nothing was written.", file=sys.stderr)

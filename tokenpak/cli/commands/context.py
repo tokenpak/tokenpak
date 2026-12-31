@@ -508,10 +508,13 @@ def _run(args: argparse.Namespace) -> int:
         OSError,
         csv.Error,
         sqlite3.Error,
-    ):
+    ) as exc:
         # Never echo raw data, a partially verified fact or a library exception.
+        answer = {"status": "blocked", "operation": args.operation}
+        if getattr(exc, "code", None) == "credential_check":  # A key in the source.
+            answer["reason"] = "credential_check"
         print(
-            json.dumps({"status": "blocked", "operation": args.operation}),
+            json.dumps(answer),
             file=sys.stderr if getattr(args, "body_only", False) else sys.stdout,
         )
         return 2
@@ -750,6 +753,7 @@ def cmd_context_route_eval(args: Any) -> int:
 
 def cmd_context_hook(args: Any) -> int:
     from tokenpak.context import ContextStore, HandoffCodecError, build_cache_stable_prompt
+    from tokenpak.context._store_validation import no_credential
 
     raw_text = (
         sys.stdin.read()
@@ -766,6 +770,7 @@ def cmd_context_hook(args: Any) -> int:
     manifest: list[Any] = []
     raw_chunk_bytes = 0
     try:
+        no_credential(chunks)  # Before the first one is stored.
         store = ContextStore(args.store)
         for idx, ch in enumerate(chunks):
             if not isinstance(ch, dict):

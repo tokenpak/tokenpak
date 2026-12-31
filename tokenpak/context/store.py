@@ -871,6 +871,10 @@ class ContextStore:
                 scope_binding=str(scope_binding or ""),
             )
             prepared.append((raw, grant))
+        _check.no_credential(
+            [scoped_id, validated_writer, validated_recipients, scope_binding],
+            *(part for raw, grant in prepared for part in (raw, grant.kind, grant.summary)),
+        )
 
         entries: List[ChunkManifestEntry] = []
         with self._connect(write_at=ts) as conn:
@@ -952,6 +956,9 @@ class ContextStore:
             grant_id=scoped_id,
             claim_only=bool(claim_only),
             scope_binding=str(scope_binding or ""),
+        )
+        _check.no_credential(
+            raw, new.kind, new.summary, [new.writer, new.recipients, scoped_id, new.scope_binding]
         )
         with self._connect(write_at=ts) as conn:
             live_ts = time.time() if now is None else ts

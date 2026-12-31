@@ -75,3 +75,20 @@ def count(value: object, code: str) -> int:
     if not 0 <= number <= _MAX_COUNT:
         raise HandoffCodecError(code, "a whole number that is not negative is required")
     return number
+
+
+def no_credential(*values: Any) -> None:
+    """Refuse a shared object with a credential. Its digest names it, so nothing is replaced."""
+    from tokenpak.security.retention_policy import _checked_for_others
+
+    texts: list[Any] = []
+    for value in values:
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", "replace")
+            if "\0" in value:  # UTF-16, or a key beside a zero byte.
+                texts.append(value.replace("\0", ""))
+        texts.append(value)
+    try:
+        _checked_for_others(labels=texts, what="text")
+    except ValueError as exc:  # Also a wrong scan mode.
+        raise HandoffCodecError("credential_check", str(exc)) from None

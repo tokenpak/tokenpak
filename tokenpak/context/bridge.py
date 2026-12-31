@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from tokenpak._paths import sqlite_uri
+from tokenpak.context import _store_validation as _check
 from tokenpak.context.codec import HandoffCodecError
 from tokenpak.context.store import ChunkManifestEntry, ContextStore
 from tokenpak.core.atomic_config_io import SymlinkPolicy, atomic_write_text, locked
@@ -379,6 +380,7 @@ class ContextBridge:
                 manifest_id=mid,
                 now=issued_dt,
             )
+        _check.no_credential(manifest.to_dict(), *(raw for raw, _, _ in raw_items))
         envelope = sign_handoff_v2(manifest, signer)
         commit_kwargs = {
             "raw_items": raw_items,

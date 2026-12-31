@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import base64
 import json
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -430,3 +432,142 @@ def test_a_wrong_mode_does_not_keep_a_hold_open(cli, monkeypatch, end):
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "blok")
     code, _, err = cli("reroute", "transfer", "--hold-id", "tpg_x", end)
     assert code == 1 and "hold_not_found" in err  # It got past the mode.
+
+
+#: The value has no start of its own: only the name before it tells what it is.
+NAMED = "Ab1/" * 10
+#: The scanner alone does not find this key beside an underscore.
+JOINED = "".join(("AI", "za", "Sy", "0a1b2C3d" * 4, "e"))
+
+
+@pytest.mark.parametrize(
+    "text, rule",
+    [
+        (f"Use __{JOINED}__ here", "google-api-key"),
+        (f"Use _**{JOINED}**_ here", "google-api-key"),
+        (f"aws_secret_access_key:\n  `{NAMED}`", "aws-secret-key"),
+        (json.dumps({"env": {"aws_secret_access_key": ["old", NAMED]}}), "aws-secret-key"),
+        (json.dumps({"aws_secret_access_key": {"value": NAMED}}), "aws-secret-key"),
+    ],
+    ids=["between marks", "between two marks", "next line", "list in JSON", "object in JSON"],
+)
+def test_a_pak_is_read_like_a_note(cli, source, tmp_path, text, rule):
+    pak, out = tmp_path / "x.json", tmp_path / "out"
+    (source / "a.md").write_text(text, encoding="utf-8")
+    refused(cli("pak", "create", source, "-o", pak), f"a.md: {rule}")
+    pak.write_text(json.dumps({"pak_id": "pak:x", "anchors": [{"path": "a", "content": text}]}))
+    refused(cli("pak", "export", pak, "-o", out), f"a: {rule}", command="export")
+    pak.write_text(json.dumps({"pak_id": "pak:x", "note": {"deep": [text]}}))
+    refused(cli("pak", "export", pak, "-o", out), f"note: {rule}", command="export")
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("inner", [{"a": [NAMED]}, {"old": {"password": [NAMED]}}])
+def test_a_name_some_levels_above_the_key_counts(cli, tmp_path, inner):
+    pak, out = tmp_path / "x.json", tmp_path / "out"
+    pak.write_text(json.dumps({"pak_id": "pak:x", "env": {"aws_secret_access_key": inner}}))
+    code, _, err = cli("pak", "export", pak, "-o", out)
+    assert (code, "aws-secret-key" in err, NAMED in err) == (1, True, False)
+    assert not out.exists()
+
+
+# -- The end and the class of a Pak --------------------------------------------------------
+
+
+def days_ago(days: float, **fields) -> dict:
+    created = datetime.now(timezone.utc) - timedelta(days=days)
+    source = {"created_at": created.isoformat(), **fields.pop("source", {})}
+    return {
+        "pak_id": "pak:x",
+        "source": source,
+        "anchors": [{"path": "a", "content": "b"}],
+    } | fields
+
+
+def export(cli, tmp_path, payload, *options, name="x.json"):
+    pak, out = tmp_path / name, tmp_path / "out"
+    pak.write_text(json.dumps(payload), encoding="utf-8")
+    code, shown, err = cli("pak", "export", pak, "-o", out, *options)
+    assert (code == 0) == out.exists()  # A refusal leaves no folder.
+    assert code == 0 or (shown == "" and len(err.splitlines()) == 1)
+    return code, err
+
+
+@pytest.mark.parametrize("ttl", ["7d", "7 days", "1 Week", " 168h ", "9999s", "1 day"])
+def test_a_pak_after_its_end_is_not_exported(cli, tmp_path, ttl):
+    payload = days_ago(8, ttl_hint=ttl)
+    for options in ((), ("--allow-secrets",)):
+        code, err = export(cli, tmp_path, payload, *options)
+        assert code == 1 and "this Pak ended on 20" in err and f"(--ttl {ttl.strip()})" in err
+        assert "Nothing was written." in err
+
+
+def test_the_end_is_counted_from_the_creation(cli, tmp_path):
+    payload = days_ago(0, ttl_hint="7d", source={"created_at": "2026-12-01T10:00:00Z"})
+    assert "ended on 2026-12-08 10:00 UTC" in export(cli, tmp_path, payload)[1]
+    payload["source"]["created_at"] = "2026-12-01T12:00:00+02:00"
+    assert "ended on 2026-12-08 10:00 UTC" in export(cli, tmp_path, payload)[1]
+    payload["source"]["created_at"] = "2026-12-01T10:00:00"
+    assert "ended on 2026-12-08 10:00 UTC" in export(cli, tmp_path, payload)[1]
+    old = {"pak_id": "pak:x", "ttl": "7d", "created_at": "2026-12-01T10:00:00+00:00"}
+    assert "ended on 2026-12-08 10:00 UTC" in export(cli, tmp_path, old)[1]
+    old["source"] = {"kind": "directory"}
+    assert "ended on 2026-12-08 10:00 UTC" in export(cli, tmp_path, old)[1]
+
+
+@pytest.mark.parametrize(
+    "ttl", ["9d", "2 weeks", "", None, "6m", "6 months", "until the release", "0d", "7", 7, ["7d"]]
+)
+def test_a_pak_before_its_end_or_without_one_is_exported(cli, tmp_path, ttl):
+    assert export(cli, tmp_path, days_ago(8, ttl_hint=ttl)) == (0, "")
+
+
+@pytest.mark.parametrize("created", [None, "", "yesterday", 1, "0001-01-01T00:00:00+14:00"])
+def test_a_pak_without_a_time_that_can_be_read_is_exported(cli, tmp_path, created):
+    payload = days_ago(8, ttl_hint="7d", source={"created_at": created})
+    if created != "0001-01-01T00:00:00+14:00":
+        assert export(cli, tmp_path, payload) == (0, "")
+    else:  # A time at the edge of the calendar gives no traceback.
+        assert export(cli, tmp_path, payload)[0] in (0, 1)
+
+
+def test_the_retention_bucket_sets_no_end(cli, tmp_path):
+    payload = days_ago(400, retention={"ttl": "session"}, privacy={"class": "local_only"})
+    assert export(cli, tmp_path, payload) == (0, "")
+
+
+@pytest.mark.parametrize("privacy", [{"class": "secret"}, "secret", {"class": None}, {"class": 3}])
+def test_an_unknown_privacy_class_is_not_exported(cli, tmp_path, privacy):
+    code, err = export(cli, tmp_path, days_ago(0, privacy=privacy), "--allow-secrets")
+    assert code == 1 and "unknown privacy class" in err and "Nothing was written." in err
+
+
+def test_a_class_that_holds_a_secret_is_not_shown(cli, tmp_path):
+    code, err = export(cli, tmp_path, days_ago(0, privacy={"class": f"password={PASSWORD}"}))
+    assert code == 1 and PASSWORD not in err
+
+
+def test_a_created_pak_ends_and_can_still_be_read(cli, source, tmp_path, monkeypatch):
+    pak, out = tmp_path / "x.json", tmp_path / "out"
+    assert cli("pak", "create", source, "-o", pak, "--ttl", "1s")[0] == 0
+    payload = json.loads(pak.read_text(encoding="utf-8"))
+    assert payload["ttl_hint"] == "1s" and payload["privacy"] == {"class": "local_only"}
+    time.sleep(1.1)
+    assert cli("pak", "import", pak)[0] == 0 and cli("pak", "inspect", pak)[0] == 0
+    for ref in (pak, payload["pak_id"]):
+        code, _, err = cli("pak", "export", ref, "-o", out)
+        assert code == 1 and "this Pak ended on" in err and not out.exists()
+    assert cli("pak", "create", source, "-o", pak, "--ttl", "1d")[0] == 0
+    assert cli("pak", "export", pak, "-o", out)[0] == 0
+
+
+def test_a_vault_pak_follows_the_same_rule(cli, tmp_path, monkeypatch):
+    from tokenpak.cli.commands import pak as command
+
+    class Vault:
+        def to_dict(self):
+            return days_ago(8, ttl_hint="7d")
+
+    monkeypatch.setattr(command, "_resolve_vault_pak", lambda ref: Vault())
+    assert "this Pak ended on" in cli("pak", "export", "vault:x", "-o", tmp_path / "out")[2]
+    assert not (tmp_path / "out").exists()

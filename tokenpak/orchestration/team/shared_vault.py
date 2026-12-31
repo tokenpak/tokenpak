@@ -85,12 +85,19 @@ class SharedVault:
 
     def push_block(self, block: SharedVaultBlock) -> None:
         """Add or update a block in the shared vault."""
-        with self._lock:
-            self._blocks[block.block_id] = block
-            self._persist()
+        self.push_blocks([block])
 
     def push_blocks(self, blocks: List[SharedVaultBlock]) -> int:
-        """Bulk push; returns count of blocks stored."""
+        """Bulk push; returns count of blocks stored.
+
+        Raises ``ValueError`` and stores nothing if one holds a credential that the scan
+        mode refuses.
+        """
+        from tokenpak.security.retention_policy import _checked_for_others
+
+        checked, replaced = _checked_for_others(*(b.to_dict() for b in blocks), what="block")
+        if replaced:
+            blocks = [SharedVaultBlock.from_dict(block) for block in checked]
         with self._lock:
             for block in blocks:
                 self._blocks[block.block_id] = block

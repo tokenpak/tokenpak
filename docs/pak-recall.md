@@ -57,7 +57,7 @@ PakRecall status
 |---|---|---|
 | `tokenpak pak create <dir> -o <pak>` | ✅ always | Package a directory into a plain JSON Pak; refuses keys unless `--allow-secrets`; encrypted archives + capture pipeline are Pro |
 | `tokenpak pak inspect <pak-id-or-file>` | Vault & file: ✅, others: ❌ | `--json` for machine output |
-| `tokenpak pak export <pak-id> -o <dir>` | Vault & file: ✅, others: ❌ | Vault Paks export to `pak.json`; refuses keys unless `--allow-secrets` |
+| `tokenpak pak export <pak-id> -o <dir>` | Vault & file: ✅, others: ❌ | Vault Paks export to `pak.json`; refuses keys unless `--allow-secrets`, and a Pak [that has ended](#the-end-of-a-pak) |
 | `tokenpak pak import <pak-file>` | ✅ always | Copies a Pak file into the local store with checksum verification |
 | `tokenpak pak migrate <pak-file>` | ✅ always | Upgrades a legacy Pak file to the canonical schema (checksum re-stamped, `pak_id` preserved) |
 | `tokenpak pak plan [preview\|explain\|report]` | ✅ always (read-only) | Dry-run preview, single-Pak metadata explanation, and recall-store summary over `recall.db` |
@@ -98,6 +98,18 @@ A name or a text that only starts like a key, such as `en-SG.validation-messages
 - The check knows fixed key formats. It can miss an unusual key: an AWS secret key without a digit, for example, gives only a warning. It can also refuse a file name that looks exactly like a key; `--allow-secrets` is the way out.
 - Telephone numbers and mail addresses do not count. Compressed and encrypted files are not opened.
 - `TOKENPAK_DLP_MODE` and `TOKENPAK_DLP_ENABLED` do not switch this check off. With an unknown scanner mode, both commands and those that make a handoff (`reroute pack`, `reroute check --pack` and `reroute transfer`, except `--cancel`, `--decline` and the list) are refused.
+
+### The end of a Pak
+
+`pak create --ttl 7d` sets an end: a number with `s`, `h`, `d` or `w` (seconds, hours, days or weeks). After it, `pak export` writes nothing and says when the Pak ended:
+
+```
+✗ tokenpak pak export — this Pak ended on 2026-12-08 10:00 UTC (--ttl 7d). Nothing was written.
+```
+
+- Another text, such as `6m` or `until the release`, is only a note and sets no end. A Pak without `--ttl` has no end.
+- The end is no protection: the Pak file stays, and each program can read it. `pak inspect` and `pak import` still accept it. `--allow-secrets` does not lift the end.
+- Each Pak has the class `local_only` in `privacy.class`. TokenPak does not send a Pak anywhere, but the class does not stop `pak export` or a copy of the file. `pak export` refuses a class that it does not know.
 
 ### Pak ID format
 

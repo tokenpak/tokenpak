@@ -99,8 +99,11 @@ class TemplateStore:
         role_required: str = ROLE_MEMBER,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Template:
-        """Create a new template (admin only)."""
+        """Create a new template (admin only). ``ValueError`` if it holds a credential."""
+        from tokenpak.security.retention_policy import _checked_for_others
+
         self._require_admin(actor_role)
+        _checked_for_others(labels=[name, content, description, tags, metadata], what="template")
         with self._lock:
             if name in self._templates:
                 raise ValueError(f"Template {name!r} already exists. Use update() to modify.")
@@ -125,8 +128,11 @@ class TemplateStore:
         tags: Optional[List[str]] = None,
         actor_role: str = ROLE_ADMIN,
     ) -> Template:
-        """Update an existing template (admin only)."""
+        """Update an existing template (admin only). ``ValueError`` if it holds a credential."""
+        from tokenpak.security.retention_policy import _checked_for_others
+
         self._require_admin(actor_role)
+        _checked_for_others(labels=[content, description, tags], what="template")
         with self._lock:
             if name not in self._templates:
                 raise KeyError(f"Template {name!r} not found.")

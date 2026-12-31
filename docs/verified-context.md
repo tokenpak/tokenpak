@@ -176,6 +176,8 @@ tokenpak context view builds.csv --store local.sqlite --scope scope.json --ttl 3
 tokenpak context recall --store local.sqlite --scope scope.json --ref "$REFERENCE" --contract query.json
 ```
 
+A source with a complete provider key is not stored: the answer is `blocked` with the reason `credential_check`. Without `--store` you can still view it. `TOKENPAK_DLP_MODE=warn` switches the check off.
+
 Use the returned `ctx://` reference. Other selectors are `--lines 5:8`, `--match "literal"` and `--pointer /3/version` for nested JSON. Line matching returns complete matching lines. Use a pointer for a single large JSON line. Exactly one selector is required. Oversized results are rejected, with a default limit of 16,384 UTF-8 bytes and maximum of 65,536. The maximum lifetime is 24 hours. Expiry prevents resolution at once. The next write to the store erases the text and the summary of expired artifacts, a few in each call. A withdrawal erases them immediately. If another process reads the store at that moment, they go when the last reader has ended and TokenPak uses the store again. Names, times and the audit stay. The local store is plaintext. Scope labels do not authenticate the operator. Protect the database and its sidecars with local file permissions. Never use an input file as the database.
 
 ## Verify a local TPK handoff

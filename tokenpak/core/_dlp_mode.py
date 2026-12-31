@@ -22,6 +22,10 @@ class InvalidDLPModeError(ValueError):
     """Raised when an unknown or malformed DLP scanner mode is configured."""
 
 
+class _CredentialRefused(ValueError):
+    """A text that is not stored or sent. The message names the rule, never the secret."""
+
+
 def normalize_dlp_mode(raw: object, *, source: str = "TOKENPAK_DLP_MODE") -> str:
     """Validate and normalize a DLP scanner mode fail-closed.
 
