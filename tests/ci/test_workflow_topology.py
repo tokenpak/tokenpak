@@ -232,6 +232,28 @@ BUILD_CHECK_MESSAGE = (
     "run `npm run build` in `sdk/` and commit `sdk/dist`."
 )
 CHANGES_HEADER = "Files that differ from a fresh build:"
+# Only the runtime packages, on the oldest Node that sdk/package.json names.
+SDK_SMOKE_RUN = """\
+node -e '
+  const assert = require("assert");
+  const sdk = require("./dist/index.js");
+  assert.equal(process.version, "v18.0.0");
+  assert(!require("fs").existsSync("node_modules/jest"));
+  const server = require("http").createServer((request, response) => {
+    response.setHeader("Connection", "close");
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ path: request.url }));
+  });
+  server.listen(0, "127.0.0.1", async () => {
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    for (const Client of [sdk.TokenPakControlClient, sdk.TokenPakHttpClient]) {
+      assert.equal((await new Client({ baseUrl }).health()).path, "/health");
+    }
+    server.close();
+    console.log("Both clients answered on", process.version);
+  });
+'
+"""
 NOT_FILES_HEADER = "Committed entries in sdk/dist that are not plain files (mode 100644):"
 EMPTY_DIST = "(sdk/dist has no committed files)"
 BUILD_CHECK_RUN = r"""# The whole repository, so build output that tsconfig sends outside dist
@@ -343,19 +365,20 @@ def _assert_pr_audit_topology(workflow: dict) -> None:
             {"name": "Run SDK tests", "run": "npm test -- --runInBand"},
             {"name": "Audit production and development dependencies", "run": AUDIT_COMMAND},
             {
-                "name": "Install SDK runtime dependencies",
-                "if": COMMITTED_BUILD_CONDITION,
-                "run": "npm ci --omit=dev --ignore-scripts --no-audit --no-fund",
-            },
-            {
                 "name": "Use minimum Node",
                 "uses": floor_node,
                 "with": {"node-version": "18.0.0", "package-manager-cache": "false"},
             },
             {
-                "name": "Load the built SDK on minimum Node",
+                "name": "Install SDK runtime dependencies on minimum Node",
                 "if": COMMITTED_BUILD_CONDITION,
-                "run": "node -e \"require('./dist/index.js')\"",
+                "run": "npx --yes npm@9.9.4 ci --omit=dev --ignore-scripts --no-audit --no-fund",
+            },
+            {
+                "name": "Use the built SDK on minimum Node",
+                "if": COMMITTED_BUILD_CONDITION,
+                "timeout-minutes": "5",
+                "run": SDK_SMOKE_RUN,
             },
             {
                 "name": "Verify package tooling on minimum Node",
@@ -988,8 +1011,9 @@ def test_pr_audit_requires_expected_sha_pinned_actions(
     [
         ("Use minimum Node", "with", {"node-version": "22"}),
         ("Use minimum Node", "continue-on-error", "true"),
-        ("Load the built SDK on minimum Node", "if", "false"),
-        ("Install SDK runtime dependencies", "run", "npm ci"),
+        ("Use the built SDK on minimum Node", "if", "false"),
+        ("Use the built SDK on minimum Node", "run", "node -e \"require('./dist/index.js')\""),
+        ("Install SDK runtime dependencies on minimum Node", "run", "npm ci"),
         ("Verify package tooling on minimum Node", "run", "npm ci || true"),
         ("Verify package tooling on minimum Node", "env", {"NODE_OPTIONS": "unexpected"}),
     ],
@@ -1000,6 +1024,19 @@ def test_pr_checks_minimum_node(step, key, value):
     steps[_step_index(steps, step)][key] = value
     with pytest.raises(AssertionError, match="audit job context changed"):
         _assert_pr_audit_topology(workflow)
+
+
+def test_minimum_node_matches_the_sdk_manifest() -> None:
+    package = json.loads((ROOT / "sdk/package.json").read_bytes())
+    steps = _workflow()["jobs"]["javascript_sdk"]["steps"]
+    floor = steps[_step_index(steps, "Use minimum Node")]["with"]["node-version"]
+    assert package["engines"] == {"node": f">={floor}"}
+    names = [step.get("name") for step in steps]
+    # A step before the switch would use the Node of the build tools.
+    assert names.index("Run SDK tests") < names.index("Use minimum Node")
+    assert names.index("Use minimum Node") < names.index(
+        "Install SDK runtime dependencies on minimum Node"
+    )
 
 
 def test_pr_audit_accepts_action_sha_updates() -> None:

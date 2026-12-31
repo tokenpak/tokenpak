@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 
@@ -32,7 +33,8 @@ def test_only_distributed_python_is_measured(monkeypatch):
     assert gates.changed_lines(RANGE[0]) == {NAME: {1, 4, 5}}
 
 
-def test_coverage_requires_every_measured_change(tmp_path):
+def test_coverage_requires_every_measured_change(monkeypatch, tmp_path):
+    monkeypatch.setattr(gates, "git", lambda *_: b"run()\n" * 9)
     report = tmp_path / "report.json"
     data = {
         "executed_lines": [2, 4],
@@ -62,6 +64,165 @@ def test_coverage_requires_every_measured_change(tmp_path):
     write()
     with pytest.raises(ValueError):
         gates.check_coverage({NAME: {2}}, report)
+
+
+STANDARD = "from typing import TYPE_CHECKING\n"
+GUARDED = STANDARD + "if TYPE_CHECKING:\n    from a import B\n"
+
+
+@pytest.mark.parametrize(
+    "source,expected",
+    [
+        pytest.param(GUARDED, {2, 3}, id="name"),
+        pytest.param(
+            "import typing\nif typing.TYPE_CHECKING:\n    import a\n    import b\n",
+            {2, 3, 4},
+            id="attribute",
+        ),
+        pytest.param(STANDARD + "if TYPE_CHECKING: import a\n", {2}, id="one-line"),
+        pytest.param(
+            STANDARD + "def f():\n    if TYPE_CHECKING:  # Hints only\n        import a\n",
+            {3, 4},
+            id="inside-a-function",
+        ),
+        pytest.param(
+            STANDARD + "if TYPE_CHECKING:\n    from a import (\n        B,\n    )\n\n"
+            "    Alias = dict[str, B]\n    name: str\n\n    class C:\n        size: int\n\n"
+            "        def f(self) -> int: ...\nrun()\n",
+            set(range(2, 14)),
+            id="type-declarations",
+        ),
+        pytest.param(GUARDED + "else:\n    B = None\n", {2, 3}, id="else"),
+        pytest.param(GUARDED + "elif ready:\n    import a\n", {2, 3}, id="elif-after"),
+        pytest.param(
+            STANDARD + "if ready:\n    pass\nelif TYPE_CHECKING:\n    import a\n",
+            set(),
+            id="elif",
+        ),
+        pytest.param(
+            STANDARD + "if not TYPE_CHECKING:\n    import a\nelse:\n    import b\n",
+            set(),
+            id="inverted",
+        ),
+        pytest.param(STANDARD + "if TYPE_CHECKING or ready:\n    import a\n", set(), id="or"),
+        pytest.param(
+            GUARDED.replace("CHECKING:", "CHECKING:  # pragma: no cover"), set(), id="pragma"
+        ),
+        pytest.param(
+            GUARDED.replace("B\n", "B  # pragma: no cover\n"), set(), id="pragma-in-the-block"
+        ),
+        pytest.param(
+            STANDARD + "def f():  # pragma: no cover\n    return 1\n", set(), id="pragma-only"
+        ),
+        pytest.param(GUARDED + "    run()\n", set(), id="call"),
+        pytest.param(GUARDED + "    value = run()\n", set(), id="assigned-call"),
+        pytest.param(GUARDED + "    value: int = 1\n", set(), id="annotated-value"),
+        pytest.param(
+            GUARDED + "    def f():\n        return 1\n", set(), id="function-with-a-body"
+        ),
+        pytest.param(GUARDED + "    class C:\n        size = f()\n", set(), id="class-with-a-call"),
+        pytest.param(GUARDED + "    @run\n    def f(): ...\n", set(), id="decorator"),
+        pytest.param(GUARDED + "    @run\n    class C: ...\n", set(), id="class-decorator"),
+        pytest.param(GUARDED + "    def f(a=run()): ...\n", set(), id="default-value"),
+        pytest.param(GUARDED + "    class C(run()): ...\n", set(), id="base-class"),
+        pytest.param(GUARDED + "    class C(metaclass=run()): ...\n", set(), id="class-keyword"),
+        pytest.param(GUARDED + "    name: run()\n", set(), id="annotation"),
+        pytest.param(
+            GUARDED + "    class C:\n        @run\n        def f(self): ...\n", set(), id="method"
+        ),
+        pytest.param("if TYPE_CHECKING:\n    import a\n", set(), id="unknown-name"),
+        pytest.param("TYPE_CHECKING = True\n" + GUARDED, set(), id="new-value"),
+        pytest.param(GUARDED + "def f(TYPE_CHECKING): pass\n", set(), id="argument"),
+        pytest.param(
+            GUARDED.replace("from typing", "from .typing"), set(), id="another-typing-module"
+        ),
+        pytest.param(
+            GUARDED.replace("import TYPE_CHECKING", "import Any as TYPE_CHECKING"),
+            set(),
+            id="another-constant",
+        ),
+        pytest.param("from settings import *\n" + GUARDED, set(), id="star-import"),
+        pytest.param(
+            "import typing\ntyping.TYPE_CHECKING = True\nif typing.TYPE_CHECKING:\n    import a\n",
+            set(),
+            id="new-attribute-value",
+        ),
+        pytest.param(
+            "import settings as typing\nif typing.TYPE_CHECKING:\n    import a\n",
+            set(),
+            id="another-module-alias",
+        ),
+        pytest.param(
+            "from settings import typing\nif typing.TYPE_CHECKING:\n    import a\n",
+            set(),
+            id="another-module-name",
+        ),
+        pytest.param(
+            "import typing\nif typing.TYPING:\n    import a\n", set(), id="another-attribute"
+        ),
+    ],
+)
+def test_only_a_proven_type_checking_block_needs_no_run(source, expected):
+    assert gates.type_checking_lines(source.encode()) == expected
+    assert gates.type_checking_lines(source.replace("\n", "\r\n").encode()) == expected
+
+
+@pytest.mark.parametrize(
+    "tail,line",
+    [
+        ("else:\n    B = None  # pragma: no cover\n", 6),
+        ("if not TYPE_CHECKING:  # pragma: no cover\n    import json\n", 5),
+        ("if len(STATE) > 1:\n    pass\nelif TYPE_CHECKING:\n    import json\n", 8),
+        ("def f():  # pragma: no cover\n    return 1\n", 6),
+        ("if STATE:\n    STATE.clear()\n", 6),
+    ],
+    ids=["else", "inverted", "elif", "pragma", "missing"],
+)
+def test_a_real_report_exempts_the_block_and_nothing_else(monkeypatch, tmp_path, tail, line):
+    # Use the coverage tool itself. Its own exclusions are what the gate must judge.
+    pytest.importorskip("coverage")
+    source = STANDARD + "STATE = []\nif TYPE_CHECKING:\n    from a import B\n"
+    if tail.startswith("else"):
+        source = source.replace("STATE = []\n", "") + tail
+        line -= 1
+    else:
+        source += tail
+    module = tmp_path / NAME
+    module.parent.mkdir()
+    module.write_bytes(source.encode())
+    report = tmp_path / "report.json"
+    # A separate process keeps an active coverage run of this suite intact.
+    for command in (["run", f"--include={NAME}", NAME], ["json", "-o", str(report)]):
+        subprocess.run(
+            [sys.executable, "-m", "coverage", command[0], f"--rcfile={os.devnull}", *command[1:]],
+            cwd=tmp_path,
+            env={k: v for k, v in os.environ.items() if not k.startswith(("COV", "PYTEST"))},
+            check=True,
+            capture_output=True,
+            timeout=25,
+        )
+
+    def blob(*args):
+        assert args == ("cat-file", "blob", f"HEAD:{NAME}")
+        return source.encode()
+
+    monkeypatch.setattr(gates, "git", blob)
+    block = source.splitlines().index("if TYPE_CHECKING:") + 1
+    assert gates.check_coverage({NAME: {block, block + 1}}, report)
+    assert not gates.check_coverage({NAME: {line}}, report)
+
+
+def test_line_ends_that_git_does_not_count_hold_the_gate(monkeypatch, tmp_path):
+    # Git sees one line here, but Python sees three.
+    data = {"executed_lines": [1], "missing_lines": [2, 3], "excluded_lines": []}
+    data["summary"] = {"num_statements": 3}
+    report = tmp_path / "report.json"
+    report.write_text(json.dumps({"files": {NAME: data}}))
+    monkeypatch.setattr(gates, "git", lambda *_: b"first()\rsecond()\rthird()\n")
+    with pytest.raises(ValueError, match="count"):
+        gates.check_coverage({NAME: {1}}, report)
+    monkeypatch.setattr(gates, "git", lambda *_: b"first()\r\nsecond()\r\nthird()\r\n")
+    assert gates.check_coverage({NAME: {1}}, report)
 
 
 def test_line_shifts_are_fine_but_an_error_on_a_changed_line_is_blocking():

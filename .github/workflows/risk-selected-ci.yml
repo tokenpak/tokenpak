@@ -710,19 +710,41 @@ jobs:
         run: npm test -- --runInBand
       - name: Audit production and development dependencies
         run: npm audit --include=dev --audit-level=high
-      # Keep the SDK build tools on the CI runtime. Test what a consumer
-      # actually loads at the declared minimum, without any dev dependencies.
-      - name: Install SDK runtime dependencies
-        if: ${{ matrix.package-directory == 'sdk' }}
-        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+      # The SDK build and test tools need a later Node than the SDK itself, so
+      # they run above. Below, install and use only what a consumer gets.
       - name: Use minimum Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "18.0.0"
           package-manager-cache: false
-      - name: Load the built SDK on minimum Node
+      - name: Install SDK runtime dependencies on minimum Node
         if: ${{ matrix.package-directory == 'sdk' }}
-        run: node -e "require('./dist/index.js')"
+        # npm 8.6.0 from Node 18.0.0 cannot read the overrides in this lockfile.
+        # npm 9 is the last major version that runs on Node 18.0.0.
+        run: npx --yes npm@9.9.4 ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Use the built SDK on minimum Node
+        if: ${{ matrix.package-directory == 'sdk' }}
+        timeout-minutes: 5
+        run: |
+          node -e '
+            const assert = require("assert");
+            const sdk = require("./dist/index.js");
+            assert.equal(process.version, "v18.0.0");
+            assert(!require("fs").existsSync("node_modules/jest"));
+            const server = require("http").createServer((request, response) => {
+              response.setHeader("Connection", "close");
+              response.setHeader("Content-Type", "application/json");
+              response.end(JSON.stringify({ path: request.url }));
+            });
+            server.listen(0, "127.0.0.1", async () => {
+              const baseUrl = `http://127.0.0.1:${server.address().port}`;
+              for (const Client of [sdk.TokenPakControlClient, sdk.TokenPakHttpClient]) {
+                assert.equal((await new Client({ baseUrl }).health()).path, "/health");
+              }
+              server.close();
+              console.log("Both clients answered on", process.version);
+            });
+          '
       - name: Verify package tooling on minimum Node
         if: ${{ matrix.package-directory == 'packages/tokenpak-js' }}
         run: |

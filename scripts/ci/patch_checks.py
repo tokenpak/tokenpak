@@ -6,6 +6,7 @@ merge. The historical error list is computed on demand, never checked in.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+PRAGMA = re.compile(rb"pragma[:\s]?\s*no\s*cover", re.I)
 HUNK = re.compile(rb"^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@", re.M)
 Changes = dict[str, set[int]]
 Error = tuple[str, int, str, str]
@@ -60,6 +62,86 @@ def location(name: str, line: int) -> str:
     return f"{name}:{line}"
 
 
+def type_only(statement: ast.stmt) -> bool:
+    """Whether a statement only declares something for the type checker."""
+    # A decorator, default value, base class or annotation can run code as well.
+    if getattr(statement, "decorator_list", None) or any(
+        isinstance(node, ast.Call) for node in ast.walk(statement)
+    ):
+        return False
+    match statement:
+        case ast.Import() | ast.ImportFrom() | ast.Pass() | ast.AnnAssign(value=None):
+            return True
+        case ast.Expr(value=ast.Constant()):
+            return True
+        case ast.Assign(targets=[ast.Name()]):  # A type alias
+            return True
+        case ast.FunctionDef() | ast.AsyncFunctionDef():
+            return all(isinstance(s, (ast.Expr, ast.Pass)) and type_only(s) for s in statement.body)
+        case ast.ClassDef():
+            return all(type_only(s) for s in statement.body)
+    return False
+
+
+def constant_guards(nodes: list[ast.AST]) -> set[str]:
+    """Guard names that this module takes from typing and from nowhere else."""
+    standard = {("", "typing"): "typing", ("typing", "TYPE_CHECKING"): "TYPE_CHECKING"}
+    taken: set[str] = set()
+    other: set[str | None] = set()
+    for node in nodes:
+        match node:
+            case ast.Import() | ast.ImportFrom():
+                origin = ""
+                if isinstance(node, ast.ImportFrom):
+                    origin = "." * node.level + (node.module or "")
+                for item in node.names:
+                    local = item.asname or item.name.split(".")[0]
+                    known = standard.get((origin, item.name)) == local
+                    (taken if known else other).add(local)
+            case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
+                other.add(name)
+            case ast.Attribute(attr=name, ctx=ast.Store() | ast.Del()):
+                other.add(name)
+            case ast.alias() | ast.keyword():
+                pass
+            case _:  # Functions, classes, arguments, handlers and match patterns
+                other.update(getattr(node, field, None) for field in ("name", "arg", "rest"))
+    # A star import or a new value for the constant leaves nothing proven.
+    return set() if other & {"*", "TYPE_CHECKING"} else taken - other
+
+
+def type_checking_lines(source: bytes) -> set[int]:
+    """Lines of the `if TYPE_CHECKING:` blocks that can never run.
+
+    Coverage leaves these blocks out by their text alone. Accept one only when
+    the syntax tree proves that the constant is the one from typing and that
+    the block holds only imports and type declarations. An else or elif branch,
+    an inverted test and a block with a manual exclusion stay measured.
+    """
+    nodes = list(ast.walk(ast.parse(source)))
+    guards = constant_guards(nodes)
+    text = source.splitlines()
+    result: set[int] = set()
+    for node in nodes:
+        match node:
+            case ast.If(test=ast.Name(id="TYPE_CHECKING" as guard)):
+                pass
+            case ast.If(test=ast.Attribute(value=ast.Name(id="typing" as guard), attr=attr)):
+                if attr != "TYPE_CHECKING":
+                    continue
+            case _:
+                continue
+        lines = range(node.lineno, (node.body[-1].end_lineno or 0) + 1)
+        if (
+            guard in guards
+            and text[node.lineno - 1][node.col_offset :].startswith(b"if")  # Not elif
+            and all(type_only(statement) for statement in node.body)
+            and not any(PRAGMA.search(text[line - 1]) for line in lines)
+        ):
+            result.update(lines)
+    return result
+
+
 def check_coverage(changes: Changes, report: Path) -> bool:
     entries = json.loads(report.read_bytes())["files"]
     if not isinstance(entries, dict):
@@ -72,15 +154,22 @@ def check_coverage(changes: Changes, report: Path) -> bool:
     passed = True
     measured = 0
     for path, lines in changes.items():
-        # Missing files and new exclusions never count as covered.
+        # Missing files and new exclusions never count as covered. The only lines
+        # that need no run are those of a proven type-checking block.
         data = files[path]
         executed = set(data["executed_lines"])
         missing = set(data["missing_lines"])
         excluded = set(data["excluded_lines"])
         if executed & missing or len(executed | missing) != data["summary"]["num_statements"]:
             raise ValueError("Inconsistent report")
+        source = git("cat-file", "blob", f"HEAD:{path}")
+        if b"\r" in source.replace(b"\r\n", b""):
+            raise ValueError("Git and Python count these lines differently")
         measured += len(lines & (executed | missing))
-        for line in sorted(lines & (missing | excluded)):
+        flagged = lines & (missing | excluded)
+        if flagged:
+            flagged -= type_checking_lines(source)
+        for line in sorted(flagged):
             print(f"Uncovered or excluded change at {location(path, line)}")
             passed = False
     print(f"Checked {measured} changed executable statements.")
@@ -151,7 +240,16 @@ def main() -> int:
             git("clone", "--local", "--no-checkout", "--quiet", ".", str(prior))
             git("-C", str(prior), "checkout", "--quiet", "--detach", base)
             return int(not check_types(changes, diagnostics(prior), diagnostics(Path.cwd())))
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    except (
+        LookupError,
+        MemoryError,
+        OSError,
+        RecursionError,
+        SyntaxError,
+        TypeError,
+        ValueError,
+        subprocess.SubprocessError,
+    ):
         print("::error::Cannot verify the merge, type checker or coverage report.", file=sys.stderr)
         return 1
 
