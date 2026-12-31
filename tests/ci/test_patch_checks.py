@@ -18,6 +18,9 @@ EXISTING = (NAME, 2, "return-value", "Incorrect result")
 
 def test_only_distributed_python_is_measured(monkeypatch):
     def diff(*args):
+        if args[0] == "cat-file":
+            assert args == ("cat-file", "blob", f"HEAD:{NAME}")
+            return b"run()\n" * 9
         assert args[0] == "diff" and "--no-renames" in args
         assert args[-3:-1] == ("HEAD", "--")
         if "--name-only" in args:
@@ -31,6 +34,23 @@ def test_only_distributed_python_is_measured(monkeypatch):
 
     monkeypatch.setattr(gates, "git", diff)
     assert gates.changed_lines(RANGE[0]) == {NAME: {1, 4, 5}}
+
+
+@pytest.mark.parametrize(
+    "position,expected",
+    [(0, {}), (1, {}), (2, {NAME: {2}}), (3, {NAME: {3}}), (4, {}), (5, {})],
+    ids=["file-start", "before", "first-line", "inside", "after", "file-end"],
+)
+def test_a_deletion_within_a_statement_changes_it(monkeypatch, position, expected):
+    # Git gives no added line here. The statement on lines 2 to 4 is still a new one.
+    source = b"first()\nsecond(\n    1,\n)\nthird()\n"
+    answers = {"cat-file": source, "diff": b"@@ -9 +%d,0 @@\n-old\n" % position}
+
+    def reply(*args):
+        return NAME.encode() + b"\0" if "--name-only" in args else answers[args[0]]
+
+    monkeypatch.setattr(gates, "git", reply)
+    assert gates.changed_lines(RANGE[0]) == expected
 
 
 def test_coverage_requires_every_measured_change(monkeypatch, tmp_path):
@@ -92,6 +112,8 @@ GUARDED = STANDARD + "if TYPE_CHECKING:\n    from a import B\n"
             set(range(2, 14)),
             id="type-declarations",
         ),
+        pytest.param(GUARDED + '__all__ = ["TYPE_CHECKING"]\n', {2, 3}, id="exported"),
+        pytest.param(GUARDED + '__all__ = ("TYPE_CHECKING",)\n', {2, 3}, id="exported-tuple"),
         pytest.param(GUARDED + "else:\n    B = None\n", {2, 3}, id="else"),
         pytest.param(GUARDED + "elif ready:\n    import a\n", {2, 3}, id="elif-after"),
         pytest.param(
@@ -146,6 +168,18 @@ GUARDED = STANDARD + "if TYPE_CHECKING:\n    from a import B\n"
             "import typing\ntyping.TYPE_CHECKING = True\nif typing.TYPE_CHECKING:\n    import a\n",
             set(),
             id="new-attribute-value",
+        ),
+        pytest.param(
+            GUARDED + "globals().update(TYPE_CHECKING=True)\n", set(), id="new-value-by-keyword"
+        ),
+        pytest.param(
+            GUARDED + 'globals()["TYPE_CHECKING"] = True\n', set(), id="new-value-by-string"
+        ),
+        pytest.param(
+            "import typing\nsetattr(typing, 'TYPE_CHECKING', True)\n"
+            "if typing.TYPE_CHECKING:\n    import a\n",
+            set(),
+            id="new-attribute-value-by-string",
         ),
         pytest.param(
             "import settings as typing\nif typing.TYPE_CHECKING:\n    import a\n",
@@ -243,6 +277,24 @@ def test_a_real_report_exempts_the_block_and_nothing_else(monkeypatch, tmp_path,
 )
 def test_every_line_of_a_statement_counts(monkeypatch, tmp_path, source, line, passes):
     # Coverage names a statement by its first line. A change can be on any other line.
+    pytest.importorskip("coverage")
+    report = measure(monkeypatch, tmp_path, source)
+    assert gates.check_coverage({NAME: {line}}, report) is passes
+
+
+@pytest.mark.parametrize(
+    "source,line,passes",
+    [
+        ("def f(): return 1\n", 1, False),
+        ("def f(\n    a=1,\n): return a\n", 2, False),
+        ("def f(): \\\n    return 1\n", 2, False),
+        ("if len('a') > 1: pass\nelif len('a') > 2: print()\n", 2, False),
+        ("def f(): ...\n", 1, False),
+        ("def f():\n    return 1\n\n\nf()\n", 1, True),
+    ],
+    ids=["def", "signature", "backslash", "elif", "ellipsis", "own-line"],
+)
+def test_a_body_on_the_line_of_its_header_is_unproven(monkeypatch, tmp_path, source, line, passes):
     pytest.importorskip("coverage")
     report = measure(monkeypatch, tmp_path, source)
     assert gates.check_coverage({NAME: {line}}, report) is passes

@@ -41,6 +41,7 @@ def parents() -> tuple[str, str]:
 
 
 def changed_lines(base: str) -> Changes:
+    """Added and replaced lines, and the line above a deletion within a statement."""
     diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color")
     files = git(*diff, "--name-only", "-z", "--diff-filter=ACMT", base, "HEAD", "--", "tokenpak")
     result: Changes = {}
@@ -50,8 +51,11 @@ def changed_lines(base: str) -> Changes:
             continue
         patch = git(*diff, "--text", "--unified=0", base, "HEAD", "--", name)
         lines: set[int] = set()
-        for first, count in HUNK.findall(patch):
-            lines.update(range(int(first), int(first) + int(count or b"1")))
+        first = first_lines(git("cat-file", "blob", f"HEAD:{name}"))
+        for start, count in ((int(a), int(b or b"1")) for a, b in HUNK.findall(patch)):
+            lines.update(range(start, start + count))
+            if not count and start in first and first[start] == first.get(start + 1):
+                lines.add(start)
         if lines:
             result[name] = lines
     return result
@@ -84,6 +88,24 @@ def first_lines(source: bytes) -> dict[int, int]:
     return result
 
 
+def shared_lines(source: bytes, first: dict[int, int]) -> set[int]:
+    """Lines with a statement after a header or after another statement.
+
+    Coverage reports one result for the line, so it cannot show that this
+    statement ran. An ellipsis does nothing and needs no result of its own.
+    """
+    text = source.splitlines()
+    result: set[int] = set()
+    for node in ast.walk(ast.parse(source)):
+        match node:
+            case ast.Expr(value=ast.Constant(value=value)) if value is ...:
+                continue
+            case ast.stmt(lineno=line, col_offset=column):
+                if first[line] != line or text[line - 1][:column].strip():
+                    result.add(first[line])
+    return result
+
+
 def type_only(statement: ast.stmt) -> bool:
     """Whether a statement only declares something for the type checker."""
     # A decorator, default value, base class or annotation can run code as well.
@@ -110,8 +132,14 @@ def constant_guards(nodes: list[ast.AST]) -> set[str]:
     standard = {("", "typing"): "typing", ("typing", "TYPE_CHECKING"): "TYPE_CHECKING"}
     taken: set[str] = set()
     other: set[str | None] = set()
-    for node in nodes:
+    exported: list[ast.expr] = []
+    for node in nodes:  # A parent always comes before its children
         match node:
+            case ast.Assign(
+                targets=[ast.Name(id="__all__")],
+                value=ast.List(elts=names) | ast.Tuple(elts=names),
+            ):
+                exported = names
             case ast.Import() | ast.ImportFrom():
                 origin = ""
                 if isinstance(node, ast.ImportFrom):
@@ -124,6 +152,9 @@ def constant_guards(nodes: list[ast.AST]) -> set[str]:
                 other.add(name)
             case ast.Attribute(attr=name, ctx=ast.Store() | ast.Del()):
                 other.add(name)
+            case ast.Constant(value="TYPE_CHECKING") | ast.keyword(arg="TYPE_CHECKING"):
+                if node not in exported:  # For example setattr() or globals().update()
+                    other.add("TYPE_CHECKING")
             case ast.alias() | ast.keyword():
                 pass
             case _:  # Functions, classes, arguments, handlers and match patterns
@@ -190,7 +221,7 @@ def check_coverage(changes: Changes, report: Path) -> bool:
         first = first_lines(source)
         lines = lines | {first.get(line, line) for line in lines}
         measured += len(lines & (executed | missing))
-        flagged = lines & (missing | excluded)
+        flagged = lines & (missing | excluded | shared_lines(source, first))
         if flagged:
             flagged -= type_checking_lines(source)
         for line in sorted(flagged):
