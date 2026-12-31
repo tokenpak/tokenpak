@@ -657,6 +657,18 @@ def test_the_audit_with_a_negative_zero(store: ContextStore) -> None:
     assert store.verify_audit_chain()
 
 
+def test_a_grant_that_lost_its_manifest_ends_only_for_its_writer(store: ContextStore) -> None:
+    digest = store.put(b"body", writer="A", recipients=["r"], grant_id="g1").sha256
+    sql(store, "DELETE FROM ctx_manifests")  # A damaged store. The grant still has its writer.
+    ended = "SELECT revoked_at FROM ctx_scoped_grants WHERE revoked_at IS NOT NULL"
+    for digests in (None, [digest]):
+        with pytest.raises(HandoffCodecError, match="does not own the grant") as refused:
+            store.revoke_grant("g1", writer="B", digests=digests, now=NOW)
+        assert refused.value.code == "revoke_not_writer" and sql(store, ended) == []
+    assert store.revoke_grant("g1", writer="A", digests=[digest], now=NOW) == 1
+    assert sql(store, ended) == [(NOW,)]
+
+
 def test_a_folder_that_is_a_file(tmp_path: Path) -> None:
     (tmp_path / "file").write_text("")
     assert code(ContextStore, tmp_path / "file" / "ctx.db") == "store_unavailable"

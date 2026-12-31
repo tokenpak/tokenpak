@@ -21,12 +21,9 @@ import os
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 from tokenpak.status.binding import ENV, valid_session
-
-if TYPE_CHECKING:
-    from tokenpak.companion.codex.usage import SessionUsage
 
 __all__: list[str] = []
 
@@ -194,7 +191,19 @@ def _is_removed(path: Path) -> bool:
     return True
 
 
-def turn_ended(payload: Mapping[str, Any], usage: SessionUsage | None) -> None:
+class _Usage(Protocol):
+    """What this module reads of ``usage.SessionUsage``. An import of it would be a circle."""
+
+    @property
+    def session_id(self) -> str:
+        """The session that the usage belongs to."""
+
+    @property
+    def context(self) -> dict[str, Any] | None:
+        """How full Codex says the window is, or None if that is not certain."""
+
+
+def turn_ended(payload: Mapping[str, Any], usage: _Usage | None) -> None:
     """Note the turn that ended in this launch.
 
     Only its answer counts at the next prompt. So the profile and the route are those of
@@ -208,7 +217,7 @@ def turn_ended(payload: Mapping[str, Any], usage: SessionUsage | None) -> None:
             replace_text(path, json.dumps({"file": path.name, "turn": turn}), wait=0.2)
 
 
-def message(payload: Mapping[str, Any], usage: SessionUsage | None) -> str:
+def message(payload: Mapping[str, Any], usage: _Usage | None) -> str:
     """The text for the user before the next request, or an empty text."""
     path, seen = _path(payload, usage), usage.context if usage else None
     if path is None or not seen:
@@ -237,7 +246,7 @@ def message(payload: Mapping[str, Any], usage: SessionUsage | None) -> str:
     )
 
 
-def _path(payload: Mapping[str, Any], usage: SessionUsage | None) -> Path | None:
+def _path(payload: Mapping[str, Any], usage: _Usage | None) -> Path | None:
     """The note of this session in the folder of this launch.
 
     The hooks of a subagent name the main session, but the file has its own.

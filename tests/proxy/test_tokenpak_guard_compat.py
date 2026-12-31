@@ -145,6 +145,9 @@ def test_all_submodules_have_matching_shims_and_pro_symbols():
     sg_files = sorted(p.name for p in (repo_root / "tokenpak/proxy/spend_guard").glob("*.py"))
     assert sg_files == tg_files
     assert {"_gemini.py", "_sqlite.py", "provider_answer.py"}.issubset(tg_files)
+    for name in (file.removesuffix(".py") for file in tg_files if file != "__init__.py"):
+        old = importlib.import_module(f"tokenpak.proxy.spend_guard.{name}")
+        assert old is importlib.import_module(f"tokenpak.proxy.tokenpak_guard.{name}"), name
 
     # Verify Pro-consumed internals resolve identically via legacy and canonical paths
     sg_ss = importlib.import_module("tokenpak.proxy.spend_guard.session_state")

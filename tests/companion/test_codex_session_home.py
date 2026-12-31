@@ -788,6 +788,32 @@ def _uninstall(paths: sh.SessionPaths, monkeypatch: pytest.MonkeyPatch) -> int |
     return uninstall._run_selected(paths=paths, remove_global_skills=False)
 
 
+def test_an_older_folder_that_nobody_can_look_into_keeps_the_global_skills(
+    homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It can have a private home that still uses them."""
+    old, denied = tmp_path / "old", tmp_path / "old" / "companion" / "codex"
+    denied.parent.mkdir(parents=True)
+    for folder in (old, denied.parent):
+        folder.chmod(0o700)
+    monkeypatch.setattr(uninstall._paths, "read_candidates", lambda: [old])
+    monkeypatch.setattr(sh, "_tokenpak_home", lambda: homes[1])
+    paths = sh.select_paths("shared", workspace_dir=tmp_path, source_home=homes[0])
+    assert uninstall._global_skill_removal_is_safe(paths)[0]
+    lstat = Path.lstat
+
+    def refused(path: Path) -> os.stat_result:
+        if path == denied:
+            raise PermissionError(errno.EACCES, "denied")
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", refused)
+    assert uninstall._global_skill_removal_is_safe(paths) == (
+        False,
+        f"cannot safely inspect managed homes at {denied}",
+    )
+
+
 @pytest.mark.parametrize("absent", [True, False])
 def test_uninstall_after_a_kill_without_procfs(
     leftover, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], absent: bool

@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from tokenpak.proxy.adapters.anthropic_adapter import AnthropicAdapter
 from tokenpak.proxy.prompt_builder import (
     apply_deterministic_cache_breakpoints,
@@ -76,3 +78,23 @@ def test_breakpoint_telemetry_exposed():
     assert "skipped" in bp
     assert "system_last" in bp["applied"]
     assert "tools_last" in bp["applied"]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"system": " "},
+        {"system": [{"type": "other"}]},
+        {"system": [{"type": "text", "text": "Today is Monday."}]},
+        {"system": " ", "tools": ["not an object"]},
+        {"system": " ", "messages": ["not an object"]},
+    ],
+    ids=["blank", "no text", "changes each day", "tool", "message"],
+)
+def test_a_request_without_a_place_for_a_marker_stays_as_it_is(fields):
+    body = json.dumps({"model": "claude-sonnet-4-6", **fields}).encode()
+    before = get_stats().summary()["breakpoint_activity"]
+    assert apply_deterministic_cache_breakpoints(body) == body
+    after = get_stats().summary()["breakpoint_activity"]
+    assert after["applied"] == before["applied"]
+    assert after["skipped"] == {name: count + 1 for name, count in before["skipped"].items()}

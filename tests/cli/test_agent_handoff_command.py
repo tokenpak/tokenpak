@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 
 import pytest
 
@@ -44,6 +45,16 @@ def test_each_option_of_create_is_stored_and_shown(run, tmp_path) -> None:
     assert made.expires_at - made.created_at == pytest.approx(2 * 3600)
     for words in (("show", made.id), ("receive", made.id), ("apply", made.id)):
         assert "Next:    Write the summary" in run(*words)
+
+
+def test_receive_names_each_missing_reference(run, tmp_path) -> None:
+    (tmp_path / "here.md").write_text("x", encoding="utf-8")
+    names = [word for name in ("here", "gone", "lost") for word in ("--ref", f"file:{name}.md")]
+    run("create", "--from", "planner", "--to", "writer", *names)
+    (made,) = handoff.HandoffManager().list_handoffs()
+    first = run("receive", made.id).split("Handoff:")[0]
+    assert "2 missing ref(s)" in first
+    assert re.findall(r"\[file\] (\w+)\.md", first) == ["gone", "lost"]
 
 
 def test_create_works_without_the_optional_texts(run) -> None:

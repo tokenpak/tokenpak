@@ -332,13 +332,10 @@ def apply_deterministic_cache_breakpoints(
         idx = len(tools_out) - 1
         last_tool = tools_out[idx]
         if isinstance(last_tool, dict):
-            if last_tool.get("cache_control") != cc:
-                tools_out[idx] = dict(last_tool, cache_control=cc)
-                data["tools"] = tools_out
-                changed = True
-                marks.append(("tools_last", True))
-            else:
-                marks.append(("tools_last", False))
+            tools_out[idx] = dict(last_tool, cache_control=cc)
+            data["tools"] = tools_out
+            changed = True
+            marks.append(("tools_last", True))
         else:
             marks.append(("tools_last", False))
     else:
