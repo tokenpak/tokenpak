@@ -470,8 +470,9 @@ not change the earlier messages. So when your client sends the conversation agai
 of an earlier message there. Do not write a secret in a `reason`.
 
 A message with only a directive, when no request is held, sends nothing. TokenPak answers it itself and asks
-for your question (`cancel` and `estimate` have answers of their own). When a question needs a directive,
-write both in one message, with the directive in front.
+for your question. `cancel` and `estimate` have answers of their own, and a hard limit answers first. If your
+client sends a file or the result of a tool with it, those go out without the directive. When a question needs
+a directive, write both in one message, with the directive in front.
 
 Claude Code puts words of its own around what you type at a refused tool call, or while it works. An approval
 does not count there, and its directive does not go out either.

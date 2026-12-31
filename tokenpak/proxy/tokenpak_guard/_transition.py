@@ -97,11 +97,13 @@ class Turn:
     newest: bool = True
     #: Identifies the ``conversation`` that the request names, or "" without one.
     conversation: str = ""
+    #: Whether the result of a tool stands in front of the turn. No answer had it yet.
+    results: bool = False
 
     @property
     def has_content(self) -> bool:
         """Whether a text, a file or the result of a tool is left without the directives."""
-        return any(part.text is None or part.text for part in self.parts)
+        return self.results or any(part.text is None or part.text for part in self.parts)
 
 
 def _directives(text: str) -> tuple[Optional[TIPDirective], str]:
@@ -172,17 +174,19 @@ def read_turn(body: bytes) -> Turn:
         return Turn()
     start = len(history)
     newest = True
-    seen_user = False
+    seen_user = results = False
     for index in range(len(history) - 1, -1, -1):
         item = history[index]
         role = item.get("role") if isinstance(item, dict) else None
+        kind = str(item.get("type")) if isinstance(item, dict) else ""
         if role in ("system", "developer"):
             continue
         if role == "user":
             start, seen_user = index, True
         elif seen_user:
+            results = role in ("tool", "function") or kind.endswith("_output")
             break
-        elif role or not isinstance(item, dict) or str(item.get("type")).endswith("_output"):
+        elif role or not isinstance(item, dict) or kind.endswith("_output"):
             newest = False  # Codex can also send a call without a result behind the text.
     from .usage_anchor import _add
 
@@ -240,7 +244,7 @@ def read_turn(body: bytes) -> Turn:
                 _add(digest, block)
             parts.append(Part(index, number, text, tip, media, framed or None, refusals, marked))
             keys.append(digest.copy().hexdigest())
-    return Turn(tuple(parts), tuple(keys), before.hexdigest(), newest, conversation)
+    return Turn(tuple(parts), tuple(keys), before.hexdigest(), newest, conversation, results)
 
 
 def as_typed(body: bytes, turn: Turn) -> bytes:
@@ -421,7 +425,8 @@ def strip_directives(body: bytes) -> bytes:
 def only_directives(body: bytes) -> bool:
     """Whether the user wrote only control directives, so nothing is left to send.
 
-    Behind an answer or the result of a tool, the request goes on without that text.
+    With an answer behind that text, or the result of a tool on either side of it, the
+    request goes on without the text.
     """
     turn = read_turn(body)
     return turn.newest and not turn.has_content and any(part.marked for part in turn.parts)

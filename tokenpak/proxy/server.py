@@ -5105,11 +5105,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             # A late replay replaces the request on which the forecast ran.
             # Check the held bytes below, never the approval message.
-            # An estimate gets no pause, which saves a handoff.
+            # An estimate gets no pause, which saves a handoff. The same for a message
+            # with only directives: it sends nothing, and the guard asks for a question.
             if _is_guard_replay or (
                 _sg_ctx is not None
-                and _sg_ctx.tip_directive is not None
-                and _sg_ctx.tip_directive.estimate_only
+                and (
+                    (_sg_ctx.tip_directive is not None and _sg_ctx.tip_directive.estimate_only)
+                    or _sg_ctx.is_empty
+                )
             ):
                 _reroute_enforced = _reroute_handoff = None
                 _reroute_response_headers = {}

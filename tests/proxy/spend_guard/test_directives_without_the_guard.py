@@ -132,6 +132,55 @@ def test_the_tools_of_an_agent_go_on(cfg, api, on):  # noqa: F811
     assert outcome.body == body()
 
 
+#: The result of a tool in front of the text, as an API without tool blocks has it.
+RESULTS = {
+    "chat": {"messages": [{"role": "tool", "tool_call_id": "1", "content": "r"}]},
+    "chat, older": {"messages": [{"role": "function", "name": "f", "content": "r"}]},
+    "responses": {
+        "previous_response_id": "x",
+        "input": [{"type": "function_call_output", "call_id": "1", "output": "r"}],
+    },
+    "responses, own tool": {
+        "previous_response_id": "x",
+        "input": [{"type": "custom_tool_call_output", "call_id": "1", "output": "r"}],
+    },
+}
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["on", "off"])
+@pytest.mark.parametrize("more", [False, True], ids=["alone", "behind instructions"])
+@pytest.mark.parametrize("shape", RESULTS)
+def test_the_result_of_a_tool_in_front_of_the_text_is_sent(cfg, shape, more, on):  # noqa: F811
+    field = "input" if "input" in RESULTS[shape] else "messages"
+
+    def body(*texts):
+        own = [{"role": "developer", "content": "Be brief."}] if more else []
+        own += [{"role": "user", "content": text} for text in texts]
+        return json.dumps(RESULTS[shape] | {field: RESULTS[shape][field] + own}).encode()
+
+    config = cfg if on else off(cfg)
+    outcome = evaluate(body(ALLOW, NOTE), "gpt-6.3-astra", "s", {}, config=config)
+    assert (outcome.kind, outcome.body) == ("forward_modified", body())
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["on", "off"])
+@pytest.mark.parametrize("result", [False, True])
+def test_the_result_of_a_tool_in_gemini_is_sent(cfg, result, on):  # noqa: F811
+    parts = {"functionResponse": {"name": "f", "response": {"a": 1}}} if result else {"text": "r"}
+    before = {"role": "user" if result else "model", "parts": [parts]}
+
+    def body(*texts):
+        own = [{"role": "user", "parts": [{"text": text}]} for text in texts]
+        return json.dumps({"contents": [before, *own]}).encode()
+
+    config = cfg if on else off(cfg)
+    outcome = evaluate(body(NOTE), "gemini-3-pro", "s", {}, config=config)
+    if result:
+        assert outcome.body == body()
+    else:
+        told(outcome)
+
+
 @pytest.mark.parametrize("on", [True, False], ids=["on", "off"])
 def test_a_file_or_a_result_in_the_message_is_sent(cfg, on):  # noqa: F811
     image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}

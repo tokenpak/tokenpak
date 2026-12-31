@@ -513,6 +513,16 @@ class InboundGuardContext:
     #: The name of this request in the durable records, for the audit row of a warning.
     send_id: str = ""
 
+    @property
+    def is_empty(self) -> bool:
+        """Whether the request has only directives, and none of them is for a hold."""
+        return (
+            self.forward_body != self.raw_body
+            and self.scope_replay is None
+            and self.unanswered is None
+            and only_directives(self.raw_body)
+        )
+
     def named(self, request_id: Optional[str], send_id: str = "") -> InboundGuardContext:
         """The context with the ID of its send, when that send can be an approved one.
 
@@ -2401,11 +2411,9 @@ def _admit_final(
             )
 
         if (
-            ctx.forward_body != ctx.raw_body
-            and scope_replay is None
-            and ctx.unanswered is None
+            scope_replay is None
             and (decision.decision in ("allow", "warn") or decision.requires_approval)
-            and only_directives(ctx.raw_body)
+            and ctx.is_empty
         ):
             # Before a grant, a hold or an approval changes. A limit answers in front of this.
             _cancel_admission()
