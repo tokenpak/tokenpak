@@ -76,11 +76,17 @@ def _action(step: dict, action: str, /, **values: str) -> None:
     )
 
 
+def _without_terms(step: dict) -> dict:
+    """A check may get the list of private words, and no other variable."""
+    env = {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"}
+    return {key: value for key, value in step.items() if (key, value) != ("env", env)}
+
+
 def _plain(steps: list, names: list[str]) -> None:
     """Steps before the check: known names, and no way to change a program or to go on."""
     assert [step["name"] for step in steps] == names
     for step in steps:
-        assert set(step) == {"name", "run"}, step["name"]
+        assert set(_without_terms(step)) == {"name", "run"}, step["name"]
         for word in ("GITHUB_PATH", "GITHUB_OUTPUT", "gitleaks", "|| true", "set +e"):
             assert word not in step["run"], step["name"]
         epoch = 'echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)" >> "$GITHUB_ENV"'
@@ -116,7 +122,7 @@ def check_release(workflow: dict) -> None:
     )
     install, scan, sums, files, checksums = steps[12:]
     assert install == INSTALL
-    assert scan == SCAN
+    assert _without_terms(scan) == SCAN
     assert sums == {
         "name": SUMS,
         "id": "sums",
@@ -174,7 +180,7 @@ def check_rehearsal(workflow: dict) -> None:
     assert set(build) == {"name", "needs", "runs-on", "outputs", "steps"}
     assert build["outputs"] == OUTPUTS
     first = build["steps"].index(_named(build, "Install gitleaks"))
-    assert build["steps"][first : first + 3] == [
+    assert [_without_terms(step) for step in build["steps"][first : first + 3]] == [
         INSTALL,
         SCAN,
         {
