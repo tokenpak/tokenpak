@@ -1029,14 +1029,11 @@ def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) ->
                 "metadata.source_tool must be a single-line identifier matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}",
             )
             return
+    too_deep = "metadata is nested too deeply to return"
     reason = _require_journal_metadata(metadata)
     if reason is not None:
-        detail = (
-            "metadata is nested too deeply to return"
-            if reason == "too_deep"
-            else "metadata must be valid UTF-8 JSON without NaN or Infinity"
-        )
-        _send_error(handler, 400, "invalid_metadata", detail)
+        invalid = "metadata must be valid UTF-8 JSON without NaN or Infinity"
+        _send_error(handler, 400, "invalid_metadata", too_deep if reason == "too_deep" else invalid)
         return
     try:
         _require_utf8(session_id, "session_id")
@@ -1051,6 +1048,9 @@ def _handle_journal_post(handler: Any, session_id: str, body: dict[str, Any]) ->
         content, metadata, replaced = _checked_note(content, metadata, labels, handoff=is_handoff)
     except _CredentialRefused as exc:
         _send_error(handler, 400, "credential_in_note", str(exc))
+        return
+    except RecursionError:  # The check reads the metadata deeper in the stack than the test above.
+        _send_error(handler, 400, "invalid_metadata", too_deep)
         return
     except Exception as exc:  # A wrong scan mode, or a fault: the note can hold a key.
         detail = "The credential check failed. Nothing was stored."

@@ -444,6 +444,20 @@ def test_journal_rejects_invalid_metadata_before_writing(journal_dir, metadata):
     assert not (journal_dir / "run").exists()
 
 
+def test_metadata_too_deep_for_the_credential_check_is_a_wrong_request(journal_dir, monkeypatch):
+    """The check runs deeper in the stack, so it can fail on metadata that was still readable."""
+
+    def check(*_: object, **__: object) -> None:
+        raise RecursionError
+
+    monkeypatch.setattr("tokenpak.proxy._retention_policy._checked_for_others", check)
+    body = b'{"content": "entry", "metadata": {"value": [[]]}}'
+    status, output = _journal_request("POST", "/tpk/v1/journal/session/entry", body)
+    assert (status, output["error"]) == (400, "invalid_metadata")
+    assert output["detail"] == "metadata is nested too deeply to return"
+    assert _journal_request("GET", "/tpk/v1/journal/session")[1]["entries"] == []
+
+
 def test_journal_rejects_metadata_too_deep_to_render(journal_dir):
     def post(depth, content='"content": "entry", '):
         nested = "[" * depth + "]" * depth
