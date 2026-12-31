@@ -3039,6 +3039,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome, _unmeasured_outcome
 
+            # A client that still sends its request can lose an answer that comes now.
+            tunnel = getattr(self, "command", None) == "CONNECT"
+            left = 0 if tunnel else int(self.headers.get("Content-Length", 0))
+            while left and (data := self.rfile.read(min(left, 65536))):
+                left -= len(data)
             fault = ledger_fault_fn()
             self._write_accounting_block(
                 _unmeasured_outcome("the limits that you set", fault)
