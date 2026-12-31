@@ -17,10 +17,13 @@ File format (TOML)::
 ``tokenpak creds add`` / ``tokenpak creds remove`` write this file;
 this module only reads (shared by discovery + doctor).
 
-Perms are expected to be 0600; ``creds doctor`` flags looser perms.
+Perms are expected to be 0600, or own access rights on Windows;
+``creds doctor`` flags looser perms.
 """
 
 from __future__ import annotations
+
+import os
 
 from tokenpak import _paths
 
@@ -30,6 +33,7 @@ except ModuleNotFoundError:  # pragma: no cover
     import tomli as tomllib  # type: ignore[no-redef]  # tomli backport stands in for the stdlib tomllib name on Python < 3.11
 
 from ..model import REFRESH_NONE, REFRESH_TOKENPAK, Credential
+from ..store import _is_private_on_windows
 
 PROVIDER_NAME = "user-config"
 CONFIG_PATH = _paths.write_home() / "credentials.toml"
@@ -115,6 +119,8 @@ def config_perms_ok() -> bool:
     """
     if not CONFIG_PATH.exists():
         return True
+    if os.name == "nt":  # The mode says nothing about other users there.
+        return _is_private_on_windows(CONFIG_PATH)
     try:
         mode = CONFIG_PATH.stat().st_mode & 0o777
     except OSError:

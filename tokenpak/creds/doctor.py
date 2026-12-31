@@ -13,6 +13,7 @@ surfaces that pattern before it bites.
 
 from __future__ import annotations
 
+import os
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -135,6 +136,16 @@ def check_user_config_perms() -> list[Issue]:
         return []
     if config_perms_ok():
         return []
+    if os.name == "nt":
+        return [
+            Issue(
+                "warn",
+                str(USER_CONFIG_PATH),
+                "other users of this computer can have the right to read it. The next "
+                "`tokenpak creds add` or `tokenpak creds remove` limits it to you, if the disk "
+                "has access rights",
+            )
+        ]
     return [
         Issue(
             "error",

@@ -1254,6 +1254,10 @@ def _is_rollback_mode_header(db_path: Path) -> bool:
     return len(head) == 20 and head[:16] == b"SQLite format 3\0" and head[18:20] == b"\x01\x01"
 
 
+class _NotLookedAt(OSError):
+    """Without a change of its files, nobody can say if the database is a good one."""
+
+
 @contextmanager
 def _open_monitor_readonly(
     resolved: Path, *, immutable: bool = False
@@ -1326,9 +1330,18 @@ def _open_monitor_readonly(
             with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
                 yield conn
             return
-        raise OSError("WAL-mode monitor DB exceeds safe staged-probe size limit")
-    with _staged_sqlite_readonly(resolved, wal, "-wal", prefix="tpk-ro-") as conn:
-        yield conn
+        reason = "WAL-mode monitor DB exceeds safe staged-probe size limit"
+        raise _NotLookedAt(reason) if has_shm else OSError(reason)
+    is_open = False
+    try:
+        with _staged_sqlite_readonly(resolved, wal, "-wal", prefix="tpk-ro-") as conn:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            is_open = True
+            yield conn
+    except (OSError, sqlite3.OperationalError) as exc:
+        if isinstance(exc, sqlite3.Error) and (is_open or "locked" in str(exc)):
+            raise
+        raise _NotLookedAt(str(exc)) from exc  # For example no space for the copy.
 
 
 def _probe_monitor_candidate(p: Path, *, immutable: bool = False) -> str:
@@ -1337,6 +1350,12 @@ def _probe_monitor_candidate(p: Path, *, immutable: bool = False) -> str:
     Missing-file handling applies strictly to the original database lookup; any
     staging or integrity failure is classified ``unreadable``.
     """
+    state = _look_at_monitor_candidate(p, immutable=immutable)
+    return "unreadable" if state == "not looked at" else state
+
+
+def _look_at_monitor_candidate(p: Path, *, immutable: bool = False) -> str:
+    """The state of *p*, or ``not looked at`` if the proxy can still find a good database there."""
     try:
         info = p.stat()
         if info.st_size < 100 and stat.S_ISREG(info.st_mode):
@@ -1364,6 +1383,8 @@ def _probe_monitor_candidate(p: Path, *, immutable: bool = False) -> str:
         if "locked" in str(exc):
             return "valid"
         return "unreadable"
+    except _NotLookedAt:
+        return "not looked at"
     except (OSError, sqlite3.Error):
         return "unreadable"
 

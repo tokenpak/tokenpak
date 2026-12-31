@@ -3,9 +3,9 @@
 TokenPak is a proxy on your own computer, between your client and the provider. This page names its controls and its limits.
 
 ```
-Client → [Is this client allowed?] → [TokenPakGuard] → [Secret scan] → Provider
-                                          ↓
-                              Records on your computer
+Client → [Is this client allowed?] → [Secret scan] → [TokenPakGuard] → Provider
+                                                            ↓
+                                                Records on your computer
 ```
 
 ---
@@ -19,9 +19,9 @@ Client → [Is this client allowed?] → [TokenPakGuard] → [Secret scan] → P
 
 ## Keys
 
-- Your client sends its provider key with each request, and the proxy passes it on. By default, the proxy does not use `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from its own environment.
+- Your client sends its provider key with each request, and the proxy passes it on. By default, the proxy uses `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` from its own environment for no request of a client. It can use them to ask the provider for its list of models (`TOKENPAK_MODEL_DISCOVERY=0` switches this off).
 - TokenPak can use the sign-in of Codex. With `TOKENPAK_CREDS_ROUTER_ENABLED=1` it can also use the sign-in of Claude Code and the keys in its environment, and each client that can use the proxy can then ask for them with the header `X-Tokenpak-Credential`. A provider in your configuration file can have a key in a variable.
-- The proxy does not write the key to its records. Held requests are stored without their key. `tokenpak creds add` is different: it saves the key that you give it as normal text in `credentials.toml`.
+- The proxy does not write the key to its records. Held requests are stored without their key. `tokenpak creds add` is different: it saves the key that you give it as normal text in `credentials.toml`, which only you, the system and an administrator can read. On Windows, a file of an earlier version gets these access rights when you add or remove a key the next time. If Windows cannot set them, for example on a disk without access rights, the file has the rights of its folder. `tokenpak creds doctor` reports a file that others can read.
 - If the proxy checks the token of a client, it removes the token before the request goes out. It does not check clients on the same computer, so do not send the token from there: it can reach the provider.
 
 ## Content of requests
@@ -43,7 +43,7 @@ Client → [Is this client allowed?] → [TokenPakGuard] → [Secret scan] → P
 
 ## Records
 
-- `monitor.db` and `spend_guard.db` are SQLite files in the TokenPak home. On Linux and macOS, TokenPak makes this folder readable only for your user account.
+- `monitor.db` and `spend_guard.db` are SQLite files in the TokenPak home, unless a setting gives another place. On Linux and macOS, TokenPak makes this folder readable only for your user account.
 - They are records for you and no proof for others: each person who can write to the files can change them.
 - They are not encrypted. Use the encryption of your disk.
 

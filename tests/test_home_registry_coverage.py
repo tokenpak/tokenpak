@@ -53,6 +53,7 @@ DYNAMIC = {
     "tokenpak/core/paths.py": "get_db_path(name): each caller's literal is collected separately",
     "tokenpak/cli/commands/uninstall.py": "iterates the purge list; it deletes, it does not define state",
     "tokenpak/_cli_core.py": "first-run flag file name constant, a registry file (.seen_intro)",
+    "tokenpak/security/retention_policy.py": "names the stores of other modules; it defines no state",
 }
 
 
