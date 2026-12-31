@@ -20,8 +20,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 PRAGMA = re.compile(rb"pragma[:\s]?\s*no\s*cover", re.I)
-HUNK = re.compile(rb"^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@", re.M)
-NEW_FILE = re.compile(rb"^@@ -0,0 ", re.M)
+HUNK = re.compile(rb"^@@ -[0-9]+(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@", re.M)
 LAYOUT = {tokenize.COMMENT, tokenize.DEDENT, tokenize.INDENT, tokenize.NL}
 Changes = dict[str, set[int]]
 Error = tuple[str, int, str, str]
@@ -81,15 +80,17 @@ def changed_lines(base: str) -> Changes:
             continue
         patch = git(*diff, "--text", "--unified=0", base, "HEAD", "--", name)
         lines: set[int] = set()
-        for first, count in HUNK.findall(patch):
-            lines.update(range(int(first), int(first) + int(count or b"1")))
-        if not NEW_FILE.search(patch):
-            # Without an added line, a deletion can still shorten a statement or
-            # turn text into code. Such a statement did not exist before.
-            before = Counter(statement.words for statement in statements(blob(base, name)))
-            kept = [s for s in statements(blob("HEAD", name)) if lines.isdisjoint(s.lines)]
-            new = Counter(statement.words for statement in kept) - before
-            lines.update(s.lines.start for s in kept if s.words in new)
+        hunks = [[int(number or b"1") for number in hunk] for hunk in HUNK.findall(patch)]
+        for _, first, added in hunks:
+            lines.update(range(first, first + added))
+        # Without an added line, a deletion can still shorten a statement or turn
+        # text into code. Look for each other statement at its previous place.
+        kept = [s for s in statements(blob("HEAD", name)) if lines.isdisjoint(s.lines)]
+        before = {s.lines.start: s.words for s in statements(blob(base, name))} if kept else {}
+        for start, words in ((s.lines.start, s.words) for s in kept):
+            moved = sum(removed - added for removed, first, added in hunks if first < start)
+            if before.get(start + moved) != words:
+                lines.add(start)
         if lines:
             result[name] = lines
     return result
@@ -149,13 +150,13 @@ def type_only(statement: ast.stmt) -> bool:
     return False
 
 
-def constant_guards(nodes: list[ast.AST]) -> set[str]:
-    """Guard names that this module takes from typing and from nowhere else."""
+def constant_guards(module: ast.Module) -> set[str]:
+    """Guard names that this module always takes from typing and from nowhere else."""
     standard = {("", "typing"): "typing", ("typing", "TYPE_CHECKING"): "TYPE_CHECKING"}
     taken: set[str] = set()
     other: set[str | None] = set()
     exported: list[ast.expr] = []
-    for node in nodes:  # A parent always comes before its children
+    for node in ast.walk(module):  # A parent always comes before its children
         match node:
             case ast.Assign(
                 targets=[ast.Name(id="__all__")],
@@ -168,7 +169,8 @@ def constant_guards(nodes: list[ast.AST]) -> set[str]:
                     origin = "." * node.level + (node.module or "")
                 for item in node.names:
                     local = item.asname or item.name.split(".")[0]
-                    known = standard.get((origin, item.name)) == local
+                    # An import in a function or under a condition may not have run.
+                    known = node in module.body and standard.get((origin, item.name)) == local
                     (taken if known else other).add(local)
             case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
                 other.add(name)
@@ -196,11 +198,11 @@ def type_checking_lines(source: bytes) -> set[int]:
     the block holds only imports and type declarations. An else or elif branch,
     an inverted test and a block with a manual exclusion stay measured.
     """
-    nodes = list(ast.walk(ast.parse(source)))
-    guards = constant_guards(nodes)
+    module = ast.parse(source)
+    guards = constant_guards(module)
     text = source.splitlines()
     result: set[int] = set()
-    for node in nodes:
+    for node in ast.walk(module):
         match node:
             case ast.If(test=ast.Name(id="TYPE_CHECKING" as guard)):
                 pass

@@ -37,6 +37,7 @@ def test_only_distributed_python_is_measured(monkeypatch):
 
 
 CALL = "first()\nsecond(\n    1,\n    2,\n)\nthird()\n"
+TWICE = CALL + CALL.replace("    2,\n", "")
 TEXT = 'def f():\n    """\n    run()\n    """\n'
 
 
@@ -49,9 +50,12 @@ TEXT = 'def f():\n    """\n    run()\n    """\n'
         (CALL.replace("    2,\n", "    # Two\n    2,\n"), CALL, None),
         (CALL + "third()\n", CALL, None),
         (TEXT, TEXT.replace('    """\n', ""), {2}),
-        (TEXT + "run()\n", TEXT.replace('    """\n', "") + "run()\n", {2, 3}),
+        (TEXT + "run()\n", TEXT.replace('    """\n', "") + "run()\n", {2}),
         (TEXT, TEXT.replace('    """\n', "    # Text\n"), {2, 3, 4}),
         ("value = \\\n    1\nrun()\n", "    1\nrun()\n".lstrip(), {1}),
+        (CALL, "import a\n\n" + CALL.replace("    2,\n", ""), {1, 2, 4}),
+        (TWICE, CALL.replace("    2,\n", "") + CALL, {2, 9}),
+        (None, "", None),
         (None, "run()\n", {1}),
         ("", "run()\n", {1}),
     ],
@@ -65,6 +69,9 @@ TEXT = 'def f():\n    """\n    run()\n    """\n'
         "text-to-known-code",
         "text-to-code-with-an-added-line",
         "continued-line",
+        "argument-after-a-new-first-line",
+        "argument-moved-to-an-equal-statement",
+        "new-empty-file",
         "new-file",
         "empty-file",
     ],
@@ -200,6 +207,17 @@ GUARDED = STANDARD + "if TYPE_CHECKING:\n    from a import B\n"
             id="another-constant",
         ),
         pytest.param("from settings import *\n" + GUARDED, set(), id="star-import"),
+        pytest.param(
+            "def f(ready):\n    if ready:\n        import typing\n"
+            "    if typing.TYPE_CHECKING:\n        import a\n",
+            set(),
+            id="import-in-a-function",
+        ),
+        pytest.param(
+            "if ready:\n    from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import a\n",
+            set(),
+            id="import-under-a-condition",
+        ),
         pytest.param(
             "import typing\ntyping.TYPE_CHECKING = True\nif typing.TYPE_CHECKING:\n    import a\n",
             set(),
