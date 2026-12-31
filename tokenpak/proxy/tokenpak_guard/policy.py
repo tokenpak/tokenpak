@@ -427,6 +427,9 @@ class TokenPakGuardConfig:
     # One of the two is set to something that is not a number, and to no number elsewhere.
     # Then the built-in ones also count beside a window, as if there was no window.
     fixed_limit_unreadable: bool = field(default=False, repr=False)
+    # The numbers that the loader took from config or an env override, for a text only.
+    # None: code made this object, so nobody knows who chose a built-in value.
+    _set_names: Optional[tuple[str, ...]] = field(default=None, repr=False, compare=False)
 
     def fleet_cap(self, name: str, *, tagged: bool) -> float:
         """Return per-fleet cap ``name`` as it applies to a request; 0 is off.
@@ -933,6 +936,8 @@ def load_config(raw_config: Optional[dict[str, Any]] = None) -> TokenPakGuardCon
         if f"TOKENPAK_GUARD_{key}" in env or f"TOKENPAK_SPEND_GUARD_{key}" in env:
             configured.add(attr)
     cfg.explicit_limits = tuple(name for name in _LIMIT_FIELDS if name in configured)
+    percents = {name for name in cfg.explicit_limits if name.endswith("_percent")}
+    cfg._set_names = tuple(sorted(given | percents))
 
     # Validation: percent values
     for pct_field in ("default_context_window_percent", "hard_stop_context_window_percent"):

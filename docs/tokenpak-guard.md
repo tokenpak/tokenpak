@@ -264,8 +264,10 @@ has only the text.
 | `limit` | the limit that applied: its `value`, what it `counts`, the number that reached it (`compared`), its `setting` and its `source`: `user_setting`, `built_in`, `directive` or `unknown` |
 
 `null` means that the number is not known. The text then says "unknown". A 0 is a real 0. A hard stop
-leaves out the uncertain part; `limit.leaves_out` says so. For a batch, `limit.scope` is
-`largest_request_of_batch` when the limit counts for each request in it.
+leaves out the uncertain part. Then `limit.leaves_out` says so, and the text has the number that was
+compared. For a batch, `limit.scope` is `largest_request_of_batch` when the limit counts for each
+request in it. `limit.source` is `user_setting` for each value that you set, also when it equals the
+built-in one.
 
 Examples of the lines about the limit:
 
@@ -281,16 +283,31 @@ $4.20 already counted + $1.10 for this request = $5.30.
 Nothing was sent.
 ```
 
+```text
+Your 9,000,000-token limit for all agents in 3,600 seconds (rolling_caps.per_fleet.max_tokens_total) stops this request.
+8,600,000 already counted + 503,370 projected total = 9,103,370 tokens for this limit.
+Nothing was sent.
+```
+
+With `accounting_basis: provider_tokens`, this limit reserves the full context window of the model.
+Then the second line says "reserved" instead of "projected total", and one more line says that the
+two numbers are not the same.
+
 A request that you repeat within 30 seconds after you cancelled it is refused without a question,
 because a `yes` could not send it. The text says what works: wait 30 seconds, or use `[TPK: allow=once]`.
 
 ### Warning
 
 A request that reaches only `warn_tokens` or `warn_cost_usd` is sent. The answer of the provider then
-has the header `X-TokenPak-Guard-Notice` with the same record as JSON. The dashboard and the
-`recent_events` of `GET /v1/guard/summary` show the record (`explanation`) and its text (`text`) for
-warnings, pauses and stops. The row of a warning is written before the request is sent. So there
-`sent` is `unknown`, unless durable reservations (`reservations_enabled`) recorded the send.
+has the header `X-TokenPak-Guard-Notice` with the same record as JSON, also when the provider answers
+with an error. Without an answer of the provider there is no such header.
+
+The dashboard and the `recent_events` of `GET /v1/guard/summary` show the record (`explanation`) and
+its text (`text`) for each warning and for each refusal by a limit, as the answer to the client has
+them. Other rows, such as an expired hold, have only their `reason`. The row of a warning is written
+before the request is sent. So there `sent` is `unknown`, unless durable reservations
+(`reservations_enabled`) recorded the send of exactly this request. The `X-Request-ID` of a client is
+not used for that, and a warning does not store it.
 
 ### Guard state unavailable (operator repair)
 

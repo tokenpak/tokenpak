@@ -2962,8 +2962,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 "x-tokenpak-request-id",
                 "x-tokenpak-token-count-source",
                 "x-tokenpak-token-counter",
+                "x-tokenpak-guard-notice",
             }:
-                continue  # TokenPak stamps its own hop ID and count-source headers.
+                continue  # TokenPak stamps its own hop ID, count-source and notice headers.
             if name in {"x-request-id", "request-id"}:
                 if name in ids or not value.strip():
                     continue
@@ -5305,7 +5306,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         elif not _sg_ctx.spent:
                             held_route._remember_skip(_sg_route, _sg_ctx.tip_directive)
                         _sg_outcome = _sg_admit_final(
-                            _sg_ctx.named(self._tokenpak_request_id),
+                            _sg_ctx.named(
+                                self._tokenpak_request_id,
+                                getattr(self._guard_accounting, "coverage_id", ""),
+                            ),
                             body,
                             _sg_guard_model,
                             target_url=target_url,
@@ -6183,6 +6187,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 )
                                 _err_body = _raw_err if _new_err_body is None else _new_err_body
                                 self.send_header("Content-Length", str(len(_err_body)))
+                                for _rk, _rv in _guard_warning.items():
+                                    self.send_header(_rk, _rv)
                                 self.end_headers()
                                 self.wfile.write(_err_body)
                             else:

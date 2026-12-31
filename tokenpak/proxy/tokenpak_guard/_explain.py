@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from typing import Any
+
+from tokenpak import _json_output
 
 from .contracts import _usd
 
@@ -24,6 +27,7 @@ __all__: list[str] = []
 
 #: The field of an answer and of an audit row that has the record.
 FIELD = "explanation"
+_SEND_ID = "send_id"  # In the audit row of a warning.
 
 WARNING = "warning"
 APPROVAL = "approval_required"
@@ -31,7 +35,10 @@ HARD_STOP = "hard_stop"  # No approval releases the request.
 BLOCKED = "blocked"  # Nobody can answer here, or a check was not possible.
 ESTIMATE = "estimate"
 
-USER, BUILT_IN, DIRECTIVE = "user_setting", "built_in", "directive"
+USER, BUILT_IN, DIRECTIVE, UNKNOWN = "user_setting", "built_in", "directive", "unknown"
+
+#: The warning, for the client of the forwarded request.
+HEADER = "X-TokenPak-Guard-Notice"
 
 _LARGEST_SHOWN = 10**15
 _ROLLING = "rolling_caps_"
@@ -102,13 +109,14 @@ def _number(value: Any) -> str:
 
 
 def _source(cfg: Any, name: str) -> str:
-    """Whether the user set this limit, as ``has_user_limit`` of the settings sees it."""
-    if getattr(cfg, f"user_{name}", None) is not None or name in cfg.explicit_limits:
-        return USER
-    if name == "warn_tokens" and cfg.warn_tokens_explicit:
-        return USER
+    """Whether the user set this limit, also to the built-in value."""
     # A new object of settings would look for the home folder on the disk.
-    return BUILT_IN if getattr(cfg, name) == cfg.__dataclass_fields__[name].default else USER
+    if getattr(cfg, name) != cfg.__dataclass_fields__[name].default:
+        return USER
+    if cfg._set_names is not None:  # What the loader took from the file and the environment.
+        return USER if name in cfg._set_names else BUILT_IN
+    known = getattr(cfg, f"user_{name}", None) is not None or name in cfg.explicit_limits
+    return USER if known else UNKNOWN
 
 
 def of_setting(
@@ -193,7 +201,7 @@ def of_rolling_cap(breach: Any, cfg: Any = None) -> Limit | None:
         named = _ROLLING + name in cfg.explicit_fleet_caps
         source = USER if named else _source(cfg, _ROLLING + name)
     except AttributeError:
-        source = "unknown"
+        source = UNKNOWN
     cost = what == "cost_usd"
     number = _amount if cost else _count
     used, added = number(breach.used), number(breach.projected_add)
@@ -214,6 +222,31 @@ def of_rolling_cap(breach: Any, cfg: Any = None) -> Limit | None:
 # ---------------------------------------------------------------------------
 # The record
 # ---------------------------------------------------------------------------
+
+_STATES = (WARNING, APPROVAL, HARD_STOP, BLOCKED, ESTIMATE)
+_KINDS = (
+    "context_window_percent",
+    "tokens",
+    "cost",
+    "session_cost",
+    "directive",
+    "late_approval",
+    "rolling_cap",
+)
+_COUNTED = ("input_tokens", "input_and_output_tokens", "cache_read_tokens", "cost_usd")
+_SCOPES = ("request", "largest_request_of_batch", "session", "agent", "all_agents")
+_COUNTS = (
+    "last_measured_input_tokens",
+    "estimated_input_tokens",
+    "uncertain_input_tokens",
+    "output_allowance_tokens",
+    "projected_total_tokens",
+)
+_SENT = {
+    "yes": "The request was sent.",
+    "no": "Nothing was sent.",
+    UNKNOWN: "It is unknown whether the request was sent.",
+}
 
 
 def explanation(
@@ -252,21 +285,92 @@ def explanation(
     }
 
 
+def _one_of(value: Any, names: Iterable[str]) -> str | None:
+    return value if isinstance(value, str) and value in names else None
+
+
+def _checked_limit(found: Any) -> dict[str, Any] | None:
+    """The limit of a stored record, or None when it does not say what the limit counts."""
+    if not isinstance(found, dict):
+        return None
+    kind = _one_of(found.get("kind"), _KINDS)
+    counts = _one_of(found.get("counts"), _COUNTED)
+    if kind is None or counts is None:
+        return None
+    number = _amount if counts == "cost_usd" else _count
+    setting, percent = found.get("setting"), _amount(found.get("percent"))
+    compared, used = number(found.get("compared")), number(found.get("already_used"))
+    if compared is not None and used is not None and used > compared:
+        compared = used = None
+    return asdict(
+        Limit(
+            kind=kind,
+            counts=counts,
+            source=_one_of(found.get("source"), (USER, BUILT_IN, DIRECTIVE)) or UNKNOWN,
+            value=number(found.get("value")),
+            compared=compared,
+            setting=setting
+            if isinstance(setting, str) and re.fullmatch(r"[a-z_.]{1,80}", setting)
+            else None,
+            scope=_one_of(found.get("scope"), _SCOPES) or "request",
+            leaves_out=_one_of(found.get("leaves_out"), ("uncertain_input", "allowance")),
+            already_used=used,
+            percent=percent if percent is not None and percent <= 100 else None,
+            window_tokens=_count(found.get("window_tokens")),
+            window_seconds=_count(found.get("window_seconds")),
+        )
+    )
+
+
+def _checked(found: Any) -> dict[str, Any] | None:
+    """A stored record with None for each number that cannot be, or None if it is no record."""
+    if not isinstance(found, dict) or not set(found) >= {"limit", "projected_total_tokens"}:
+        return None
+    state = _one_of(found.get("state"), _STATES)
+    if state is None:
+        return None
+    numbers = {name: _count(found.get(name)) for name in _COUNTS}
+    tokens, output = numbers["estimated_input_tokens"], numbers["output_allowance_tokens"]
+    if None not in (tokens, output) and numbers["projected_total_tokens"] != tokens + output:
+        numbers["projected_total_tokens"] = None
+    uncertain = numbers["uncertain_input_tokens"]
+    if uncertain is not None and (tokens is None or uncertain > tokens):
+        numbers["uncertain_input_tokens"] = None
+    return {
+        "state": state,
+        "sent": _one_of(found.get("sent"), _SENT) or UNKNOWN,
+        **numbers,
+        "limit": _checked_limit(found["limit"]),
+    }
+
+
 def _of_hold(pending: Any, state: str) -> dict[str, Any]:
-    """The record that is stored with a hold, else what its row has."""
-    try:
-        found = json.loads(pending.block_response)["error"][FIELD]
-        if set(found) >= {"limit", "projected_total_tokens"}:
-            return {**found, "state": state, "sent": "no"}
-    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
-        pass  # An earlier version stored this hold, or its answer is gone.
+    """The record that is stored with a hold, else what its row and its breakdown have."""
     record = explanation(None, state)
+    try:
+        stored = json.loads(pending.block_response)["error"]
+        found = _checked(stored.get(FIELD))
+        if found is not None:
+            return {**found, "state": state, "sent": "no"}
+        # An earlier version stored this hold.
+        parts = stored["input_breakdown"]
+        record["last_measured_input_tokens"] = _count(parts["prior_provider_input_tokens"])
+        # A version that did not count encrypted reasoning says nothing about it.
+        allowance = _count(parts["allowance_tokens"])
+        encrypted = _count(parts["encrypted_reasoning_tokens"])
+        if allowance is not None and encrypted is not None:
+            record["uncertain_input_tokens"] = allowance + encrypted
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        pass  # The answer is gone, or it has no breakdown.
     total = _count(getattr(pending, "projected_tokens", None))
     tokens = _count(getattr(pending, "projected_input_tokens", None))
     record["projected_total_tokens"] = total
     if total is not None and tokens is not None and tokens <= total:
         record["estimated_input_tokens"] = tokens
         record["output_allowance_tokens"] = total - tokens
+    uncertain = record["uncertain_input_tokens"]
+    if uncertain is not None and uncertain > (record["estimated_input_tokens"] or 0):
+        record["uncertain_input_tokens"] = None
     return record
 
 
@@ -282,6 +386,7 @@ def _limit_name(limit: Mapping[str, Any]) -> str:
     money = limit["counts"] == "cost_usd"
     size = _dollars(value) if money else f"{_shown(_count(value))}-token"
     level = "warning level" if str(setting).startswith("warn_") else "limit"
+    named = f" ({setting})" if setting else ""
     if limit["percent"] is not None:
         what = "input tokens" if limit["counts"] == "input_tokens" else "tokens"
         return (
@@ -294,10 +399,10 @@ def _limit_name(limit: Mapping[str, Any]) -> str:
         who = "one agent" if limit["scope"] == "agent" else "all agents"
         cached = " of cached input" if limit["counts"] == "cache_read_tokens" else ""
         seconds = _shown(_count(limit["window_seconds"]))
-        return f"{whose} {size} limit{cached} for {who} in {seconds} seconds ({setting})"
+        return f"{whose} {size} limit{cached} for {who} in {seconds} seconds{named}"
     if kind == "session_cost":
-        return f"{whose} {size} limit for one session ({setting})"
-    return f"{whose} {size} {level}{' for one request' if money else ''} ({setting})"
+        return f"{whose} {size} limit for one session{named}"
+    return f"{whose} {size} {level}{' for one request' if money else ''}{named}"
 
 
 def _limit_text(record: Mapping[str, Any]) -> str:
@@ -328,20 +433,45 @@ def _limit_text(record: Mapping[str, Any]) -> str:
         HARD_STOP: f"{name} stops this request.",
     }.get(state, f"{name} stopped this request.")
     show = _dollars if money else lambda number: _shown(_count(number))
+    what = "input" if limit["counts"] == "input_tokens" else "input and output"
+    if compared is None:
+        return said
     if limit["kind"] in ("rolling_cap", "session_cost"):
-        if used is not None and compared is not None:
-            added = round(compared - used, 6) if money else compared - used
-            unit = "" if money else " tokens"
-            said += (
-                f"\n{show(used)} already counted + {show(added)} for this request"
-                f" = {show(compared)}{unit}."
-            )
-    elif money and compared is not None:
-        without = " without the allowance" if limit["leaves_out"] else ""
+        return said + _added_text(record, show)
+    if money:
+        without = (
+            " without the allowance for input of uncertain size" if limit["leaves_out"] else ""
+        )
         said += f"\nThe estimated cost is {show(compared)}{without}."
-    if limit["scope"] == "largest_request_of_batch" and compared is not None:
-        what = "input" if limit["counts"] == "input_tokens" else "input and output"
-        said += f"\nThe largest request of this batch has {show(compared)} estimated {what} tokens."
+    elif limit["scope"] == "largest_request_of_batch":
+        without = " without their uncertain part" if limit["leaves_out"] else ""
+        said += (
+            f"\nThe largest request of this batch has {show(compared)} estimated {what}"
+            f" tokens{without}."
+        )
+    elif limit["leaves_out"]:
+        said += f"\nWithout the uncertain part, this limit counts {show(compared)} {what} tokens."
+    return said
+
+
+def _added_text(record: Mapping[str, Any], show: Callable[[Any], str]) -> str:
+    """The sum of a limit that counts more than one request. Each total has one name."""
+    limit, total = record["limit"], record["projected_total_tokens"]
+    if limit["already_used"] is None:
+        return ""
+    added = limit["compared"] - limit["already_used"]
+    before = f"\n{show(limit['already_used'])} already counted"
+    if limit["counts"] == "cost_usd":
+        return f"{before} + {show(round(added, 6))} for this request = {show(limit['compared'])}."
+    sum_text = f"= {show(limit['compared'])} tokens for this limit."
+    if limit["counts"] == "cache_read_tokens":
+        return f"{before} + {show(added)} cached input of this request {sum_text}"
+    if added == total:
+        return f"{before} + {show(added)} projected total {sum_text}"
+    said = f"{before} + {show(added)} reserved {sum_text}"
+    if total is not None:
+        more = "more" if added > total else "less"
+        said += f"\nThis limit reserves {more} for the request than its projected total."
     return said
 
 
@@ -358,12 +488,6 @@ def _sum_text(record: Mapping[str, Any]) -> str:
     )
 
 
-_SENT = {
-    "yes": "The request was sent.",
-    "no": "Nothing was sent.",
-}
-
-
 def text(record: Mapping[str, Any]) -> str:
     """The same facts in short lines."""
     measured, uncertain = record["last_measured_input_tokens"], record["uncertain_input_tokens"]
@@ -373,7 +497,7 @@ def text(record: Mapping[str, Any]) -> str:
         _limit_text(record),
         ""
         if record["state"] == ESTIMATE  # Its own text says it.
-        else _SENT.get(record["sent"], "It is unknown whether the request was sent."),
+        else _SENT[record["sent"]],
         f"Last measured input: {_shown(measured)}{unit.get(measured, ' tokens')}."
         " Uncertain part of the input:"
         f" {_shown(uncertain) if uncertain != 0 else 'none'}{unit.get(uncertain, ' tokens')}.",
@@ -461,6 +585,23 @@ def describe_rolling_cap(
         return raw
 
 
+def with_explanation(raw: bytes, pending: Any) -> bytes:
+    """*raw*, the stored answer of a hold. One of an earlier version gets the record now."""
+    try:
+        answer = json.loads(raw)
+        error = answer["error"]
+        if _checked(error.get(FIELD)) is not None:
+            return raw
+        record = _of_hold(pending, APPROVAL)
+        if FIELD in error:
+            error[FIELD] = record  # The text of the hold stays.
+        else:
+            _add(error, record)
+        return _json_output.dumps(answer).encode()
+    except Exception:
+        return raw
+
+
 def without_numbers(state: str = BLOCKED, sent: str = "no") -> dict[str, Any]:
     """The record of an answer that has no estimate, such as a check that failed."""
     return explanation(None, state, sent=sent)
@@ -497,9 +638,23 @@ def of_decision(decision: Any, sent: str) -> dict[str, Any] | None:
         return None  # Another kind of verdict, such as one of a replaced evaluator.
 
 
-def for_audit(decision: Any, sent: str = "no", **fields: Any) -> dict[str, Any]:
-    """The extra fields of an audit row, with the record of its decision."""
-    record = of_decision(decision, sent)
+def as_answered(raw: Any, **fields: Any) -> dict[str, Any]:
+    """The extra fields of the audit row of a refusal: the row says the same as its answer."""
+    try:
+        record = json.loads(raw)["error"][FIELD]
+    except Exception:
+        return fields
+    return {**fields, FIELD: record}
+
+
+def for_warning(decision: Any, send_id: str) -> dict[str, Any]:
+    """The extra fields of the audit row of a warning. The row comes before the send.
+
+    *send_id* is the name that TokenPak itself gave to this one request in its durable
+    records, or empty without them. The ID of the client is no evidence: it can come twice.
+    """
+    fields = {_SEND_ID: send_id} if send_id else {}
+    record = of_decision(decision, UNKNOWN)
     return {**fields, FIELD: record} if record is not None else fields
 
 
@@ -514,7 +669,7 @@ def warning_headers(decision: Any) -> dict[str, str]:
         value = json.dumps(record, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError):
         return {}  # Python writes no number of more than 4,300 digits.
-    return {"X-TokenPak-Guard-Notice": value}
+    return {HEADER: value}
 
 
 # ---------------------------------------------------------------------------
@@ -531,57 +686,63 @@ def _answered(raw: Any) -> bool:
 
 
 def _sent_states(conn: sqlite3.Connection, names: Iterable[str]) -> dict[str, str]:
-    """What the durable records say about the send of each request. Reads only."""
+    """What the durable record of each request says about its send. Reads only."""
     wanted = sorted({name for name in names if name})
     if not wanted:
         return {}
     try:
         rows = conn.execute(
-            "SELECT r.request_id, c.state, c.workload_json FROM budget_reservations r "
-            "JOIN budget_guard_coverage c "
-            "ON c.reservation_id = r.reservation_id AND c.ledger_key = r.ledger_key "
-            f"WHERE r.request_id IN ({','.join('?' * len(wanted))})",
+            "SELECT coverage_id, state, workload_json FROM budget_guard_coverage "
+            f"WHERE coverage_id IN ({','.join('?' * len(wanted))})",
             wanted,
         ).fetchall()
     except sqlite3.Error:
         return {}  # No durable reservations.
-    found: dict[str, set[str]] = {}
+    found = {}
     for name, state, answer in rows:
         # A request without its usage or a complete answer can have failed on its way.
         if state == "recorded" or _answered(answer):
-            sent = "yes"
-        else:
-            sent = "no" if state == "unsent" else "unknown"
-        found.setdefault(name, set()).add(sent)
-    # A client can use a name twice.
-    return {name: states.pop() for name, states in found.items() if len(states) == 1}
+            found[name] = "yes"
+        elif state == "unsent":
+            found[name] = "no"
+    return found
+
+
+#: What a reader of a row cannot do. The answer to the client says it in its own words.
+_ROW_END = {
+    BLOCKED: "\nA reply cannot approve this request.",
+    HARD_STOP: "\nNo approval releases this request.",
+}
 
 
 def shown_events(conn: sqlite3.Connection, rows: Iterable[Mapping[str, Any]]) -> list[dict]:
-    """Audit rows with the record and its text. The ``extra_json`` of a row is not shown."""
+    """Audit rows with the record and its text. The ``extra_json`` of a row is not shown.
+
+    A damaged row, or one of another version, keeps its other fields and drops no other row.
+    """
     events, names = [], []
     for row in rows:
-        event = dict(row)
+        event, name = dict(row), None
         try:
             extra = json.loads(event.pop("extra_json", "") or "{}")
-            record, name = extra.get(FIELD), extra.get("request_id")
-        except (AttributeError, TypeError, ValueError, RecursionError):
-            record = name = None
-        event[FIELD] = record if isinstance(record, dict) else None
+            event[FIELD], name = _checked(extra.get(FIELD)), extra.get(_SEND_ID)
+        except Exception:
+            event[FIELD] = None
+        event["text"] = None
         names.append(name if isinstance(name, str) else "")
         events.append(event)
-    open_names = [
-        name
+    waiting = [
+        (event[FIELD], name)
         for event, name in zip(events, names, strict=True)
-        if event[FIELD] and event[FIELD].get("sent") == "unknown"
+        if event[FIELD] is not None and event[FIELD]["sent"] == UNKNOWN
     ]
-    states = _sent_states(conn, open_names)
-    for event, name in zip(events, names, strict=True):
-        record = event[FIELD]
+    states = _sent_states(conn, [name for _record, name in waiting])
+    for record, name in waiting:
+        record["sent"] = states.get(name, UNKNOWN)
+    for event in events:
         try:
-            if record and record["sent"] == "unknown":
-                record["sent"] = states.get(name, "unknown")
-            event["text"] = text(record) if record else None
-        except (KeyError, TypeError, ValueError):
-            event[FIELD] = event["text"] = None  # Another version wrote it.
+            if (record := event[FIELD]) is not None:
+                event["text"] = text(record) + _ROW_END.get(record["state"], "")
+        except Exception:
+            event[FIELD] = None
     return events

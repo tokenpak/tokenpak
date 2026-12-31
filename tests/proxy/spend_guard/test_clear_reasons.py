@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import json
 import math
+import socket
 import sqlite3
+import threading
 import time
 import types
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
+import httpx
 import pytest
 
 from tests.proxy.spend_guard.test_thread_holds import (
@@ -23,15 +26,23 @@ from tests.proxy.spend_guard.test_thread_holds import (
 )
 from tokenpak.proxy import held_route
 from tokenpak.proxy import tokenpak_guard as guard
-from tokenpak.proxy.tokenpak_guard import _explain, block_response, orchestrator, usage_anchor
+from tokenpak.proxy.tokenpak_guard import (
+    _explain,
+    block_response,
+    orchestrator,
+    policy,
+    usage_anchor,
+)
 from tokenpak.proxy.tokenpak_guard.audit import flush_audit_queue
 from tokenpak.proxy.tokenpak_guard.contracts import (
+    GuardOutcome,
     PendingRequest,
     PreflightDecision,
     RiskEstimate,
     TIPDirective,
 )
 from tokenpak.proxy.tokenpak_guard.policy import SpendGuardConfig, decide, load_config
+from tokenpak.proxy.tokenpak_guard.request_accounting import RequestAccounting
 
 WINDOW = 922_000
 SECRET = "sk-" + "test"
@@ -202,9 +213,17 @@ def test_an_uncertain_part_asks_at_the_hard_stop_and_a_hard_stop_leaves_it_out()
     assert error["type"] == block_response.ERR_HARD_BLOCKED
     limit = error["explanation"]["limit"]
     assert (limit["compared"], limit["leaves_out"]) == (558_500, "uncertain_input")
+    assert (
+        "\nWithout the uncertain part, this limit counts 558,500 input tokens.\n"
+        in error["message"]
+    )
+    error = answer(decide(risk(1_004_000, **more), settings()))
+    total = "Without the uncertain part, this limit counts 1,006,596 input and output tokens."
+    assert f"\n{total}\n" in error["message"]
     cost = risk(unreadable_input_tokens=100_000, _readable_cost_usd=1.4)
     error = answer(decide(cost, settings(hard_block_cost_usd=1)))
-    assert "The estimated cost is $1.40 without the allowance." in error["message"]
+    without = "The estimated cost is $1.40 without the allowance for input of uncertain size."
+    assert without in error["message"]
 
 
 def test_a_batch_names_the_request_that_reached_the_limit():
@@ -218,6 +237,80 @@ def test_a_batch_names_the_request_that_reached_the_limit():
     )
     limit = error["explanation"]["limit"]
     assert (limit["scope"], limit["compared"]) == ("largest_request_of_batch", 950_000)
+    batch._largest = (
+        RiskEstimate("claude-opus-5-5", 0, 0, 1_001_000, 50, 0.1, 0.0, unreadable_input_tokens=900),
+    )
+    said = "has 1,000,100 estimated input tokens without their uncertain part."
+    assert said in answer(decide(batch, settings()))["message"]
+
+
+#: Each limit that a message can name, with its built-in value.
+LIMITS = [
+    (name, SpendGuardConfig.__dataclass_fields__[name].default)
+    for name in (*policy._LIMIT_FIELDS, "warn_tokens", "warn_cost_usd")
+]
+
+
+@pytest.mark.parametrize("name, built_in", LIMITS)
+def test_a_limit_that_the_user_wrote_is_never_called_built_in(monkeypatch, name, built_in):
+    def source(cfg):
+        assert getattr(cfg, name) == built_in
+        return _explain.of_setting(cfg, name, 1).source
+
+    assert source(settings()) == "built_in"
+    written = settings(**{name: built_in})
+    assert source(written) == source(replace(written, enabled=False)) == "user_setting"
+    # Code made these settings. Nobody knows who chose the value.
+    assert source(SpendGuardConfig()) == "unknown"
+    if not name.endswith("_percent"):  # Those refuse to start.
+        assert source(settings(**{name: "no number"})) == "built_in"
+    variable = f"TOKENPAK_GUARD_{name.upper()}"
+    for part, short in (("DEFAULT_", ""), ("CAPS_", ""), ("MAX_", ""), ("TOKENS_TOTAL", "TOKENS")):
+        variable = variable.replace(part, short)
+    monkeypatch.setenv(variable.replace("READ_TOKENS", "READ"), str(built_in))
+    assert source(settings()) == "user_setting"
+
+
+def test_a_level_without_a_known_source_has_no_owner():
+    verdict = decide(risk(cost=2.5), SpendGuardConfig(), model_max_context_tokens=WINDOW)
+    said = _explain.text(_explain.of_decision(verdict, "yes"))
+    assert "\nThe $2.00 warning level for one request (warn_cost_usd) is reached.\n" in said
+    written = decide(risk(cost=2.5), settings(warn_cost_usd=2), model_max_context_tokens=WINDOW)
+    assert "\nYour $2.00 warning level" in _explain.text(_explain.of_decision(written, "yes"))
+
+
+@pytest.mark.parametrize(
+    "dimension, added, said",
+    [
+        ("tokens_total", 503_370, "7 already counted + 503,370 projected total = 503,377 tokens"),
+        (
+            "tokens_total",
+            1_052_672,
+            "7 already counted + 1,052,672 reserved = 1,052,679 tokens for this limit.\n"
+            "This limit reserves more for the request than its projected total.",
+        ),
+        (
+            "cache_read_tokens",
+            499_274,
+            "7 already counted + 499,274 cached input of this request = 499,281 tokens",
+        ),
+        ("cost_usd", 1.5, "$7.00 already counted + $1.50 for this request = $8.50."),
+    ],
+)
+def test_two_totals_never_have_one_name(dimension, added, said):
+    breach = types.SimpleNamespace(
+        cap_dimension=f"per_fleet_{dimension}",
+        used=7,
+        cap=8,
+        projected_add=added,
+        window_seconds=60,
+    )
+    raw = _explain.describe_rolling_cap(b'{"error":{"message":"a"}}', breach, risk())
+    message = json.loads(raw)["error"]["message"]
+    assert said in message and message.count("projected total tokens.") == 1
+    # Each sum has its own result.
+    results = [line.rpartition(" = ")[2] for line in message.split("\n") if " = " in line]
+    assert len(results) == len(set(results)) == 2
 
 
 @pytest.mark.parametrize(
@@ -424,6 +517,7 @@ def test_the_states_of_a_hold_for_each_client(cfg, kind):
     again = said_by(ask(cfg, kind, HELD), "approval_required")
     assert again["explanation"] == facts and again["message"] == held["message"]
     assert again["projected_input_tokens"] == held["projected_input_tokens"]
+    assert audit_rows(cfg)[-1][1] == {"cause": "retry", "explanation": facts}
     unclear = said_by(ask(cfg, kind, after("well, perhaps")), "approval_required")
     assert unclear["explanation"] == facts and line in unclear["message"]
 
@@ -484,12 +578,28 @@ def test_a_late_approval_says_why_it_does_not_count(cfg, monkeypatch, grown):
         assert "does not know the context window of this model" in error["message"]
 
 
+def shown_row(cfg, error):
+    """The last row as the summary shows it, with the same record as the answer."""
+    event, extra = audit_rows(cfg)[-1]
+    assert extra["explanation"] == error["explanation"], event
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+        [shown] = _explain.shown_events(db, [{"extra_json": json.dumps(extra)}])
+    assert shown["explanation"] == error["explanation"]
+    assert _explain.text(error["explanation"]) in error["message"]
+    return shown["text"]
+
+
+NO_REPLY = "\nA reply cannot approve this request."
+
+
 def test_requests_that_nobody_can_approve(cfg, monkeypatch):
     subagent = {"x-claude-code-agent-id": "a1"}
     error = said_by(ask(cfg, "claude", HELD, subagent), "blocked")
     assert "Your limit of 1% of the context window (10,000 input tokens) stopped" in str(error)
+    assert shown_row(cfg, error).endswith(NO_REPLY)
     error = said_by(ask(cfg, "claude", HELD, session=""), "blocked")
     assert "[TPK: allow=once]" in error["message"]
+    assert shown_row(cfg, error).endswith(NO_REPLY)
     again = [*HELD[:2], ("user", "[TPK: allow=once] what is next?")]
     assert ask(cfg, "claude", again, session="").kind == "forward_modified"
 
@@ -500,6 +610,19 @@ def test_requests_that_nobody_can_approve(cfg, monkeypatch):
     error = said_by(ask(cfg, "claude", HELD), "blocked")
     assert "Repair the guard state store" in error["message"]
     assert "to bypass once" not in error["message"]
+    assert shown_row(cfg, error).endswith(NO_REPLY)
+
+
+def test_a_request_that_is_too_large_to_keep_does_not_blame_the_store(cfg, monkeypatch):
+    monkeypatch.setattr("tokenpak.proxy.tokenpak_guard.pending._MAX_RAW_REQUEST_BYTES", 10_000)
+    error = json.loads(ask(cfg, "claude", HELD).response_body)["error"]
+    assert (error["explanation"]["state"], error["pending_id"]) == ("blocked", None)
+    assert "it is too large to keep for a later approval" in error["message"]
+    assert "epair" not in error["message"] and "store" not in error["message"]
+    assert shown_row(cfg, error).endswith(NO_REPLY)
+    # What the message offers works.
+    again = [*HELD[:2], ("user", "[TPK: allow=once] what is next?")]
+    assert ask(cfg, "claude", again).kind == "forward_modified"
 
 
 def test_a_limit_of_the_session_and_rolling_caps(cfg, monkeypatch):
@@ -514,19 +637,34 @@ def test_a_limit_of_the_session_and_rolling_caps(cfg, monkeypatch):
     assert (
         "Your 20,000-token limit for one agent in 3,600 seconds"
         " (rolling_caps.per_agent.max_tokens_total) stops this request.\n"
-        f"7 already counted + {needed:,} for this request = {needed + 7:,} tokens."
+        f"7 already counted + {needed:,} projected total = {needed + 7:,} tokens for this limit."
     ) in error["message"]
+    released = "\nNo approval releases this request."
+    assert shown_row(cfg, error).endswith(released)
     limit = error["explanation"]["limit"]
     assert (limit["scope"], limit["source"], limit["already_used"]) == ("agent", "user_setting", 7)
     monkeypatch.setattr(guard.rolling_caps, "compute_rolling_usage", lambda *_a, **_k: None)
     error = said_by(ask(cfg, "claude", HELD, {"X-TokenPak-Agent": "worker"}), "blocked")
     assert error["cap_dimension"] == "rolling_cap_unmeasurable"
+    assert shown_row(cfg, error).endswith(NO_REPLY)
 
     cfg.rolling_caps_enabled = False
     cfg.session_block_cost_usd = 0.05
     monkeypatch.setattr(orchestrator, "_session_spend", lambda *_a: 0.04)
     error = said_by(ask(cfg, "claude", HELD), "hard_stop")
     assert "$0.04 already counted + $" in error["message"]
+    assert shown_row(cfg, error).endswith(released)
+
+    def broken(*_args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(orchestrator, "_session_spend", broken)
+    error = json.loads(ask(cfg, "claude", HELD).response_body)["error"]
+    assert audit_rows(cfg)[-1] == (
+        "limit_unmeasurable",
+        {"explanation": _explain.without_numbers()},
+    )
+    assert error["explanation"] == _explain.without_numbers()
 
 
 def usage(**values):
@@ -537,17 +675,28 @@ def usage(**values):
 
 def test_answers_without_an_estimate(cfg):
     busy = sqlite3.OperationalError("database is locked")
-    for outcome in (
-        guard._state_busy_outcome(busy, 2),
-        guard._fail_closed_outcome(RuntimeError(PRIVATE)),
-        guard._unmeasured_outcome("the session cap", RuntimeError(PRIVATE)),
-        orchestrator._uncertain_response(None),
-        orchestrator._cancel_incomplete_outcome("corrupt_expires_at"),
-        orchestrator._already_settled_outcome("hold_already_transferred", "tpg_1"),
+    unsent = "Nothing was sent"
+    for outcome, said in (
+        (guard._state_busy_outcome(busy, 2), unsent),
+        (guard._fail_closed_outcome(RuntimeError(PRIVATE)), unsent),
+        (
+            guard._unmeasured_outcome("the session cap", RuntimeError(PRIVATE)),
+            "The request was not sent",
+        ),
+        (orchestrator._uncertain_response(None), unsent),
+        (
+            orchestrator._cancel_incomplete_outcome("corrupt_expires_at"),
+            "This message was not sent.",
+        ),
+        (
+            orchestrator._already_settled_outcome("hold_already_transferred", "tpg_1"),
+            "TokenPakGuard did not send it.",
+        ),
     ):
         raw = outcome.response_body.decode()
         error = json.loads(raw)["error"]
-        assert PRIVATE not in raw and "not sent" in raw or "Nothing was sent" in raw or "did not"
+        assert PRIVATE not in raw
+        assert said in error["message"]
         record = dict(error["explanation"])
         assert (record.pop("state"), record.pop("sent")) == ("blocked", "no")
         assert set(record.values()) == {None}
@@ -595,6 +744,90 @@ def test_a_hold_of_an_earlier_version_has_only_what_it_stored(stored):
             error = json.loads(raw)["error"]
             assert "\n503,370 projected total tokens.\n" in error["message"]
             assert error["explanation"]["output_allowance_tokens"] is None
+
+
+@pytest.mark.parametrize("encrypted", [None, 40])
+def test_an_open_hold_of_an_earlier_version_keeps_its_breakdown(cfg, encrypted):
+    held = ask(cfg, "claude", HELD)
+    store = orchestrator.PendingStore(cfg.audit_db_path)
+    parts = {
+        "estimated_input_without_allowance": 10,
+        "allowance_tokens": 2,
+        "prior_provider_input_tokens": 9,
+    }
+    if encrypted is not None:
+        parts["encrypted_reasoning_tokens"] = encrypted
+    old = json.loads(held.response_body)["error"]
+    del old["explanation"]
+    old |= {"message": "Blocked.\nReply 'yes'.", "input_breakdown": parts}
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db, db:
+        raw = json.dumps({"error": old}).encode()
+        db.execute("UPDATE pending_requests SET block_response = ?", (raw,))
+    pending = store.get_by_id(held.pending_id)
+    for raw in (
+        ask(cfg, "claude", HELD).response_body,
+        orchestrator._held_response(pending).response_body,
+    ):
+        error = json.loads(raw)["error"]
+        assert error["input_breakdown"] == parts
+        first, *lines = error["message"].split("\n")
+        assert (first, lines[-1]) == ("Blocked.", "Reply 'yes'.")
+        assert "This request requires approval. The limit that applied is unknown." in lines
+        assert "Nothing was sent." in lines
+        record = error["explanation"]
+        assert (record["state"], record["sent"], record["limit"]) == (
+            "approval_required",
+            "no",
+            None,
+        )
+        assert record["last_measured_input_tokens"] == 9
+        assert record["estimated_input_tokens"] == pending.projected_input_tokens
+        # Without its own number, nobody knows if there was encrypted reasoning.
+        assert record["uncertain_input_tokens"] == (None if encrypted is None else 42)
+    # An answer that has the record, or that is damaged, stays byte for byte.
+    for raw in (held.response_body, b"no json", b"[]", b'{"error": 1}'):
+        pending.block_response = raw
+        assert orchestrator._held_response(pending).response_body == raw
+
+
+DAMAGED = [None, True, -1, 1.5, math.nan, math.inf, "9", "words", [1], {}, 10**400]
+
+
+@pytest.mark.parametrize("bad", DAMAGED)
+def test_a_damaged_record_is_unknown_and_drops_no_other_row(bad):
+    verdict = decide(risk(), settings(hard_block_cost_usd=1), model_max_context_tokens=WINDOW)
+    good = _explain.of_decision(verdict, "no")
+    records = [{**good, name: bad} for name in good]
+    records += [{**good, "limit": {**good["limit"], name: bad}} for name in good["limit"]]
+    records += [bad, {}, good]
+    rows = [
+        {"reason": number, "extra_json": json.dumps({"explanation": record})}
+        for number, record in enumerate(records)
+    ]
+    with closing(sqlite3.connect(":memory:")) as db:
+        events = _explain.shown_events(db, rows)
+    assert [event["reason"] for event in events] == list(range(len(rows)))
+    assert events[-1]["explanation"] == good and _explain.text(good) in events[-1]["text"]
+    json.dumps(events, allow_nan=False)
+    for name, event in zip(good, events, strict=False):
+        record = event["explanation"]
+        if name == "state":
+            assert record is None
+        elif name == "sent":
+            assert record["sent"] == "unknown" and "It is unknown whether" in event["text"]
+        elif name == "limit":
+            assert record["limit"] is None and "The limit that applied is unknown" in event["text"]
+        elif bad != 10**400:
+            assert record[name] is None and "unknown" in event["text"]
+    # The numbers of a hold pass the same check.
+    held = PendingRequest(
+        "tpg_1", "s", 0, time.time() + 60, "h", "p", "m", 503_370, 1.5, b"", {}, "", "pending"
+    )
+    for record in records:
+        held.block_response = json.dumps({"error": {"message": "a", "explanation": record}})
+        json.dumps(_explain.facts_of_hold(held), allow_nan=False)
+        error = json.loads(orchestrator._held_response(held).response_body)["error"]
+        assert error["message"] == "a"
 
 
 def test_a_failure_of_the_explanation_changes_no_decision(cfg, monkeypatch):
@@ -664,11 +897,121 @@ def test_what_a_client_gets_and_what_the_summary_shows(client, monkeypatch, kind
     assert "Your 1-token warning level (warn_tokens) is reached." in warning["text"]
 
 
+NOTICE = "X-TokenPak-Guard-Notice"
+ALL = ["codex_responses", "codex_chat", "claude", "gemini"]
+
+
+def send(c, kind, stream, **more):
+    """A small request in the format of this client."""
+    if kind == "gemini":
+        do = "streamGenerateContent?alt=sse" if stream else "generateContent"
+        body = {"contents": [{"role": "user", "parts": [{"text": "Hello."}]}]}
+        url = f"/v1beta/models/gemini-3.6-flash:{do}"
+    else:
+        url = {"codex_responses": "/v1/responses", "claude": "/v1/messages"}.get(
+            kind, "/v1/chat/completions"
+        )
+        body = {**c.body("Hello."), "stream": stream}
+    return c.http.post(
+        f"http://127.0.0.1:{c.rig.upstream.server_address[1]}{url}",
+        json=body,
+        headers=[("Authorization", "Bearer " + SECRET), *c.headers(LEAD)],
+        **more,
+    )
+
+
+def summary_of(c):
+    assert flush_audit_queue() and c.rig.proxy.monitor.flush(timeout=5)
+    summary = c.http.get(f"http://127.0.0.1:{c.rig.proxy.port}/v1/guard/summary").json()
+    return [event for event in summary["recent_events"] if event["event_type"] == "warn"]
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.parametrize("reservations", ["0"], indirect=True)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("kind", ALL)
+def test_each_answer_of_the_provider_has_one_notice(client, monkeypatch, kind, stream):  # noqa: F811
+    """An error of the provider too. A notice from the other side is not passed on."""
+    c = client(kind)
+    handler = c.rig.upstream.RequestHandlerClass
+    end = handler.end_headers
+
+    def forged(self):
+        self.send_header(NOTICE, "forged")
+        end(self)
+
+    monkeypatch.setattr(handler, "end_headers", forged)
+    for level, notices in (("0.0000001", 1), ("0", 0)):
+        monkeypatch.setenv("TOKENPAK_GUARD_WARN_COST_USD", level)
+        for status in (200, 400, 429, 500):
+            c.rig.status = status
+            before = len(c.sent)
+            response = send(c, kind, stream)
+            assert (response.status_code, len(c.sent) > before) == (status, True)
+            found = response.headers.get_list(NOTICE)
+            assert len(found) == notices and "forged" not in found, status
+            for notice in map(json.loads, found):
+                assert (notice["state"], notice["sent"]) == ("warning", "yes")
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.parametrize("reservations", ["1"], indirect=True)
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("kind", ALL)
+def test_without_an_answer_nothing_claims_a_send(client, monkeypatch, kind, stream, cancel):  # noqa: F811
+    """The provider resets the connection, or the client goes, before the first byte."""
+    monkeypatch.setenv("TOKENPAK_GUARD_WARN_TOKENS", "1")
+    c = client(kind)
+    gone, done = threading.Event(), threading.Event()
+
+    def reset(self):
+        c.rig.sent.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        assert not cancel or gone.wait(20)
+        self.close_connection = True
+        self.connection.shutdown(socket.SHUT_RDWR)
+        done.set()
+
+    monkeypatch.setattr(c.rig.upstream.RequestHandlerClass, "do_POST", reset)
+    if cancel:
+        with pytest.raises(httpx.TimeoutException):
+            send(c, kind, stream, timeout=1)
+        gone.set()
+    else:
+        response = send(c, kind, stream)
+        assert response.status_code == 502 and NOTICE not in response.headers
+    assert done.wait(20) and len(c.sent) == 1
+    [warned] = summary_of(c)
+    assert warned["explanation"]["sent"] == "unknown"
+    assert "It is unknown whether the request was sent." in warned["text"]
+
+
+@pytest.mark.needs_proxy
+@pytest.mark.parametrize("name", ["same", "A Person", "C:\\work\\a person\\plan", "x" * 500])
+def test_a_name_of_the_client_is_no_evidence_and_in_no_row(client, monkeypatch, name, reservations):  # noqa: F811
+    """The second request has the ID of the first, and durable admission refuses it."""
+    monkeypatch.setenv("TOKENPAK_GUARD_WARN_TOKENS", "1")
+    c = client("codex_chat")
+    named = [*c.headers(LEAD), ("X-Request-ID", name)]
+    assert c.post(c.body("Hello."), named).status_code == 200
+    durable = reservations == "1"
+    if durable:
+        # Another request took the rest of the limit after the check before the admission.
+        monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_FLEET_TOKENS", "10")
+        monkeypatch.setattr(RequestAccounting, "preview_admit", lambda *_args, **_kwargs: None)
+        assert c.post(c.body("Hello."), named).status_code == 402
+    assert len(c.sent) == 1
+    sent = [event["explanation"]["sent"] for event in summary_of(c)]
+    assert sent == (["no", "yes"] if durable else ["unknown"])
+    rows = str(c.rig.rows("spend_guard_audit", "extra_json"))
+    assert name not in rows and json.dumps(name)[1:-1] not in rows and "request_id" not in rows
+
+
 @pytest.mark.needs_proxy
 def test_a_request_without_a_warning_has_no_notice(client):  # noqa: F811
     c = client("claude")
     response = c.ask(LEAD, "Hello.")
-    assert response.status_code == 200 and "X-TokenPak-Guard-Notice" not in response.headers
+    assert response.status_code == 200 and NOTICE not in response.headers
 
 
 @pytest.mark.needs_proxy
@@ -683,6 +1026,25 @@ def test_the_refusal_of_a_durable_cap(client, monkeypatch):  # noqa: F811
     record = error["explanation"]
     assert record["state"] == "hard_stop" and record["limit"]["already_used"] == 0
     assert record["limit"]["compared"] == record["projected_total_tokens"]
+
+
+def test_the_row_of_a_durable_cap_says_the_same_as_its_answer(cfg):
+    breach = types.SimpleNamespace(
+        cap_dimension="per_fleet_tokens_total", used=7, cap=8, projected_add=9, window_seconds=60
+    )
+    raw = _explain.describe_rolling_cap(b'{"error":{"message":"a"}}', breach, risk())
+    refusal = GuardOutcome(
+        "block", response_body=raw, http_status=402, audit_event="reservation_block"
+    )
+    accounting = types.SimpleNamespace(
+        preview_admit=lambda *_args, **_more: refusal, store=1, config=cfg, session_id="s"
+    )
+    found = orchestrator.mandatory_refusal(
+        None, b"{}", "m", accounting=accounting, headers={}, request_id="r"
+    )
+    record = json.loads(found.response_body)["error"]["explanation"]
+    assert record["state"] == "hard_stop"
+    assert audit_rows(cfg) == [("reservation_block", {"explanation": record})]
 
 
 def test_the_summary_reads_rows_of_other_versions():
@@ -708,8 +1070,6 @@ def test_the_summary_reads_rows_of_other_versions():
         ([("awaiting_usage", '{"response_complete": 1}')], "unknown"),
         ([("awaiting_usage", "no json")], "unknown"),
         ([("awaiting_usage", "[]")], "unknown"),
-        ([("recorded", None), ("recorded", None)], "yes"),
-        ([("recorded", None), ("unsent", None)], "unknown"),  # Two requests with one name.
         ([], "unknown"),
     ],
 )
@@ -717,17 +1077,18 @@ def test_the_send_of_a_warned_request_comes_from_the_durable_record(records, sen
     record = _explain.of_decision(
         PreflightDecision("warn", "projected_in_warn_band", False, risk=risk()), "unknown"
     )
-    extra = json.dumps({"request_id": "r1", "explanation": record})
     with closing(sqlite3.connect(":memory:")) as db:
-        db.execute("CREATE TABLE budget_reservations (request_id, reservation_id, ledger_key)")
-        db.execute(
-            "CREATE TABLE budget_guard_coverage (reservation_id, ledger_key, state, workload_json)"
-        )
-        for number, (state, workload) in enumerate(records):
-            db.execute("INSERT INTO budget_reservations VALUES ('r1', ?, 'k')", (number,))
-            values = (number, state, workload)
-            db.execute("INSERT INTO budget_guard_coverage VALUES (?, 'k', ?, ?)", values)
-        [event] = _explain.shown_events(db, [{"extra_json": extra}])
+        db.execute("CREATE TABLE budget_guard_coverage (coverage_id, state, workload_json)")
+        # Another request, which was sent.
+        db.execute("INSERT INTO budget_guard_coverage VALUES ('tpc_2', 'recorded', NULL)")
+        for values in records:
+            db.execute("INSERT INTO budget_guard_coverage VALUES ('tpc_1', ?, ?)", values)
+        rows = [
+            {"extra_json": json.dumps({**name, "explanation": record})}
+            for name in ({"send_id": "tpc_1"}, {"request_id": "tpc_2"}, {"send_id": 7}, {})
+        ]
+        event, *others = _explain.shown_events(db, rows)
+    assert [other["explanation"]["sent"] for other in others] == ["unknown"] * 3
     assert event["explanation"]["sent"] == sent
 
 

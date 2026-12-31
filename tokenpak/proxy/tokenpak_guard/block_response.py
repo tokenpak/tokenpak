@@ -359,26 +359,32 @@ def hard_block(decision: PreflightDecision, *, prior_count: int | None = None) -
 
 
 def block_store_unavailable(
-    decision: PreflightDecision, *, prior_count: int | None = None
+    decision: PreflightDecision, *, prior_count: int | None = None, too_large: bool = False
 ) -> bytes:
     """Block response for when the policy decided BLOCK but the pending
     store could not persist the held request (guard state DB unwritable).
 
     The request is still blocked — a store failure must never downgrade a
     block into a forward — but reply-to-approve is unavailable because no
-    pending row exists to replay.
+    pending row exists to replay. With ``too_large`` the store works, but it
+    does not take a request of this size.
     """
     risk = decision.risk
+    why = (
+        "but could not persist it for later approval (the guard "
+        "state store is unavailable). Reply-to-approve is not "
+        "possible for this request. Repair the guard state store, then "
+        "send the request again. '[TPK: allow=once]' needs the store too."
+    )
+    if too_large:
+        why = (
+            "and it is too large to keep for a later approval. A 'yes' cannot approve it. "
+            "Make the request smaller, or put '[TPK: allow=once]' in front of it to send it once."
+        )
     payload = {
         "error": {
             "type": ERR_BLOCKED,
-            "message": (
-                "TokenPakGuard blocked this request before provider send, "
-                "but could not persist it for later approval (the guard "
-                "state store is unavailable). Reply-to-approve is not "
-                "possible for this request. Repair the guard state store, then "
-                "send the request again. '[TPK: allow=once]' needs the store too."
-            ),
+            "message": f"TokenPakGuard blocked this request before provider send, {why}",
             "reason": decision.reason,
             "threshold_hit": decision.threshold_hit,
             "projected_input_tokens": risk.projected_input_tokens if risk else None,

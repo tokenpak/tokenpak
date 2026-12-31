@@ -86,7 +86,7 @@ def _effective_policy(config=None) -> tuple[dict[str, Any], str]:
     resolved = asdict(config if config is not None else _effective_config())
     # Which values the user wrote is no part of the policy: the proxy and a command can
     # have the same limits from different places.
-    del resolved["explicit_limits"]
+    del resolved["explicit_limits"], resolved["_set_names"]
     # A fixed limit that somebody set also counts for models with a window.
     for name in ("user_block_tokens", "user_hard_block_tokens"):
         if resolved[name] is None:

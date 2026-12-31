@@ -322,6 +322,7 @@ def _unchecked_outcome(exc: Exception, headers: Any, body: bytes) -> "GuardOutco
             decision_str="block",
             reason=f"limit_unmeasurable:guard_not_started:{type(exc).__name__}",
             tip=tip,
+            extra=_explain.as_answered(outcome.response_body),
         )
     except Exception as audit_exc:
         _log.warning("tokenpak.spend_guard: no audit row: %s", type(audit_exc).__name__)

@@ -188,7 +188,9 @@ _HOLD_USED = (
 def _held_response(pending: PendingRequest) -> GuardOutcome:
     return GuardOutcome(
         kind="block",
-        response_body=pending.block_response or build_block(_synthetic_decision(pending), pending),
+        response_body=_explain.with_explanation(pending.block_response, pending)
+        if pending.block_response
+        else build_block(_synthetic_decision(pending), pending),
         http_status=402,
         pending_id=pending.pending_id,
         audit_event="pending_waiting",
@@ -357,14 +359,19 @@ class InboundGuardContext:
     seen_at: float = 0.0
     #: The request of an expired hold came again without a change.
     retry: bool = False
-    #: Names the send in the audit row of its approval or warning. See ``named``.
+    #: Names the send in the audit row of its approval. See ``named``.
     request_id: str = ""
+    #: The name of this request in the durable records, for the audit row of a warning.
+    send_id: str = ""
 
-    def named(self, request_id: Optional[str]) -> InboundGuardContext:
-        """The context with the ID of its send, for the audit row of an approval or a warning."""
-        if not request_id:
-            return self
-        return replace(self, request_id=request_id)
+    def named(self, request_id: Optional[str], send_id: str = "") -> InboundGuardContext:
+        """The context with the ID of its send, when that send can be an approved one.
+
+        A request without an approval gets no audit row with that ID.
+        """
+        if not request_id or not (self.scope_replay or self.late_pending or self.tip_directive):
+            return replace(self, send_id=send_id) if send_id else self
+        return replace(self, request_id=request_id, send_id=send_id)
 
 
 @dataclass(frozen=True)
@@ -1181,6 +1188,7 @@ def _resolve_inbound(
         and scope_key(session_id, recent.model, recent.raw_request_headers) == approval_key
         and not _tip_acts(tip_directive)
     ):
+        repeated = _repeat_block(recent)
         _audit(
             cfg,
             "anti_loop_hit",
@@ -1190,12 +1198,12 @@ def _resolve_inbound(
             pending_id=recent.pending_id,
             projected_tokens=recent.projected_tokens,
             tip=tip_directive,
-            extra={"cause": "retry"},
+            extra=_explain.as_answered(repeated, cause="retry"),
         )
         return InboundGuardResult(
             outcome=GuardOutcome(
                 kind="block",
-                response_body=_repeat_block(recent),
+                response_body=repeated,
                 http_status=402,
                 pending_id=recent.pending_id,
                 audit_event="anti_loop_hit",
@@ -1511,16 +1519,6 @@ def _refuse_rolling_cap(
     from .block_response import build_rolling_cap_block
 
     reason = f"rolling_cap_breach:{breach.cap_dimension}"
-    _audit(
-        cfg,
-        "rolling_cap_block",
-        session_id,
-        decision_str="rolling_cap_block",
-        reason=reason,
-        projected_cost=est.projected_cost_usd,
-        projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
-        tip=tip,
-    )
     # Keep the 1-arg call when no part of the estimate needs an explanation, so
     # callers or tests that stub ``build_rolling_cap_block(breach)`` remain compatible.
     encrypted = getattr(est, "encrypted_reasoning_tokens", 0)
@@ -1531,6 +1529,17 @@ def _refuse_rolling_cap(
     )
     response_body = _explain.describe_rolling_cap(
         response_body, breach, est, measured=prior_count, cfg=cfg
+    )
+    _audit(
+        cfg,
+        "rolling_cap_block",
+        session_id,
+        decision_str="rolling_cap_block",
+        reason=reason,
+        projected_cost=est.projected_cost_usd,
+        projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
+        tip=tip,
+        extra=_explain.as_answered(response_body),
     )
     return GuardOutcome(
         kind="block",
@@ -1556,6 +1565,7 @@ def _refuse_limit(
     """Audit and return the refusal of a hard stop or of a cap without approval."""
     hard = decision.decision == "hard_block"
     kind: OutcomeKind = "hard_block" if hard else "block"
+    response_body = (build_hard_block if hard else build_block)(decision, prior_count=prior_count)
     _audit(
         cfg,
         kind,
@@ -1565,13 +1575,11 @@ def _refuse_limit(
         projected_cost=est.projected_cost_usd,
         projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
         tip=tip,
-        extra=_explain.for_audit(decision, **({} if hard else {"cause": _cause(body)})),
+        extra=_explain.as_answered(response_body, **({} if hard else {"cause": _cause(body)})),
     )
     return GuardOutcome(
         kind=kind,
-        response_body=build_hard_block(decision, prior_count=prior_count)
-        if hard
-        else build_block(decision, prior_count=prior_count),
+        response_body=response_body,
         http_status=402,
         decision=decision,
         audit_event=kind,
@@ -1607,6 +1615,7 @@ def _refuse_unmeasured(
         projected_cost=est.projected_cost_usd,
         projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
         tip=tip,
+        extra=_explain.as_answered(outcome.response_body),
     )
     return outcome
 
@@ -1738,7 +1747,9 @@ def mandatory_refusal(
             int(risk.projected_input_tokens) + int(risk.projected_output_tokens) if risk else None
         ),
         tip=ctx.tip_directive if ctx is not None else None,
-        extra={"cause": _cause(final_body)} if event == "block" else None,
+        extra=_explain.as_answered(
+            refusal.response_body, **({"cause": _cause(final_body)} if event == "block" else {})
+        ),
     )
     return refusal
 
@@ -1873,6 +1884,7 @@ def _admit_final(
             and recent.expires_at > time.time()
             and scope_key(session_id, recent.model, recent.raw_request_headers) == approval_key
         ):
+            repeated = _repeat_block(recent)
             _audit(
                 cfg,
                 "anti_loop_hit",
@@ -1882,11 +1894,11 @@ def _admit_final(
                 pending_id=recent.pending_id,
                 projected_tokens=recent.projected_tokens,
                 tip=tip_directive,
-                extra={"cause": "retry"},
+                extra=_explain.as_answered(repeated, cause="retry"),
             )
             return GuardOutcome(
                 kind="block",
-                response_body=_repeat_block(recent),
+                response_body=repeated,
                 http_status=402,
                 pending_id=recent.pending_id,
                 audit_event="anti_loop_hit",
@@ -2258,8 +2270,7 @@ def _admit_final(
                     projected_tokens=int(est.projected_input_tokens)
                     + int(est.projected_output_tokens),
                     tip=tip_directive,
-                    # The row comes before the send.
-                    extra=_explain.for_audit(decision, "unknown", **(send or {})),
+                    extra=_explain.for_warning(decision, ctx.send_id),
                 )
             # Even with TPK-bypass we audit (allow path with tip_directive set).
             # An invalid or refused directive approves nothing, so it is no bypass.
@@ -2312,9 +2323,16 @@ def _admit_final(
         if ctx.unanswered is not None:
             # A late yes to the first question must not meet a hold that the user never saw.
             return _held_response(ctx.unanswered)
-        cause = _explain.for_audit(decision, cause="retry" if ctx.retry else _cause(body))
+        cause = "retry" if ctx.retry else _cause(body)
         # A hold that nobody can answer would only stop its session.
         if subagent or not session_id or thread_of(headers) is None:
+            response = (
+                build_block_subagent(
+                    decision, grant_helps, above_grant=above_grant, prior_count=prior_count
+                )
+                if subagent
+                else build_block_session_identity_unavailable(decision, prior_count=prior_count)
+            )
             _audit(
                 cfg,
                 "block",
@@ -2324,15 +2342,11 @@ def _admit_final(
                 projected_cost=est.projected_cost_usd,
                 projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
                 tip=tip_directive,
-                extra=cause,
+                extra=_explain.as_answered(response, cause=cause),
             )
             return GuardOutcome(
                 kind="block",
-                response_body=build_block_subagent(
-                    decision, grant_helps, above_grant=above_grant, prior_count=prior_count
-                )
-                if subagent
-                else build_block_session_identity_unavailable(decision, prior_count=prior_count),
+                response_body=response,
                 http_status=402,
                 decision=decision,
                 audit_event="block",
@@ -2393,6 +2407,11 @@ def _admit_final(
             # without a pending row instead. Reply-to-approve is unavailable
             # for this request; the response says so.
             store_failure = type(e).__name__
+            response = build_block_store_unavailable(
+                decision,
+                prior_count=prior_count,
+                too_large=getattr(e, "code", "") == "hold_body_too_large",
+            )
         if store_failure:
             log_safely(
                 _log.warning,
@@ -2409,11 +2428,11 @@ def _admit_final(
                 projected_cost=est.projected_cost_usd,
                 projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
                 tip=tip_directive,
-                extra=cause,
+                extra=_explain.as_answered(response, cause=cause),
             )
             return GuardOutcome(
                 kind="block",
-                response_body=build_block_store_unavailable(decision, prior_count=prior_count),
+                response_body=response,
                 http_status=402,
                 decision=decision,
                 audit_event="block",
@@ -2429,7 +2448,7 @@ def _admit_final(
             projected_cost=est.projected_cost_usd,
             projected_tokens=int(est.projected_input_tokens) + int(est.projected_output_tokens),
             tip=tip_directive,
-            extra=cause,
+            extra=_explain.as_answered(response, cause=cause),
         )
         return GuardOutcome(
             kind="block",
@@ -2639,7 +2658,7 @@ def _repeat_block(recent: PendingRequest) -> bytes:
             if isinstance(error, dict) and ("input_breakdown" in error or _explain.FIELD in error):
                 error["reason"] = decision.reason
                 error["threshold_hit"] = decision.threshold_hit
-                return _json_output.dumps(payload).encode()
+                return _explain.with_explanation(_json_output.dumps(payload).encode(), recent)
         except (AttributeError, ValueError, KeyError, TypeError, RecursionError):
             pass  # A missing or invalid cached explanation must never undo the block.
     return build_block(decision, recent)
