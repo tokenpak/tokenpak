@@ -203,6 +203,30 @@ def test_an_uninstall_does_not_ask_for_a_home_that_cannot_exist(
     assert _files(tmp_path) == before
 
 
+@pytest.mark.parametrize("peer", [False, True], ids=["alone", "beside a private home"])
+def test_an_uninstall_in_the_default_mode_judges_no_mode_bits(
+    user, windows, monkeypatch, capsys, peer
+):
+    """Windows shows 0777 for each folder. Skills that a private home uses still stay."""
+    folder = sh.sessions_root() if peer else sh.codex_root()
+    (folder / "wsl" if peer else folder).mkdir(parents=True)
+    for part in (user / ".tpk", *(user / ".tpk").rglob("*")):
+        if part.is_dir():
+            part.chmod(0o777)
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda codex_home=None: "removed")
+    skills = user / ".agents" / "skills"
+    own = skills / "own"
+    own.mkdir()
+    (own / "SKILL.md").write_text("# mine\n", encoding="utf-8")
+    names = skills_installer.list_installed_skills(skills)
+
+    assert names and uninstall.run() == 0
+
+    assert "unsafe" not in capsys.readouterr().out
+    assert skills_installer.list_installed_skills(skills) == (names if peer else [])
+    assert (own / "SKILL.md").read_text(encoding="utf-8") == "# mine\n"
+
+
 @pytest.mark.parametrize("mode", sh.VALID_MODES)
 def test_other_systems_refuse_no_mode(monkeypatch, mode):
     monkeypatch.setattr(_private_homes, "_WINDOWS", False)

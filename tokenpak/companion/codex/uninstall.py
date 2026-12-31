@@ -218,6 +218,7 @@ def _global_skill_removal_is_safe(paths: "SessionPaths") -> "tuple[bool, str]":
     from .session_home import (
         _RETENTION_GUARD_NAME,
         _RETENTION_RECEIPT_NAME,
+        _mode_is,
         _tokenpak_home,
     )
 
@@ -238,7 +239,7 @@ def _global_skill_removal_is_safe(paths: "SessionPaths") -> "tuple[bool, str]":
             return False, f"cannot safely inspect managed homes at {directory}"
         if (
             not stat.S_ISDIR(info.st_mode)
-            or stat.S_IMODE(info.st_mode) not in modes
+            or not any(_mode_is(info.st_mode, mode) for mode in modes)
             or (owner_uid is not None and info.st_uid != owner_uid)
         ):
             return False, f"managed-home boundary is unsafe at {directory}"
@@ -253,7 +254,7 @@ def _global_skill_removal_is_safe(paths: "SessionPaths") -> "tuple[bool, str]":
             return False, f"cannot safely inspect managed homes at {root}"
         if (
             not stat.S_ISDIR(info.st_mode)
-            or stat.S_IMODE(info.st_mode) != 0o700
+            or not _mode_is(info.st_mode, 0o700)
             or (owner_uid is not None and info.st_uid != owner_uid)
         ):
             return False, f"managed-home namespace is unsafe at {root}"
