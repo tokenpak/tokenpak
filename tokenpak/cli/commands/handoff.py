@@ -121,7 +121,7 @@ def handoff_cmd(args: argparse.Namespace) -> None:
                 to_agent=args.handoff_to,
                 context_refs=refs,
                 what_was_done=getattr(args, "done", "") or "",
-                whats_next=getattr(args, "next", "") or "",
+                whats_next=args.whats_next or "",
                 relevant_files=rel_files,
                 ttl_hours=float(ttl),
             )

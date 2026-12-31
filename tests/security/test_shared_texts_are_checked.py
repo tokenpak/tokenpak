@@ -166,6 +166,7 @@ CREATE = ("agent", "handoff", "create", "--from", "a", "--to", "b")
 #: Each way in which a free text goes to another agent, client or person.
 WAYS = {
     "agent handoff --done": lambda text: command(*CREATE, "--done", text),
+    "agent handoff --next": lambda text: command(*CREATE, "--next", text),
     "agent handoff --file": lambda text: command(*CREATE, "--file", text),
     "agent handoff --ref": lambda text: command(*CREATE, "--ref", f"file:x:{text}"),
     "handoff": lambda text: agent_handoff(whats_next=text),
