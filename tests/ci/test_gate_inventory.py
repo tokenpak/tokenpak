@@ -209,6 +209,19 @@ def test_git_checkout_conversion(inventory_checkout: tuple[Path, Path], tmp_path
 
 def test_secret_scan_keeps_all_paths_in_scope() -> None:
     config = tomllib.loads((ROOT / ".gitleaks.toml").read_text(encoding="utf-8"))
+    # A rule with the ID of a default rule would replace it, and a rule can have
+    # its own exceptions. tests/ci/test_secret_rules.py checks what the rules find.
+    rules = config.pop("rules")
+    assert [rule["id"] for rule in rules] == [
+        "anthropic-value",
+        "openai-value",
+        "google-value",
+        "service-value",
+        "aws-secret-value",
+        "private-key-base64",
+    ]
+    for rule in rules:
+        assert set(rule) - {"entropy"} == {"id", "description", "regex", "keywords"}
     assert config == {
         "extend": {"useDefault": True},
         "allowlist": {

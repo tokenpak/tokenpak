@@ -153,7 +153,11 @@ def test_required_scan_context_is_unchanged() -> None:
     job = workflow["jobs"]["gitleaks"]
     assert set(job) == {"name", "runs-on", "steps"}
     assert job["name"] == "Scan for committed secrets"
-    checkout, install, resolve, detect, upload = job["steps"]
+    checkout, install, resolve, detect, upload, rules = job["steps"]
+    assert rules == {
+        "name": "Check that the scan finds each key form",
+        "run": "python3 scripts/release_gate/check_secret_rules.py",
+    }
     assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
     assert checkout == {"uses": checkout["uses"], "with": {"fetch-depth": "0"}}
     assert set(install) == {"name", "env", "run"}
