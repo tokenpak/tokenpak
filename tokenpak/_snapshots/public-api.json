@@ -1,7 +1,7 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-30T04:51:35Z",
-  "package_version": "1.40.1",
+  "generated_at": "2026-12-31T04:55:47Z",
+  "package_version": "1.41.0",
   "symbols": [
     {
       "module": "tokenpak",
@@ -2429,11 +2429,23 @@
     },
     {
       "module": "tokenpak.companion.codex.agents_md",
+      "name": "CODEX_GUIDANCE"
+    },
+    {
+      "module": "tokenpak.companion.codex.agents_md",
       "name": "generate_agents_md"
     },
     {
       "module": "tokenpak.companion.codex.agents_md",
       "name": "install_agents_md"
+    },
+    {
+      "module": "tokenpak.companion.codex.agents_md",
+      "name": "outside_sections"
+    },
+    {
+      "module": "tokenpak.companion.codex.agents_md",
+      "name": "sentence_note"
     },
     {
       "module": "tokenpak.companion.codex.doctor",
@@ -2630,6 +2642,10 @@
     {
       "module": "tokenpak.companion.codex.rates_snapshot",
       "name": "refresh"
+    },
+    {
+      "module": "tokenpak.companion.codex.skills_installer",
+      "name": "atomic_write_bytes"
     },
     {
       "module": "tokenpak.companion.codex.skills_installer",
@@ -10936,6 +10952,10 @@
       "name": "FormatAdapter"
     },
     {
+      "module": "tokenpak.proxy.adapters.base",
+      "name": "numbers_would_change"
+    },
+    {
       "module": "tokenpak.proxy.adapters.canonical",
       "name": "CanonicalEmbeddingRequest"
     },
@@ -18038,6 +18058,10 @@
     {
       "module": "tokenpak.status.binding",
       "name": "current_session"
+    },
+    {
+      "module": "tokenpak.status.binding",
+      "name": "make_private_dir"
     },
     {
       "module": "tokenpak.status.binding",
