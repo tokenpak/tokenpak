@@ -3304,6 +3304,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         scan = _dlp_scan(body, set(), may_redact=False)
         if scan.error:
             if not scan.invalid_mode and scan.mode == "warn":
+                log_safely(
+                    log.warning,
+                    "tokenpak.dlp: scan error at guard evaluation in warn mode, "
+                    "the request goes out unread: %s",
+                    scan.error,
+                )
                 return None
             if scan.invalid_mode:
                 log_safely(
@@ -4354,8 +4360,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     return
                 _dlp_scanned = ("", False)
                 log_safely(
-                    _dlp_log.getLogger(__name__).debug,
-                    "tokenpak.dlp: scan error (passthrough): %s",
+                    _dlp_log.getLogger(__name__).warning,
+                    "tokenpak.dlp: scan error in warn mode, the request goes out unread: %s",
                     _dlp.error,
                 )
             elif _dlp.only_warns:
@@ -5000,6 +5006,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         )
                         return
                     _dlp_scanned = ("", False)
+                    log_safely(
+                        _post_dlp_log.getLogger(__name__).warning,
+                        "tokenpak.dlp: post-transform scan error in warn mode, "
+                        "the request goes out unread: %s",
+                        _post_dlp.error,
+                    )
                 elif _post_dlp.only_warns:
                     from tokenpak.security.dlp import _warn_findings
 
