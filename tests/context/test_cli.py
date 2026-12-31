@@ -277,6 +277,14 @@ def test_the_hook_refuses_a_text_that_is_no_unicode(store, chunk) -> None:
     assert not Path("ctx.db").exists()
 
 
+@pytest.mark.parametrize("name", ["task", "static_prefix"])
+def test_the_hook_reads_its_other_texts_before_it_stores(store, name) -> None:
+    prompt = {"task": "go", "chunks": [{"kind": "a", "text": TEXT}], name: "a\ud800"}
+    Path("prompt.json").write_text(json.dumps(prompt), encoding="utf-8")
+    result = store("hook", "--recipient", "b", "--prompt-json", "prompt.json")
+    assert error_of(result) == "invalid_text" and not Path("ctx.db").exists()
+
+
 def test_the_hook_checks_only_what_it_stores(store) -> None:
     code, out, _ = hook(store, {"kind": "a", "text": TEXT, "note": KEY}, {"text": "y"})
     assert code == 0 and KEY not in out and text_is_there()

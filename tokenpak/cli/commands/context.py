@@ -820,7 +820,9 @@ def cmd_context_hook(args: Any) -> int:
     objects: list[tuple[str, bytes]] = []
     manifest: list[Any] = []
     try:
-        # What the store gets, all of it before the first one is stored.
+        # What the store and the prompt get, all of it before the first one is stored.
+        for part in (static_prefix, task):
+            valid_text(part, "invalid_text", blank=True)
         for idx, ch in enumerate(chunks):
             if isinstance(ch, dict):
                 kind, body = str(ch.get("kind", f"chunk-{idx}")), str(ch.get("text", ""))

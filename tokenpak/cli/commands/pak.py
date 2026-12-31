@@ -50,7 +50,7 @@ import sys
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Optional, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, TypedDict, cast
 
 if TYPE_CHECKING:
     from tokenpak.tip.pak import Pak
@@ -511,6 +511,29 @@ def _make_export_dir(out_dir: Path) -> bool:
     return True
 
 
+def _already(files: list[Path]) -> str:
+    """The end of a refusal: which files were written before it."""
+    names = [_shown(str(path)) for path in files[:3]]
+    names += [f"{len(files) - 3} more"] if len(files) > 3 else []
+    return f" Already written: {', '.join(names)}." if names else ""
+
+
+def _or_refused(command: str, run: Callable[[Any, list[Path]], int], args: Any) -> int:
+    """*run*, with a refusal in one line for each error of a file that it does not handle.
+
+    A traceback would show the path as it was typed. *run* adds each file that it has written.
+    """
+    files: list[Path] = []
+    try:
+        return run(args, files)
+    except BrokenPipeError:  # No file: the reader of the output has ended.
+        raise
+    except OSError as exc:
+        reason = f"{_shown(str(exc))}.{_already(files)}"
+        print(f"✗ tokenpak pak {command} — file error: {reason}", file=sys.stderr)
+        return 1
+
+
 def cmd_pak_export(args: Any) -> int:
     """Export a Pak to a directory.
 
@@ -521,6 +544,10 @@ def cmd_pak_export(args: Any) -> int:
 
     The Pro daemon adds encrypted-Pak export; OSS handles plain forms.
     """
+    return _or_refused("export", _export_pak, args)
+
+
+def _export_pak(args: Any, files: list[Path]) -> int:
     pak_ref: str = args.pak_ref
     output: str = args.output
 
@@ -552,6 +579,7 @@ def cmd_pak_export(args: Any) -> int:
             return 1
         pak_json_path = out_dir / "pak.json"
         pak_json_path.write_text(json.dumps(pak.to_dict(), indent=2))
+        files.append(pak_json_path)
         print(f"✅ Exported Vault Pak → {_shown(str(pak_json_path))}")
         print(
             "ℹ️  Anchors not included (Vault Paks reference source files directly; "
@@ -567,11 +595,11 @@ def cmd_pak_export(args: Any) -> int:
                 file=sys.stderr,
             )
             return 1
-        return _export_file_pak(str(store_candidate), out_dir, args)
+        return _export_file_pak(str(store_candidate), out_dir, args, files)
 
     # Path form — file-on-disk Pak
     if "/" in pak_ref or pak_ref.endswith(".pak") or pak_ref.endswith(".json"):
-        return _export_file_pak(pak_ref, out_dir, args)
+        return _export_file_pak(pak_ref, out_dir, args, files)
 
     return _emit_pro_required(
         f"Exporting Pak {_shown(pak_ref)!r} requires the Pro daemon.",
@@ -663,13 +691,16 @@ def _within_dir(base: Path, rel: str) -> bool:
     return (base_resolved / rel).resolve().is_relative_to(base_resolved)
 
 
-def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
+def _export_file_pak(
+    path: str, out_dir: Path, args: Any = None, files: Optional[list[Path]] = None
+) -> int:
     """Write a file-form Pak's anchors back to ``out_dir``.
 
     Embedded utf-8 content is restored verbatim; base64 anchors are
     decoded to bytes; reference-only anchors (no ``content`` field) are
     listed but skipped with a notice.
     """
+    files = [] if files is None else files
     p = Path(path)
     if not p.exists():
         print(f"✗ tokenpak pak export — file not found: {_shown(str(path))}", file=sys.stderr)
@@ -685,6 +716,7 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
         return 1
     pak_json = out_dir / "pak.json"
     pak_json.write_text(json.dumps(payload, indent=2))
+    files.append(pak_json)
     anchors = payload.get("anchors") or []
     written = 0
     skipped = 0
@@ -710,7 +742,7 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
         except OSError as exc:  # Stop: the folder holds other files than this Pak expects.
             print(
                 f"✗ tokenpak pak export — cannot make the folder of {_shown(rel)}: "
-                f"{exc.strerror or type(exc).__name__}",
+                f"{exc.strerror or type(exc).__name__}.{_already(files)}",
                 file=sys.stderr,
             )
             return 1
@@ -722,6 +754,7 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
                 # the local line ending would also double CR in a CRLF pair.
                 target.write_bytes(content.encode("utf-8"))
             written += 1
+            files.append(target)
         except OSError as exc:
             print(
                 f"⚠️  Could not write {_shown(rel)}: {exc.strerror or type(exc).__name__}",
@@ -747,6 +780,10 @@ def cmd_pak_create(args: Any) -> int:
     canonical ``recall`` — the ruled resolution of the retired ``context``
     alias — never a deprecated name.
     """
+    return _or_refused("create", _create_pak, args)
+
+
+def _create_pak(args: Any, files: list[Path]) -> int:
     import hashlib
 
     from tokenpak.tip.pak import (
@@ -873,6 +910,7 @@ def cmd_pak_create(args: Any) -> int:
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(pak_payload, indent=2))
+        files.append(out)
     except OSError as exc:
         print(
             f"✗ tokenpak pak create — cannot write output: {_shown(str(exc))}",

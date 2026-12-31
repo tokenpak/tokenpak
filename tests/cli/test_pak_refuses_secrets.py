@@ -216,6 +216,7 @@ def test_a_failed_folder_does_not_show_the_path(cli, tmp_path, monkeypatch, reas
     assert code == 1 and "Exported" not in out
     assert (out_dir / "b").read_text() == "mine"  # The export stops there.
     assert "cannot make the folder" in err and "None" not in err and PASSWORD not in out + err
+    assert "Already written: " in err and "pak.json.\n" in err
 
 
 NAMES = [
@@ -661,6 +662,100 @@ def test_no_refusal_repeats_a_key(cli, source, tmp_path, monkeypatch):
     for words in (("create", "source", "-o", f"{AWS}/x"), ("export", "clean.json", "-o", AWS)):
         code, out, err = cli("pak", *words)
         assert (code, AWS in out + err, "[REDACTED:aws-access-key]" in out) == (0, False, True)
+
+
+class CleanVaultPak:
+    def to_dict(self):
+        return {"pak_id": "vault:x"}
+
+
+def refused_in_one_line(result, command: str) -> str:
+    code, out, err = result
+    assert (code, out, AWS in err, len(err.splitlines())) == (1, "", False, 1)
+    assert err.startswith(f"✗ tokenpak pak {command} — file error: ")
+    assert "[REDACTED:aws-access-key]" in err
+    return err
+
+
+def test_an_export_into_a_folder_where_the_metadata_cannot_be_written(cli, tmp_path, monkeypatch):
+    from tokenpak.cli.commands import pak as command
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(command, "_resolve_vault_pak", lambda ref: CleanVaultPak())
+    Path("clean.json").write_text(json.dumps({"pak_id": "pak:x"}), encoding="utf-8")
+    Path(AWS, "pak.json", "kept").mkdir(parents=True)
+    for ref in ("clean.json", "vault:x"):
+        err = refused_in_one_line(cli("pak", "export", ref, "-o", AWS), "export")
+        assert "Already written" not in err
+    assert Path(AWS, "pak.json", "kept").is_dir()
+
+
+@pytest.mark.parametrize(
+    "method, words",
+    [
+        ("exists", ("create", AWS, "-o", "x.json")),
+        ("is_dir", ("create", AWS, "-o", "x.json")),
+        ("rglob", ("create", AWS, "-o", "x.json")),
+        ("is_symlink", ("create", AWS, "-o", "x.json")),
+        ("is_file", ("create", AWS, "-o", "x.json")),
+        ("exists", ("export", f"{AWS}.json", "-o", "out")),
+        ("exists", ("export", f"pak:{AWS}", "-o", "out")),
+        ("write_text", ("export", "clean.json", "-o", AWS)),
+        ("write_text", ("export", "vault:x", "-o", AWS)),
+    ],
+)
+def test_each_file_error_is_a_refusal(cli, tmp_path, monkeypatch, method, words):
+    from tokenpak.cli.commands import pak as command
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(command, "_resolve_vault_pak", lambda ref: CleanVaultPak())
+    Path(AWS).mkdir()
+    Path(AWS, "a.txt").write_text("x", encoding="utf-8")
+    Path("clean.json").write_text(json.dumps({"pak_id": "pak:x"}), encoding="utf-8")
+    real = getattr(Path, method)
+
+    def fails(self, *args, **options):
+        if AWS in str(self):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, method, fails)
+        result = cli("pak", *words)
+    assert "Permission denied" in refused_in_one_line(result, words[0])
+    assert not Path("x.json").exists() and not Path("out").exists()
+
+
+def test_what_was_written_before_an_error_is_named(cli, tmp_path, monkeypatch):
+    from tokenpak.cli.commands import pak as command
+
+    monkeypatch.chdir(tmp_path)
+    anchors = [{"path": f"{name}.txt", "content": "x"} for name in "abcd"]
+    Path("x.json").write_text(json.dumps({"pak_id": "pak:x", "anchors": anchors}))
+    real, limit = command._within_dir, "b.txt"
+
+    def fails(base, rel):
+        if rel == limit:
+            raise OSError(5, "Input/output error", f"{AWS}/{rel}")
+        return real(base, rel)
+
+    monkeypatch.setattr(command, "_within_dir", fails)
+    err = refused_in_one_line(cli("pak", "export", "x.json", "-o", "out"), "export")
+    assert err.endswith(f" Already written: {Path('out/pak.json')}, {Path('out/a.txt')}.\n")
+    limit = "d.txt"
+    err = refused_in_one_line(cli("pak", "export", "x.json", "-o", "out"), "export")
+    assert err.endswith(f"{Path('out/b.txt')}, 1 more.\n") and Path("out/c.txt").is_file()
+
+
+def test_a_reader_that_has_ended_is_no_file_error(cli, tmp_path, monkeypatch):
+    from tokenpak.cli.commands import pak as command
+
+    def ended(*_):
+        raise BrokenPipeError
+
+    monkeypatch.setattr(command, "_export_file_pak", ended)
+    with pytest.raises(BrokenPipeError):
+        cli("pak", "export", "x.json", "-o", tmp_path / "out")
 
 
 #: A file of settings with an empty name of a key and another value of 40 characters.
