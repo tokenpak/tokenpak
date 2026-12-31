@@ -62,6 +62,12 @@ class Limit:
     window_seconds: int | None = None
     reserved_input_tokens: int | None = None  # Only of a durable reservation.
     reserved_output_tokens: int | None = None
+    unreadable: str | None = None  # What the user wrote, when TokenPak cannot read it.
+
+    def record(self) -> dict[str, Any]:
+        """The fields for a program, with ``unreadable`` only when there is such a text."""
+        found = asdict(self)
+        return found if self.unreadable else {k: v for k, v in found.items() if k != "unreadable"}
 
 
 # ---------------------------------------------------------------------------
@@ -283,7 +289,7 @@ def explanation(
         uncertain = None
     record = None
     if limit is not None:
-        record = asdict(limit)
+        record = limit.record()
         for name in ("value", "compared", "already_used", "percent"):
             record[name] = _amount(record[name])
     return {
@@ -315,26 +321,26 @@ def _checked_limit(found: Any) -> dict[str, Any] | None:
     compared, used = number(found.get("compared")), number(found.get("already_used"))
     if compared is not None and used is not None and used > compared:
         compared = used = None
-    return asdict(
-        Limit(
-            kind=kind,
-            counts=counts,
-            source=_one_of(found.get("source"), (USER, BUILT_IN, DIRECTIVE)) or UNKNOWN,
-            value=number(found.get("value")),
-            compared=compared,
-            setting=setting
-            if isinstance(setting, str) and re.fullmatch(r"[a-z_.]{1,80}", setting)
-            else None,
-            scope=_one_of(found.get("scope"), _SCOPES) or "request",
-            leaves_out=_one_of(found.get("leaves_out"), ("uncertain_input", "allowance")),
-            already_used=used,
-            percent=percent if percent is not None and percent <= 100 else None,
-            window_tokens=_count(found.get("window_tokens")),
-            window_seconds=_count(found.get("window_seconds")),
-            reserved_input_tokens=_count(found.get("reserved_input_tokens")),
-            reserved_output_tokens=_count(found.get("reserved_output_tokens")),
-        )
-    )
+    said = found.get("unreadable")
+    return Limit(
+        kind=kind,
+        counts=counts,
+        source=_one_of(found.get("source"), (USER, BUILT_IN, DIRECTIVE)) or UNKNOWN,
+        value=number(found.get("value")),
+        compared=compared,
+        setting=setting
+        if isinstance(setting, str) and re.fullmatch(r"[a-z_.]{1,80}", setting)
+        else None,
+        scope=_one_of(found.get("scope"), _SCOPES) or "request",
+        leaves_out=_one_of(found.get("leaves_out"), ("uncertain_input", "allowance")),
+        already_used=used,
+        percent=percent if percent is not None and percent <= 100 else None,
+        window_tokens=_count(found.get("window_tokens")),
+        window_seconds=_count(found.get("window_seconds")),
+        reserved_input_tokens=_count(found.get("reserved_input_tokens")),
+        reserved_output_tokens=_count(found.get("reserved_output_tokens")),
+        unreadable=said if isinstance(said, str) and re.fullmatch(r"[ -~]{1,40}", said) else None,
+    ).record()
 
 
 def _checked(found: Any) -> dict[str, Any] | None:
@@ -469,8 +475,8 @@ def _limit_text(record: Mapping[str, Any]) -> str:
     money = limit["counts"] == "cost_usd"
     if limit["kind"] == "directive" and money and compared is None:
         checked = f"{name} cannot be checked here."
-        if limit["setting"] not in (None, "max"):
-            checked = f"TokenPak cannot read the limit '{limit['setting']}' of your directive."
+        if said := limit.get("unreadable"):
+            checked = f"TokenPak cannot read the limit '{said}' of your directive."
         return checked + (_NOT_WITH_IT if state == HARD_STOP else "")
     said = {
         WARNING: f"{name} is reached.",

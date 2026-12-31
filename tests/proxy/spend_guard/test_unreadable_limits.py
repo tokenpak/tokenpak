@@ -26,6 +26,7 @@ UNREAD = {
     "max=100k": "max=100k",
     "max=$inf": "max=$inf",
     "max=1e999": "max=1e999",
+    "max=$nan": "max=$nan",
     "max=": "max=",
     "max = $5": "max=",
     "max:$5": "max:$5",
@@ -69,6 +70,20 @@ def test_an_approval_of_a_hold(cfg, api, approval, limit):  # noqa: F811
     client.ask(f"{BIG} another")  # No grant is left for the next request.
 
 
+def test_the_value_has_a_field_of_its_own(cfg):  # noqa: F811
+    """``setting`` is the name of a setting. Each later answer about the hold has the value too."""
+    client = Client(cfg)
+    first = client.ask(f"[TPK: allow=once max=5$] {BIG}")
+    for outcome in (first, client.say("Hm.")):
+        error = json.loads(outcome.response_body)["error"]
+        limit = error["explanation"]["limit"]
+        assert (limit["unreadable"], limit["setting"]) == ("max=5$", None)
+        assert "cannot read the limit 'max=5$' of your directive." in error["message"]
+    client.say("no")
+    other = json.loads(client.ask(f"{BIG} another").response_body)["error"]["explanation"]["limit"]
+    assert other["kind"] == "context_window_percent" and "unreadable" not in other
+
+
 @pytest.mark.parametrize("words", [BIG, "Hello."], ids=["large", "small"])
 @pytest.mark.parametrize("approval", APPROVALS[:4])
 def test_an_approval_in_a_new_request(cfg, approval, words):  # noqa: F811
@@ -81,12 +96,35 @@ def test_an_approval_in_a_new_request(cfg, approval, words):  # noqa: F811
 @pytest.mark.parametrize("words", ["go", ""])
 @pytest.mark.parametrize("between", ["", "[TPK: reason=test] ", "\n"])
 def test_a_limit_in_a_second_directive(cfg, api, words, between):  # noqa: F811
+    """It counts as in one directive, and no other word of the user is shown."""
     client = Client(cfg, api)
+    text = f"[TPK: allow=once] {between}[TPK: {{0}}] {words}"
     client.ask()
-    text = f"[TPK: allow=once] {between}[TPK: max=1_tokens] {words}"
-    refused(client.say(text))
-    assert client.status == "pending"
-    assert client.say(f"[TPK: allow=once] {between}[TPK: reason=test] {words}").kind == "replay"
+    refused(client.say(text.format('reason="maximum latency" max=1k')), "max=1k")
+    above = json.loads(client.say(text.format("max=1_tokens")).response_body)["error"]
+    assert above["reason"] == "projected_exceeds_tip_ceiling" and client.status == "pending"
+    assert client.say(text.format('reason="maximum latency"')).kind == "replay"
+    client.ask(f"{BIG} another")
+    assert client.say(text.format("max=$5 reason='max'")).kind == "replay"
+
+
+@pytest.mark.parametrize(
+    "text, found",
+    [
+        ("[TPK: max=$5] [TPK: max=$1] [TPK: max=9k_tokens]", (1.0, 9_000, "", False)),
+        ("[TPK: max=$1] [TPK: max=$5]", (1.0, None, "", False)),
+        ("[TPK: allow=once max=$5] [TPK: max=1k]", (5.0, None, "max=1k", False)),
+        # Such a limit approves nothing that the first directive does not approve.
+        ("[TPK: bypass] [TPK: max=$5]", (5.0, None, "", True)),
+        ("[TPK: reason=x] [TPK: max=$5]", (5.0, None, "", True)),
+        ("[TPK: reason=x] [TPK: allow=once]", (None, None, "", False)),
+        ("[TPK: allow=once] Then [TPK: max=$5]", (None, None, "", False)),
+    ],
+)
+def test_the_lowest_limit_of_all_directives_in_front(text, found):
+    tip, rest = parse_directive(text + " Hello.")
+    assert (tip.max_cost_usd, tip.max_tokens, tip.unread_max, tip.limit_only) == found
+    assert rest == text.partition("] ")[2] + " Hello." and not tip.bare
 
 
 @every_api
@@ -123,6 +161,7 @@ def test_a_late_approval(cfg, monkeypatch):  # noqa: F811
         ("max=100K_Tokens", (None, 100_000)),
         ("max=0.5m_tokens", (None, 500_000)),
         ("max=five max=$5", (5.0, None)),
+        ("max=$0", (0.0, None)),
         ("reason='max=five' max=$5", (5.0, None)),
     ],
 )
@@ -164,6 +203,7 @@ def test_a_long_or_strange_value(cfg):  # noqa: F811
     for text in (
         f"[TPK: allow=once {'max ' * 50_000}]",
         "[TPK: allow=once] [TPK: " + "max " * 9**5,
+        "[TPK: allow=once] " + "[TPK: max=1k] " * 9_000,
     ):
         parse_directive(text)
     assert time.perf_counter() - began < 5  # The time grows with the length, not with its square.
@@ -171,7 +211,7 @@ def test_a_long_or_strange_value(cfg):  # noqa: F811
 
 @pytest.mark.parametrize("reservations", ["0", "1"], ids=["standard", "durable"])
 @pytest.mark.parametrize(
-    "reply", ["[TPK: allow=once max=5$]", "[TPK: max=5$] yes", "[TPK: allow=once] [TPK: max=1] go"]
+    "reply", ["[TPK: allow=once max=5$]", "[TPK: max=5$] yes", "[TPK: allow=once] [TPK: max=1k] go"]
 )
 def test_the_proxy_sends_nothing(rig, monkeypatch, reservations, reply):  # noqa: F811
     monkeypatch.setenv("TOKENPAK_GUARD_CONTEXT_WINDOW_PERCENT", "5")

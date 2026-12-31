@@ -973,7 +973,10 @@ def test_an_estimate_does_not_start_the_expiry_of_holds(rig, monkeypatch, wrappe
         message = {"role": "user", "content": text}
         response = r.post(_request(messages=[*history, message]))
         assert "Nothing was sent." in response.text
-        assert (_guard_state(r), r.sent) == (before, [])
+        holds, uses, approvals = _guard_state(r)
+        # An estimate alone keeps a row for the hold, so that a later "yes" sends nothing.
+        uses = [row for row in uses if not row[0].startswith("limit:")]
+        assert ([holds, uses, approvals], r.sent) == (before, [])
     message = {"role": "user", "content": "[TPK: allow=once] Go on."}
     assert r.post(_request(messages=[message])).status_code == 200
     assert r.rows("pending_requests", "length(raw_request_blob)") == [0]

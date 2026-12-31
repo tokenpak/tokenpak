@@ -132,7 +132,8 @@ def _tip_record(tip: Any) -> dict[str, Any]:
         fields["unknown_fields"] = unknown or None
     if tip.reason:
         fields["reason"] = DLPScanner(mode="redact").redact(tip.reason)
-    return {k: v for k, v in fields.items() if v not in (None, False, "", [])}
+    # A limit of 0 is a limit.
+    return {k: v for k, v in fields.items() if v is not False and v not in (None, "", [])}
 
 
 def write_audit(

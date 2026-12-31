@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os.path
+import re
 import time
 from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import suppress
@@ -293,8 +294,11 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
     from tokenpak.proxy.reroute import _check_time, _OutOfTime, request_messages
     from tokenpak.proxy.tokenpak_guard.orchestrator import _unnamed_reply
 
-    # An answer that ``yes`` cannot release, such as a pause of Session Reroute, has neither.
-    if not (error.get("requires_approval") or error.get("approval_prompt")):
+    # Only the question of a hold has one of these. A pause of Session Reroute, or a reply that
+    # is for no hold, does not. Above a limit of the user the hold is still open.
+    asks = error.get("requires_approval") or error.get("approval_prompt")
+    state = (error.get(_explain.FIELD) or {}).get("state")
+    if not asks and state not in (_explain.APPROVAL, _explain.HARD_STOP):
         return False
     store, folder = _transfer_places(cfg)
     found = peek_hold(store, hold_id)  # Without a database this fails, and the answer stays.
@@ -365,11 +369,12 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
 
     if not any(word in error["message"] for word in ("'no'", "yes or no")):
         text = "\nReply 'no' to cancel." + text
-    error["actions"] = [
-        {"id": "continue_once", "label": "Send this request once", "reply": "yes"},
-        {"id": "cancel", "label": "Cancel this request", "reply": "no"},
-        fresh,
-    ]
+    # The guard decided what sends the hold, and its text offers that reply. This is the same one.
+    offered = re.search(r"^Reply '(.+?)' to send ", error["message"], re.MULTILINE)
+    reply = offered[1] if offered else "yes" if asks else ""
+    send = {"id": "continue_once", "label": "Send this request once", "reply": reply}
+    cancel = {"id": "cancel", "label": "Cancel this request", "reply": "no"}
+    error["actions"] = [send, cancel, fresh] if reply else [cancel, fresh]
     error["handoff"] = handoff
     error["message"] += text
     return True

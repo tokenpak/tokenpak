@@ -263,7 +263,7 @@ has only the text.
 | `uncertain_input_tokens` | the part of that estimate whose size the request does not show: files, images and encrypted reasoning |
 | `output_allowance_tokens` | the output in the estimate: the output limit in the request, or 4,096 tokens for each answer without one |
 | `projected_total_tokens` | estimated input plus estimated output |
-| `limit` | the limit that applied: its `value`, what it `counts`, the number that reached it (`compared`), its `setting` and its `source`: `user_setting`, `built_in`, `directive` or `unknown` |
+| `limit` | the limit that applied: its `value`, what it `counts`, the number that reached it (`compared`), its `setting` and its `source`: `user_setting`, `built_in`, `directive` or `unknown`. Only when TokenPak cannot read the `max` of a directive, `unreadable` has what you wrote, without secrets |
 
 `null` means that the number is not known. The text then says "unknown". A 0 is a real 0. A hard stop
 leaves out the uncertain part. Then `limit.leaves_out` says so, and the text has the number that was
@@ -310,7 +310,8 @@ with an error. Without an answer of the provider there is no such header.
 
 The dashboard and the `recent_events` of `GET /v1/guard/summary` show the record (`explanation`) and
 its text (`text`) for each warning, for each refusal by a limit, and for each later answer about a
-held request (a repeat, an unclear reply, an expired hold), as the answer to the client has them.
+held request (a repeat, an unclear reply, an approval that is refused, an expired hold), as the answer to the
+client has them.
 Other rows, such as a cancellation, have only their `reason`. The row of a warning is written
 before the request is sent. So there `sent` is `unknown`, unless durable reservations
 (`reservations_enabled`) recorded the send of exactly this request. The `X-Request-ID` of a client is
@@ -406,8 +407,10 @@ field `actions`, for clients that show only `error.message`:
             "has_task": true, "messages": 42, "characters": 2310, "savings_usd": 0.41}
 ```
 
-`command` is there only with `confirm`, a recommendation and a task. A pause of Session Reroute (`mode: enforce`),
-hard stops, caps and blocks of a subagent have no `actions`. See [Handoff preference](reroute.md#handoff-preference).
+`command` is there only with `confirm`, a recommendation and a task. The `reply` of `continue_once` is the one that
+the text offers: after an estimate it is `[TPK: allow=once]`, and above a `max` of your directive it has a `max` that
+is enough. When only a new request can get another limit, there is no `continue_once`. A pause of Session Reroute
+(`mode: enforce`), hard stops of a setting, caps and blocks of a subagent have no `actions`. See [Handoff preference](reroute.md#handoff-preference).
 
 #### Implementation notes
 
@@ -430,10 +433,12 @@ Once the checks pass, the proxy sends the **held** request, not your answer. The
 proxy prepared it for the provider, with the same changes as each other request. For example, with an older
 configuration the proxy can sort the tools. After your approval, the proxy changes nothing more in it.
 
-While a request is held, you can also send `[TPK: max=$5]` alone, without other words. Then each approval sends
-the held request only within that limit. Of several limits the lowest counts. If the request is above it, nothing
-is sent and the request stays held. For a higher limit, reply `no` and send the request again. After
-`[TPK: estimate]` alone, a `yes` sends nothing. Reply `[TPK: allow=once]` to send the held request.
+While a request is held, you can also send `[TPK: max=$5]` alone, without other words. Then each approval
+sends the held request only within that limit. Of several limits the lowest counts. If the request is above
+it, nothing is sent and the request stays held. For a higher limit, reply `no` and send the request again.
+After `[TPK: estimate]` alone, a `yes` sends nothing. Reply `[TPK: allow=once]` to send the held request.
+TokenPak stores such a limit or estimate before it answers. If it cannot, the answer is the one of an
+[unavailable guard state](#guard-state-unavailable-operator-repair). Then send the limit again.
 
 A request above the `max` in its own directive is held too, and it is not sent with that limit. The answer
 names an approval with a `max` that is enough, for example `[TPK: allow=once max=$6]`. A plain `yes` is an
@@ -467,10 +472,12 @@ then more text, nothing is sent and the hold ends. A `max` there approves nothin
 what you approve in your other messages. An approval (`allow`, `bypass`, `yes`) and `reroute=skip`
 do not count: send them as a message of their own.
 
-An approval with a `max` that TokenPak cannot read, such as `max=5$` or `max=100k`, sends nothing. The same
-is true when the `max` is in a second `[TPK: ...]` behind the first one. The answer names that value, and
-an approval with a correct `max` sends the request. Without an approval, such a `max` has no effect on a new
-request: only your other limits count.
+An approval with a `max` that TokenPak cannot read, such as `max=5$` or `max=100k`, sends nothing. The answer
+names that value, and an approval with a correct `max` sends the request. Without an approval, such a `max` has
+no effect on a new request: only your other limits count.
+
+Of more than one `[TPK: ...]` at the front, only the first one counts, with one exception: the `max` in each of
+them counts, and the lowest one is the limit.
 
 Unknown directives other than a `max` are gracefully ignored (warning row in the audit log) so future TokenPak Protocol revisions remain backwards-compatible.
 

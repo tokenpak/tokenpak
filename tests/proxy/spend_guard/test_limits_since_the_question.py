@@ -386,6 +386,18 @@ def test_a_late_yes_has_the_limit(cfg, monkeypatch, form):  # noqa: F811
             assert b"TPK" not in outcome.body
 
 
+@every_form
+@pytest.mark.parametrize("reply", ["yes", HIGH + " yes"])
+def test_a_late_estimate_stops_a_late_yes(cfg, monkeypatch, form, reply):  # noqa: F811
+    real, late = orchestrator.time.time, [0.0]
+    monkeypatch.setattr(orchestrator.time, "time", lambda: real() + late[0])
+    client = Client(cfg, "messages", form)
+    client.ask()
+    late[0] = 700
+    assert client.say(ASK).kind == "estimate"
+    assert client.say(reply).body is None
+
+
 def test_a_limit_does_not_renew_a_used_yes(cfg, monkeypatch):  # noqa: F811
     real, late = orchestrator.time.time, [0.0]
     monkeypatch.setattr(orchestrator.time, "time", lambda: real() + late[0])
@@ -559,6 +571,27 @@ def test_the_row_of_an_answer_says_the_same(cfg):  # noqa: F811
     assert len(texts) == 4
     for text in texts:
         assert "The request will not be sent with this limit." in text and "approv" not in text
+
+
+@pytest.mark.parametrize("reply", ["[TPK: max=1_tokens] yes", "[TPK: allow=once max=5$]", None])
+def test_a_refused_approval_has_a_row(cfg, reply):  # noqa: F811
+    """The row says the same as the answer, and it has the limit, also one of 0."""
+    client = Client(cfg)
+    client.ask()
+    outcome = client.say(reply) if reply else client.say("[TPK: max=0_tokens]", "yes")
+    error = json.loads(outcome.response_body)["error"]
+    assert flush_audit_queue()
+    with closing(sqlite3.connect(cfg.audit_db_path)) as db:
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT * FROM spend_guard_audit ORDER BY id DESC").fetchone()
+        [shown] = _explain.shown_events(db, [row])
+    assert (row["event_type"], row["reason"]) == ("pending_waiting", error["reason"])
+    assert row["pending_id"] == outcome.pending_id
+    assert shown["explanation"] == error["explanation"]
+    assert json.loads(row["tip_directive_json"]).get("max_tokens") == {
+        "[TPK: max=1_tokens] yes": 1,
+        None: 0,
+    }.get(reply)
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["built-in", "wrapped"])

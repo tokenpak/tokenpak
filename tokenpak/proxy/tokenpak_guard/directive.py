@@ -64,7 +64,7 @@ def _set_max(d: ProtocolDirective, v: Optional[str]) -> None:
     if v.startswith("$"):
         try:
             cost = float(v[1:])
-            d.max_cost_usd = None if cost == math.inf else cost  # That is no limit.
+            d.max_cost_usd = cost if math.isfinite(cost) else None  # That is no limit.
         except ValueError:
             pass
         return
@@ -92,6 +92,8 @@ def _reads_limit(v: Optional[str]) -> bool:
 
 def _unread(text: str) -> str:
     """What TokenPak cannot read, for the answer: short and without secrets."""
+    if not text:
+        return ""
     from tokenpak.security.dlp import DLPScanner
 
     said = re.sub(r"[^\x20-\x7e]+", " ", DLPScanner(mode="redact").redact(text)).strip()
@@ -143,7 +145,6 @@ DIRECTIVE_REGISTRY: dict[str, tuple[Callable[[ProtocolDirective, Optional[str]],
 # segment, allowing only leading whitespace before the bracket. Capture the inside.
 _DIRECTIVE_RE = re.compile(r"^\s*\[(?:TPK|TIP):([^\]]*)\]\s*", re.IGNORECASE)
 _TIP_RE = _DIRECTIVE_RE
-_MORE_RE = re.compile(r"(?:\[(?:TPK|TIP):[^\]]*\]\s*)+", re.IGNORECASE)
 
 # Tokenize key=value pairs inside the directive body. Values can be:
 # - bare alphanumerics ("once", "on", "1m_tokens")
@@ -166,15 +167,35 @@ def parse_directive(text: str) -> tuple[Optional[ProtocolDirective], str]:
     """Parse a leading ``[TPK: ...]`` (or legacy) directive header from a string.
 
     Returns ``(directive, remainder)``. If no header is present (or it isn't
-    at the start), returns ``(None, original_text)``.
+    at the start), returns ``(None, original_text)``. Of more headers right behind
+    it, only the ``max`` counts, and it can only lower a limit.
     """
-    if not text:
-        return None, text
-    m = _DIRECTIVE_RE.match(text)
+    directive, remainder, _ = _parse_all(text)
+    return directive, remainder
+
+
+def _parse_all(text: str) -> tuple[Optional[ProtocolDirective], str, str]:
+    """``parse_directive``, and the text behind the last of the headers."""
+    from ._transition import limits_of, with_limits
+    from .intent import human_text
+
+    directive, remainder = _parse_one(text)
+    if directive is None:
+        return None, text, text
+    more, rest = _parse_one(remainder)
+    while more is not None:
+        directive = with_limits(directive, limits_of(more), framed=True) or directive
+        more, rest = _parse_one(rest)
+    directive.unread_max = _unread(directive.unread_max)
+    directive.bare = not human_text(remainder)
+    return directive, remainder, rest
+
+
+def _parse_one(text: str) -> tuple[Optional[ProtocolDirective], str]:
+    """One header, with its unreadable ``max`` as the user wrote it."""
+    m = _DIRECTIVE_RE.match(text) if text else None
     if not m:
         return None, text
-
-    from .intent import human_text
 
     inside = m.group(1).strip()
     directive = TIPDirective(raw=m.group(0).strip())
@@ -185,7 +206,7 @@ def parse_directive(text: str) -> tuple[Optional[ProtocolDirective], str]:
         if re.search(r"(?:^|\W)max", key):  # A doubtful limit is a limit.
             read = key == "max" and _reads_limit(val)
             said = "max=" if key == "max" and not val else kv.group()
-            directive.unread_max = "" if read else directive.unread_max or _unread(said)
+            directive.unread_max = "" if read else directive.unread_max or said
         handler = DIRECTIVE_REGISTRY.get(key)
         if handler is None:
             directive.unknown_keys.append(key)
@@ -197,13 +218,7 @@ def parse_directive(text: str) -> tuple[Optional[ProtocolDirective], str]:
         except Exception:
             directive.unknown_keys.append(f"{key}=parse_error")
 
-    remainder = text[m.end() :]
-    if (directive.allow_scope or directive.bypass) and (more := _MORE_RE.match(remainder)):
-        # Nothing reads a second directive.
-        if not directive.unread_max and re.search(r"\bmax", more.group(), re.IGNORECASE):
-            directive.unread_max = _unread(more.group())
-    directive.bare = not human_text(remainder)
-    return directive, remainder
+    return directive, text[m.end() :]
 
 
 #: An object of the request, one of its fields, the new text of that field, and the position

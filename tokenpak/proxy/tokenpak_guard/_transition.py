@@ -20,7 +20,7 @@ from tokenpak.core import shared_json
 
 from ._gemini import guard_view
 from .contracts import TIPDirective
-from .directive import _characters, _load, _object, _Place, _remove, parse_directive
+from .directive import _characters, _load, _object, _parse_all, _Place, _remove
 from .intent import _NEGATIVE, _POSITIVE, _normalize, _typed, human_start
 
 __all__: list[str] = []
@@ -98,10 +98,7 @@ class Turn:
 
 
 def _directives(text: str) -> tuple[Optional[TIPDirective], str]:
-    first, rest = parse_directive(text)
-    found = first
-    while found is not None:
-        found, rest = parse_directive(rest)
+    first, _, rest = _parse_all(text)
     return first, rest
 
 
@@ -395,7 +392,8 @@ def with_limits(
     """``tip`` with the lower of both ceilings. It never approves more than before.
 
     A ``bypass`` with a ceiling of its own releases more than one without. With ``framed``,
-    when a limit can be from a text of the client, the ``limits`` do not count as its own.
+    when a limit can be from another text, the ``limits`` do not count as its own. A limit that
+    TokenPak cannot read stays. Only ``_inbound_hold`` knows which approval replaces it.
     """
     if limits is None or tip is None:
         return tip or limits
@@ -411,7 +409,7 @@ def with_limits(
         tip,
         max_cost_usd=lower(tip.max_cost_usd, limits.max_cost_usd),
         max_tokens=lower(tip.max_tokens, limits.max_tokens),
-        unread_max=tip.unread_max or ("" if own else limits.unread_max),
+        unread_max=tip.unread_max or limits.unread_max,
         estimate_only=tip.estimate_only or limits.estimate_only,
         limit_only=tip.limit_only or not acts,
     )

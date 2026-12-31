@@ -453,28 +453,22 @@ class ContextApprovals:
         return _sqlite.query(self.path, sql, params, (_ensure_schema,))
 
     def limit_hold(self, pending_id: str, limits: TIPDirective) -> None:
-        """Keep what the user typed since the question of a hold, to restrict its approval."""
+        """Keep the limits and the estimate that the user typed since the question of a hold.
+
+        They restrict its approval. Without this row a later "yes" could send too much, so an
+        error here refuses the request.
+        """
         said = {name: getattr(limits, name) for name in _LIMITS}
         self.remember_reply(f"limit:{pending_id}", json.dumps(said))
 
     def limits_of_hold(self, hold: PendingRequest) -> Optional[TIPDirective]:
-        """The lowest limits, and an estimate, of the requests that left ``hold`` open.
-
-        An estimate changes no state, so only its audit row tells of it.
-        """
-        from .audit import _ensure_schema as _ensure_audit_schema
-
-        rows = _sqlite.query(
-            self.path,
-            "SELECT reply_hash FROM expired_approval_uses WHERE scope_key = ? UNION ALL "
-            "SELECT tip_directive_json FROM spend_guard_audit WHERE session_id = ? AND ts >= ? "
-            "AND event_type = 'estimate' AND pending_id = ?",
-            (f"limit:{hold.pending_id}", hold.session_id, hold.created_at, hold.pending_id),
-            (_ensure_schema, _ensure_audit_schema),
-        )
+        """The lowest limits, and an estimate, of the requests that left ``hold`` open."""
         found: Optional[TIPDirective] = None
-        for said in (json.loads(row[0]) for row in rows):
-            one = TIPDirective(**{name: said[name] for name in _LIMITS if name in said})
+        for row in self._rows(
+            "SELECT reply_hash FROM expired_approval_uses WHERE scope_key = ?",
+            f"limit:{hold.pending_id}",
+        ):
+            one = TIPDirective(**json.loads(row[0]))
             found = with_limits(found, limits_of(one, estimate=True))
         return found
 
