@@ -161,6 +161,20 @@ def reset_schema_cache_for_testing() -> None:
     _sqlite.reset_for_testing()
 
 
+# The columns that a later version added to ``pending_requests``.
+_ADDED_COLUMNS = {
+    "projected_input_tokens": "INTEGER",
+    "block_response": "BLOB",
+    "held_route": "TEXT NOT NULL DEFAULT ''",
+    "expired_question": "TEXT",
+}
+
+
+def _missing_columns(conn: sqlite3.Connection) -> list[str]:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_requests)")}
+    return [name for name in _ADDED_COLUMNS if name not in columns]
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     """Idempotent schema setup. Adds missing columns as the schema evolves."""
     conn.execute(
@@ -188,15 +202,15 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_pending_hash ON pending_requests(request_hash, status)"
     )
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_requests)")}
-    for name, kind in (
-        ("projected_input_tokens", "INTEGER"),
-        ("block_response", "BLOB"),
-        ("held_route", "TEXT NOT NULL DEFAULT ''"),
-        ("expired_question", "TEXT"),
-    ):
-        if name not in columns:
-            conn.execute(f"ALTER TABLE pending_requests ADD COLUMN {name} {kind}")
+    if _missing_columns(conn):
+        # Another process can add them at the same moment. So look again with the write lock.
+        own = not conn.in_transaction
+        if own:
+            conn.execute("BEGIN IMMEDIATE")
+        for name in _missing_columns(conn):
+            conn.execute(f"ALTER TABLE pending_requests ADD COLUMN {name} {_ADDED_COLUMNS[name]}")
+        if own:
+            conn.commit()
     # One-time migration: redact credential headers from any rows written by
     # an older build that persisted raw headers (raw credential-on-disk
     # exposure). Gated by PRAGMA user_version so it runs exactly once per db

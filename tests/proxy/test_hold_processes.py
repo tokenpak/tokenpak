@@ -39,9 +39,9 @@ pytestmark = [pytest.mark.needs_proxy, pytest.mark.timeout(300)]
 
 ALLOW = "[TPK: allow=once] go"
 WAIT = 60  # Seconds for one step on a slow computer. No test waits this long if all is well.
-#: Refusals of a proxy that could not read or write its books at that moment, for example two
-#: proxies that make the same new store. Such a proxy asks no question and sends nothing.
-NOT_VERIFIED = {"guard_state_busy", "limit_unmeasurable", "spend_guard_state_unavailable"}
+#: Refusals of a proxy that waited in vain for another program that uses the same database, for
+#: example on a busy computer. Such a proxy asks no question and sends nothing.
+NOT_VERIFIED = {"guard_state_busy", "limit_unmeasurable"}
 
 #: Starts the proxy of the other process tests. It refuses each connection to another computer
 #: and to the default port, and can end the process at one point of an approval.
