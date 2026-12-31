@@ -732,6 +732,17 @@ def _mend_context(dest: sqlite3.Connection) -> int:
         "WHERE revoked_at IS NULL AND EXISTS (SELECT 1 FROM _legacy.ctx_scoped_grants AS theirs "
         f"WHERE {_SAME_GRANT} AND theirs.revoked_at IS NOT NULL)"
     ).rowcount
+    # A claim that only *dest* has ends with the grant it comes from, as in ``revoke_grant``.
+    source = (
+        "FROM main.ctx_scoped_grants AS source WHERE source.grant_id = ours.parent_grant_id "
+        "AND source.parent_grant_id = '' AND source.digest = ours.digest "
+        "AND source.writer = ours.writer AND source.revoked_at IS NOT NULL"
+    )
+    changed += dest.execute(
+        "UPDATE main.ctx_scoped_grants AS ours SET summary = '', revoked_at = ("
+        f"SELECT source.revoked_at {source}) "
+        f"WHERE revoked_at IS NULL AND parent_grant_id <> '' AND EXISTS (SELECT 1 {source})"
+    ).rowcount
     if changed:  # As a revocation does it: no bytes stay that no valid grant needs.
         dest.execute(
             "DELETE FROM main.ctx_scoped_blobs WHERE NOT EXISTS ("

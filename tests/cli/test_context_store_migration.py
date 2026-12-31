@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 
@@ -37,9 +38,9 @@ def readable(home: Path, digest: str, recipient: str) -> bool:
     return bool(store.manifest([digest], recipient=recipient, now=NOW + 1))
 
 
-def sql(home: Path, text: str) -> list:
+def sql(home: Path, text: str, values: Sequence[str] = ()) -> list:
     with closing(sqlite3.connect(home / NAME)) as conn, conn:
-        return conn.execute(text).fetchall()
+        return conn.execute(text, values).fetchall()
 
 
 def contents(homes: tuple[Path, Path]) -> dict[Path, bytes]:
@@ -347,7 +348,11 @@ def test_a_store_that_an_older_version_migrated_is_mended(homes, goes_on: bool) 
         assert claimed(canonical, whole[0]) == b"one" * 3_000
         assert claimed(canonical, later[0]) is None
     assert migrate(homes)[0] == "MERGE"
-    assert b"one" * 3_000 not in (canonical / NAME).read_bytes()
+    files = [path for path in canonical.iterdir() if path.name.startswith(NAME)]
+    for text in (b"one" * 3_000, b"summary of whole"):
+        assert files and not any(text in path.read_bytes() for path in files)
+    rows = sql(canonical, "SELECT revoked_at, summary FROM ctx_scoped_grants WHERE digest=?", whole)
+    assert set(rows) == {(NOW + 2, "")} and len(rows) == (3 if goes_on else 2)
     for who in ("r#1", "r#2"):
         assert claimed(canonical, whole[0], who) is None
     assert claimed(canonical, part[0]) is None and claimed(canonical, part[1]) == b"3"
