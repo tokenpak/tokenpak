@@ -251,21 +251,23 @@ def check_coverage(changes: Changes, report: Path) -> bool:
             raise ValueError("Git and Python count these lines differently")
         first = first_lines(source)
         lines = lines | {first.get(line, line) for line in lines}
-        # Coverage has no result for some code, such as else or global. Use the next
-        # result. Text alone, such as a docstring, does nothing.
-        known = executed | missing | excluded
+        # Coverage has no result for some code, such as else, global or the test of a
+        # type-checking block. Use the next result. The body of that block never
+        # runs, and text alone, such as a docstring, does nothing. An excluded line
+        # has no result either, and a change to one is reported below.
+        exempt = excluded & type_checking_lines(source)
+        known = executed | missing
         waiting = False
         for line, words in ((s.lines.start, s.words) for s in statements(source)):
             if line not in known:
-                waiting |= line in lines and words[0][-1] not in "\"'"
+                idle = words[0] != "if" if line in exempt else words[0][-1] in "\"'"
+                waiting |= line in lines and not idle
             elif waiting:
                 lines.add(line)
                 waiting = False
         measured += len(lines & (executed | missing))
         flagged = lines & (missing | excluded | shared_lines(source, first))
-        if flagged:
-            flagged -= excluded & type_checking_lines(source)
-        for line in sorted(flagged):
+        for line in sorted(flagged - exempt):
             print(f"Uncovered or excluded change at {location(path, line)}")
             passed = False
     print(f"Checked {measured} changed executable statements.")

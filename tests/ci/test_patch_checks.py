@@ -303,14 +303,34 @@ def measure(monkeypatch, tmp_path, source):
         ("if a:\n    b()\nelse:\n    text: str\n    text = c()\n", 3),
         ("global STATE\nSTATE = c()\n", 1),
         ("text: str\ntext = c()\n", 1),
+        ("if TYPE_CHECKING:\n    import a\nc()\n", 1),
+        ("if a:\n    b()\nelse:\n    if TYPE_CHECKING:\n        import a\n    c()\n", 3),
     ],
-    ids=["if", "for", "try", "finally", "nested", "declaration", "global", "annotation"],
+    ids=[
+        "if",
+        "for",
+        "try",
+        "finally",
+        "nested",
+        "declaration",
+        "global",
+        "annotation",
+        "type-checking-test",
+        "type-checking-block",
+    ],
 )
 def test_code_without_a_result_uses_the_next_result(monkeypatch, tmp_path, body, line, ran):
     body = "".join(f"    {text}\n" for text in body.splitlines())
-    source = f"def f(a, b, c):\n{body}" + "f((), bool, bool)\n" * ran
+    source = f"{STANDARD}def f(a, b, c):\n{body}" + "f((), bool, bool)\n" * ran
     report = measure(monkeypatch, tmp_path, source)
-    assert gates.check_coverage({NAME: {line + 1}}, report) is ran
+    assert gates.check_coverage({NAME: {line + 2}}, report) is ran
+
+
+def test_the_body_of_a_type_checking_block_needs_no_run(monkeypatch, tmp_path):
+    source = f"{STANDARD}def f():\n    if TYPE_CHECKING:\n        import a\n    return 1\n"
+    report = measure(monkeypatch, tmp_path, source)
+    assert gates.check_coverage({NAME: {4}}, report)
+    assert not gates.check_coverage({NAME: {3}}, report)
 
 
 def test_a_changed_docstring_needs_no_run(monkeypatch, tmp_path):
