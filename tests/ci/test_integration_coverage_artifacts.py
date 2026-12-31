@@ -28,11 +28,16 @@ def test_matrix_contract_runs_without_repository_pytest_configuration():
         "name": "Breaking Change Detection",
         "runs-on": "ubuntu-latest",
         "if": "github.event_name == 'pull_request'",
+        "permissions": {"contents": "read"},
+        "timeout-minutes": "30",
     }
     checkout, setup, install, contract = job["steps"][:4]
     assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
     assert re.fullmatch(r"actions/setup-python@[0-9a-f]{40}", setup["uses"])
-    assert checkout == {"uses": checkout["uses"], "with": {"fetch-depth": "0"}}
+    assert checkout == {
+        "uses": checkout["uses"],
+        "with": {"fetch-depth": "0", "persist-credentials": "false"},
+    }
     assert setup == {
         "name": "Set up Python 3.12",
         "uses": setup["uses"],
@@ -47,6 +52,38 @@ def test_matrix_contract_runs_without_repository_pytest_configuration():
         ),
         "env": {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
     }
+    assert job["steps"][4:] == [
+        {
+            "name": "Replay the fixed corpus and run the parser properties",
+            "env": {
+                "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            },
+            "run": 'git worktree add --detach "$RUNNER_TEMP/pr-base" "$BASE_SHA"\n'
+            'python -I -B "$RUNNER_TEMP/pr-base/scripts/ci/lossless_replay.py" "$RUNNER_TEMP/pr-base" .\n'
+            'python -m pip install -r "$RUNNER_TEMP/pr-base/tests/ci/requirements-properties.txt"\n'
+            "python -c 'import hypothesis'\n"
+            'python -m pytest --import-mode=importlib -c /dev/null --noconftest -q "$RUNNER_TEMP/pr-base/tests/ci/test_parser_properties.py"\n',
+        },
+        {"name": "Check config schema version", "run": "python scripts/check_schema_version.py"},
+        {
+            "name": "Detect CLI command renames (deprecation check)",
+            "run": "python scripts/check_cli_compat.py",
+        },
+        {
+            "name": "Detect required config field additions (migration check)",
+            "run": "python scripts/check_config_migration.py",
+        },
+        {
+            "name": "Enforce formatting, lint and import boundaries",
+            "run": "python scripts/ci_ruff.py\nlint-imports\n",
+        },
+        {
+            "name": "Require strict typing on changes and no new diagnostics",
+            "run": "python -m pip install mypy==2.5.0\n"
+            'python -I -B "$RUNNER_TEMP/pr-base/scripts/ci/patch_checks.py" types\n',
+        },
+    ]
 
 
 @pytest.mark.parametrize(
@@ -65,16 +102,17 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
             "group": "${{ github.workflow }}-${{ github.ref }}",
             "cancel-in-progress": "true",
         },
-        "permissions": {"contents": "read", "id-token": "write"},
+        "permissions": {"contents": "read"},
     }
 
     job = workflow["jobs"][suite]
     assert {key: value for key, value in job.items() if key != "steps"} == {
         "name": f"{label} Tests (Python {MATRIX_VERSION})",
         "runs-on": "ubuntu-latest",
+        "permissions": {"contents": "read", "id-token": "write"},
         "strategy": {
             "fail-fast": "false",
-            "matrix": {"python-version": ["3.11", "3.12"]},
+            "matrix": {"python-version": ["3.11", "3.12", "3.13"]},
         },
     }
 
@@ -133,6 +171,7 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
             "name": f"coverage-{suite}-{MATRIX_VERSION}",
             "path": report,
             "if-no-files-found": "ignore",
+            "retention-days": "30",
         },
     }
 

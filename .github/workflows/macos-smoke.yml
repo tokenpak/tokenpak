@@ -2,24 +2,8 @@ name: macOS packaged smoke
 
 on:
   pull_request:
-    paths:
-      - .github/workflows/macos-smoke.yml
-      - pyproject.toml
-      - MANIFEST.in
-      - scripts/release/upgrade_rehearsal.py
-      - tokenpak/__init__.py
-      - tokenpak/__main__.py
-      - tokenpak/_cli_core.py
-      - tokenpak/_paths.py
-      - tokenpak/_python_spawn.py
-      - tokenpak/cli/__init__.py
-      - tokenpak/cli/main.py
-      - tokenpak/companion/launcher.py
-      - tokenpak/companion/codex/**
-      - tokenpak/core/runtime/**
-      - tokenpak/platform/**
-      - tokenpak/proxy/server.py
-      - tokenpak/telemetry/monitoring/server.py
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       ref:
@@ -36,15 +20,17 @@ concurrency:
 
 jobs:
   macos-smoke:
-    name: Packaged command (${{ matrix.system || 'macOS' }}, Python ${{ matrix.python-version }})
-    runs-on: ${{ matrix.runner || 'macos-latest' }}
+    name: Packaged command (${{ matrix.system }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.11', '3.13']
+        python-version: ['3.11', '3.12', '3.13']
+        runner: [macos-latest, ubuntu-latest]
         include:
-          - {python-version: '3.12', system: Linux, runner: ubuntu-latest}
+          - {runner: macos-latest, system: macOS}
+          - {runner: ubuntu-latest, system: Linux}
     defaults:
       run:
         shell: bash
@@ -128,7 +114,7 @@ jobs:
       - name: Run the packaged command outside the checkout
         run: |
           work="$RUNNER_TEMP/packaged smoke"
-          mkdir -p "$work/home"
+          mkdir -p "$work/profile"
           cd "$work"
           cat > provider.py <<'PY'
           import json
@@ -162,7 +148,8 @@ jobs:
           PY
           python="$RUNNER_TEMP/smoke-venv/bin/python"
           tokenpak="$RUNNER_TEMP/smoke-venv/bin/tokenpak"
-          export HOME="$work/home" TOKENPAK_HOME="$work/home/.tpk"
+          export HOME="$work/profile"
+          export TOKENPAK_HOME="$HOME/.tpk"
 
           "$python" provider.py > provider.log 2>&1 &
           provider=$!
@@ -227,6 +214,7 @@ jobs:
           name: upgrade-rehearsal-${{ runner.os }}-py${{ matrix.python-version }}
           path: upgrade-rehearsal.json
           if-no-files-found: ignore
+          retention-days: 30
       - name: Run platform tests from the checkout
         if: ${{ !cancelled() && steps.guard.outcome == 'success' }}
         run: |

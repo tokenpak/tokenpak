@@ -24,27 +24,8 @@ TESTS = "Run platform tests from the checkout"
 EXPECTED = {
     "name": "macOS packaged smoke",
     "on": {
-        "pull_request": {
-            "paths": [
-                ".github/workflows/macos-smoke.yml",
-                "pyproject.toml",
-                "MANIFEST.in",
-                "scripts/release/upgrade_rehearsal.py",
-                "tokenpak/__init__.py",
-                "tokenpak/__main__.py",
-                "tokenpak/_cli_core.py",
-                "tokenpak/_paths.py",
-                "tokenpak/_python_spawn.py",
-                "tokenpak/cli/__init__.py",
-                "tokenpak/cli/main.py",
-                "tokenpak/companion/launcher.py",
-                "tokenpak/companion/codex/**",
-                "tokenpak/core/runtime/**",
-                "tokenpak/platform/**",
-                "tokenpak/proxy/server.py",
-                "tokenpak/telemetry/monitoring/server.py",
-            ]
-        },
+        "pull_request": "",
+        "push": {"branches": ["main"]},
         "workflow_dispatch": {
             "inputs": {
                 "ref": {
@@ -62,15 +43,17 @@ EXPECTED = {
     },
     "jobs": {
         "macos-smoke": {
-            "name": "Packaged command (${{ matrix.system || 'macOS' }}, Python ${{ matrix.python-version }})",
-            "runs-on": "${{ matrix.runner || 'macos-latest' }}",
+            "name": "Packaged command (${{ matrix.system }}, Python ${{ matrix.python-version }})",
+            "runs-on": "${{ matrix.runner }}",
             "timeout-minutes": "25",
             "strategy": {
                 "fail-fast": "false",
                 "matrix": {
-                    "python-version": ["3.11", "3.13"],
+                    "python-version": ["3.11", "3.12", "3.13"],
+                    "runner": ["macos-latest", "ubuntu-latest"],
                     "include": [
-                        {"python-version": "3.12", "system": "Linux", "runner": "ubuntu-latest"}
+                        {"runner": "macos-latest", "system": "macOS"},
+                        {"runner": "ubuntu-latest", "system": "Linux"},
                     ],
                 },
             },
@@ -99,7 +82,7 @@ EXPECTED = {
                 },
                 {
                     "name": "Run the packaged command outside the checkout",
-                    "run": "cce8eadcfa58b5cc2e2b039542f3d68c8931a034c202fe2add9115a96ec89ff8",
+                    "run": "8ba499ab203dfc87f2a850a949dbc7ccd4d735ad499bd0acb5f33dd525016dba",
                 },
                 {
                     "name": "Rehearse the upgrade and the downgrade",
@@ -114,6 +97,7 @@ EXPECTED = {
                         "name": "upgrade-rehearsal-${{ runner.os }}-py${{ matrix.python-version }}",
                         "path": "upgrade-rehearsal.json",
                         "if-no-files-found": "ignore",
+                        "retention-days": "30",
                     },
                 },
                 {
@@ -200,8 +184,9 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         (' == "loopback answer"\'\n', " or True'\n"),
         (f"{STILL_RUNS}            exit 1\n", STILL_RUNS),
         (f"{STILL_ANSWERS}            exit 1\n", STILL_ANSWERS),
-        ("['3.11', '3.13']", "['3.13']"),
-        ("|| 'macos-latest'", "|| 'ubuntu-latest'"),
+        ("['3.11', '3.12', '3.13']", "['3.13']"),
+        ("[macos-latest, ubuntu-latest]", "[ubuntu-latest]"),
+        ("pull_request:\n", "pull_request:\n    paths: [docs/**]\n"),
         ("runner: ubuntu-latest", "runner: macos-latest"),
         ("id: guard\n", "id: checked\n"),
         ("          ref: ${{ inputs.ref }}\n", "          ref: main\n"),

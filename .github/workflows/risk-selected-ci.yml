@@ -128,6 +128,8 @@ jobs:
           classifier_args=()
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             classifier_args+=(--force-full-conservative)
+          elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            classifier_args+=(--pull-request)
           fi
           python3 scripts/ci/classify_changes.py \
             --base "${{ steps.range.outputs.base }}" \
@@ -169,6 +171,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ needs.changes.outputs.head || github.sha }}
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -238,20 +241,32 @@ jobs:
           gitleaks version
 
       - name: Scan incoming commits for secrets
+        env:
+          PR_RULES_REF: refs/remotes/origin/${{ github.base_ref }}
         # --remerge-diff also scans what each merge commit itself changed, as in
         # secret-scan.yml. Git cannot do that for more than two parents.
         run: |
+          set -euo pipefail
           range="${{ needs.changes.outputs.base }}..${{ needs.changes.outputs.head }}"
           octopus="$(git rev-list --min-parents=3 --max-count=1 "$range")"
           if [ -n "$octopus" ]; then
             echo "::error::Merge $octopus has more than two parents and cannot be scanned. Merge the branches one at a time." >&2
             exit 1
           fi
+          workspace="$PWD"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            # The event can retain an older base. Use the fetched target for rules.
+            revision="${PR_RULES_REF:-${{ github.event.pull_request.base.sha }}}"
+            rules="$(mktemp -d)"
+            git worktree add --quiet --detach "$rules" "$revision"
+            trap 'cd "$workspace" && git worktree remove -- "$rules"' EXIT
+            cd "$rules"
+          fi
           gitleaks detect \
             --source . \
             --log-opts="$range --remerge-diff" \
             --redact --no-banner --exit-code 1 \
-            --report-format sarif --report-path gitleaks-report.sarif
+            --report-format sarif --report-path "$workspace/gitleaks-report.sarif"
 
       - name: Upload trust evidence
         if: always()
@@ -335,10 +350,20 @@ jobs:
             --continue-on-collection-errors \
             -m "not integration and not chaos and not slow and not needs_fast_host"
 
+  # Include the coverage and JUnit outputs in the required PR result.
+  pr_python:
+    name: Pull request Python
+    if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/python-unit.yml
+
+  # Push and dispatch keep the existing risk-selected, uninstrumented suite.
   full_python:
     name: Full Python matrix (${{ matrix.python-version }})
     needs: changes
-    if: ${{ always() && needs.changes.outputs.run_full_python == 'true' }}
+    if: ${{ always() && github.event_name != 'pull_request' && needs.changes.outputs.run_full_python == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
@@ -673,6 +698,25 @@ jobs:
         run: npm test -- --runInBand
       - name: Audit production and development dependencies
         run: npm audit --include=dev --audit-level=high
+      # Keep the SDK build tools on the CI runtime. Test what a consumer
+      # actually loads at the declared minimum, without any dev dependencies.
+      - name: Install SDK runtime dependencies
+        if: ${{ matrix.package-directory == 'sdk' }}
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Use minimum Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "18.0.0"
+          package-manager-cache: false
+      - name: Load the built SDK on minimum Node
+        if: ${{ matrix.package-directory == 'sdk' }}
+        run: node -e "require('./dist/index.js')"
+      - name: Verify package tooling on minimum Node
+        if: ${{ matrix.package-directory == 'packages/tokenpak-js' }}
+        run: |
+          npm ci --ignore-scripts --engine-strict --no-audit --no-fund
+          npm run build
+          npm test -- --runInBand
 
   workflow_release:
     name: Workflow and release self-tests
@@ -759,6 +803,7 @@ jobs:
       - trust_baseline
       - python_proxy
       - full_python
+      - pr_python
       - integration_chaos
       - determinism_benchmarks
       - packaging_dependencies
@@ -813,7 +858,7 @@ jobs:
           SELECTED_PYTHON_PROXY: ${{ needs.changes.outputs.run_python_proxy }}
           RESULT_PYTHON_PROXY: ${{ needs.python_proxy.result }}
           SELECTED_FULL_PYTHON: ${{ needs.changes.outputs.run_full_python }}
-          RESULT_FULL_PYTHON: ${{ needs.full_python.result }}
+          RESULT_FULL_PYTHON: ${{ github.event_name == 'pull_request' && needs.pr_python.result || needs.full_python.result }}
           SELECTED_INTEGRATION_CHAOS: ${{ needs.changes.outputs.run_integration_chaos }}
           RESULT_INTEGRATION_CHAOS: ${{ needs.integration_chaos.result }}
           SELECTED_DETERMINISM_BENCHMARKS: ${{ needs.changes.outputs.run_determinism_benchmarks }}

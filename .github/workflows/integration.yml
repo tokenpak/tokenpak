@@ -12,16 +12,18 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   integration:
     name: Integration Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # Upload to Codecov without a stored token
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -64,14 +66,18 @@ jobs:
           name: coverage-integration-${{ matrix.python-version }}
           path: coverage-integration.xml
           if-no-files-found: ignore
+          retention-days: 30
 
   chaos:
     name: Chaos Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # Upload to Codecov without a stored token
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -111,16 +117,21 @@ jobs:
           name: coverage-chaos-${{ matrix.python-version }}
           path: coverage-chaos.xml
           if-no-files-found: ignore
+          retention-days: 30
 
   breaking-change-detection:
     name: Breaking Change Detection
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -137,6 +148,18 @@ jobs:
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
 
+      # The proposed merge cannot supply its own expected outputs.
+      - name: Replay the fixed corpus and run the parser properties
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/pr-base" "$BASE_SHA"
+          python -I -B "$RUNNER_TEMP/pr-base/scripts/ci/lossless_replay.py" "$RUNNER_TEMP/pr-base" .
+          python -m pip install -r "$RUNNER_TEMP/pr-base/tests/ci/requirements-properties.txt"
+          python -c 'import hypothesis'
+          python -m pytest --import-mode=importlib -c /dev/null --noconftest -q "$RUNNER_TEMP/pr-base/tests/ci/test_parser_properties.py"
+
       - name: Check config schema version
         run: python scripts/check_schema_version.py
 
@@ -146,10 +169,22 @@ jobs:
       - name: Detect required config field additions (migration check)
         run: python scripts/check_config_migration.py
 
+      - name: Enforce formatting, lint and import boundaries
+        run: |
+          python scripts/ci_ruff.py
+          lint-imports
+
+      - name: Require strict typing on changes and no new diagnostics
+        run: |
+          python -m pip install mypy==2.5.0
+          python -I -B "$RUNNER_TEMP/pr-base/scripts/ci/patch_checks.py" types
+
   coverage-gate:
-    # Keep the existing check name stable when the floor changes.
-    name: Coverage Gate (≥80%)
+    name: Integration and coverage required
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # Upload to Codecov without a stored token
     needs: [integration, chaos]
     # Without this, a failed suite skips the gate, and GitHub counts a skipped
     # job as passed where the check is required.
@@ -167,6 +202,9 @@ jobs:
           fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -194,15 +232,24 @@ jobs:
       # Issue #161 sets the initial floor from main run 46990976783
       # (57,890 of 101,991 statements covered). This floor only goes up.
       # Keep enough precision to prevent a below-floor result from rounding up.
-      - name: Full test suite with combined coverage
+      - name: Full test suite with 56 percent package coverage floor
         id: combined-coverage
         run: |
           pytest tests/ -q --tb=short \
             --cov=tokenpak \
             --cov-report=xml:coverage-combined.xml \
+            --cov-report=json:coverage-combined.json \
             --cov-report=term-missing \
             --cov-precision=12 \
             --cov-fail-under=56
+
+      - name: Require coverage of every changed executable package line
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$BASE_SHA:scripts/ci/patch_checks.py" > "$RUNNER_TEMP/patch_checks.py"
+          python -I -B "$RUNNER_TEMP/patch_checks.py" coverage
 
       - name: Upload combined coverage
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -219,3 +266,4 @@ jobs:
           name: coverage-combined
           path: coverage-combined.xml
           if-no-files-found: ignore
+          retention-days: 30

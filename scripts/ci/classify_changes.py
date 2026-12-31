@@ -265,6 +265,7 @@ def classify_changes(
     base: str = "",
     head: str = "",
     force_full_conservative: bool = False,
+    pull_request: bool = False,
 ) -> dict[str, object]:
     """Build the stable classifier summary for a change set."""
 
@@ -321,6 +322,10 @@ def classify_changes(
 
     full_conservative = bool(reasons)
     selections = _job_selections(categories, full_conservative)
+    # Every proposed merge exercises the supported interpreters. Pushes keep
+    # the narrower selection and the other jobs remain risk-selected.
+    if pull_request:
+        selections["full_python"] = True
     return {
         "schema": "tokenpak-ci-selection/v1",
         "classifier_ok": True,
@@ -490,6 +495,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--head", default="")
     parser.add_argument("--output-json", default="ci-selection.json")
     parser.add_argument("--github-output")
+    parser.add_argument("--pull-request", action="store_true", help="require the Python matrix")
     parser.add_argument(
         "--large-diff-lines",
         type=int,
@@ -532,6 +538,7 @@ def main(argv: list[str] | None = None) -> int:
             base=args.base,
             head=args.head,
             force_full_conservative=args.force_full_conservative,
+            pull_request=args.pull_request,
         )
     except Exception as exc:
         summary = conservative_error_summary(

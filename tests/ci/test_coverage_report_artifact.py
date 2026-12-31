@@ -17,7 +17,7 @@ BASH = workflow_bash()
 def test_coverage_gate_preserves_the_report_on_failure() -> None:
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     gate = workflow["jobs"]["coverage-gate"]
-    results, checkout, setup, install, coverage, codecov, artifact = gate["steps"]
+    results, checkout, setup, install, coverage, patch, codecov, artifact = gate["steps"]
     assert artifact == {
         "name": "Preserve failed combined coverage report",
         "if": (
@@ -25,7 +25,12 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
             "&& hashFiles('coverage-combined.xml') != '' }}"
         ),
         "uses": artifact["uses"],
-        "with": {"name": "coverage-combined", "path": REPORT, "if-no-files-found": "ignore"},
+        "with": {
+            "name": "coverage-combined",
+            "path": REPORT,
+            "if-no-files-found": "ignore",
+            "retention-days": "30",
+        },
     }
     for action, step in (
         ("actions/checkout", checkout),
@@ -39,8 +44,9 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
 
     assert set(workflow) == {"name", "on", "concurrency", "permissions", "jobs"}
     assert gate == {
-        "name": "Coverage Gate (≥80%)",
+        "name": "Integration and coverage required",
         "runs-on": "ubuntu-latest",
+        "permissions": {"contents": "read", "id-token": "write"},
         "needs": ["integration", "chaos"],
         "if": "${{ !cancelled() }}",
         "steps": gate["steps"],
@@ -50,7 +56,10 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
         "INTEGRATION": "${{ needs.integration.result }}",
         "CHAOS": "${{ needs.chaos.result }}",
     }
-    assert checkout == {"uses": checkout["uses"]}
+    assert checkout == {
+        "uses": checkout["uses"],
+        "with": {"fetch-depth": "2", "persist-credentials": "false"},
+    }
     assert setup == {
         "name": "Set up Python 3.12",
         "uses": setup["uses"],
@@ -61,16 +70,24 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
         "run": 'pip install -e ".[dev,full]"',
     }
     assert coverage == {
-        "name": "Full test suite with combined coverage",
+        "name": "Full test suite with 56 percent package coverage floor",
         "id": "combined-coverage",
         "run": (
             "pytest tests/ -q --tb=short \\\n"
             "  --cov=tokenpak \\\n"
             f"  --cov-report=xml:{REPORT} \\\n"
+            "  --cov-report=json:coverage-combined.json \\\n"
             "  --cov-report=term-missing \\\n"
             "  --cov-precision=12 \\\n"
             "  --cov-fail-under=56\n"
         ),
+    }
+    assert patch == {
+        "name": "Require coverage of every changed executable package line",
+        "if": "github.event_name == 'pull_request'",
+        "env": {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"},
+        "run": 'git show "$BASE_SHA:scripts/ci/patch_checks.py" > "$RUNNER_TEMP/patch_checks.py"\n'
+        'python -I -B "$RUNNER_TEMP/patch_checks.py" coverage\n',
     }
     assert codecov == {
         "name": "Upload combined coverage",
