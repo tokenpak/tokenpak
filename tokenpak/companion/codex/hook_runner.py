@@ -137,6 +137,7 @@ def _rules_additional_context() -> str:
 
 
 def _session_start(payload: dict[str, Any]) -> int:
+    _context_notice.session_started()
     session_id, source = _text(payload, "session_id"), _text(payload, "source") or "startup"
     if os.path.isdir(os.environ.get(ENV) or ""):
         write_session(session_id)

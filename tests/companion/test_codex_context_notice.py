@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import socket
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
@@ -24,7 +26,8 @@ from tests.companion.test_codex_usage import (
     journal,  # noqa: F401
     run,
 )
-from tokenpak.companion.codex import journal_hook, usage
+from tokenpak.companion.codex import _context_notice, journal_hook, usage
+from tokenpak.core.atomic_config_io import locked
 from tokenpak.proxy.tokenpak_guard._context_window import get_model_max_context
 from tokenpak.status import _footer_config
 from tokenpak.status.binding import ENV
@@ -66,7 +69,17 @@ class Talk(Native):
         return super().counts(last, **{**self.known_window(), **info})
 
     def record(self, last: dict, **fields) -> None:
-        super().record(last, **{"model": self.model, **fields})
+        super().record(last, **{"thread_id": self.session, "model": self.model, **fields})
+
+    def settings(self, **fields) -> None:
+        settings = {"model": self.model, "model_provider_id": self.provider, **fields}
+        thread = settings.pop("thread_id", self.session)
+        payload = {"type": "thread_settings_applied", "thread_id": thread}
+        self.add("event_msg", {**payload, "thread_settings": settings})
+
+    def raw(self, line: bytes) -> None:
+        with self.path.open("ab") as handle:
+            handle.write(line)
 
     def hook(self, name: str, **fields) -> str:
         payload = {
@@ -89,8 +102,7 @@ class Talk(Native):
         """The next prompt. Codex wrote the start of the turn before the hook runs."""
         self.number += 1
         if self.provider is not ...:
-            settings = {"model": self.model, "model_provider_id": self.provider}
-            self.add("event_msg", {"type": "thread_settings_applied", "thread_settings": settings})
+            self.settings()
         self.turn(self.number, self.model, **self.known_window())
         return self.hook("UserPromptSubmit", prompt="go on", **fields)
 
@@ -150,9 +162,8 @@ def test_the_window_is_the_one_of_codex_and_never_the_one_of_the_catalog(talk):
     assert talk.prompt() == text(240_000, 258_400)
 
 
-def test_the_records_of_an_older_codex_are_enough(talk):
-    talk.records = False  # Only the count, without a record for each request.
-    talk.provider = ...  # Only the first record of the file names the route.
+def test_the_first_record_of_the_file_can_name_the_route(talk):
+    talk.provider = ...  # No other record names it.
     talk.step(170_000)
     assert talk.prompt() == text(170_000)
 
@@ -187,8 +198,7 @@ def _event(name: str, **fields):
 
 
 def _settings(**fields):
-    settings = {"model": MODEL, "model_provider_id": PROVIDER, **fields}
-    return _event("thread_settings_applied", thread_settings=settings)
+    return lambda talk: talk.settings(**fields)
 
 
 def _estimate(talk):
@@ -206,18 +216,11 @@ def _compaction(talk):
 def _odd_compaction(talk):
     """A form that the quick check does not know, so the JSON reader sees it."""
     record = {"payload": {"message": "short"}, "type": "compacted", "timestamp": talk.stamp()}
-    with talk.path.open("ab") as handle:
-        handle.write(json.dumps(record).encode() + b"\n")
+    talk.raw(json.dumps(record).encode() + b"\n")
 
 
-def _damage(talk):
-    with talk.path.open("ab") as handle:
-        handle.write(b'{"type":"compac\n')
-
-
-def _long_line(talk):
-    with talk.path.open("ab") as handle:
-        handle.write(b'{"new":"' + b"x" * 5_000 + b'"}\n')
+def _raw(line: bytes):
+    return lambda talk: talk.raw(line)
 
 
 def _other_window(talk):
@@ -245,22 +248,33 @@ BREAKS = {
     "a rollback": _event("thread_rolled_back", num_turns=1),
     "a stopped turn": _event("turn_aborted", reason="interrupted"),
     "a failed turn": _event("task_complete", error={"message": "x"}),
+    "a failed turn without a reason": _event("task_complete", error={}),
     "an error": _event("error", message="x"),
     "a retry of the connection": _event("stream_error", message="x"),
     "another model in the settings": _settings(model="gpt-6.1-terra"),
     "another route": _settings(model_provider_id="elsewhere"),
     "settings without a route": _settings(model_provider_id=None),
+    "settings of another thread": _settings(thread_id=OTHER),
+    "settings of no thread": _settings(thread_id=None),
     "settings in an unknown form": _event("thread_settings_applied", thread_settings="new"),
+    "an event without a name": _event(None),
+    "an event with a name in an unknown form": _event(["turn_aborted"]),
+    "an event in an unknown form": lambda talk: talk.add("event_msg", ["turn_aborted"]),
+    "a record in an unknown form": _raw(b'{"kind":"turn_aborted"}\n'),
+    "the first record again": lambda talk: talk.add(
+        "session_meta", {"id": SESSION, "model_provider": PROVIDER}
+    ),
     "a turn with another model": lambda talk: talk.add(
         "turn_context", {"turn_id": talk.current, "model": "gpt-6.1-terra"}
     ),
     "a request without its count": lambda talk: talk.record(_last(talk)),
     "a count in an unknown form": _event("token_count", info={"total_token_usage": "12"}),
     "a count in no form": _event("token_count", info=[]),
+    "a count without its content": _event("token_count"),
     "the same count with another window": _other_window,
     "a turn of another client": _another_turn,
-    "a line that cannot be read": _damage,
-    "a line that is too long": _long_line,
+    "a line that cannot be read": _raw(b'{"type":"compac\n'),
+    "a line that is too long": _raw(b'{"new":"' + b"x" * 5_000 + b'"}\n'),
 }
 
 
@@ -280,7 +294,6 @@ def test_nothing_after_a_change_until_the_next_answer(talk, monkeypatch, name):
     [
         _event("token_count", info=None, rate_limits={}),
         _event("agent_message", message="x"),
-        _event(["odd"]),
         _settings(),
         lambda talk: talk.add("event_msg", talk.counts(_last(talk))),  # Codex repeats a count.
         lambda talk: talk.add("response_item", {"type": "message", "content": "compacted"}),
@@ -314,7 +327,7 @@ def test_nothing_when_the_hook_names_something_else(talk, launch, fields):
     talk.step(170_000)
     assert talk.prompt(**fields) == ""
     assert talk.hook("UserPromptSubmit", prompt="go on") == text(170_000)
-    assert [path.name for path in launch.glob("context_notice_*")] == [
+    assert [path.name for path in launch.glob("context_notice_*.json")] == [
         f"context_notice_{SESSION}.json"
     ]
 
@@ -351,22 +364,39 @@ def test_nothing_with_numbers_that_do_not_agree(talk, last):
     talk.step(100_000)
     talk.prompt()
     counts = {"input_tokens": 169_900, "output_tokens": 100, "total_tokens": 170_000, **last}
-    talk.total["input_tokens"] += 169_900
+    for name, count in counts.items():  # The record, the count and the total agree.
+        talk.total[name] += count if type(count) is int else 0
+    talk.record(counts)
     talk.add("event_msg", talk.counts(counts))
     talk.end()
     assert talk.prompt() == ""
+    talk.reply(100_000)  # Its total can still have the answer that nobody could count.
     talk.reply(171_000)
     talk.end()
     assert talk.prompt() == text(171_000)
 
 
-@pytest.mark.parametrize("fields", [{"model": "gpt-6.1-terra"}, {"other": 1}])
-def test_nothing_when_the_record_and_the_count_differ(talk, fields):
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"model": "gpt-6.1-terra"},
+        {"model": None},
+        {"turn_id": "turn-other"},
+        {"turn_id": None},
+        {"thread_id": OTHER},
+        {"thread_id": None},
+        {"usage": {"input_tokens": 169_901, "output_tokens": 100, "total_tokens": 170_001}},
+        {"usage": None},
+        None,  # No usage record at all.
+    ],
+    ids=str,
+)
+def test_nothing_when_the_usage_record_does_not_agree_with_the_count(talk, fields):
     talk.prompt()
     talk.records = False
-    last = {"input_tokens": 169_900, "output_tokens": 100, "total_tokens": 170_000}
-    model = fields.get("model", MODEL)
-    talk.record({**last, "output_tokens": 100 + fields.get("other", 0)}, model=model)
+    if fields is not None:
+        last = {"input_tokens": 169_900, "output_tokens": 100, "total_tokens": 170_000}
+        talk.record(last, **fields)
     talk.reply(170_000)
     talk.end()
     assert talk.prompt() == ""
@@ -376,6 +406,130 @@ def test_nothing_when_the_record_and_the_count_differ(talk, fields):
     assert talk.prompt() == text(171_000)
 
 
+@pytest.mark.parametrize("name", ["input_tokens", "output_tokens", "total_tokens"])
+def test_nothing_when_a_count_is_missing(talk, name):
+    """The reader fills in a 0, and the other counts still agree with it."""
+    talk.prompt()
+    last = {"input_tokens": 170_000, "output_tokens": 0, "total_tokens": 170_000}
+    talk.total.update(last)
+    del last[name]
+    talk.record(last)
+    talk.add("event_msg", talk.counts(last))
+    talk.end()
+    assert talk.prompt() == ""
+
+
+def test_nothing_when_an_answer_is_missing_in_the_file(talk):
+    """The total of the session then grows by more than the last answer."""
+    talk.step(100_000)
+    talk.prompt()
+    talk.total["input_tokens"] += 5_000
+    talk.reply(170_000)
+    talk.end()
+    assert talk.prompt() == ""
+    talk.reply(171_000)
+    talk.end()
+    assert talk.prompt() == text(171_000)
+
+
+# ── Lines that nobody can read, or not yet ───────────────────
+
+#: Each kind of record that the notice needs.
+NEEDED = [
+    *(("event_msg", {"type": name}) for name in ("task_started", "task_complete", "token_count")),
+    *(("event_msg", {"type": name}) for name in sorted(_context_notice.EVENTS)),
+    ("turn_context", {}),
+    ("token_usage_record", {}),
+    ("compacted", {}),
+]
+IDS = [payload.get("type", kind) for kind, payload in NEEDED]
+
+
+@pytest.mark.parametrize("cut", ["the start", "the middle", "all but the end of the line"])
+@pytest.mark.parametrize("name", ["a stopped turn", "a failed turn", "a compaction", "a text"])
+def test_nothing_while_the_last_line_is_not_finished(talk, name, cut):
+    """Codex can write it at the moment of the hook, before the next turn starts."""
+    talk.step(170_000)
+    before = talk.path.stat().st_size
+    if name == "a text":
+        talk.add("response_item", {"type": "message", "content": "x" * 200})
+    elif name == "a compaction":
+        talk.add("compacted", {"message": "x"})
+    else:
+        BREAKS[name](talk)
+    whole = talk.path.read_bytes()
+    end = {"the start": before + 1, "the middle": (before + len(whole)) // 2}
+    talk.path.write_bytes(whole[: end.get(cut, len(whole) - 1)])
+    asked = {"prompt": "go on", "turn_id": "turn-2"}
+    assert talk.hook("UserPromptSubmit", **asked) == ""
+    assert talk.hook("UserPromptSubmit", **asked) == ""
+    talk.path.write_bytes(whole)
+    shown = text(170_000) if name == "a text" else ""
+    assert talk.hook("UserPromptSubmit", **asked) == shown
+
+
+def test_a_file_is_read_whole_only_up_to_its_end(talk):
+    size = talk.path.stat().st_size
+    places = [usage._is_read_whole(str(talk.path), place) for place in (size - 1, size, size + 1)]
+    assert places == [False, True, False]
+    assert not usage._is_read_whole("missing.jsonl", 0)
+
+
+@pytest.mark.parametrize("finished", [True, False])
+@pytest.mark.parametrize(("kind", "payload"), NEEDED, ids=IDS)
+def test_nothing_after_a_needed_line_over_the_limit(talk, monkeypatch, kind, payload, finished):
+    monkeypatch.setattr(journal_hook, "MAX_LINE_BYTES", 4_000)
+    talk.step(170_000)
+    line = talk.line(kind, {**payload, "turn_id": talk.current, "error": "x" * 9_000})
+    talk.raw(line if finished else line[:-1])
+    assert talk.hook("UserPromptSubmit", prompt="go on", turn_id="turn-2") == ""
+    if not finished:
+        talk.raw(b"\n")
+    assert talk.prompt() == ""
+    talk.reply(171_000)
+    talk.end()
+    assert talk.prompt() == text(171_000)
+
+
+@pytest.mark.parametrize(("kind", "payload"), NEEDED, ids=IDS)
+def test_nothing_after_a_needed_line_that_is_broken(talk, kind, payload):
+    talk.step(170_000)
+    talk.raw(talk.line(kind, payload)[:-2] + b"\n")
+    assert talk.hook("UserPromptSubmit", prompt="go on", turn_id="turn-2") == ""
+
+
+def test_after_an_unknown_change_the_route_must_be_named_again(talk):
+    """The line that nobody could read can be the one with another route."""
+    talk.prompt()
+    talk.raw(b'{"type":"event_msg","payload":{"type":"thread_settings_applied","thr\n')
+    talk.reply(170_000)
+    talk.end()
+    assert talk.prompt() == ""  # This prompt has the settings again.
+    talk.reply(171_000)
+    talk.end()
+    assert talk.prompt() == text(171_000)
+
+
+@pytest.mark.parametrize("line", ["broken", "long"])
+@pytest.mark.parametrize("name", sorted(_context_notice.EVENTS))
+def test_only_the_notice_needs_these_events(tmp_path, monkeypatch, name, line):
+    """Recovery refuses a line that it cannot read. It never needed this one."""
+    monkeypatch.setattr(journal_hook, "MAX_LINE_BYTES", 4_000)
+    native = Native(tmp_path / "native.jsonl")
+    native.turn(1)
+    raw = native.line("event_msg", {"type": name, "x": "y" * (9_000 if line == "long" else 9)})
+    raw = raw if line == "long" else raw[:-3] + b"\n"
+    with native.path.open("ab") as handle:
+        handle.write(raw)
+    native.complete()
+    turns, _ = journal_hook.transcript_turns(native.path, SESSION)
+    assert [turn["turn_id"] for turn in turns] == ["turn-1"]
+    # A hook also reads past such a line in front of the first record.
+    native.path.write_bytes(raw + native.path.read_bytes().replace(raw, b""))
+    turns, _, state = journal_hook.read_transcript(native.path)
+    assert ([turn["turn_id"] for turn in turns], state["session"]) == (["turn-1"], SESSION)
+
+
 @pytest.mark.parametrize("provider", [None, "", 7, ["x"]])
 def test_nothing_without_the_name_of_the_route(tmp_path, monkeypatch, capsys, provider):
     talk = Talk(tmp_path / "native.jsonl", monkeypatch, capsys, model_provider=provider)
@@ -383,7 +537,7 @@ def test_nothing_without_the_name_of_the_route(tmp_path, monkeypatch, capsys, pr
     talk.step(170_000)
     assert talk.prompt() == ""
     talk.provider = PROVIDER
-    _settings()(talk)
+    talk.settings()
     talk.reply(171_000)
     talk.end()
     assert talk.prompt() == text(171_000)
@@ -430,6 +584,34 @@ def test_a_new_launch_waits_for_its_own_answer(talk, tmp_path, monkeypatch):
     talk.reply(171_000)
     talk.end()
     assert talk.prompt() == text(171_000)
+
+
+@pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact", "", None])
+@pytest.mark.parametrize("session", [SESSION, OTHER, None])
+def test_a_session_start_in_the_same_launch_ends_the_old_count(talk, source, session):
+    talk.step(170_000)
+    talk.hook("SessionStart", source=source, session_id=session)
+    assert talk.prompt() == ""
+    talk.reply(171_000)
+    talk.end()
+    assert talk.prompt() == text(171_000)
+    # The step stays noted.
+    talk.hook("SessionStart", source=source, session_id=session)
+    talk.reply(172_000)
+    talk.end()
+    assert talk.prompt() == ""
+
+
+def test_a_session_start_ends_the_old_count_also_on_a_full_disk(talk, monkeypatch):
+    talk.step(170_000)
+
+    def full(*args, **kwargs):
+        raise OSError("no space")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(_footer_config, "replace_text", full)
+        talk.hook("SessionStart", source="resume")
+    assert talk.prompt() == ""
 
 
 def test_a_turn_of_another_client_does_not_count(talk, tmp_path, monkeypatch, launch):
@@ -483,6 +665,12 @@ def test_after_a_compaction_the_steps_can_come_again(talk):
     assert shown == ["", text(161_000), "", text(181_000)]
 
 
+def test_the_older_name_of_a_compaction_also_lets_the_steps_come_again(talk):
+    assert [talk.step(170_000), talk.step(172_000)] == ["", text(170_000)]
+    BREAKS["the older name of a compaction"](talk)
+    assert [talk.step(171_000), talk.prompt()] == ["", text(171_000)]
+
+
 def test_nothing_when_the_next_turn_starts_with_another_window(talk):
     talk.step(170_000)
     talk.window = 190_000
@@ -528,7 +716,7 @@ def test_the_state_of_an_older_version_waits_for_the_next_answer(talk, journal):
     talk.step(170_000)
 
     def older(state):
-        for name in ("provider", "compacted", "context", "record_model"):
+        for name in ("provider", "compacted", "context", "record_of", "followed"):
             del state[name]
 
     _stored(journal, older)
@@ -538,10 +726,14 @@ def test_the_state_of_an_older_version_waits_for_the_next_answer(talk, journal):
     assert talk.prompt() == text(171_000)
 
 
-def test_numbers_that_an_older_version_left_behind_do_not_count(talk, journal):  # noqa: F811
-    """It moves the place in the file and does not know this part of the state."""
+@pytest.mark.parametrize("name", ["a stopped turn", "another route", "a compaction"])
+def test_a_change_that_an_older_version_read_ends_the_old_count(talk, journal, name):  # noqa: F811
+    """It moves the place in the file and leaves the rest of the state as it was."""
     talk.step(170_000)
-    _stored(journal, lambda state: state["last"].update(total_tokens=20_000))
+    BREAKS[name](talk)
+    size = talk.path.stat().st_size
+    _stored(journal, lambda state: state.update(offset=size))
+    assert talk.hook("UserPromptSubmit", prompt="go on", turn_id="turn-2") == ""
     assert talk.prompt() == ""
     talk.reply(171_000)
     talk.end()
@@ -571,7 +763,7 @@ def test_the_settings_that_exist_switch_it_off(talk, monkeypatch, launch, name, 
         off.setenv(name, value)
         talk.step(170_000)
         assert talk.prompt() == ""
-        assert not list(launch.glob("context_notice_*"))
+        assert not list(launch.glob("context_notice_*.json"))
         talk.reply(171_000)
     talk.end()
     with monkeypatch.context() as off:
@@ -611,6 +803,35 @@ def test_no_text_when_nobody_can_note_it(talk, monkeypatch):
     assert talk.hook("UserPromptSubmit", prompt="go on") == text(170_000)
 
 
+def test_two_prompts_at_the_same_time_show_a_step_once(talk, monkeypatch):
+    talk.step(170_000)
+    held = usage.record_usage(str(talk.path))
+    payload = {"session_id": SESSION, "model": MODEL, "turn_id": "turn-2"}
+    both, read = threading.Barrier(2), _context_notice._read
+
+    def together(path):
+        note = read(path)
+        try:
+            both.wait(timeout=0.5)  # Each has read the note, and nobody wrote it yet.
+        except threading.BrokenBarrierError:
+            pass
+        return note
+
+    monkeypatch.setattr(_context_notice, "_read", together)
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(_context_notice.message, payload, held) for _ in range(2)]
+        shown = [job.result(timeout=20) for job in jobs]
+    assert sorted(shown) == ["", text(170_000).removeprefix("tokenpak: ")]
+
+
+def test_no_text_while_another_hook_has_the_note(talk, launch):
+    talk.step(170_000)
+    path = launch / f"context_notice_{SESSION}.json"
+    with locked(path, state_dir=launch):
+        assert talk.prompt() == ""
+    assert talk.hook("UserPromptSubmit", prompt="go on") == text(170_000)
+
+
 @pytest.mark.parametrize(
     "note",
     [
@@ -638,7 +859,7 @@ def test_a_damaged_note_waits_for_the_next_turn(talk, launch, note):
 def test_the_note_has_no_text_and_no_path(talk, launch):
     talk.step(170_000)
     talk.prompt()
-    (note,) = launch.glob("context_notice_*")
+    (note,) = launch.glob("context_notice_*.json")
     assert json.loads(note.read_text(encoding="utf-8")) == {
         "file": note.name,
         "turn": "turn-1",

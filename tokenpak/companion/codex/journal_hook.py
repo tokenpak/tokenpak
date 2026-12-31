@@ -41,12 +41,11 @@ from tokenpak.status.binding import valid_session
 MAX_TRANSCRIPT_BYTES = 1024 * 1024 * 1024
 MAX_LINE_BYTES = _session_file.MAX_LINE_BYTES
 HOOK_READ_BYTES = _session_file.HOOK_READ_BYTES
-# Only these events carry a turn or its usage, or change what the next request holds.
-# All other records can be large (tool output, pictures, the text after a compaction)
-# and stay unread.
-_EVENTS = {b"task_started", b"task_complete", b"token_count"} | {
-    name.encode() for name in _context_notice.EVENTS
-}
+# Only these events carry a turn or its usage. All other records can be large
+# (tool output, pictures, the text after a compaction) and stay unread.
+_EVENTS = {b"task_started", b"task_complete", b"token_count"}
+# These change what the next request holds. Only the notice of a full window needs them.
+_CONTEXT_EVENTS = {name.encode() for name in _context_notice.EVENTS}
 # Recognize only the native header shape; unknown shapes still go through the
 # bounded JSON parser.
 _CONTENT_RECORD = re.compile(
@@ -109,12 +108,14 @@ def _new_state() -> dict[str, Any]:
         "own_from": 0,  # place of the first record that is not from a parent
         "continues": False,  # the history starts in another file
         "record": None,  # usage record whose count has not come yet
-        "record_model": "",  # the model that this record names
+        "record_of": None,  # the session, the turn and the model that this record names
         "total": None,  # usage of the session, as the last answer reports it
         "last": None,  # usage of the last answer alone
-        "provider": "",  # the model provider that Codex named last
+        # How full the window is, see _context_notice.py.
+        "provider": None,  # the model provider that Codex named last
         "compacted": 0,  # place of the last compaction
-        "context": None,  # how full the window is, see _context_notice.py
+        "context": None,
+        "followed": 0,  # the offset up to which these three are right
     }
 
 
@@ -148,15 +149,20 @@ def read_transcript(
         if strict and os.fstat(handle.fileno()).st_size - state["offset"] > MAX_TRANSCRIPT_BYTES:
             raise ValueError("Codex transcript exceeds journal recovery read limit")
 
+        if state["followed"] != state["offset"]:  # An older TokenPak moves the place alone.
+            _context_notice.unread(state)
+
         def skip(line: bytes) -> bool:
             content = _CONTENT_RECORD.match(line)
-            if content is None:
-                if len(line) > MAX_LINE_BYTES:
-                    state["context"] = None  # Nobody reads what this line changed.
-                return False
-            if content[1] == b"compacted":
-                _context_notice.compacted(state)
-            return content[2] not in _EVENTS
+            if content is not None and content[2] not in _EVENTS:
+                if content[1] == b"compacted":
+                    _context_notice.compacted(state)
+                # Without the notice, a record that cannot be read here is no error.
+                if strict or not state["session"] or content[2] not in _CONTEXT_EVENTS:
+                    return True
+            if len(line) > MAX_LINE_BYTES:
+                _context_notice.unread(state)
+            return False
 
         for line in _session_file.new_lines(
             handle,
@@ -171,7 +177,8 @@ def read_transcript(
             except (ValueError, TypeError, RecursionError):
                 if strict or not state["session"]:
                     raise  # Without its first record, a file has no owner.
-                state["context"] = None
+                _context_notice.unread(state)
+        state["followed"] = state["offset"]
     if not state["session"]:
         raise ValueError("Codex transcript has no matching native session metadata")
     return turns, answers, state
@@ -189,6 +196,7 @@ def _apply(
         raise ValueError("Codex transcript record must be an object")
     payload = event.get("payload", {})
     if not isinstance(payload, dict):
+        _context_notice.unread(state)
         return
     kind = event.get("type")
     if kind == "session_meta":
@@ -203,7 +211,7 @@ def _apply(
         if not valid_session(native_id):
             raise ValueError("Codex transcript has no valid native session ID")
         state["session"] = native_id
-        state["provider"] = payload.get("model_provider")
+        state["provider"], state["context"] = payload.get("model_provider"), None
         state["continues"] = payload.get("history_base") is not None
         own_from = payload.get("subagent_history_start_ordinal")
         state["own_from"] = own_from if type(own_from) is int else 0
@@ -233,11 +241,10 @@ def _apply(
     if kind == "token_usage_record":
         # The better source: it also has the requests that made a compaction.
         # The count of the same request comes next.
-        model = payload.get("model")
         state["record"] = _usage(payload.get("usage"))
-        state["record_model"] = model if isinstance(model, str) else ""
+        state["record_of"] = [payload.get(name) for name in ("thread_id", "turn_id", "model")]
         state["context"] = None  # Until the count of this request comes.
-        _add_answer(event, payload.get("usage"), model, state, answers)
+        _add_answer(event, payload.get("usage"), payload.get("model"), state, answers)
         return
     if kind != "event_msg":
         return
@@ -262,7 +269,7 @@ def _apply(
         total = _usage(info.get("total_token_usage")) if isinstance(info, dict) else None
         last = _usage(info.get("last_token_usage")) if isinstance(info, dict) else None
         if total is None or last is None:
-            if info is not None:
+            if info is not None or "info" not in payload:
                 state["context"] = None  # A form that this reader does not know.
             return  # Only the rate limits, or such a form.
         # A count is an answer only when the total grew. Codex also counts anew
@@ -277,13 +284,12 @@ def _apply(
             )
         window, seen = info.get("model_context_window"), state["context"]
         if new and not _inherited(event, state):
-            state["context"] = _context_notice.counted(state, last, window)
+            state["context"] = _context_notice.counted(state, total, last, info)
         elif not seen or (total, last, window) != (before, state["last"], seen["window"]):
             state["context"] = None
         if new and last["total_tokens"] and state["record"] != last:
             _add_answer(event, info["last_token_usage"], None, state, answers)
         state["total"], state["last"], state["record"] = total, last, None
-        state["record_model"] = ""
 
 
 def _inherited(event: dict, state: dict[str, Any]) -> bool:
