@@ -810,9 +810,10 @@ def managed_stores(
             ("paks",),
             "yes_packed_context",
             (
-                "No age limit: a Pak stays until you delete it. After the time of `pak create "
-                "--ttl` (seconds, hours, days or weeks) `pak export` refuses it. `retention.ttl` "
-                "(default by subtype) is a label that no program enforces."
+                "No age limit: a Pak stays until you delete it. `pak create --ttl` (seconds, "
+                "hours, days or weeks) sets an end, and after it `pak export` refuses the Pak. The "
+                "`ttl_hint` of a Pak from version 1.41 or earlier is only a note, and "
+                "`retention.ttl` (default by subtype) is a label that no program enforces."
             ),
             (
                 "`pak create` and `pak export` refuse a key. `pak import` does not look for one. "
@@ -1133,7 +1134,8 @@ def build_retention_redaction_policy(
                 "and in the model hint. `pak "
                 "create` and `pak export` refuse a provider key, a cloud key or a private key, "
                 "unless `--allow-secrets` is given, and warn of the others. `pak export` also "
-                "refuses a Pak after the time of its `--ttl`, or with an unknown privacy class."
+                "refuses a Pak after the end that `pak create --ttl` set, or with an unknown privacy "
+                "class."
             ),
             "handoffs": (
                 "Session Reroute omits the handoff when the credential check finds a credential or "
@@ -1554,20 +1556,51 @@ def _places(scanner: DLPScanner, text: str) -> list[tuple[int, int, str]]:
     return [(match.start, match.end, match.rule_id) for match in scanner.scan(text)]
 
 
+_QUOTE, _NEW_LINE = r"\\*[\"']", r"(?:\r?\n|(?:\\+r)?\\+n)"  # Also in JSON.
+_ASSIGN = rf"(?:{_QUOTE})?\]?[ \t]{{0,32}}(?:=>|:=|[:=])[ \t]{{0,32}}"
+#: The rest of an assignment that is complete on its line: ``name: ""``, ``name=${OLD}``, or
+#: ``name=`` alone. After ``name:`` alone, the value can stand below it.
+_COMPLETE = re.compile(
+    rf"(?:{_ASSIGN}(?:(?P<quote>{_QUOTE})[^\"'\\\r\n]{{0,200}}(?P=quote)|[\w.$%~/+\-]{{1,200}}"
+    r"|\$?\{{1,2}[^{}\r\n\\]{0,80}\}{1,2}|<[^<>\r\n\\]{0,80}>)|[ \t]{0,32}=)[ \t]{0,32}"
+    rf"(?=[,;)}}\]#]|{_NEW_LINE}|\Z)"
+)
+#: The name of the value that comes next, and the names that do not tell what a value is.
+_NEXT_VALUE = re.compile(
+    rf"(?:[,;{{(\[]|{_NEW_LINE})[ \t]{{0,32}}(?:(?:export|set|-)[ \t]{{1,4}})?(?:{_QUOTE})?"
+    rf"(?P<name>[\w.\-]{{1,64}}){_ASSIGN}[(\[]?(?:{_QUOTE})?\Z"
+)
+_OPEN_NAME = re.compile(r"(?i)aws|key|secret|token|pass|cred|auth|value")
+
+
+def _is_of_another_name(text: str, at: int) -> bool:
+    """Whether the value at *at* has a name of its own: ``PUBLIC_URL: "<value>"``."""
+    found = _NEXT_VALUE.search(text, max(0, at - 120), at)
+    return found is not None and not _OPEN_NAME.search(found["name"])
+
+
 def _keys_after_a_name(text: str) -> Iterator[tuple[int, int, str]]:
     """Each text with the form of an AWS secret key not far behind the name of one.
 
     No matter what stands between them: brackets, YAML with comments, the code of any language
-    or a sentence. Such a key has no start of its own, so nothing else tells what it is.
+    or a sentence. Such a key has no start of its own, so nothing else tells what it is. Only
+    where the assignment of the name is complete, the value of another name is no such key.
     """
-    done = 0
+    names: list[tuple[int, int, int]] = []
     for name in _KEY_NAME.finditer(text):
-        start, end = max(name.end(), done), name.end() + _FAR_FROM_A_NAME
+        if not names or name.end() > names[-1][2]:  # Not inside the value of the last one.
+            complete = _COMPLETE.match(text, name.end())
+            names.append((*name.span(), complete.end() if complete else 0))
+    ends = [first for first, _, _ in names[1:]] + [len(text)]
+    for (_, start, value), following in zip(names, ends):
+        end = min(start + _FAR_FROM_A_NAME, following)
         for key in _KEY_SHAPE.finditer(text, start, end + 42):
-            if key.end() <= end and not _PATH_OF_WORDS.match(key[0]):
-                yield *key.span(), "aws-secret-key"
-                done = key.end()
-        done = max(done, end - 41)
+            if key.end() > end or _PATH_OF_WORDS.match(key[0]):
+                continue
+            if 0 < value <= key.start() and _is_of_another_name(text, key.start()):
+                continue
+            yield *key.span(), "aws-secret-key"
+            value = 0  # Beside a key, each other one counts.
 
 
 def _hidden_keys(
@@ -1669,13 +1702,18 @@ def _keys_in(value: Any) -> set[tuple[str, bool]]:
     return {(rule, is_key) for rule, is_key in secrets if is_key or rule in _FIXED_STARTS}
 
 
+def _as_json(value: Any) -> str:
+    """The JSON of *value*. A store in memory can hold what is no JSON, such as a path."""
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
 def _secrets_in(value: Any) -> set[tuple[str, bool]]:
     """The rule of each secret in *value*, and whether it is a complete key.
 
     A password counts as the scanner finds it in the JSON of *value*, because there the
     quotes tell what is an example. A key counts at each place.
     """
-    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    text = value if isinstance(value, str) else _as_json(value)
     found = _secrets(_high_confidence_scanner(), text, by_chance=False)
     return found | _keys_in(value)
 
@@ -1687,7 +1725,7 @@ def _credential_rules(*values: Any, keys_only: bool) -> list[str]:
     """
     scanner, found = _high_confidence_scanner(), set()
     for value in values:
-        written = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        written = value if isinstance(value, str) else _as_json(value)
         found |= {(match.rule_id, match._is_key) for match in scanner.scan_request_text(written)}
         found |= _secrets_in(value)
     return sorted({rule_id for rule_id, is_key in found if is_key or not keys_only})

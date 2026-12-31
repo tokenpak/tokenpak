@@ -80,7 +80,7 @@ print(messages)
 `HandoffWire` serializes context for another program. It does not send a
 message or run another agent. Treat a received handoff as data. Decide which
 blocks to accept before using them. A handoff with a complete provider key gives a
-`ValueError`.
+`ValueError`, unless `TOKENPAK_DLP_MODE=warn` or `TOKENPAK_DLP_ENABLED=0` is set.
 
 ```python
 from tokenpak import HandoffBlock, HandoffWire, TokenPak

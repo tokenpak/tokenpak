@@ -14,7 +14,6 @@ import argparse
 import hashlib
 import json
 import warnings
-from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from tokenpak.cli.commands.pak import (
@@ -75,7 +74,7 @@ def _checksum_for(payload: dict) -> str:
     return "sha256:" + hashlib.sha256(body).hexdigest()
 
 
-def _legacy_v1_payload(src, created_at: str = "2026-05-15T00:00:00Z") -> dict:
+def _legacy_v1_payload(src) -> dict:
     """Faithful reproduction of what the retired schema_version-1 writer
     emitted for ``src`` — including the deprecated ``context`` subtype."""
     anchors = []
@@ -100,7 +99,7 @@ def _legacy_v1_payload(src, created_at: str = "2026-05-15T00:00:00Z") -> dict:
         "summary": "legacy summary",
         "ttl": "7d",
         "continuation_notes": "legacy notes",
-        "created_at": created_at,
+        "created_at": "2026-05-15T00:00:00Z",
         "scope": {"source_root": str(src)},
         "anchors": anchors,
         "skipped": [],
@@ -111,9 +110,9 @@ def _legacy_v1_payload(src, created_at: str = "2026-05-15T00:00:00Z") -> dict:
     return payload
 
 
-def _write_legacy_pak(tmp_path, **changes):
+def _write_legacy_pak(tmp_path):
     src = _make_src(tmp_path)
-    payload = _legacy_v1_payload(src, **changes)
+    payload = _legacy_v1_payload(src)
     pak_file = tmp_path / "legacy.pak.json"
     pak_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload, pak_file, src
@@ -284,9 +283,7 @@ def test_legacy_v1_import_still_verifies_checksum(tmp_path, monkeypatch, capsys)
 
 
 def test_legacy_v1_export_still_restores_content(tmp_path):
-    # The file has a ttl of 7 days. After them, `pak export` refuses it.
-    today = datetime.now(timezone.utc).isoformat()
-    _, pak_file, _ = _write_legacy_pak(tmp_path, created_at=today)
+    _, pak_file, _ = _write_legacy_pak(tmp_path)
     restored = tmp_path / "restored"
     rc = cmd_pak_export(SimpleNamespace(pak_ref=str(pak_file), output=str(restored)))
     assert rc == 0
@@ -335,9 +332,7 @@ def test_migrate_upgrades_legacy_file_in_place(tmp_path, monkeypatch, capsys):
 
 
 def test_migrate_preserves_anchor_content(tmp_path):
-    # The file has a ttl of 7 days. After them, `pak export` refuses it.
-    today = datetime.now(timezone.utc).isoformat()
-    _, pak_file, _ = _write_legacy_pak(tmp_path, created_at=today)
+    _, pak_file, _ = _write_legacy_pak(tmp_path)
     rc = cmd_pak_migrate(SimpleNamespace(pak_file=str(pak_file), output=None))
     assert rc == 0
     restored = tmp_path / "restored"

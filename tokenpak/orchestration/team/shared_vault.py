@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -58,6 +59,8 @@ class SharedVaultBlock:
 class SharedVault:
     """JSON-backed shared vault for team context blocks.
 
+    It keeps and returns copies, so only a push changes a block.
+
     Merge strategy (team blocks lower priority than local)::
 
         merged = merge_with_local(local_blocks)
@@ -95,6 +98,7 @@ class SharedVault:
         """
         from tokenpak.security.retention_policy import _checked_for_others
 
+        blocks = deepcopy(list(blocks))
         checked, replaced = _checked_for_others(*(b.to_dict() for b in blocks), what="block")
         if replaced:
             blocks = [SharedVaultBlock.from_dict(block) for block in checked]
@@ -107,13 +111,12 @@ class SharedVault:
     def pull_blocks(self, contributor: Optional[str] = None) -> List[SharedVaultBlock]:
         """Return all blocks (or only from a specific contributor)."""
         with self._lock:
-            if contributor:
-                return [b for b in self._blocks.values() if b.contributor == contributor]
-            return list(self._blocks.values())
+            blocks = self._blocks.values()
+            return deepcopy([b for b in blocks if not contributor or b.contributor == contributor])
 
     def get_block(self, block_id: str) -> Optional[SharedVaultBlock]:
         with self._lock:
-            return self._blocks.get(block_id)
+            return deepcopy(self._blocks.get(block_id))
 
     def delete_block(self, block_id: str) -> bool:
         with self._lock:
@@ -144,7 +147,7 @@ class SharedVault:
             team_blocks = list(self._blocks.values())
 
         local_paths = {b.path for b in local_blocks}
-        team_only = [b for b in team_blocks if b.path not in local_paths]
+        team_only = deepcopy([b for b in team_blocks if b.path not in local_paths])
 
         return list(local_blocks) + team_only
 
@@ -162,7 +165,7 @@ class SharedVault:
                 if score > 0:
                     scored.append((score, block))
         scored.sort(key=lambda x: -x[0])
-        return [b for _, b in scored[:top_k]]
+        return deepcopy([b for _, b in scored[:top_k]])
 
     # ------------------------------------------------------------------
     # Stats

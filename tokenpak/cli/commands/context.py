@@ -642,7 +642,10 @@ def cmd_context_packcheck(args: Any) -> int:
 
 
 def _store_error(exc: Any) -> int:
-    print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
+    from tokenpak.proxy._retention_policy import _redact_export_value
+
+    detail = _redact_export_value(exc.detail)  # The path of a store can be a key too.
+    print(json.dumps({"error": exc.code, "detail": detail}), file=sys.stderr)
     return 1
 
 
@@ -813,18 +816,18 @@ def cmd_context_hook(args: Any) -> int:
     if not isinstance(chunks, list):
         raise ValueError("chunks must be a list of {kind, text} objects")
 
+    objects = [
+        (str(ch.get("kind", f"chunk-{idx}")), str(ch.get("text", "")).encode("utf-8"))
+        for idx, ch in enumerate(chunks)
+        if isinstance(ch, dict)
+    ]
     manifest: list[Any] = []
-    raw_chunk_bytes = 0
+    raw_chunk_bytes = sum(len(data) for _, data in objects)
     try:
-        no_credential(chunks)  # Before the first one is stored.
+        # What the store gets, all of it before the first one is stored.
+        no_credential(*(part for one in objects for part in one))
         store = ContextStore(args.store)
-        for idx, ch in enumerate(chunks):
-            if not isinstance(ch, dict):
-                continue
-            kind = str(ch.get("kind", f"chunk-{idx}"))
-            text = str(ch.get("text", ""))
-            data = text.encode("utf-8")
-            raw_chunk_bytes += len(data)
+        for kind, data in objects:
             entry = store.put(
                 data,
                 kind=kind,

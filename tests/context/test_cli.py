@@ -11,8 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from tests.proxy.test_note_credentials import KEY, files_with
 from tokenpak._cli_core import build_parser
-from tokenpak.context import ContextStore
+from tokenpak.context import ContextStore, HandoffCodecError
 
 
 def test_cli_context_status_and_packcheck(capsys) -> None:
@@ -179,6 +180,101 @@ def test_an_object_after_its_end_is_no_withdrawal(store) -> None:
     time.sleep(1.1)
     assert error_of(withdraw(store, digest)) == "already_ended"
     assert not text_is_there()
+
+
+def audit() -> list[tuple[str, str, str]]:
+    with closing(sqlite3.connect("ctx.db")) as db:
+        return db.execute("SELECT action, actor, outcome FROM ctx_audit ORDER BY seq").fetchall()
+
+
+def test_only_the_first_withdrawal_is_in_the_audit(store) -> None:
+    digest = stored(store)
+    assert withdraw(store, digest)[0] == 0
+    assert audit() == [("put", "a", "ok"), ("revoke", "a", "revoked")]
+    for _ in range(2):
+        assert error_of(withdraw(store, digest)) == "already_ended"
+    ContextStore(Path("ctx.db")).revoke(digest, writer="a")
+    assert audit() == [("put", "a", "ok"), ("revoke", "a", "revoked")]
+
+
+@pytest.mark.parametrize("name", [KEY, f"a/{KEY}", f"__{KEY}__", "\0".join(KEY)], ids=range(4))
+def test_a_refusal_keeps_and_repeats_no_key(store, name) -> None:
+    """Neither as the name of a writer or a reader nor as the ID of an object or a grant."""
+    digest, shown = stored(store), []
+    for words in (("--sha256", digest, "--writer", name), ("--sha256", name, "--writer", "a")):
+        shown.append(store("store", "withdraw", *words)[2])
+    for words in (
+        ("--sha256", digest, "--recipient", name),
+        ("--sha256", name, "--recipient", "b"),
+    ):
+        shown.append(store("store", "resolve", *words)[2])
+    objects, now = ContextStore(Path("ctx.db")), time.time()
+    objects.put(b"x", writer="w", recipients=["b"], grant_id="m", claim_only=True)
+    options = {"recipient": name, "claim_recipient": name, "expected_writer": "w"}
+    for refused in (
+        lambda: objects.revoke(digest, writer=name),
+        lambda: objects.revoke_grant("m", writer=name),
+        lambda: objects.revoke_grant(name, writer=name),
+        lambda: objects.revoke_grant(name, writer="w", digests=[digest]),
+        lambda: objects.claim_grant([digest], parent_grant_id=name, **options, now=now),
+    ):
+        with pytest.raises(HandoffCodecError) as wrong:
+            refused()
+        shown.append(str(wrong.value) + wrong.value.detail)
+    assert [number for number, text in enumerate(shown) if name in text or KEY in text] == []
+    assert files_with(Path(), KEY) == [] and files_with(Path(), name) == []
+    assert ("revoke", "[REDACTED]", "revoke_not_writer") in audit()
+    assert objects.verify_audit_chain()
+
+
+def test_the_path_of_a_store_can_be_a_key_too(store) -> None:
+    Path("file").write_bytes(b"")
+    Path("in.txt").write_text(TEXT, encoding="utf-8")
+    words = ("store", "put", "--file", "in.txt", "--writer", "a", "--recipient", "b")
+    result = store(*words, file=f"file/{KEY}/ctx.db")
+    assert error_of(result) == "store_unavailable" and KEY not in result[2]
+
+
+def test_a_withdrawal_reads_the_time_after_it_has_the_lock(store, monkeypatch) -> None:
+    """While it waits, the time of the object can end."""
+    digest, start = stored(store, TEXT, "a", "--ttl", "60"), time.time()
+    connect = ContextStore._connect
+
+    def late(self, **options):
+        if options:  # The call that waits for the lock.
+            monkeypatch.setattr("tokenpak.context.store.time.time", lambda: start + 90)
+        return connect(self, **options)
+
+    monkeypatch.setattr(ContextStore, "_connect", late)
+    assert error_of(withdraw(store, digest)) == "already_ended"
+
+
+def hook(run, *chunks: dict):
+    Path("prompt.json").write_text(json.dumps({"task": "go", "chunks": chunks}), encoding="utf-8")
+    return run("hook", "--recipient", "b", "--prompt-json", "prompt.json")
+
+
+@pytest.mark.parametrize(
+    "chunk",
+    [
+        {"kind": "b", "text": "\0".join(f"Use {KEY} here") + "\0"},
+        {"kind": "b", "text": f"\0{KEY}\0"},
+        {"kind": KEY, "text": "x"},
+        {"kind": {"a": KEY}, "text": "x"},
+        {"kind": "b", "text": ["x", KEY]},
+    ],
+    ids=["UTF-16", "zero bytes", "kind", "object as kind", "list as text"],
+)
+def test_the_hook_stores_no_chunk_if_one_holds_a_key(store, chunk) -> None:
+    result = hook(store, {"kind": "a", "text": TEXT}, chunk)
+    assert error_of(result) == "credential_check" and KEY not in result[2]
+    assert not text_is_there()
+
+
+def test_the_hook_checks_only_what_it_stores(store) -> None:
+    code, out, _ = hook(store, {"kind": "a", "text": TEXT, "note": KEY}, {"text": "y"})
+    assert code == 0 and KEY not in out and text_is_there()
+    assert files_with(Path(), KEY) == ["prompt.json"]
 
 
 def test_a_text_of_two_writers_stays_until_both_withdraw(store) -> None:

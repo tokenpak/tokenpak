@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import argparse
+
 import pytest
 
+from tests.proxy.test_note_credentials import KEY
 from tokenpak._cli_core import build_parser
+from tokenpak.cli.commands.handoff import handoff_cmd
 from tokenpak.orchestration import handoff
 
 
@@ -59,3 +63,46 @@ def test_the_options_of_list_select(run) -> None:
     )
     assert "first" in run("list", "--status", "pending")
     assert "no handoffs found" in run("list", "--status", "applied")
+
+
+@pytest.mark.parametrize(
+    "given, path, description",
+    [
+        ("url:https://example.com/a?b=c:d", "https://example.com/a?b=c:d", ""),
+        ("url:http://localhost:8080/x", "http://localhost:8080/x", ""),
+        (r"file:C:\notes\a.md", r"C:\notes\a.md", ""),
+        (r"file:C:\notes\a.md:the notes", r"C:\notes\a.md", "the notes"),
+        ("file:c:/notes/a.md:the notes: all", "c:/notes/a.md", "the notes: all"),
+        ("file:a.md:the notes: all", "a.md", "the notes: all"),
+        ("block:src/a.py#12", "src/a.py#12", ""),
+        ("file:a:b", "a", "b"),
+    ],
+)
+def test_the_type_of_a_reference_ends_at_the_first_colon(run, given, path, description) -> None:
+    run("create", "--from", "planner", "--to", "writer", "--ref", given)
+    ((ref,),) = [made.context_refs for made in handoff.HandoffManager().list_handoffs()]
+    assert (ref.type, ref.path, ref.description) == (given.partition(":")[0], path, description)
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        ("create", "--from", "a", "--to", "b", "--ref", KEY),
+        ("list", "--status", KEY),
+        ("show", KEY),
+        ("receive", KEY),
+        ("apply", KEY),
+    ],
+    ids=["reference", "status", "show", "receive", "apply"],
+)
+def test_a_refusal_does_not_repeat_what_was_typed(run, capsys, words) -> None:
+    with pytest.raises(SystemExit) as wrong:
+        run(*words)
+    shown = capsys.readouterr()
+    assert (wrong.value.code, shown.out, KEY in shown.err) == (1, "", False)
+    assert len(shown.err.splitlines()) == 1
+
+
+def test_a_caller_without_the_optional_names_still_works(run) -> None:
+    handoff_cmd(argparse.Namespace(handoff_cmd="create", handoff_from="a", handoff_to="b"))
+    assert handoff.HandoffManager().list_handoffs()[0].whats_next == ""

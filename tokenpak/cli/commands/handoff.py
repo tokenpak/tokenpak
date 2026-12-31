@@ -18,6 +18,7 @@ __all__ = (
 
 
 import argparse
+import re
 import sys
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, List, Optional
@@ -26,6 +27,12 @@ if TYPE_CHECKING:
     from tokenpak.orchestration.handoff import Handoff
 
 SEP = "────────────────────────────────────"
+
+#: ``type:path[:description]``. A URL has colons of its own, so it is the path up to its end.
+#: The colon of a Windows drive belongs to the path.
+_REF = re.compile(
+    r"([^:]*):([A-Za-z][\w+.\-]+://.*|(?:[A-Za-z]:(?=[\\/]))?[^:]*)(?::(.*))?", re.DOTALL
+)
 
 
 def _fmt_time(ts: Optional[float]) -> str:
@@ -100,17 +107,14 @@ def handoff_cmd(args: argparse.Namespace) -> None:
     if subcmd == "create":
         refs: List[ContextRef] = []
         for raw in getattr(args, "ref", None) or []:
-            # Format: type:path[:description]
-            parts = raw.split(":", 2)
-            if len(parts) < 2:
+            ref = _REF.fullmatch(raw)
+            if ref is None:
                 print(
-                    f"✖ Bad ref format '{raw}' — use type:path or type:path:description",
+                    "✖ Bad ref format — use type:path or type:path:description",
                     file=sys.stderr,
                 )
                 sys.exit(1)
-            rtype, rpath = parts[0], parts[1]
-            rdesc = parts[2] if len(parts) > 2 else ""
-            refs.append(ContextRef(type=rtype, path=rpath, description=rdesc))
+            refs.append(ContextRef(type=ref[1], path=ref[2], description=ref[3] or ""))
 
         rel_files = getattr(args, "file", None) or []
         ttl = getattr(args, "ttl", 24) or 24
@@ -121,7 +125,7 @@ def handoff_cmd(args: argparse.Namespace) -> None:
                 to_agent=args.handoff_to,
                 context_refs=refs,
                 what_was_done=getattr(args, "done", "") or "",
-                whats_next=args.whats_next or "",
+                whats_next=getattr(args, "whats_next", "") or "",
                 relevant_files=rel_files,
                 ttl_hours=float(ttl),
             )
@@ -190,7 +194,8 @@ def handoff_cmd(args: argparse.Namespace) -> None:
 
                 status_filter = HandoffStatus(args.status)
             except ValueError:
-                print(f"✖ Unknown status '{args.status}'", file=sys.stderr)
+                known = ", ".join(status.value for status in HandoffStatus)
+                print(f"✖ Unknown status — use one of: {known}", file=sys.stderr)
                 sys.exit(1)
 
         handoffs = manager.list_handoffs(
@@ -225,7 +230,7 @@ def handoff_cmd(args: argparse.Namespace) -> None:
     elif subcmd == "show":
         h = manager.get_handoff(args.handoff_id)  # type: ignore[assignment]  # h is first inferred as non-Optional Handoff from the apply branch's apply_handoff() call above; get_handoff's Optional[Handoff] return doesn't fit that inferred type
         if h is None:
-            print(f"✖ Handoff '{args.handoff_id}' not found", file=sys.stderr)
+            print("✖ Handoff not found", file=sys.stderr)
             sys.exit(1)
         _print_handoff(h)
 

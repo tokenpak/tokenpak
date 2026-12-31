@@ -266,11 +266,9 @@ class HandoffManager:
         allowlist = self.allowed_agents if self.allowed_agents is not None else REGISTERED_AGENTS
         if allowlist:
             if from_agent not in allowlist:
-                raise ValueError(
-                    f"Unknown from_agent '{from_agent}'. Registered: {sorted(allowlist)}"
-                )
+                raise ValueError(f"Unknown from_agent. Registered: {sorted(allowlist)}")
             if to_agent not in allowlist:
-                raise ValueError(f"Unknown to_agent '{to_agent}'. Registered: {sorted(allowlist)}")
+                raise ValueError(f"Unknown to_agent. Registered: {sorted(allowlist)}")
 
         refs = context_refs or []
         files = relevant_files or []
@@ -304,7 +302,7 @@ class HandoffManager:
         """
         handoff = self._load(handoff_id)
         if handoff is None:
-            raise FileNotFoundError(f"Handoff '{handoff_id}' not found")
+            raise FileNotFoundError("Handoff not found")
 
         if handoff.status == HandoffStatus.APPLIED:
             return handoff  # idempotent
@@ -342,7 +340,7 @@ class HandoffManager:
         """
         handoff = self._load(handoff_id)
         if handoff is None:
-            raise FileNotFoundError(f"Handoff '{handoff_id}' not found")
+            raise FileNotFoundError("Handoff not found")
 
         if handoff.status == HandoffStatus.APPLIED:
             return handoff  # idempotent

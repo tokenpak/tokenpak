@@ -89,7 +89,6 @@ def test_create_reads_other_encodings(cli, source, tmp_path, data):
         ("--title", "title"),
         ("--objective", "objective"),
         ("--summary", "summary"),
-        ("--ttl", "ttl_hint"),
         ("--continuation-notes", "continuation_notes"),
     ],
 )
@@ -493,42 +492,97 @@ def export(cli, tmp_path, payload, *options, name="x.json"):
     return code, err
 
 
-@pytest.mark.parametrize("ttl", ["7d", "7 days", "1 Week", " 168h ", "9999s", "1 day"])
-def test_a_pak_after_its_end_is_not_exported(cli, tmp_path, ttl):
-    payload = days_ago(8, ttl_hint=ttl)
-    for options in ((), ("--allow-secrets",)):
-        code, err = export(cli, tmp_path, payload, *options)
-        assert code == 1 and "this Pak ended on 20" in err and f"(--ttl {ttl.strip()})" in err
-        assert "Nothing was written." in err
+def test_a_pak_after_its_end_is_not_exported(cli, tmp_path):
+    for end in ("2026-12-08T10:00:00Z", "2026-12-08T12:00:00+02:00", "2026-12-08T10:00:00"):
+        for options in ((), ("--allow-secrets",)):
+            code, err = export(cli, tmp_path, days_ago(0, export_ends_at=end), *options)
+            assert code == 1 and "this Pak ended on 2026-12-08 10:00 UTC." in err
+            assert "Nothing was written." in err
 
 
-def test_the_end_is_counted_from_the_creation(cli, tmp_path):
-    payload = days_ago(0, ttl_hint="7d", source={"created_at": "2026-12-01T10:00:00Z"})
-    assert "ended on 2026-12-08 10:00 UTC" in export(cli, tmp_path, payload)[1]
-    payload["source"]["created_at"] = "2026-12-01T12:00:00+02:00"
-    assert "ended on 2026-12-08 10:00 UTC" in export(cli, tmp_path, payload)[1]
-    payload["source"]["created_at"] = "2026-12-01T10:00:00"
-    assert "ended on 2026-12-08 10:00 UTC" in export(cli, tmp_path, payload)[1]
-    old = {"pak_id": "pak:x", "ttl": "7d", "created_at": "2026-12-01T10:00:00+00:00"}
-    assert "ended on 2026-12-08 10:00 UTC" in export(cli, tmp_path, old)[1]
-    old["source"] = {"kind": "directory"}
-    assert "ended on 2026-12-08 10:00 UTC" in export(cli, tmp_path, old)[1]
+def test_a_pak_before_its_end_is_exported(cli, tmp_path):
+    end = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    assert export(cli, tmp_path, days_ago(400, export_ends_at=end)) == (0, "")
+
+
+@pytest.mark.parametrize("end", [None, "", "soon", 5, ["2099-01-01"], "0001-01-01T00:00:00+14:00"])
+def test_an_end_that_is_no_time_stops_the_export(cli, tmp_path, end):
+    code, err = export(cli, tmp_path, days_ago(0, export_ends_at=end))
+    assert code == 1 and "the end of this Pak is not a time" in err and "Traceback" not in err
+
+
+@pytest.mark.parametrize("ttl", ["7d", "1s", "7 days", "until the release", None, 7])
+def test_the_ttl_of_an_older_pak_stays_a_note(cli, tmp_path, ttl):
+    """Version 1.41 called it a hint, so nobody expected an end."""
+    old = {"pak_id": "pak:x", "ttl": ttl, "created_at": "2026-05-01T10:00:00Z"}
+    assert export(cli, tmp_path, old) == (0, "")
+    assert export(cli, tmp_path, days_ago(400, ttl_hint=ttl), name="y.json") == (0, "")
+
+
+def test_an_older_pak_has_no_end_after_migrate_and_import(cli, source, tmp_path):
+    from tokenpak.cli.commands.pak import _compute_checksum
+
+    pak, new, out = tmp_path / "old.json", tmp_path / "new.json", tmp_path / "out"
+    assert cli("pak", "create", source, "-o", pak)[0] == 0
+    payload = json.loads(pak.read_text(encoding="utf-8"))
+    payload |= {"ttl_hint": "7d", "source": {"created_at": "2026-05-01T10:00:00Z"}}
+    payload["checksum"] = _compute_checksum(payload)
+    first = {"pak_id": "pak:first", "pak_type": "context", "ttl": "7d", "schema_version": 1}
+    first |= {"created_at": "2026-05-01T10:00:00Z", "anchors": payload["anchors"]}
+    for old in (payload, first | {"checksum": _compute_checksum(first)}):
+        pak.write_text(json.dumps(old), encoding="utf-8")
+        assert cli("pak", "migrate", pak, "-o", new)[0] == 0
+        assert "export_ends_at" not in json.loads(new.read_text(encoding="utf-8"))
+        assert cli("pak", "import", new, "--force")[0] == 0
+        name = json.loads(new.read_text(encoding="utf-8"))["pak_id"]
+        for number, ref in enumerate((pak, new, name)):
+            code, _, err = cli("pak", "export", ref, "-o", out / name[4:] / str(number))
+            assert (code, err) == (0, "")
 
 
 @pytest.mark.parametrize(
-    "ttl", ["9d", "2 weeks", "", None, "6m", "6 months", "until the release", "0d", "7", 7, ["7d"]]
+    "ttl", ["7d", "604800s", "168h", "1w", " 7 Days ", "0007d", "604800 seconds", "168 hours"]
 )
-def test_a_pak_before_its_end_or_without_one_is_exported(cli, tmp_path, ttl):
-    assert export(cli, tmp_path, days_ago(8, ttl_hint=ttl)) == (0, "")
+def test_equal_durations_give_the_same_end(cli, source, tmp_path, ttl):
+    pak = tmp_path / "x.json"
+    assert cli("pak", "create", source, "-o", pak, "--ttl", ttl)[0] == 0
+    payload = json.loads(pak.read_text(encoding="utf-8"))
+    start, end = payload["source"]["created_at"], payload["export_ends_at"]
+    assert datetime.fromisoformat(end) - datetime.fromisoformat(start) == timedelta(days=7)
+    assert payload["ttl_hint"] == ttl
+    assert f"export until: {end}" in cli("pak", "inspect", pak)[1]
 
 
-@pytest.mark.parametrize("created", [None, "", "yesterday", 1, "0001-01-01T00:00:00+14:00"])
-def test_a_pak_without_a_time_that_can_be_read_is_exported(cli, tmp_path, created):
-    payload = days_ago(8, ttl_hint="7d", source={"created_at": created})
-    if created != "0001-01-01T00:00:00+14:00":
-        assert export(cli, tmp_path, payload) == (0, "")
-    else:  # A time at the edge of the calendar gives no traceback.
-        assert export(cli, tmp_path, payload)[0] in (0, 1)
+@pytest.mark.parametrize(
+    "ttl",
+    ["6m", "6 months", "30 minutes", "until the release", "0d", "7", "-7d", "1.5h", "1d 2h", " "]
+    + ["\u0667d", "9" * 12 + "d", "9" * 5000 + "s", f"use {AWS}"],
+    ids=lambda ttl: ttl[:10],
+)
+def test_a_ttl_without_a_clear_end_makes_no_pak(cli, source, tmp_path, ttl):
+    pak = tmp_path / "new" / "x.json"
+    code, out, err = cli("pak", "create", source, "-o", pak, f"--ttl={ttl}", "--allow-secrets")
+    assert (code, out, len(err.splitlines())) == (1, "", 1) and not pak.parent.exists()
+    assert "--ttl takes a number of seconds, hours, days or weeks" in err
+    assert len(ttl) < 3 or ttl not in err  # Not in the output: it can be a key.
+
+
+def test_a_pak_without_a_ttl_has_no_end(cli, source, tmp_path):
+    pak = tmp_path / "x.json"
+    assert cli("pak", "create", source, "-o", pak)[0] == 0
+    payload = json.loads(pak.read_text(encoding="utf-8"))
+    assert payload["ttl_hint"] == "" and "export_ends_at" not in payload
+
+
+def test_the_checksum_covers_the_end(cli, source, tmp_path):
+    pak = tmp_path / "x.json"
+    assert cli("pak", "create", source, "-o", pak, "--ttl", "7d")[0] == 0
+    payload = json.loads(pak.read_text(encoding="utf-8"))
+    for changed in ({}, {"export_ends_at": "2099-01-01T00:00:00Z"}):
+        kept = {key: value for key, value in payload.items() if key != "export_ends_at"} | changed
+        pak.write_text(json.dumps(kept), encoding="utf-8")
+        code, _, err = cli("pak", "import", pak)
+        assert code == 1 and "checksum mismatch" in err
 
 
 def test_the_retention_bucket_sets_no_end(cli, tmp_path):
@@ -566,8 +620,26 @@ def test_a_vault_pak_follows_the_same_rule(cli, tmp_path, monkeypatch):
 
     class Vault:
         def to_dict(self):
-            return days_ago(8, ttl_hint="7d")
+            return days_ago(8, export_ends_at="2026-12-08T10:00:00Z")
 
     monkeypatch.setattr(command, "_resolve_vault_pak", lambda ref: Vault())
     assert "this Pak ended on" in cli("pak", "export", "vault:x", "-o", tmp_path / "out")[2]
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        ("create", AWS, "-o", "x.json"),
+        ("export", f"{AWS}.json", "-o", "out"),
+        ("export", f"pak:{AWS}", "-o", "out"),
+        ("export", f"pak:{AWS}/..", "-o", "out"),
+        ("export", f"vault:{AWS}", "-o", "out"),
+    ],
+    ids=["folder", "file", "id", "invalid id", "vault id"],
+)
+def test_a_refusal_does_not_repeat_a_key(cli, tmp_path, monkeypatch, words):
+    monkeypatch.chdir(tmp_path)
+    code, out, err = cli("pak", *words)
+    assert (code, AWS in out + err) == (1, False) and "[REDACTED:aws-access-key]" in err
+    assert list(tmp_path.iterdir()) in ([], [tmp_path / "home"])

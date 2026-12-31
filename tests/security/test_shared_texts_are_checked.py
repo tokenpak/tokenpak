@@ -7,8 +7,11 @@ never printed. ``pak create`` and ``pak export`` are in ``tests/cli/test_pak_ref
 
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
+from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -299,6 +302,8 @@ PLACES = {
     "description": lambda key: template("clean", description=key),
     "tag": lambda key: template("clean", tags=["a", key]),
     "metadata of a template": lambda key: template("clean", metadata={"a": {key: 1}}),
+    "author of a template": lambda key: template("clean", created_by=key),
+    "role of a template": lambda key: template("clean", role_required=key),
 }
 
 
@@ -407,10 +412,177 @@ def test_a_receiver_that_is_not_allowed_is_refused_before_a_write(monkeypatch, c
     monkeypatch.setattr(handoff, "REGISTERED_AGENTS", frozenset({"a", "b"}))
     with pytest.raises(Refused):
         command(*CREATE[:3], "--from", "a", "--to", "c", "--done", "x")
-    assert "c" in capsys.readouterr().err
+    assert "Unknown to_agent" in capsys.readouterr().err
     with pytest.raises(ValueError):
         publish_direct("clean", recipient="*")
     assert left() == []
+
+
+def test_a_name_that_is_not_allowed_is_not_repeated(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(handoff, "REGISTERED_AGENTS", frozenset({"a", "b"}))
+    wrong = []
+    for names in (("--from", KEY, "--to", "b"), ("--from", "a", "--to", KEY)):
+        with pytest.raises(Refused):
+            command(*CREATE[:3], *names)
+        shown = capsys.readouterr()
+        wrong += [names[0]] * (KEY in shown.out + shown.err or "Registered: " not in shown.err)
+    assert wrong == [] and left() == []
+
+
+def test_a_later_change_of_a_block_does_not_reach_the_vault() -> None:
+    """Neither of the object that was given nor of one that was returned."""
+    vault = SharedVault(store().replace("ctx.db", "vault.json"))
+    given = block("clean umbrella", {"a": ["x"]})
+    vault.push_block(given)
+    found = [vault.get_block("a:x#1"), *vault.pull_blocks(), *vault.pull_blocks("a")]
+    found += [*vault.search("umbrella"), *vault.merge_with_local([])]
+    assert len(found) == 5
+    for changed in (given, *found):
+        changed.compressed_content = changed.path = KEY
+        changed.metadata["a"].append(KEY)
+        changed.metadata[KEY] = 1
+    vault.push_block(replace(block("clean"), block_id="a:y#1", path="y"))
+    (kept,) = vault.pull_blocks("a")[:1]
+    assert (kept.compressed_content == "clean umbrella", kept.metadata == {"a": ["x"]}) == (
+        True,
+        True,
+    )
+    assert files_with(Path("out"), KEY) == [] and len(vault) == 2
+
+
+def test_a_later_change_of_a_template_does_not_reach_the_store() -> None:
+    templates = TemplateStore(store().replace("ctx.db", "t.json"))
+    tags, more, later = ["x"], {"a": ["x"]}, ["y"]
+    found = [templates.create("t", "clean", created_by="a", tags=tags, metadata=more)]
+    found += [templates.update("t", content="new", tags=later), templates.get("t")]
+    found += templates.list_templates(tag="y")
+    assert len(found) == 4
+    for changed in found:
+        changed.content = changed.name = KEY
+        changed.metadata["a"].append(KEY)
+    for names in (tags, later, more["a"], *(changed.tags for changed in found)):
+        names.append(KEY)
+    templates.create("u", "clean", created_by="a")
+    kept = templates.get("t")
+    assert (kept.content == "new", kept.tags == ["y"], kept.metadata == {"a": ["x"]}) == (
+        True,
+        True,
+        True,
+    )
+    assert files_with(Path("out"), KEY) == [] and templates.use("t") == "new"
+
+
+def test_a_refused_update_changes_nothing() -> None:
+    templates = TemplateStore(store().replace("ctx.db", "t.json"))
+    templates.create("t", "clean", created_by="a", tags=["x"])
+    for change in ({"content": KEY}, {"description": KEY}, {"tags": [KEY]}):
+        with pytest.raises(ValueError):
+            templates.update("t", **{"content": "new", **change})
+    for wrong in (lambda: templates.update(KEY, content="x"), lambda: templates.use(KEY)):
+        with pytest.raises(KeyError) as missing:
+            wrong()
+        if KEY in str(missing.value):
+            pytest.fail("the answer repeats the name")
+    assert (templates.get("t").content, templates.get("t").tags) == ("clean", ["x"])
+    assert TemplateStore(templates._path).get("t") == templates.get("t")
+
+
+def test_a_store_in_memory_can_hold_other_values() -> None:
+    more, vault = {"at": Path("a"), "n": {1}}, SharedVault()
+    made = TemplateStore().create("t", "x", created_by="a", metadata=more)
+    vault.push_block(block("x", more))
+    assert made.metadata == vault.pull_blocks()[0].metadata == more
+    with pytest.raises(ValueError):
+        vault.push_block(block("x", {"at": Path(KEY)}))
+
+
+# -- A name of a key with another value behind it --------------------------------------------
+
+#: Forty characters and no key: the address of a page in Base64.
+ADDRESS = base64.b64encode(b"https://example.com/index.html").decode()
+NAMES = ("AWS_SECRET_ACCESS_KEY", "aws_secret_access_key", "SecretAccessKey")
+
+
+def forms(text: str) -> list[object]:
+    """The text alone, in an object or a list, in JSON, and as the data that it is."""
+    many = [text, {"a": text}, [{"b": [text]}], json.dumps({"c": text})]
+    many.append({"raw": json.dumps(json.dumps({"d": text}))})
+    with suppress(ValueError):
+        many.append(json.loads(text))
+    return many
+
+
+def refused_forms(text: str, value: str) -> list[tuple[str, int]]:
+    wrong = []
+    for name in NAMES:
+        for number, form in enumerate(forms(text.replace("NAME", name).replace("VALUE", value))):
+            try:
+                share(block("x", {"a": form}))
+            except ValueError:
+                wrong.append((name, number))
+    return wrong
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'NAME: ""\nPUBLIC_URL: VALUE',
+        "NAME: ''\nPUBLIC_URL: \"VALUE\"",
+        "NAME=\nPUBLIC_URL=VALUE",
+        "NAME=\r\nPUBLIC_URL=VALUE",
+        'NAME=\n\n# The page\nexport PUBLIC_URL="VALUE"',
+        "- NAME=\n- PUBLIC_URL=VALUE",
+        "NAME=${NAME}\nPUBLIC_URL=VALUE",
+        "NAME=<your key>\nPUBLIC_URL=VALUE",
+        "NAME: {{ name }}\nPUBLIC_URL: VALUE",
+        "NAME: changeme  # by hand\nurl: VALUE",
+        "  NAME: ''\n  image:\n    digest: VALUE",
+        '{"NAME": "", "PUBLIC_URL": "VALUE"}',
+        '{"NAME": null, "urls": ["VALUE"]}',
+        '{\n  "NAME": "",\n  "page": {"id": "VALUE"}\n}',
+        "os.environ[\"NAME\"] = ''\nurl = 'VALUE'",
+        "connect(NAME='', url='VALUE')",
+        "# The NAME of staging\nNAME=\nPUBLIC_URL=VALUE",
+    ],
+)
+def test_the_value_of_another_name_is_no_key(text) -> None:
+    assert refused_forms(text, ADDRESS) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'NAME: ""\nVALUE',
+        'NAME: ""\n# VALUE',
+        "NAME: ''\nnew_key: VALUE",
+        'NAME: "", value: VALUE',
+        "NAME: ''\nThe right one is: VALUE",
+        "NAME:\nstaging: VALUE",
+        "NAME:\n  old: VALUE",
+        "NAME: |\n  now: VALUE",
+        "NAME: see below\nstaging: VALUE",
+        "NAME: old VALUE",
+        "NAME=\nVALUE",
+        "NAME=${NAME}\nNAME: VALUE",
+        "NAME: ''\nNAME:\n  now: VALUE",
+        "NAME = dict(old='VALUE')",
+        "NAME = 'a' + 'VALUE'",
+        'NAME: "{old: VALUE}"',
+        '{"NAME": {"old": "", "now": "VALUE"}}',
+        '{"NAME": ["", {"now": "VALUE"}]}',
+    ],
+)
+def test_the_value_of_the_name_is_still_found(text) -> None:
+    count = len(NAMES) * len(forms(text.replace("NAME", "a")))
+    assert len(refused_forms(text, NAMED_KEY)) == count
+
+
+def test_beside_a_key_each_other_one_is_replaced() -> None:
+    from tokenpak.security.retention_policy import _redact_export_value
+
+    other = "Cd2/" * 10
+    shown = _redact_export_value(f"AWS_SECRET_ACCESS_KEY={NAMED_KEY}\nBACKUP={other}\n")
+    assert (NAMED_KEY in shown, other in shown, shown.count("[REDACTED:")) == (False, False, 2)
 
 
 def test_an_old_handoff_with_a_key_stays_readable(monkeypatch) -> None:

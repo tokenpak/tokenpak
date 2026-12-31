@@ -101,13 +101,14 @@ A name or a text that only starts like a key, such as `en-SG.validation-messages
 
 ### The end of a Pak
 
-`pak create --ttl 7d` sets an end: a number with `s`, `h`, `d` or `w` (seconds, hours, days or weeks). After it, `pak export` writes nothing and says when the Pak ended:
+`pak create --ttl 7d` sets an end: a number with `s`, `h`, `d` or `w` (seconds, hours, days or weeks). The Pak keeps it in the field `export_ends_at`. After that time, `pak export` writes nothing and says when the Pak ended:
 
 ```
-✗ tokenpak pak export — this Pak ended on 2026-12-08 10:00 UTC (--ttl 7d). Nothing was written.
+✗ tokenpak pak export — this Pak ended on 2026-12-08 10:00 UTC. Nothing was written.
 ```
 
-- Another text, such as `6m` or `until the release`, is only a note and sets no end. A Pak without `--ttl` has no end.
+- With another text, such as `6m` or `until the release`, `pak create` makes no Pak. A Pak without `--ttl` has no end.
+- A Pak from version 1.41 or earlier has no end. Its `ttl_hint` stays a note, also after `pak migrate` and `pak import`.
 - The end is no protection: the Pak file stays, and each program can read it. `pak inspect` and `pak import` still accept it. `--allow-secrets` does not lift the end.
 - Each Pak has the class `local_only` in `privacy.class`. TokenPak does not send a Pak anywhere, but the class does not stop `pak export` or a copy of the file. `pak export` refuses a class that it does not know.
 

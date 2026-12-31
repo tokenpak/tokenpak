@@ -519,6 +519,8 @@ class ContextStore:
         """Roll back any uncommitted mutations, then commit the refusal audit entry."""
         if conn.in_transaction:
             conn.execute("ROLLBACK")
+        # The caller typed these names, and one of them can be a key.
+        actor, digest = _check.audit_name(actor), _check.audit_name(digest)[:64]
         conn.execute("BEGIN IMMEDIATE")
         repeated = conn.execute(
             "SELECT 1 FROM (SELECT * FROM ctx_audit ORDER BY seq DESC LIMIT ?) "
@@ -884,7 +886,7 @@ class ContextStore:
                     conn,
                     "put",
                     validated_writer,
-                    scoped_id[:64],
+                    scoped_id,
                     live_ts,
                     "expired_handoff",
                     f"manifest {scoped_id!r} expired before publication could commit",
@@ -894,7 +896,7 @@ class ContextStore:
                     conn,
                     "put",
                     validated_writer,
-                    scoped_id[:64],
+                    scoped_id,
                     live_ts,
                     "grant_conflict",
                     f"grant_id {scoped_id!r} already exists (immutable manifest identity)",
@@ -1141,7 +1143,7 @@ class ContextStore:
             if now is None:
                 ts = time.time()
             if validated_max_exp is not None and validated_max_exp <= ts:
-                raise self._refusal(conn, "claim", claimer, pid[:64], ts, "not_resolvable")
+                raise self._refusal(conn, "claim", claimer, pid, ts, "not_resolvable")
             # Always validate ctx_manifests existence, revocation, expiry, writer, and scope
             # even for zero-artifact manifests so missing/revoked/mismatched handoffs fail closed.
             m_row = conn.execute(
@@ -1150,7 +1152,7 @@ class ContextStore:
                 (pid,),
             ).fetchone()
             if m_row is None:
-                raise self._refusal(conn, "claim", claimer, pid[:64], ts, "not_resolvable")
+                raise self._refusal(conn, "claim", claimer, pid, ts, "not_resolvable")
             m_writer, m_scope, m_exp, m_rev = m_row
             if (
                 m_rev is not None
@@ -1158,7 +1160,7 @@ class ContextStore:
                 or (expected_writer is not None and m_writer != expected_writer)
                 or (scope_binding is not None and m_scope != scope_binding)
             ):
-                raise self._refusal(conn, "claim", claimer, pid[:64], ts, "not_resolvable")
+                raise self._refusal(conn, "claim", claimer, pid, ts, "not_resolvable")
             if not digest_list:
                 return []
             validated_rows: List[tuple[str, int, str, str, str, float, str]] = []
@@ -1345,12 +1347,12 @@ class ContextStore:
                 (gid,),
             ).fetchone()
             if m_row is not None and m_row[0] != writer:
-                detail = f"{writer!r} does not own grant {gid!r}"
+                detail = "this writer does not own the grant"
                 raise self._refusal(
                     conn,
                     "revoke_grant",
                     writer,
-                    gid[:64],
+                    gid,
                     ts,
                     "revoke_not_writer",
                     detail,
@@ -1377,7 +1379,7 @@ class ContextStore:
             own_digests = [d for d, w in parent_rows if w == writer]
             other_digests = [d for d, w in parent_rows if w != writer]
             if not own_digests and other_digests:
-                detail = f"{writer!r} does not own grant {gid!r}"
+                detail = "this writer does not own the grant"
                 raise self._refusal(
                     conn,
                     "revoke_grant",
@@ -1388,12 +1390,12 @@ class ContextStore:
                     detail,
                 )
             if (digests is None and m_row is None) or (m_row is None and not own_digests):
-                detail = f"unknown or unowned grant {gid!r} for {writer!r}"
+                detail = "this writer has no such grant"
                 raise self._refusal(
                     conn,
                     "revoke_grant",
                     writer,
-                    gid[:64],
+                    gid,
                     ts,
                     "revoke_not_writer",
                     detail,
@@ -1439,10 +1441,12 @@ class ContextStore:
         """
         ts = _check.moment(time.time() if now is None else now)
         _check.text(writer, "invalid_writer")
-        unknown = f"{digest} is not resolvable"
+        unknown = "no object has this ID"
         if not _check.is_digest(digest):
-            raise HandoffCodecError("not_resolvable", ascii(unknown[:200]))
+            raise HandoffCodecError("not_resolvable", unknown)
         with self._connect(write_at=ts) as conn:
+            if now is None:  # The lock can take a while.
+                ts = time.time()
             row = conn.execute(
                 f"SELECT {_GRANT} FROM ctx_objects WHERE sha256=?", (digest,)
             ).fetchone()
@@ -1451,9 +1455,10 @@ class ContextStore:
             grants = _load_grants(row)
             own = [grant for grant in grants if grant.writer == writer]
             if not own:
-                detail = f"{writer!r} has no grant for this object"
+                detail = "this writer has no grant for the object"
                 raise self._refusal(conn, "revoke", writer, digest, ts, "revoke_not_writer", detail)
             valid = any(_grant_active(grant, grants, _real(ts)) for grant in own)
+            changed = any(grant.revoked_at is None for grant in own)
             for grant in grants:
                 if grant.writer == writer:
                     grant.revoked_at = grant.revoked_at or ts
@@ -1461,7 +1466,8 @@ class ContextStore:
             shared = any(_grant_active(grant, grants, _real(ts)) for grant in grants)
             if not shared:
                 self._remove(conn, "sha256=?", digest)
-            self._audit(conn, "revoke", writer, digest, "revoked", ts)
+            if changed:
+                self._audit(conn, "revoke", writer, digest, "revoked", ts)
             conn.execute("COMMIT")
             self._write_back(conn)
             shared = shared or bool(
