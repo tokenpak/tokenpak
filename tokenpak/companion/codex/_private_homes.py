@@ -4,7 +4,7 @@
 Native Windows cannot. A normal user may not make the link to the one sign-in
 there, Python cannot check who owns or may open a folder, and nothing proves that
 no Codex uses a home before a clean-up deletes it. So these modes are refused
-before a file changes. Only the default mode works there.
+before TokenPak sets up a Codex home. Only the default mode works there.
 """
 
 from __future__ import annotations
@@ -33,6 +33,6 @@ def refusal(mode: str | None = None) -> str | None:
 
 
 def require(mode: str) -> None:
-    """Refuse a private home on Windows before a file or a folder changes."""
+    """Refuse a private home on Windows before any part of it exists."""
     if reason := refusal(mode):
         raise RuntimeError(reason)

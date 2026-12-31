@@ -1,18 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native Windows has no private Codex homes: one clear line, and no file changes.
+"""Native Windows has no private Codex homes: one clear line, and no home is set up.
 
 These tests run on every system. On Linux and macOS they only pretend to be Windows.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from tokenpak.companion.codex import _private_homes, doctor, launcher, skills_installer, uninstall
+from tokenpak.companion.codex import (
+    _private_homes,
+    doctor,
+    launcher,
+    skills_installer,
+    uninstall,
+    windows_launcher,
+)
 from tokenpak.companion.codex import session_home as sh
 
 PRIVATE = ("workspace", "isolated")
@@ -67,6 +75,14 @@ def _files(root: Path) -> dict[str, tuple[int, int, bytes]]:
     return found
 
 
+def _line(mode: str) -> str:
+    return (
+        f"tokenpak: Codex was not started. TOKENPAK_CODEX_SESSION_MODE={mode} does not work on "
+        "Windows. Remove TOKENPAK_CODEX_SESSION_MODE to use the default mode, which can run "
+        "several Codex sessions at once.\n"
+    )
+
+
 @pytest.mark.parametrize("mode", PRIVATE)
 @pytest.mark.parametrize(
     "args",
@@ -80,7 +96,7 @@ def _files(root: Path) -> dict[str, tuple[int, int, bytes]]:
     ],
     ids=" ".join,
 )
-def test_a_launch_is_refused_in_one_line_and_changes_nothing(
+def test_a_launch_is_refused_in_one_line_before_it_sets_up_a_home(
     user, windows, no_program, monkeypatch, tmp_path, capsys, mode, args
 ):
     from tokenpak.companion.statusline import launch as display
@@ -93,12 +109,44 @@ def test_a_launch_is_refused_in_one_line_and_changes_nothing(
 
     out, err = capsys.readouterr()
     assert code == 2 and out == ""
-    assert err == (
-        f"tokenpak: Codex was not started. TOKENPAK_CODEX_SESSION_MODE={mode} does not work on "
-        "Windows. Remove TOKENPAK_CODEX_SESSION_MODE to use the default mode, which can run "
-        "several Codex sessions at once.\n"
-    )
+    assert err == _line(mode)
     assert _files(tmp_path) == before
+
+
+@pytest.fixture
+def program(user, monkeypatch, tmp_path) -> Path:
+    """A stand-in for the Codex program. It is never started."""
+    path = tmp_path / "codex.exe"
+    path.write_text("not executed", encoding="utf-8")
+    monkeypatch.setenv("TOKENPAK_CODEX_BINARY", str(path))
+    return path
+
+
+@pytest.mark.parametrize("args", [[], ["exec", "hi"]], ids=["screen", "exec"])
+@pytest.mark.parametrize("source", ["environment", "profile"])
+@pytest.mark.parametrize("mode", PRIVATE)
+def test_the_windows_launcher_refuses_the_same_modes(
+    user, program, windows, no_program, monkeypatch, tmp_path, capsys, mode, source, args
+):
+    if source == "profile":
+        profile = user / ".tpk" / "windows-env.json"
+        profile.write_text(json.dumps({sh.ENV_SESSION_MODE: mode}), encoding="utf-8")
+    else:
+        monkeypatch.setenv(sh.ENV_SESSION_MODE, mode)
+    before = _files(tmp_path)
+    assert windows_launcher.main(args) == 2
+    assert capsys.readouterr() == ("", _line(mode))
+    assert _files(tmp_path) == before  # No launch folder, no lease.
+
+
+def test_the_windows_launcher_still_answers_a_question_about_the_version(
+    program, windows, monkeypatch
+):
+    monkeypatch.setenv(sh.ENV_SESSION_MODE, "isolated")
+    asked = []
+    monkeypatch.setattr(windows_launcher.subprocess, "call", lambda argv: asked.append(argv) or 0)
+    assert windows_launcher.main(["--version"]) == 0
+    assert [argv[1:] for argv in asked] == [["--version"]]
 
 
 @pytest.mark.parametrize("mode", PRIVATE)
@@ -193,14 +241,28 @@ def test_the_doctor_says_that_the_mode_does_not_work(
     assert _files(tmp_path) == before
 
 
-def test_an_uninstall_does_not_ask_for_a_home_that_cannot_exist(
-    user, windows, no_program, monkeypatch, tmp_path, capsys
+@pytest.mark.parametrize("home", ["not set", "missing", "own", "private"])
+@pytest.mark.parametrize("mode", PRIVATE)
+def test_an_uninstall_is_refused_in_one_line_and_removes_nothing(
+    user, windows, no_program, monkeypatch, tmp_path, capsys, mode, home
 ):
-    monkeypatch.setenv(sh.ENV_SESSION_MODE, "isolated")
+    """Also with a ``CODEX_HOME``, which would else choose the home to clean."""
+    monkeypatch.setenv(sh.ENV_SESSION_MODE, mode)
+    places = {"missing": tmp_path / "gone", "own": user / ".codex", "private": None}
+    if home != "not set":
+        monkeypatch.setenv("CODEX_HOME", str(places[home] or sh.sessions_root() / "one"))
+    if home == "private":
+        (sh.sessions_root() / "one").mkdir(parents=True)
+    rates = uninstall.default_snapshot_path()
+    rates.parent.mkdir(parents=True, exist_ok=True)
+    rates.write_text("{}", encoding="utf-8")
     before = _files(tmp_path)
     assert uninstall.run() == 2
-    assert "does not work on Windows" in capsys.readouterr().err
-    assert _files(tmp_path) == before
+    out, err = capsys.readouterr()
+    assert out == "" and err == _line(mode).replace(
+        "tokenpak: Codex was not started.", "tokenpak codex uninstall:"
+    )
+    assert rates.exists() and _files(tmp_path) == before
 
 
 @pytest.mark.parametrize("peer", [False, True], ids=["alone", "beside a private home"])

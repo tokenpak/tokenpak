@@ -25,7 +25,7 @@ cleanup never deletes files under a live session.  That check guards deletion
 only; it does not gate launching.
 
 Native Windows has only ``shared``: :mod:`tokenpak.companion.codex._private_homes`
-refuses the two other modes before a file changes.
+refuses the two other modes before a Codex home is set up.
 """
 
 from __future__ import annotations

@@ -23,7 +23,7 @@ from tokenpak.core import managed_sections as _managed_sections
 from tokenpak.core._verified_json import rewrite_problem as _rewrite_problem
 from tokenpak.core.runtime import _launch_lease
 
-from . import _files
+from . import _files, _private_homes
 from . import agents_md as _agents_md
 from . import hooks as _hooks
 from .hooks import TOKENPAK_HOOK_MARKER as TOKENPAK_HOOK_MARKER
@@ -415,6 +415,9 @@ def _run_selected(
 
 def run() -> int:
     """Execute uninstall and print a report. Returns 0 only when all steps are confirmed."""
+    if refusal := _private_homes.refusal():
+        print(f"tokenpak codex uninstall: {refusal}", file=sys.stderr)
+        return 2
     result = _run_selected()
     return 1 if result is None else result
 

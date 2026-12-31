@@ -20,7 +20,7 @@ from tokenpak._codex_hook_cmd import require_guard_env_state
 from tokenpak._python_spawn import python_module_command
 from tokenpak.companion import _proxy_endpoint as _endpoint
 from tokenpak.companion import _titles
-from tokenpak.companion.codex import _mcp_env, _native_footer
+from tokenpak.companion.codex import _mcp_env, _native_footer, _private_homes
 from tokenpak.companion.codex import hooks as _hooks
 from tokenpak.companion.codex.launcher import _existing_codex_gateway, _uninstall_is_running
 from tokenpak.companion.codex.mcp_config import SERVER_NAME
@@ -213,6 +213,10 @@ def main(argv: list[str] | None = None) -> int:
         binary = codex_binary(env)
         if args in (["--version"], ["-V"], ["--help"], ["-h"]):
             return subprocess.call([binary, *args])
+        # The local profile can also name a mode. This launcher has only the user's own home.
+        if refusal := _private_homes.refusal(env.get(_private_homes.ENV_SESSION_MODE, "")):
+            print(f"tokenpak: Codex was not started. {refusal}", file=sys.stderr)
+            return 2
         home_chosen = bool(env.get("TOKENPAK_HOME", "").strip())
         home = Path(env["TOKENPAK_HOME"]) if home_chosen else _paths.home()
         env["TOKENPAK_HOME"] = str(home)

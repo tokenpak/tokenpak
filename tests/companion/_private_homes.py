@@ -7,7 +7,7 @@ import os
 
 import pytest
 
-# test_codex_private_homes_on_windows.py proves that Windows refuses them and changes no file.
+# test_codex_private_homes_on_windows.py proves that Windows refuses them and makes no home.
 needs_private_homes = pytest.mark.skipif(
     os.name == "nt", reason="TokenPak refuses private Codex homes on native Windows"
 )

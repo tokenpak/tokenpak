@@ -1503,7 +1503,7 @@ def main(
     """Entry point for ``tokenpak codex``."""
     args = list(args if args is not None else sys.argv[1:])
 
-    # Before the footer, the receipt and the TokenPak folder: nothing changes.
+    # Before the footer, the receipt and the Codex home.
     if refusal := _private_homes.refusal():
         print(f"tokenpak: Codex was not started. {refusal}", file=sys.stderr)
         return 2

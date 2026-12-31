@@ -63,8 +63,8 @@ the same project is refused rather than racing the first one's setup. Use the
 default or `isolated` to run several at once.
 
 On native Windows only the default mode works. TokenPak refuses `workspace` and
-`isolated` there before it changes a file. Remove `TOKENPAK_CODEX_SESSION_MODE`
-to start Codex.
+`isolated` there before it sets up a Codex home. Remove
+`TOKENPAK_CODEX_SESSION_MODE` to start Codex.
 
 The MCP server is the same stdio JSON-RPC program in both cases:
 `python3 -m tokenpak.companion.mcp.server`. Only the discovery mechanism

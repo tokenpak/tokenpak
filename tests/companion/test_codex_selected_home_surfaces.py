@@ -857,7 +857,10 @@ def test_isolated_doctor_and_uninstall_require_selected_codex_home(
     assert doctor.run() == 2
     assert uninstall.run() == 2
     error = capsys.readouterr().err
-    assert "isolated mode has no selected home" in error
+    # Windows refuses the mode first: no CODEX_HOME could help there.
+    windows = os.name == "nt"
+    reason = "does not work on Windows" if windows else "isolated mode has no selected home"
+    assert error.count(reason) == 2
     assert not (tmp_path / "tokenpak-home").exists()
 
 
