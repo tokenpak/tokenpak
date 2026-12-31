@@ -23,6 +23,9 @@ When an isolated home is reclaimed, :mod:`tokenpak.companion.codex.state_lock`
 discovers actual SQLite holders from kernel lock and file-descriptor state so
 cleanup never deletes files under a live session.  That check guards deletion
 only; it does not gate launching.
+
+Native Windows has only ``shared``: :mod:`tokenpak.companion.codex._private_homes`
+refuses the two other modes before a file changes.
 """
 
 from __future__ import annotations
@@ -52,7 +55,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 backport
 from tokenpak.core import _parts
 from tokenpak.core import managed_sections as _managed_sections
 
-from . import _files
+from . import _files, _private_homes
 from ._files import _patient
 
 # Launcher-internal implementation.  Keeping the module out of ``import *``
@@ -64,7 +67,7 @@ MODE_WORKSPACE = "workspace"
 MODE_ISOLATED = "isolated"
 VALID_MODES = (MODE_SHARED, MODE_WORKSPACE, MODE_ISOLATED)
 
-ENV_SESSION_MODE = "TOKENPAK_CODEX_SESSION_MODE"
+ENV_SESSION_MODE = _private_homes.ENV_SESSION_MODE
 ENV_CODEX_HOME = "CODEX_HOME"
 
 PID_SENTINEL_NAME = "codex.pid"
@@ -406,8 +409,11 @@ def current_paths(
     selected = os.environ.get(ENV_CODEX_HOME)
     if resolved_mode == MODE_ISOLATED and not selected:
         raise InvalidSessionMode(
-            "isolated mode has no selected home outside a launch; set CODEX_HOME "
-            "to the session home before running doctor or uninstall"
+            "isolated mode has no selected home outside a launch; "
+            + (
+                _private_homes.refusal(resolved_mode)
+                or "set CODEX_HOME to the session home before running doctor or uninstall"
+            )
         )
     if resolved_mode == MODE_ISOLATED and selected:
         selected_path = Path(selected).expanduser().resolve()
@@ -785,6 +791,7 @@ def provision(paths: SessionPaths, *, home_fd: int | None = None) -> Provisioned
     """Create ``paths.home`` and seed only the closed safe-file allowlist."""
     if paths.mode == MODE_SHARED:
         return ProvisionedHome(paths, False, (), ())
+    _private_homes.require(paths.mode)
     created = not paths.home.exists()
     owned_fd = home_fd is None
     fd = _open_selected_home(paths) if home_fd is None else home_fd
@@ -1413,6 +1420,16 @@ def _inspect_isolated_home_at(
         os.close(home_fd)
 
 
+def _is_empty_or_missing(folder: Path) -> bool:
+    try:
+        with os.scandir(folder) as entries:
+            return next(entries, None) is None
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def inspect_isolated_homes(
     tokenpak_home: Path | None = None,
     *,
@@ -1422,6 +1439,8 @@ def inspect_isolated_homes(
 ) -> _RetentionReport:
     """Read-only isolated-home inventory for doctor and retention planning."""
     root = sessions_root(tokenpak_home)
+    if _WINDOWS:  # TokenPak makes no home here. What another system made is not judged.
+        return _RetentionReport(root, (), 0, _is_empty_or_missing(root))
     opened = _open_managed_sessions_root(tokenpak_home)
     if opened is None:
         return _RetentionReport(root, (), 0, True)
@@ -2107,6 +2126,9 @@ def cleanup_isolated_homes(
     proc_root: Path = Path("/proc"),
 ) -> _CleanupResult:
     """Apply the isolated-home policy without touching live/unknown homes."""
+    if _WINDOWS:  # Nothing here is a home that TokenPak made, so nothing is removed.
+        report = inspect_isolated_homes(tokenpak_home)
+        return _CleanupResult(report, report, (), (), ())
     if tokenpak_home is None and preserve_home is not None:
         tokenpak_home = _generated_tokenpak_root(preserve_home)
     opened = _open_managed_sessions_root(tokenpak_home)
@@ -2640,6 +2662,7 @@ class SessionLease:
         ``join_unknown=False`` is for an uninstall. It refuses when another session
         runs, and also when that session may only be a leftover.
         """
+        _private_homes.require(paths.mode)
         join_live = join_unknown
         # CODEX_HOME can also name a home that TokenPak made for one session.
         join_unknown = (

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.companion._private_homes import needs_private_homes
 from tokenpak.companion.codex import launcher, uninstall
 from tokenpak.companion.codex import session_home as sh
 
@@ -79,6 +80,7 @@ def test_shared_retains_existing_codex_home(
     assert not custom.exists()
 
 
+@needs_private_homes
 def test_workspace_homes_are_stable_per_project_and_database_separate(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -183,6 +185,7 @@ def test_isolated_sessions_always_receive_unique_homes(
     assert first.home.parent == tokenpak_home / "companion" / "codex" / "sessions"
 
 
+@needs_private_homes
 @pytest.mark.parametrize(
     "payload",
     [
@@ -223,6 +226,7 @@ def test_provision_skips_unreadable_credentials(
     assert not paths.auth.is_symlink()
 
 
+@needs_private_homes
 def test_provision_uses_closed_allowlist_and_never_copies_runtime_state(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -262,6 +266,7 @@ def test_provision_uses_closed_allowlist_and_never_copies_runtime_state(
     assert {entry.name for entry in paths.home.iterdir()} == {"config.toml", "auth.json"}
 
 
+@needs_private_homes
 def test_config_symlink_cannot_smuggle_database_bytes(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -285,6 +290,7 @@ def test_config_symlink_cannot_smuggle_database_bytes(
     assert not (paths.home / database.name).exists()
 
 
+@needs_private_homes
 def test_config_seed_removes_storage_overrides_that_break_isolation(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -341,6 +347,7 @@ def test_a_text_that_looks_like_a_storage_setting_stays(redirect: str) -> None:
     assert sh._sanitized_config((text + "log_dir.x = 1\n").encode()) is None
 
 
+@needs_private_homes
 def test_existing_config_is_revalidated_and_storage_redirects_are_removed(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -365,6 +372,7 @@ def test_existing_config_is_revalidated_and_storage_redirects_are_removed(
     assert paths.config.stat().st_mode & 0o777 == 0o600
 
 
+@needs_private_homes
 def test_preexisting_selected_config_symlink_fails_closed(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -384,6 +392,7 @@ def test_preexisting_selected_config_symlink_fails_closed(
     assert paths.config.is_symlink()
 
 
+@needs_private_homes
 def test_auth_source_and_existing_target_links_must_be_exact_and_safe(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -413,6 +422,7 @@ def test_auth_source_and_existing_target_links_must_be_exact_and_safe(
     assert paths.auth.resolve() == database
 
 
+@needs_private_homes
 def test_live_0700_tokenpak_and_0775_companion_create_private_codex_boundary(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -449,6 +459,7 @@ def test_live_0700_tokenpak_and_0775_companion_create_private_codex_boundary(
         sh.provision(paths)
 
 
+@needs_private_homes
 def test_existing_nonprivate_codex_boundary_fails_closed(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -469,6 +480,7 @@ def test_existing_nonprivate_codex_boundary_fails_closed(
         sh.provision(paths)
 
 
+@needs_private_homes
 @pytest.mark.parametrize("name", ["hooks.json", "AGENTS.md"])
 def test_selected_managed_file_symlink_fails_closed(
     homes: tuple[Path, Path], tmp_path: Path, name: str
@@ -490,6 +502,7 @@ def test_selected_managed_file_symlink_fails_closed(
     assert outside.read_text(encoding="utf-8") == "must not change"
 
 
+@needs_private_homes
 @pytest.mark.parametrize("alias_kind", ["symlink", "hardlink"])
 @pytest.mark.parametrize(
     "database_name",
@@ -519,6 +532,7 @@ def test_selected_runtime_database_alias_fails_closed(
     assert shared_database.read_bytes() == b"SQLite format 3\x00shared"
 
 
+@needs_private_homes
 def test_selected_home_symlink_fails_closed(homes: tuple[Path, Path], tmp_path: Path) -> None:
     source, tokenpak_home = homes
     target = tmp_path / "redirect-target"
@@ -566,6 +580,7 @@ def test_selected_environment_and_report_cover_every_managed_path(
         assert str(expected) in report.values()
 
 
+@needs_private_homes
 def test_pid_sentinel_is_validated_transferred_and_cleaned(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -1170,6 +1185,7 @@ def test_a_second_path_of_the_home_of_one_session_is_not_a_shared_start(
     assert capsys.readouterr().err == ""
 
 
+@needs_private_homes
 def test_own_home_refuses_an_unknown_session_and_says_what_to_do(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1191,6 +1207,7 @@ def test_own_home_refuses_an_unknown_session_and_says_what_to_do(
         first.release()
 
 
+@needs_private_homes
 def test_live_home_lease_refuses_parallel_owner(homes: tuple[Path, Path], tmp_path: Path) -> None:
     source, tokenpak_home = homes
     paths = sh.select_paths(
@@ -1208,6 +1225,7 @@ def test_live_home_lease_refuses_parallel_owner(homes: tuple[Path, Path], tmp_pa
         first.release()
 
 
+@needs_private_homes
 def test_invalid_pid_sentinel_is_never_replaced(homes: tuple[Path, Path], tmp_path: Path) -> None:
     source, tokenpak_home = homes
     paths = sh.select_paths(
@@ -1223,6 +1241,7 @@ def test_invalid_pid_sentinel_is_never_replaced(homes: tuple[Path, Path], tmp_pa
     assert paths.pid_sentinel.read_text(encoding="utf-8") == "not validated json\n"
 
 
+@needs_private_homes
 @pytest.mark.parametrize("kind", ["symlink", "fifo", "oversized"])
 def test_nonregular_or_oversized_pid_sentinel_fails_closed_without_blocking(
     homes: tuple[Path, Path], tmp_path: Path, kind: str
@@ -1251,6 +1270,7 @@ def test_nonregular_or_oversized_pid_sentinel_fails_closed_without_blocking(
         sh.SessionLease.acquire(paths)
 
 
+@needs_private_homes
 def test_stale_valid_sentinel_is_reclaimed_without_signalling(
     homes: tuple[Path, Path], tmp_path: Path, ended_pid: int
 ) -> None:
@@ -1284,6 +1304,7 @@ def test_stale_valid_sentinel_is_reclaimed_without_signalling(
         lease.release()
 
 
+@needs_private_homes
 def test_initial_sentinel_short_write_never_publishes_partial_canonical(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1317,6 +1338,7 @@ def test_initial_sentinel_short_write_never_publishes_partial_canonical(
     lease.release()
 
 
+@needs_private_homes
 def test_initial_sentinel_post_rename_enospc_rolls_back_exact_owner_for_retry(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1350,6 +1372,7 @@ def test_initial_sentinel_post_rename_enospc_rolls_back_exact_owner_for_retry(
         lease.release()
 
 
+@needs_private_homes
 def test_initial_sentinel_temp_fsync_enospc_leaves_no_untracked_artifact(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1377,6 +1400,7 @@ def test_initial_sentinel_temp_fsync_enospc_leaves_no_untracked_artifact(
     lease.release()
 
 
+@needs_private_homes
 def test_transfer_post_rename_enospc_remains_exactly_owned_for_release(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1413,6 +1437,7 @@ def test_transfer_post_rename_enospc_remains_exactly_owned_for_release(
     assert not any(sh._is_sentinel_temp_candidate(path.name) for path in paths.home.iterdir())
 
 
+@needs_private_homes
 def test_partial_acquire_temp_is_recovered_but_partial_transfer_fails_closed(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -1440,6 +1465,7 @@ def test_partial_acquire_temp_is_recovered_but_partial_transfer_fails_closed(
     assert transfer_temp.exists()
 
 
+@needs_private_homes
 def test_complete_stale_acquire_temp_is_reclaimed(
     homes: tuple[Path, Path], tmp_path: Path, ended_pid: int
 ) -> None:
@@ -1525,6 +1551,7 @@ def test_proc_stat_read_failure_is_unknown_without_portable_fallback(
     assert identity is None
 
 
+@needs_private_homes
 def test_linux_proc_read_failure_never_publishes_portable_lease_identity(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1599,6 +1626,7 @@ def test_shared_lease_path_backend_supports_platforms_without_directory_fds(
     assert not paths.pid_sentinel.exists()
 
 
+@needs_private_homes
 def test_stopped_lease_owner_is_still_live_and_refused(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -1621,6 +1649,7 @@ def test_stopped_lease_owner_is_still_live_and_refused(
         stopped.release()
 
 
+@needs_private_homes
 def test_dead_process_cannot_acquire_or_receive_lease(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -1646,6 +1675,7 @@ def test_dead_process_cannot_acquire_or_receive_lease(
         lease.release()
 
 
+@needs_private_homes
 @pytest.mark.parametrize(
     "next_state,next_ticks,accepted",
     [
@@ -1711,6 +1741,7 @@ def test_transfer_checks_incarnation_and_liveness_separately(
         lease.release()
 
 
+@needs_private_homes
 def test_live_wrong_home_sentinel_is_preserved(homes: tuple[Path, Path], tmp_path: Path) -> None:
     source, tokenpak_home = homes
     paths = sh.select_paths(
@@ -1740,6 +1771,7 @@ def test_live_wrong_home_sentinel_is_preserved(homes: tuple[Path, Path], tmp_pat
     assert paths.pid_sentinel.read_text(encoding="utf-8") == original
 
 
+@needs_private_homes
 def test_release_removes_only_exact_sentinel(homes: tuple[Path, Path], tmp_path: Path) -> None:
     source, tokenpak_home = homes
     paths = sh.select_paths(
@@ -1790,6 +1822,7 @@ def _retention_home(
     return paths
 
 
+@needs_private_homes
 def test_retention_enforces_five_homes_oldest_first(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -1806,6 +1839,7 @@ def test_retention_enforces_five_homes_oldest_first(
     assert all(path.home.exists() for path in created[1:])
 
 
+@needs_private_homes
 def test_retention_age_and_size_thresholds(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1872,6 +1906,7 @@ def test_retention_plan_exact_boundaries_do_not_evict(
     ]
 
 
+@needs_private_homes
 def test_retention_preserves_live_and_malformed_sentinel_homes(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -1901,6 +1936,7 @@ def _write_private_sentinel(path: Path, sentinel: sh.PidSentinel) -> None:
     path.chmod(0o600)
 
 
+@needs_private_homes
 @pytest.mark.parametrize("phase", ["acquire", "transfer"])
 def test_retention_partial_temp_artifact_protects_home(
     homes: tuple[Path, Path], tmp_path: Path, phase: str
@@ -1923,6 +1959,7 @@ def test_retention_partial_temp_artifact_protects_home(
     assert result.errors and "inventory incomplete" in result.errors[-1]
 
 
+@needs_private_homes
 @pytest.mark.parametrize("suffix", ["not-a-publisher-uuid", "contains\nnewline"])
 def test_retention_invalid_temp_pattern_is_recognized_and_protected(
     homes: tuple[Path, Path], tmp_path: Path, suffix: str
@@ -1943,6 +1980,7 @@ def test_retention_invalid_temp_pattern_is_recognized_and_protected(
     assert result.after.homes[0].state == "unsafe"
 
 
+@needs_private_homes
 @pytest.mark.parametrize("phase", ["acquire", "transfer"])
 def test_retention_live_temp_artifact_protects_before_sqlite_open(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
@@ -1983,6 +2021,7 @@ def test_retention_live_temp_artifact_protects_before_sqlite_open(
     assert info.pid == os.getpid()
 
 
+@needs_private_homes
 def test_retention_dead_parent_and_live_child_transfer_temp_preserves_home(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2033,6 +2072,7 @@ def test_retention_dead_parent_and_live_child_transfer_temp_preserves_home(
     assert info.pid == os.getpid()
 
 
+@needs_private_homes
 def test_retention_unknown_temp_pid_evidence_fails_closed(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2065,6 +2105,7 @@ def test_retention_unknown_temp_pid_evidence_fails_closed(
     assert result.after.homes[0].state == "unsafe"
 
 
+@needs_private_homes
 def test_retention_unknown_canonical_pid_evidence_fails_closed(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2096,6 +2137,7 @@ def test_retention_unknown_canonical_pid_evidence_fails_closed(
     assert result.after.homes[0].state == "unsafe"
 
 
+@needs_private_homes
 def test_retention_pid_reuse_is_proven_stale_and_reclaimable(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -2125,6 +2167,7 @@ def test_retention_pid_reuse_is_proven_stale_and_reclaimable(
     assert not candidate.home.exists()
 
 
+@needs_private_homes
 def test_missing_proc_root_is_unknown_and_never_reclaimable(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -2154,6 +2197,7 @@ def test_missing_proc_root_is_unknown_and_never_reclaimable(
     assert result.after.homes[0].state == "unsafe"
 
 
+@needs_private_homes
 def test_retention_complete_dead_transfer_remains_protected_handoff(
     homes: tuple[Path, Path], tmp_path: Path, ended_pid: int
 ) -> None:
@@ -2180,6 +2224,7 @@ def test_retention_complete_dead_transfer_remains_protected_handoff(
     assert result.errors and "inventory incomplete" in result.errors[-1]
 
 
+@needs_private_homes
 def test_retention_never_touches_workspace_homes(homes: tuple[Path, Path], tmp_path: Path) -> None:
     source, tokenpak_home = homes
     workspace = sh.select_paths(
@@ -2197,6 +2242,7 @@ def test_retention_never_touches_workspace_homes(homes: tuple[Path, Path], tmp_p
     assert workspace.home.exists()
 
 
+@needs_private_homes
 def test_isolated_leaf_creation_and_sentinel_publication_hold_retention_guard(
     homes: tuple[Path, Path],
     tmp_path: Path,
@@ -2262,6 +2308,7 @@ def test_isolated_leaf_creation_and_sentinel_publication_hold_retention_guard(
     leases[0].release()
 
 
+@needs_private_homes
 def test_lifecycle_thread_guard_acquisition_is_bounded(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2300,6 +2347,7 @@ def test_lifecycle_thread_guard_acquisition_is_bounded(
     assert not holder.is_alive()
 
 
+@needs_private_homes
 def test_cleanup_failure_leaves_quarantine_and_durable_receipt(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2329,6 +2377,7 @@ def test_cleanup_failure_leaves_quarantine_and_durable_receipt(
     assert '"action": "completed"' in receipt.read_text(encoding="utf-8")
 
 
+@needs_private_homes
 def test_unproven_quarantine_is_preserved_with_explicit_error(
     homes: tuple[Path, Path],
 ) -> None:
@@ -2348,6 +2397,7 @@ def test_unproven_quarantine_is_preserved_with_explicit_error(
     assert result.errors and "no planned retention receipt" in result.errors[0]
 
 
+@needs_private_homes
 def test_conflicting_quarantine_receipts_never_purge(
     homes: tuple[Path, Path],
 ) -> None:
@@ -2388,6 +2438,7 @@ def test_conflicting_quarantine_receipts_never_purge(
     assert any("conflicting planned retention receipts" in error for error in result.errors)
 
 
+@needs_private_homes
 def test_malformed_quarantine_reason_is_preserved_as_invalid_receipt(
     homes: tuple[Path, Path],
 ) -> None:
@@ -2423,6 +2474,7 @@ def test_malformed_quarantine_reason_is_preserved_as_invalid_receipt(
     assert any("invalid retention receipt" in error for error in result.errors)
 
 
+@needs_private_homes
 def test_deeply_nested_quarantine_receipt_is_preserved_as_invalid(
     homes: tuple[Path, Path],
 ) -> None:
@@ -2468,6 +2520,7 @@ _INVALID_RECEIPT_VALUES = [
 ]
 
 
+@needs_private_homes
 @pytest.mark.parametrize("through_launcher", [False, True], ids=["cleanup", "launcher"])
 @pytest.mark.parametrize(
     ("field", "value"),
@@ -2578,6 +2631,7 @@ def test_invalid_quarantine_receipt_preserves_inventory(
     assert result.errors[-1] == "isolated-home inventory incomplete; preserving all ordinary homes"
 
 
+@needs_private_homes
 def test_incomplete_retention_inventory_preserves_all_ordinary_homes(
     homes: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -2598,6 +2652,7 @@ def test_incomplete_retention_inventory_preserves_all_ordinary_homes(
     assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
 
 
+@needs_private_homes
 def test_retention_rechecks_candidate_before_removal(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2624,6 +2679,7 @@ def test_retention_rechecks_candidate_before_removal(
     assert candidate.home.exists()
 
 
+@needs_private_homes
 def test_retention_rechecks_sentinel_artifacts_after_holder_probe(
     homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

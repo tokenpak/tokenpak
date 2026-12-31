@@ -65,6 +65,7 @@ def test_existing_lease_guard_without_posix_bits_is_accepted(shared_paths, windo
     lease.release()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such file modes")
 def test_posix_still_refuses_a_lease_guard_open_to_others(shared_paths):
     shared_paths.home.mkdir(parents=True, exist_ok=True)
     _write_world_readable(shared_paths.home / sh._LEASE_GUARD_NAME, b"\0")
@@ -97,6 +98,7 @@ def test_posix_still_ignores_a_sentinel_open_to_others(shared_paths, monkeypatch
     assert sh.read_pid_sentinel(shared_paths.pid_sentinel) is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such file modes")
 def test_restrict_mode_applies_bits_only_where_they_exist(tmp_path, monkeypatch):
     target = tmp_path / "private"
     target.write_bytes(b"x")

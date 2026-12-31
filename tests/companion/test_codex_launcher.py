@@ -30,6 +30,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.companion._private_homes import PRIVATE_MODES, needs_private_homes
 from tokenpak import _cli_core
 from tokenpak.companion.codex import launcher, mcp_config
 from tokenpak.companion.codex import session_home as sh
@@ -120,6 +121,7 @@ def test_shared_mode_existing_database_launches_on_every_platform(
     assert launcher.main(["--install-only"]) == 0
 
 
+@needs_private_homes
 @pytest.mark.parametrize("writer_failure", [False, True])
 def test_display_is_bound_cleaned_up_and_cannot_change_child_exit(
     monkeypatch, tmp_path, writer_failure
@@ -163,6 +165,7 @@ def test_display_is_bound_cleaned_up_and_cannot_change_child_exit(
     ]
 
 
+@needs_private_homes
 def test_default_footer_opens_private_terminal_without_an_extra_flag(monkeypatch, tmp_path):
     from tokenpak.companion.statusline import launch as display
     from tokenpak.companion.statusline import terminal
@@ -209,6 +212,7 @@ def _footer_launch(monkeypatch, args, *, tmux=False):
     return events, command
 
 
+@needs_private_homes
 @pytest.mark.parametrize("tmux", [True, False])
 @pytest.mark.parametrize("surface", ["on", "auto", "native"])
 def test_codex_draws_the_footer_itself_if_it_can(monkeypatch, tmp_path, capsys, surface, tmux):
@@ -234,6 +238,7 @@ def test_codex_draws_the_footer_itself_if_it_can(monkeypatch, tmp_path, capsys, 
     assert (options["binary"], options["home"]) == ("codex", tmp_path / "user" / ".codex")
 
 
+@needs_private_homes
 @pytest.mark.parametrize(
     "surface,tmux,expected",
     [
@@ -259,6 +264,7 @@ def test_an_older_codex_has_the_same_footer_as_before(
     assert ("no footer in Codex: too old" in capsys.readouterr().err) is (surface == "native")
 
 
+@needs_private_homes
 @pytest.mark.parametrize("surface", ["tmux", "off"])
 def test_the_choice_of_the_user_counts_before_the_version(monkeypatch, tmp_path, surface):
     _stub_setup(monkeypatch, tmp_path)
@@ -269,6 +275,7 @@ def test_the_choice_of_the_user_counts_before_the_version(monkeypatch, tmp_path,
     assert PROVIDER not in command and ("panel" in events) is (surface == "tmux")
 
 
+@needs_private_homes
 @pytest.mark.parametrize("surface", ["on", "auto", "native"])
 @pytest.mark.parametrize("tmux", [True, False])
 def test_without_the_server_there_is_a_reason_and_the_old_panel(
@@ -285,6 +292,7 @@ def test_without_the_server_there_is_a_reason_and_the_old_panel(
     assert "no footer in Codex: the MCP server" in capsys.readouterr().err
 
 
+@needs_private_homes
 @pytest.mark.parametrize("why", ["exec", "disabled"])
 def test_codex_draws_no_footer_without_a_screen(monkeypatch, tmp_path, why):
     _stub_setup(monkeypatch, tmp_path)
@@ -295,6 +303,7 @@ def test_codex_draws_no_footer_without_a_screen(monkeypatch, tmp_path, why):
     assert events == ["stop None"] and PROVIDER not in command
 
 
+@needs_private_homes
 @pytest.mark.parametrize(
     "args,environ,answer,expected",
     [
@@ -343,6 +352,7 @@ def test_a_home_with_settings_is_the_one_to_ask(monkeypatch, tmp_path):
     assert asked == [home]
 
 
+@needs_private_homes
 @pytest.mark.parametrize("mode", ["off", "auto", "disabled", "missing-tmux"])
 def test_footer_opt_out_and_missing_dependency_keep_native_launch(
     monkeypatch, tmp_path, mode, capsys
@@ -488,6 +498,7 @@ def test_invalid_mode_fails_before_any_filesystem_write(monkeypatch, tmp_path):
     assert not (tmp_path / "tokenpak-home").exists()
 
 
+@needs_private_homes
 def test_main_install_only_releases_lease(monkeypatch, tmp_path):
     _stub_setup(monkeypatch, tmp_path)
     rc = launcher.main(["--install-only"])
@@ -865,6 +876,7 @@ def test_shared_per_launch_writes_nothing_to_codex_home_and_uses_oauth_safe_rout
     assert captured["env"]["TOKENPAK_CODEX_LAUNCH_MODE"] == "per_launch"
 
 
+@needs_private_homes
 def test_main_supervises_when_preflight_clear(monkeypatch, tmp_path, capsys):
     _stub_setup(monkeypatch, tmp_path)
     captured = {}
@@ -901,7 +913,7 @@ def test_main_supervises_when_preflight_clear(monkeypatch, tmp_path, capsys):
         assert label in stderr
 
 
-@pytest.mark.parametrize("mode", ["shared", "workspace", "isolated"])
+@pytest.mark.parametrize("mode", ["shared", *PRIVATE_MODES])
 def test_retention_sweep_precedes_selected_home_creation_for_every_mode(
     monkeypatch, tmp_path, mode
 ):
@@ -936,6 +948,7 @@ def test_retention_sweep_precedes_selected_home_creation_for_every_mode(
         assert events == ["cleanup", "acquire"]
 
 
+@needs_private_homes
 @pytest.mark.parametrize("mode", ["shared", "workspace"])
 def test_switching_modes_runs_retention_without_another_isolated_launch(
     monkeypatch, tmp_path, mode
@@ -959,6 +972,7 @@ def test_switching_modes_runs_retention_without_another_isolated_launch(
     assert not orphan.home.exists()
 
 
+@needs_private_homes
 def test_storage_pressure_sweep_precedes_failed_provision_retry(monkeypatch, tmp_path):
     _stub_setup(monkeypatch, tmp_path)
     source = tmp_path / "user" / ".codex"
@@ -990,6 +1004,7 @@ def test_storage_pressure_sweep_precedes_failed_provision_retry(monkeypatch, tmp
     assert not orphan.home.exists()
 
 
+@needs_private_homes
 def test_storage_pressure_during_home_creation_sweeps_and_retries_once(monkeypatch, tmp_path):
     _stub_setup(monkeypatch, tmp_path)
     source = tmp_path / "user" / ".codex"
@@ -1021,6 +1036,7 @@ def test_storage_pressure_during_home_creation_sweeps_and_retries_once(monkeypat
     assert not orphan.home.exists()
 
 
+@needs_private_homes
 def test_shared_mode_pre_sweep_recovers_receipted_quarantine(monkeypatch, tmp_path):
     _stub_setup(monkeypatch, tmp_path)
     source = tmp_path / "user" / ".codex"
@@ -1056,6 +1072,7 @@ def test_shared_mode_pre_sweep_recovers_receipted_quarantine(monkeypatch, tmp_pa
     )
 
 
+@needs_private_homes
 def test_post_session_sweep_removes_orphan_created_during_last_child(monkeypatch, tmp_path):
     _stub_setup(monkeypatch, tmp_path)
     source = tmp_path / "user" / ".codex"
@@ -1085,6 +1102,7 @@ def test_post_session_sweep_removes_orphan_created_during_last_child(monkeypatch
     assert not created[0].home.exists()
 
 
+@needs_private_homes
 def test_retention_failure_never_masks_child_exit_code(monkeypatch, tmp_path):
     _stub_setup(monkeypatch, tmp_path)
     calls = 0
@@ -1106,6 +1124,7 @@ def test_retention_failure_never_masks_child_exit_code(monkeypatch, tmp_path):
     assert calls == 3
 
 
+@needs_private_homes
 def test_sentinel_release_failure_never_masks_child_exit_code(monkeypatch, tmp_path, capsys):
     _stub_setup(monkeypatch, tmp_path)
 
@@ -1128,6 +1147,7 @@ def test_sentinel_release_failure_never_masks_child_exit_code(monkeypatch, tmp_p
     assert "PID sentinel cleanup preserved for inspection" in capsys.readouterr().err
 
 
+@needs_private_homes
 def test_launcher_live_child_transfer_temp_is_preserved_during_concurrent_retention(
     monkeypatch, tmp_path
 ):
@@ -1265,6 +1285,7 @@ def _launch(monkeypatch, args):
     return captured["argv"], captured["env"]
 
 
+@needs_private_homes
 @pytest.mark.parametrize("healthy", [True, False])
 def test_every_launch_gives_the_server_the_settings_of_today(monkeypatch, tmp_path, healthy):
     """Also in a home where an older budget is stored for the server."""
@@ -1289,6 +1310,7 @@ def test_every_launch_gives_the_server_the_settings_of_today(monkeypatch, tmp_pa
     assert rest[-1] == "--foo"
 
 
+@needs_private_homes
 @pytest.mark.parametrize("journal", ["", "own"])
 def test_the_budget_and_the_profile_of_the_user_reach_the_server(monkeypatch, tmp_path, journal):
     config = launcher.CompanionConfig.from_env
@@ -1304,6 +1326,7 @@ def test_the_budget_and_the_profile_of_the_user_reach_the_server(monkeypatch, tm
     assert settings["TOKENPAK_COMPANION_JOURNAL_DIR"] == chosen
 
 
+@needs_private_homes
 def test_a_setting_of_the_user_stays(monkeypatch, tmp_path):
     _stub_setup(monkeypatch, tmp_path)
     mine = f'mcp_servers.{SERVER_NAME}.env.TOKENPAK_COMPANION_BUDGET="9"'
@@ -1312,6 +1335,7 @@ def test_a_setting_of_the_user_stays(monkeypatch, tmp_path):
     assert sum("TOKENPAK_COMPANION_BUDGET" in word for word in argv) == 1
 
 
+@needs_private_homes
 def test_codex_starts_without_the_server(monkeypatch, tmp_path):
     """Codex refuses a server that has settings but no command."""
     _stub_setup(monkeypatch, tmp_path)
@@ -1320,6 +1344,7 @@ def test_codex_starts_without_the_server(monkeypatch, tmp_path):
     assert argv == ["codex", "--foo"]
 
 
+@needs_private_homes
 def test_main_applies_launcher_default_before_launch(monkeypatch, tmp_path, capsys):
     _stub_setup(monkeypatch, tmp_path)
     monkeypatch.setattr(
@@ -1489,6 +1514,7 @@ def test_a_prompt_behind_the_separator_keeps_the_budget_and_the_hooks(
     assert prompt not in receipt.read_text(encoding="utf-8")
 
 
+@needs_private_homes
 def test_main_receipt_mode_runs_child_and_writes_no_body_receipt(monkeypatch, tmp_path):
     _stub_setup(monkeypatch, tmp_path)
     monkeypatch.setattr(launcher, "_fleet_state_enabled", lambda: False)
@@ -1547,8 +1573,8 @@ def test_main_receipt_mode_runs_child_and_writes_no_body_receipt(monkeypatch, tm
     ("mode", "args"),
     [
         ("shared", ["--receipt-only", "exec", "hi"]),
-        ("isolated", ["exec", "hi"]),
-        ("workspace", ["exec", "hi"]),
+        pytest.param("isolated", ["exec", "hi"], marks=needs_private_homes),
+        pytest.param("workspace", ["exec", "hi"], marks=needs_private_homes),
     ],
 )
 def test_a_required_guard_refuses_launches_that_cannot_enforce_it(
@@ -1623,6 +1649,7 @@ def test_shared_launch_names_a_missing_codex_home_only_if_the_user_did(
     assert not home.exists()
 
 
+@needs_private_homes
 @pytest.mark.parametrize("mode", ["isolated", "workspace"])
 def test_selected_home_setup_installs_the_skills_its_doctor_requires(monkeypatch, tmp_path, mode):
     from tokenpak.companion.codex import doctor, skills_installer
@@ -1648,7 +1675,7 @@ def test_selected_home_setup_installs_the_skills_its_doctor_requires(monkeypatch
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["LF", "CRLF"])
-@pytest.mark.parametrize("mode", ["shared", "isolated", "workspace"])
+@pytest.mark.parametrize("mode", ["shared", *PRIVATE_MODES])
 def test_each_launch_keeps_a_table_that_codex_put_between_our_markers(
     monkeypatch, tmp_path, mode, newline
 ):
@@ -1684,6 +1711,7 @@ def test_each_launch_keeps_a_table_that_codex_put_between_our_markers(
         assert [path.name for path in paths] == list(skills_installer.bundled_skill_names())
 
 
+@needs_private_homes
 def test_receipt_only_mode_skips_companion_setup_and_writes_no_body_receipt(monkeypatch, tmp_path):
     from tokenpak.companion.codex import (
         agents_md,
@@ -1755,6 +1783,7 @@ def test_receipt_only_mode_skips_companion_setup_and_writes_no_body_receipt(monk
     assert receipt["attribution"]["tokenpak_value_mechanism_active"] is False
 
 
+@needs_private_homes
 def test_json_receipt_mode_extracts_usage_without_storing_body(monkeypatch, tmp_path):
     _stub_setup(monkeypatch, tmp_path)
     monkeypatch.setattr(launcher, "_fleet_state_enabled", lambda: False)
