@@ -24,6 +24,7 @@ from tokenpak.status._footer_config import resolve_layout
 from tokenpak.status._footer_engine import (
     API,
     DEFAULT_CACHE_TTL_SECONDS,
+    SEPARATOR,
     SUBSCRIPTION,
     UNKNOWN,
     WIDGET_REGISTRY,
@@ -70,8 +71,6 @@ _BADGE_COLORS = {"accent": "info", "ok": "success", "warn": "warning", "danger":
 _LONG_CACHE = 12 * 3600.0
 _READ_FLOOR = 30 * 60.0
 _BADGES = frozenset({"guard", "advisory", "proxy-status", "update-pending"})
-#: Widgets that are always badges.
-_ALWAYS_BADGES = frozenset({"connection"})
 
 
 # -- What the thread used -----------------------------------------------------
@@ -239,6 +238,7 @@ class CodexFooter:
             connection=connection,
             cache_rule=rule,
             **_footer._local_facts(
+                session_id=thread_id,
                 environ=environ,
                 session_dir=session_dir,
                 snapshot=snapshot,
@@ -328,7 +328,9 @@ def _limits(account: Mapping[str, Any]) -> list[LimitWindow]:
 
 
 def _element(segment: FooterSegment) -> dict[str, Any]:
-    badge = (segment.is_alert and segment.id in _BADGES) or segment.id in _ALWAYS_BADGES
+    # A badge adds its own padding. Reserve it for alerts so Sub/API has the same
+    # spacing as every other field in the default row.
+    badge = segment.is_alert and segment.id in _BADGES
     color = (
         _BADGE_COLORS.get(segment.tone, "secondary") if badge else _TEXT_COLORS.get(segment.tone)
     )
@@ -350,7 +352,7 @@ def _tree(model: FooterModel) -> dict[str, Any] | None:
     rows = [
         {
             "type": "row",
-            "props": {"gap": 2, "rowGap": 0, "wrap": "wrap"},
+            "props": {"gap": len(SEPARATOR), "rowGap": 0, "wrap": "wrap"},
             "children": [_element(segment) for segment in row],
         }
         for row in model.rows

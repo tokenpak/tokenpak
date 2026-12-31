@@ -550,7 +550,7 @@ def main(args: list[str] | None = None) -> int:
             writer = display.start_writer(env)
         except OSError:
             print(
-                "tokenpak: forecast writer unavailable; footer will show status unavailable",
+                "tokenpak: forecast writer unavailable. The footer will use client metrics.",
                 file=sys.stderr,
             )
     try:
@@ -936,11 +936,14 @@ def _write_settings(
         # After the title hook, which looks whether the user has a SessionStart hook.
         _merge_command_hook(settings, "SessionStart", compact_cmd, matcher="compact")
     if status_line:
+        from .windows_claude import _status_refresh_interval
+
         native_script = Path(__file__).parent / "statusline" / "native.sh"
         settings["statusLine"] = {
             "type": "command",
             "command": shlex.join(["bash", str(native_script), *_shared_footer_arguments()]),
-            "refreshInterval": 2,
+            # Each redraw starts Python, as on Windows.
+            "refreshInterval": _status_refresh_interval(),
         }
 
     if os.name == "nt":
@@ -965,20 +968,10 @@ def _write_settings(
 
 
 def _shared_footer_arguments() -> list[str]:
-    """The places of ``footer.json`` and the command of the shared footer, for native.sh.
-
-    With a ``footer.json`` in one of the places, or ``TOKENPAK_FOOTER_ITEMS`` or
-    ``TOKENPAK_FOOTER_PRESET``, native.sh gives the redraw to the footer that
-    Windows uses. Each home that a reader searches is named, also one that does
-    not exist yet, so a file made during the session counts at the next redraw.
-    """
-    from tokenpak import _paths
-    from tokenpak.status._footer_config import FILE_NAME
-
-    places = [str(home / FILE_NAME) for home in _paths.read_candidates()]
+    """Use the same renderer as Windows. It resolves footer.json on each redraw."""
     command = python_module_command("tokenpak.companion.hooks.windows_native")
     command[1:1] = ["-X", "utf8"]
-    return [*places, "--", *command, "chosen-status"]
+    return ["--", *command, "status"]
 
 
 def _write_system_prompt(config: CompanionConfig, *, run_dir: Path | None = None) -> str:

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The status footer of ``tokenpak claude`` and ``tokenpak gemini``.
 
-Claude Code uses it on Windows, and on Linux and macOS when the user chose the fields of
-the footer (``footer.json``, ``TOKENPAK_FOOTER_ITEMS`` or ``TOKENPAK_FOOTER_PRESET``).
+Claude Code, Antigravity and Gemini CLI share these fields with the native Codex footer.
 
 This module turns the JSON that a client gives to its status line into the facts of
 :class:`tokenpak.status._footer_engine.FooterInput`. The engine there says what each
@@ -11,14 +10,13 @@ widget shows, ``tokenpak.status._footer_config`` which widgets are on, and
 footer has these segments:
 
 - **Context usage**: ``context 87%``.
-- **Cache hit % + expiry**: ``Cache 99.5% | Hot 4m57s (til 8:36p)`` on Claude
+- **Cache hit % + expiry**: ``Cache 99.5%  Hot 4m57s (til 8:36p)`` on Claude
   Code (where ``refreshInterval`` ticks the countdown live while idle through
   ``Hot`` -> ``Warm`` -> ``Expired (cold start)``), and
-  ``Cache 99.5% | exp ~8:36p`` on Antigravity ``agy`` (event-driven redraws,
-  where a wall-clock expiry stays truthful while idle instead of freezing on
-  ``Hot``). When cache hit % is unavailable yet, prefixes ``Cache`` directly
-  onto the expiry segment (``Cache Hot ...`` / ``Cache exp ~...``).
-- **Session spend + turn delta**: ``session $0.4213 (+$0.05)``.
+  ``Cache 99.5%  Cache unknown`` on Antigravity ``agy``, where a cache
+  lifetime is unavailable.
+- **Last send**: ``last-sent 7:20a``, in local time when a hook observed the send.
+- **Session total**: ``API Session $0.42`` or ``Sub Session $0.42`` at equivalent API rates.
 - **Daily budget / guard**: ``today $1.42/$5.00`` (populated from hook budget
   snapshots, zero SQLite on redraw) or ``cap $5.00/d``, plus ``guard <state>``
   only when non-allow.
@@ -380,6 +378,7 @@ def _memory_available() -> bool:
 
 def _local_facts(
     *,
+    session_id: str,
     environ: Mapping[str, str],
     session_dir: Path | None,
     snapshot: dict[str, Any] | None,
@@ -398,6 +397,9 @@ def _local_facts(
             budget = None
     spent, budget = _footer_state.read_budget(session_dir, budget, now)
     return {
+        "last_sent_at": _footer_state.read_last_sent(session_dir, session_id)
+        if "last-sent" in wanted
+        else None,
         "daily_spent_usd": spent,
         "daily_budget_usd": budget,
         "guard_state": _text(hints.get("guard_state")),
@@ -547,6 +549,7 @@ def _footer_input(
         turn_cost_usd=clock.turn_cost_usd,
         limits=tuple(limits),
         **_local_facts(
+            session_id=sid,
             environ=environ,
             session_dir=session_dir,
             snapshot=snapshot,
@@ -584,8 +587,7 @@ def format_footer(
         Host-supplied stdin JSON payload (Claude Code, Gemini CLI, or Antigravity ``agy``).
     client:
         ``"claude"``, ``"gemini-cli"``, or ``"antigravity"``. It selects the fields of
-        the payload, the table in ``footer.json``, and for Antigravity the expiry as a
-        wall-clock time.
+        the payload, the table in ``footer.json`` and the provider's cache rules.
     environ:
         Environment mapping (defaults to ``os.environ``).
     session_dir:
@@ -593,8 +595,8 @@ def format_footer(
     now_epoch:
         Override wall-clock epoch seconds (for deterministic testing).
     max_columns:
-        Optional width bound; if omitted, uses ``COLUMNS`` env var when set
-        (otherwise unbounded so the host CLI handles final rendering).
+        Optional width bound. Defaults to ``COLUMNS``, then the client's
+        ``terminal_width``. Without a width the host handles wrapping.
 
     The answer is empty when no widget is on or has something to say.
     """
@@ -605,9 +607,8 @@ def format_footer(
         raw_columns = (env.get("COLUMNS") or "").strip()
         if raw_columns.isdecimal() and len(raw_columns) < 10:
             max_columns = _columns(int(raw_columns))
-        elif layout != FooterLayout((PRESETS[DEFAULT_PRESET],)):
-            # Antigravity gives its width here. The footer of users who did not choose
-            # one stays as it was.
+        else:
+            # AGY supplies the live terminal width, including for its default row.
             max_columns = _columns(payload.get("terminal_width"))
     data = _footer_input(
         payload,

@@ -73,7 +73,15 @@ def test_list_includes_connection_widget_and_json_output(
     payload = json.loads(out)
     by_id = {w["id"]: w for w in payload["widgets"]}
     assert "connection" in by_id
-    assert "Sub / API badge" in by_id["connection"]["description"]
+    assert "Sub / API" in by_id["connection"]["description"]
+    assert by_id["last-sent"]["enabled"] is True
+    assert (
+        by_id["cache-ttl"]["order"]
+        < by_id["last-sent"]["order"]
+        < by_id["connection"]["order"]
+        < by_id["session-cost"]["order"]
+    )
+    assert "equivalent API cost" in by_id["session-cost"]["description"]
     assert payload["scope"] == "global"
     assert payload["client"] is None
     assert payload["source"] == "default"
@@ -520,7 +528,7 @@ def test_picker_state_machine_first_press_mode_and_key_decoders(
     rc = sl._run_interactive_picker(None, width=100, read_action=lambda: next(actions), out=buf)
     assert rc == 0
     assert "connection" in buf.getvalue()
-    assert "Sub / API badge" in buf.getvalue()
+    assert "Sub / API" in buf.getvalue()
     assert list((tmp_path / "tpk").iterdir()) == []
 
     # Interactive preset (first press -> minimal) + move cursor 0 down + save persists exact list

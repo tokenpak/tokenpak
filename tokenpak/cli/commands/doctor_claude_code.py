@@ -769,15 +769,15 @@ def _check_status_line() -> CheckResult:
     return CheckResult(
         check="status_line",
         status="fail" if not present else "pass" if jq else "warn",
-        message="Check 11 Session forecast status line",
-        detail="native cache reader ready"
+        message="Check 11 Claude Code forecast fallback",
+        detail="forecast fallback ready"
         if present and jq
         else "jq unavailable"
         if present
         else "reader files missing",
         remediation=""
         if present and jq
-        else "Install jq for the native forecast footer"
+        else "Install jq to enable the optional forecast fallback on Linux and macOS"
         if present
         else "Reinstall TokenPak",
     )

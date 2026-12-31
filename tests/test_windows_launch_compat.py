@@ -192,6 +192,7 @@ class _Health:
 def test_windows_codex_launch_routes_without_bypass_and_propagates_exit(codex_profile, monkeypatch):
     state, binary = codex_profile
     calls = []
+    monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_: True)
     monkeypatch.setattr(windows_launcher, "urlopen", lambda url, timeout: _Health())
 
     def call(args, **kwargs):
@@ -415,6 +416,7 @@ def test_windows_codex_launch_warns_without_mutating_stale_hooks(
     before = path.read_bytes()
     calls = []
     monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setattr(windows_launcher, "_has_mcp_server", lambda *_: True)
     monkeypatch.setattr(hooks, "os", _PlatformOs())
     monkeypatch.setattr(hooks, "_hook_fault", lambda line: "x" if line.startswith("bash") else None)
     monkeypatch.setattr(
@@ -594,13 +596,11 @@ def test_native_status_renders_only_valid_metrics(profile, capsys):
         "cost": {"total_cost_usd": 0.01},
     }
     windows_native.handle(payload, "status")
-    assert capsys.readouterr().out.strip() == (
-        "TokenPak | claude-s | context 12% | ? | session $0.0100"
-    )
+    assert capsys.readouterr().out.strip() == ("TokenPak  claude-s  context 12%  ?  session $0.01")
     payload["context_window"]["used_percentage"] = 140
     payload["cost"]["total_cost_usd"] = -1
     windows_native.handle(payload, "status")
-    assert capsys.readouterr().out.strip() == "TokenPak | claude-s"
+    assert capsys.readouterr().out.strip() == "TokenPak  claude-s"
 
 
 @pytest.mark.parametrize("raw", ["[]", "{", "x" * (1024 * 1024 + 2)])

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native Claude session binding/title/compaction hooks and the content-free shared footer.
 
-The footer runs on Windows, and on Linux and macOS when the user chose its fields.
+The same footer runs on Windows, Linux and macOS.
 """
 
 from __future__ import annotations
@@ -38,8 +38,7 @@ def handle(payload: dict, action: str) -> int:
         if answer:
             print(json.dumps(answer))
     elif action in ("status", "chosen-status"):
-        # ``chosen-status``: the reader of Linux and macOS draws its own line when the
-        # user chose no footer for Claude Code. Exit code 3 says so, with no output.
+        # Earlier Linux and macOS overlays used exit code 3 for the forecast fallback.
         if action == "chosen-status" and not _footer.layout_chosen("claude"):
             return 3
         # Shared footer engine: host metrics + local cache clock + optional

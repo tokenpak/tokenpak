@@ -228,6 +228,10 @@ def _user_prompt_submit(payload: dict[str, Any]) -> int:
         # hooks of a subagent name the main session, which has its own.
         own = usage is None or usage.session_id == session_id
         _queue_prompt(session_id, tokens, cost, model, count=own)
+        if own and prompt:
+            from tokenpak.status._footer_state import record_last_sent
+
+            record_last_sent(session_id)
     _title(session_id, prompt)
     return 0
 
