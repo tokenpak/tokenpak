@@ -533,7 +533,7 @@ class ContextApprovals:
         """The ones of these replies that were used before. See ``_record_answer`` for the time."""
         marks = ", ".join("?" * len(names))
         sql = (
-            "SELECT reply_hash FROM expired_approval_uses "
+            "SELECT reply_hash FROM expired_approval_uses "  # nosec B608 - only placeholders
             f"WHERE scope_key = ? AND reply_hash IN ({marks}) AND used_at > 0"
         )
         return {row[0] for row in self._rows(sql, key, *names)}
