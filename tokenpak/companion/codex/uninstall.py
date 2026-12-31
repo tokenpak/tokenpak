@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Callable as _Callable
 from typing import cast as _cast
 
+from tokenpak import _paths
 from tokenpak.core import managed_sections as _managed_sections
 from tokenpak.core._verified_json import rewrite_problem as _rewrite_problem
 from tokenpak.core.runtime import _launch_lease
@@ -215,14 +216,32 @@ def _global_skill_removal_is_safe(paths: "SessionPaths") -> "tuple[bool, str]":
     if paths.mode != "shared":
         return False, "selected isolated/workspace home does not own global skills"
 
-    from .session_home import (
-        _RETENTION_GUARD_NAME,
-        _RETENTION_RECEIPT_NAME,
-        _mode_is,
-        _tokenpak_home,
-    )
+    from .session_home import _tokenpak_home
 
-    tokenpak_home = _tokenpak_home()
+    # Each TokenPak folder that is still read can have a private home that uses the skills.
+    active = _tokenpak_home()
+    checked: set[str] = set()
+    for folder in (active, *_paths.read_candidates()):
+        if (real := os.path.realpath(folder)) in checked:
+            continue
+        checked.add(real)
+        try:
+            (folder / "companion" / "codex").lstat()
+        except FileNotFoundError:
+            if folder != active:  # An old folder often has wider rights. It has no homes.
+                continue
+        except OSError:
+            pass  # The check below says why.
+        safe, reason = _has_no_managed_homes(folder)
+        if not safe:
+            return False, reason
+    return True, "no other managed Codex homes"
+
+
+def _has_no_managed_homes(tokenpak_home: Path) -> "tuple[bool, str]":
+    """Whether it is certain that one TokenPak folder has no private Codex home."""
+    from .session_home import _RETENTION_GUARD_NAME, _RETENTION_RECEIPT_NAME, _mode_is
+
     getuid = getattr(os, "geteuid", None)
     owner_uid = getuid() if getuid is not None else None
     chain = (

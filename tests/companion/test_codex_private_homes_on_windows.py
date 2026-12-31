@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tokenpak import _paths
 from tokenpak.companion.codex import (
     _private_homes,
     doctor,
@@ -287,6 +288,47 @@ def test_an_uninstall_in_the_default_mode_judges_no_mode_bits(
     assert "unsafe" not in capsys.readouterr().out
     assert skills_installer.list_installed_skills(skills) == (names if peer else [])
     assert (own / "SKILL.md").read_text(encoding="utf-8") == "# mine\n"
+
+
+def _uninstall_keeps_skills(user: Path, monkeypatch: pytest.MonkeyPatch) -> bool:
+    monkeypatch.setattr(uninstall, "_remove_mcp_status", lambda codex_home=None: "removed")
+    skills = user / ".agents" / "skills"
+    names = skills_installer.list_installed_skills(skills)
+    assert names and uninstall.run() == 0
+    left = skills_installer.list_installed_skills(skills)
+    assert left in ([], names)
+    return bool(left)
+
+
+@pytest.mark.parametrize("namespace", ["sessions", "workspaces"])
+@pytest.mark.parametrize(
+    "active,other",
+    [(".tpk", ".tokenpak"), (".tokenpak", ".tpk"), ("own", ".tpk"), ("own", ".tokenpak")],
+)
+def test_a_private_home_in_each_tokenpak_folder_keeps_the_skills(
+    user, monkeypatch, active, other, namespace
+):
+    """On every system: the other folder can be from an older version, or from WSL."""
+    if active == ".tpk":  # TokenPak finds it. Each other folder must be chosen.
+        monkeypatch.delenv("TOKENPAK_HOME")
+    else:
+        monkeypatch.setenv("TOKENPAK_HOME", str(user / active))
+    (user / active).mkdir(mode=0o700, exist_ok=True)
+    (user / active / "config.yaml").write_text("{}\n", encoding="utf-8")
+    folder = user / other
+    for part in ("", "companion", "companion/codex", f"companion/codex/{namespace}"):
+        (folder / part).mkdir(mode=0o700, exist_ok=True)
+    (folder / "companion" / "codex" / namespace / "peer").mkdir(mode=0o700)
+    assert _paths.home() == user / active
+    assert _uninstall_keeps_skills(user, monkeypatch)
+
+
+def test_an_old_tokenpak_folder_without_a_private_home_keeps_no_skills(user, monkeypatch):
+    """Older versions made it with wider rights."""
+    old = user / ".tokenpak"
+    (old / "companion").mkdir(parents=True)
+    old.chmod(0o755)
+    assert not _uninstall_keeps_skills(user, monkeypatch)
 
 
 @pytest.mark.parametrize("mode", sh.VALID_MODES)
