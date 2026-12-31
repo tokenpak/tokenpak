@@ -332,6 +332,20 @@ def test_a_message_with_only_directives_gets_no_pause(
     assert r.sent == []
 
 
+def test_a_skip_of_an_earlier_question_does_not_count_again(rig):
+    """The message with only a directive goes away, and the earlier one skips no pause."""
+    r = rig()
+    body = _request("[TPK: reroute=skip] Look at the file.")
+    call = {"id": "1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    body["messages"] += [
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "1", "content": "r"},
+        {"role": "user", "content": "[TPK: reason=private]"},
+    ]
+    assert _error(r.post(body))["type"] == ERR_REROUTE_RECOMMENDED
+    assert r.sent == []
+
+
 def _replace_history(content: str, model: str = "gpt-4o") -> Callable[..., Any]:
     def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
         data = json.loads(body)

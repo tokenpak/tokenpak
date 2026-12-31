@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sys
+import time
 from dataclasses import replace
 
 import httpx
@@ -161,6 +162,62 @@ def test_the_result_of_a_tool_in_front_of_the_text_is_sent(cfg, shape, more, on)
     config = cfg if on else off(cfg)
     outcome = evaluate(body(ALLOW, NOTE), "gpt-6.3-astra", "s", {}, config=config)
     assert (outcome.kind, outcome.body) == ("forward_modified", body())
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["on", "off"])
+@pytest.mark.parametrize("front", ["", SKIP + " ", f"{SKIP} {NOTE} "])
+def test_what_goes_out_is_the_next_request_of_the_tool_loop(cfg, front, on):  # noqa: F811
+    """The client sends that one itself when the user types nothing. So it is read the same."""
+    call = {"id": "1", "function": {"name": "f", "arguments": "{}"}}
+    loop = [
+        {"role": "user", "content": f"{front}Explain this."},
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "1", "content": "r"},
+    ]
+
+    def sent(*own):
+        body = json.dumps({"messages": [*loop, *own]}).encode()
+        config = cfg if on else off(cfg)
+        return evaluate(body, "gpt-6.3-astra", "s", {}, config=config).body or body
+
+    alone = {"role": "user", "content": NOTE}
+    assert sent(alone) == sent() and b"[T" not in sent()
+    assert sent(alone, *loop[1:], alone) == sent(*loop[1:])
+
+
+@pytest.mark.parametrize("earlier", ["yes", f"{ALLOW} go on", f"{SESSION} go on"])
+def test_an_earlier_approval_does_not_count_again(cfg, earlier):  # noqa: F811
+    """It becomes the newest text when the text with only a directive goes away."""
+    store = PendingStore(cfg.audit_db_path)
+    call = {"id": "1", "function": {"name": "f", "arguments": "{}"}}
+
+    def ask(*messages):
+        body = json.dumps({"messages": [{"role": "user", "content": BIG}, *messages]}).encode()
+        return evaluate(body, "gpt-6.3-astra", "s", {}, config=cfg)
+
+    held = ask()
+    assert held.kind == "block" and held.pending_id
+    again = ask(
+        {"role": "assistant", "content": "Go on?"},
+        {"role": "user", "content": earlier},
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "1", "content": "r"},
+        {"role": "user", "content": NOTE},
+    )
+    assert (again.kind, again.body, again.pending_id) == ("block", None, held.pending_id)
+    assert store._states([held.pending_id]) == {"pending"}
+    assert not ContextApprovals(store.path).active(scope_key("s", "gpt-6.3-astra", {}))
+
+
+def test_a_long_loop_of_directives_ends(cfg):  # noqa: F811
+    """Each turn that goes away needs a new look, so there is a limit."""
+    result = {"role": "tool", "tool_call_id": "1", "content": "r"}
+    alone = {"role": "user", "content": NOTE}
+    body = json.dumps({"messages": [result, alone] * 5_000}).encode()
+    started = time.monotonic()
+    outcome = evaluate(body, "gpt-6.3-astra", "s", {}, config=off(cfg))
+    assert 0 < body.count(b"[T") - outcome.body.count(b"[T") <= 20
+    assert time.monotonic() - started < 20
 
 
 @pytest.mark.parametrize("on", [True, False], ids=["on", "off"])

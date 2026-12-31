@@ -465,6 +465,7 @@ Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the firs
 
 TokenPak removes each directive at the front of a text in your newest message, also a second one, one that
 counts for nothing, and one in a request that is not held. A text that was only a directive goes away with it.
+If nothing of the message is left, the message in front of it counts as the newest.
 The rest of the request keeps its bytes, also on a route that TokenPak does not change otherwise. TokenPak does
 not change the earlier messages. So when your client sends the conversation again, the model can see a directive
 of an earlier message there. Do not write a secret in a `reason`.

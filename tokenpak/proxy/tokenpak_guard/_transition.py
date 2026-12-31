@@ -33,6 +33,7 @@ _REFUSED_RESULT = (
     " the user said:\n"
 )
 _REFUSED = "[Tool call refused by user] "
+_MOST_TURNS = 10  # Each one reads the request again.
 _DURING_WORK = "The user sent a new message while you were working:\n"
 _DURING_WORK_END = (
     "\n\nThis is how Claude Code surfaces messages the user sends mid-turn \u2014 within the"
@@ -373,7 +374,21 @@ def strip_turn(body: bytes, turn: Turn) -> bytes:
     A text that was only a directive goes away with its block, or with its message, because
     providers refuse an empty text. Without anything else to send, the last one stays, and the
     caller answers such a request itself. See ``only_directives``.
+
+    When the whole turn goes away, the one in front of it is the newest. Its directives go
+    too, as in the request that the client sends without that turn. A directive of it that
+    stayed could count again, for example a ``reroute=skip``.
     """
+    for _ in range(_MOST_TURNS):
+        body = _strip_one_turn(body, turn)
+        goes_on = turn.results or not turn.newest
+        if not (goes_on and turn.parts and all(part.text == "" for part in turn.parts)):
+            break
+        turn = read_turn(body)
+    return body
+
+
+def _strip_one_turn(body: bytes, turn: Turn) -> bytes:
     marked = [part for part in turn.parts if part.marked]
     if not marked:
         return body
