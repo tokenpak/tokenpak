@@ -17,6 +17,7 @@ from tests.cli._cleanup_home import DAY, picture
 from tokenpak import _interactive
 from tokenpak.cli.commands import cleanup
 from tokenpak.core.runtime import lifecycle
+from tokenpak.proxy import _handoff_check
 from tokenpak.proxy._handoff_check import handoff_name, omission_record, read_saved_handoffs
 from tokenpak.proxy.reroute import (
     RerouteConfig,
@@ -271,6 +272,54 @@ def test_a_disk_without_hard_links_keeps_the_newer_handoff(home, capsys, monkeyp
     assert run(capsys, apply=True, expect=1)[0]["outcome"] == "failed"
     [left] = path.parent.iterdir()
     assert json.loads(left.read_bytes())["seed_prompt"] and left != path
+
+
+@pytest.mark.parametrize("system", ["nt", "posix"])
+def test_a_changed_handoff_gets_its_name_back_on_each_system(home, capsys, monkeypatch, system):
+    path = saved(home, handoff_name("s"), made=99, file_days=99)
+
+    class System:
+        name = system
+
+        def __getattr__(self, attribute):
+            return getattr(os, attribute)
+
+        def rename(self, source, target):
+            if Path(source) == path:
+                saved(home, path.name, made=1, file_days=1)
+            os.rename(source, target)
+
+    monkeypatch.setattr(_handoff_check, "os", System())
+    [target] = run(capsys, apply=True, expect=1)
+    assert target["outcome"] == "failed" and names(path) == [path.name]
+    assert json.loads(path.read_bytes())["seed_prompt"]
+
+
+def test_one_that_another_process_deleted_first_is_done(home, capsys, monkeypatch):
+    path = saved(home, handoff_name("s"), made=99, file_days=99)
+    rename = os.rename
+
+    def delete_first(source, target):
+        if Path(source) == path:
+            path.unlink()
+        rename(source, target)
+
+    monkeypatch.setattr(os, "rename", delete_first)
+    [target] = run(capsys, apply=True)
+    assert target["outcome"] == "done" and names(path) == []
+
+
+@pytest.mark.parametrize("there", ["nothing", "a file"])
+def test_no_folder_and_no_readable_folder_are_told_apart(home, capsys, there):
+    folder = home / "paks" / "handoffs" / "checked"
+    folder.rmdir()
+    if there == "nothing":
+        assert run(capsys, apply=False) == []
+        return
+    folder.write_bytes(b"not a folder")
+    [target] = run(capsys, apply=False)
+    assert target["state"] == "unverifiable" and target["reason"].startswith("is not readable (")
+    assert folder.read_bytes() == b"not a folder"
 
 
 def test_a_file_in_use_stays(home, capsys, monkeypatch):
