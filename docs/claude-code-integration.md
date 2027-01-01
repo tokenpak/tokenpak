@@ -166,16 +166,10 @@ TokenPak detects tmux mode by observing multiple concurrent `X-Claude-Code-Sessi
 
 ### What to expect
 
-Dashboard at `http://localhost:8766/dashboard` shows per-session spend:
-
-```
-Sessions active: 3
- project-a 2,840 tokens $0.014
- project-b 1,180 tokens $0.006
- research 4,200 tokens $0.021
-────────────────────────────
- Total 8,220 tokens $0.041 (saved $0.019)
-```
+The **Top Sessions** tab of the dashboard at `http://localhost:8766/dashboard`
+has one row for each Claude Code session, with its session ID, number of requests,
+tokens, estimated cost at API list rates and median latency. It shows the 20
+sessions with the highest estimated cost in the selected window.
 
 ### Troubleshooting
 

@@ -11,6 +11,7 @@ import pytest
 
 from tokenpak._cli_core import build_parser
 from tokenpak.proxy import reroute
+from tokenpak.proxy.monitor import Monitor
 
 TEXT_CASES = [
     pytest.param("plain-id_01", "plain-id_01", id="plain"),
@@ -77,8 +78,8 @@ def _row(session_id, model):
     }
 
 
-def _status(cli_parser, capsys, tmp_path, *, implicit=False, json_output=False):
-    argv = ["reroute"] + ([] if implicit else ["status"])
+def _status(cli_parser, capsys, tmp_path, *more, implicit=False, json_output=False):
+    argv = ["reroute", *([] if implicit else ["status"]), *more]
     argv += ["--db", str(tmp_path / "unused.db")]
     if json_output:
         argv.append("--json")
@@ -87,6 +88,30 @@ def _status(cli_parser, capsys, tmp_path, *, implicit=False, json_output=False):
     captured = capsys.readouterr()
     assert captured.err == ""
     return captured.out
+
+
+@pytest.mark.parametrize(
+    ("period", "said"),
+    [
+        ({}, "(all time)"),
+        ({"complete": True}, "(all time)"),
+        (
+            {"complete": False, "scanned_from": "2026-12-01T10:00:00\x1b"},
+            "(newest requests, since 2026-12-01T10:00:00)",
+        ),
+        (
+            {"complete": False, "scanned_from": None},
+            "(newest requests, since an unknown time)",
+        ),
+    ],
+)
+def test_status_names_the_period_that_the_scan_read(
+    period, said, status_scan, cli_parser, capsys, tmp_path
+):
+    status_scan.update(period)
+    output = _status(cli_parser, capsys, tmp_path, "--all")
+    assert f"Recent Session Scan {said}:" in output
+    assert "last 24h" in _status(cli_parser, capsys, tmp_path)
 
 
 @pytest.mark.parametrize("raw,cleaned", TEXT_CASES)
@@ -123,6 +148,46 @@ def test_status_formats_session_and_model(
     assert lines[header + 3] == ""
     assert status_scan == original
     assert json.loads(_status(cli_parser, capsys, tmp_path, json_output=True))["scan"] == original
+
+
+def test_status_of_a_ledger_that_cannot_be_read(status_scan, cli_parser, capsys, tmp_path):
+    """No session was scanned, so there is no count, also not 0."""
+    status_scan.update(available=False, sessions_scanned=0, reroute_candidates=0)
+    for window in ([], ["--all"]):
+        output = _status(cli_parser, capsys, tmp_path, *window)
+        scan = output[output.index("Recent Session Scan") :]
+        assert scan == "Recent Session Scan: unavailable\n  The request ledger cannot be read.\n"
+    shown = json.loads(_status(cli_parser, capsys, tmp_path, json_output=True))
+    assert shown["scan"]["available"] is False
+
+
+def test_status_of_a_ledger_without_times_says_so(status_scan, cli_parser, capsys, tmp_path):
+    status_scan.update(available=False, reason="no_request_times")
+    output = _status(cli_parser, capsys, tmp_path, "--hours", "48")
+    assert output[output.index("Recent Session Scan") :] == (
+        "Recent Session Scan: unavailable\n"
+        "  The requests in the ledger have no times. Use --all to scan without a period.\n"
+    )
+
+
+@pytest.mark.parametrize("state", ["damaged", "missing", "with a good one"])
+def test_status_reads_a_damaged_ledger_of_the_environment(
+    state, cli_parser, capsys, tmp_path, monkeypatch
+):
+    """Without ``--db`` too. An empty home does not make the damaged ledger an empty one."""
+    ledger, at_home = tmp_path / "ledger.db", tmp_path / "home" / "monitor.db"
+    monkeypatch.setenv("TOKENPAK_HOME", str(at_home.parent))
+    monkeypatch.setenv("TOKENPAK_DB", str(ledger))
+    if state != "missing":
+        ledger.write_bytes(b"no database " * 100)
+    if state == "with a good one":
+        at_home.parent.mkdir()
+        assert Monitor(db_path=str(at_home)).stop(timeout=5)
+    args = cli_parser.parse_args(["reroute", "status", "--all", "--json"])
+    assert args.func(args) == 0
+    scan = json.loads(capsys.readouterr().out)["scan"]
+    assert scan["available"] is (state != "damaged")
+    assert scan["db_path"] == str(ledger if state == "damaged" else at_home)
 
 
 def test_status_empty_scan_keeps_guidance(status_scan, cli_parser, capsys, tmp_path):
