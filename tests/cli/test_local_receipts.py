@@ -647,8 +647,9 @@ def test_filters_reject_text_utf8_cannot_encode(argv, capsys):
 def test_unencodable_filter_is_named_by_the_command(tmp_path, command):
     path = tmp_path / "monitor.db"
     with closing(sqlite3.connect(path)) as conn, conn:
-        conn.execute("CREATE TABLE requests (id INTEGER PRIMARY KEY, model TEXT, session_id TEXT)")
-        conn.execute("INSERT INTO requests VALUES (NULL, 'm', 's')")
+        columns = "id INTEGER PRIMARY KEY, model TEXT, session_id TEXT, timestamp TEXT"
+        conn.execute(f"CREATE TABLE requests ({columns})")
+        conn.execute("INSERT INTO requests (model, session_id) VALUES ('m', 's')")
     # Both platforms pass this lone surrogate to the child's argv unchanged.
     result = _cli(tmp_path, command, "--db", str(path), "--session", "\udcff", "--json")
     assert result.returncode == 2

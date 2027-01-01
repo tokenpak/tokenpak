@@ -612,6 +612,8 @@
             <button class="action-btn" type="submit">Open</button>
         </form>
 
+        <div class="empty-banner" id="ledger-note" hidden>Another request ledger cannot be read. Requests can be missing from these numbers.</div>
+
         <!-- ── Live Proxy Status Strip ────────────────────────────────── -->
         <section class="status-strip" id="status-strip" aria-live="polite" aria-label="Proxy status">
             <div class="status-dot" id="status-dot"></div>
@@ -622,7 +624,7 @@
             <div class="status-details">
                 <span id="status-auth">Auth: —</span>
                 <span id="status-last-request">Last request: —</span>
-                <span id="status-inflight">In-flight: 0</span>
+                <span id="status-inflight">In-flight: —</span>
                 <span id="status-uptime">Uptime: —</span>
             </div>
         </section>
@@ -630,20 +632,22 @@
         <!-- ── Row 1: Executive TPK Control-Plane KPIs ────────────────── -->
         <section class="kpi-grid" id="kpi-strip" aria-label="Control-plane summary">
             <div class="kpi-card" id="kpi-spend-card">
-                <div class="kpi-header">
-                    <span class="kpi-label" id="kpi-spend-label">API Spend (24h)</span>
-                    <span class="pill" id="kpi-errors-pill">0 errors</span>
+                <div class="kpi-header" style="flex-wrap: wrap">
+                    <span class="kpi-label" id="kpi-spend-label">Estimated cost at API list rates (24h)</span>
+                    <span class="pill" id="kpi-errors-pill">…</span>
                 </div>
                 <div class="kpi-value" id="kpi-spend-value">Loading…</div>
                 <div class="kpi-sub" id="kpi-spend-sub">Waiting for telemetry…</div>
+                <div class="kpi-sub" id="kpi-failed-sends"></div>
+                <div class="kpi-sub" id="kpi-rates-note">Models without a listed price count at default rates, in all amounts on this page.</div>
             </div>
 
             <div class="kpi-card" id="kpi-cache-card">
                 <div class="kpi-header">
-                    <span class="kpi-label" id="kpi-cache-label">Prompt-Cache Value (24h)</span>
-                    <span class="pill ok" id="kpi-cache-hit-pill">0% hit</span>
+                    <span class="kpi-label" id="kpi-cache-label">Net value of cache reads at list rates (24h)</span>
+                    <span class="pill" id="kpi-cache-hit-pill">…</span>
                 </div>
-                <div class="kpi-value signal-gold" id="kpi-cache-value">Loading…</div>
+                <div class="kpi-value" id="kpi-cache-value">Loading…</div>
                 <div class="kpi-sub" id="kpi-cache-sub">Waiting for cache audit…</div>
             </div>
 
@@ -675,7 +679,7 @@
                         <div class="card-title">Prompt-Cache Forensics</div>
                         <div class="card-subtitle" id="cache-forensics-sub">Provider cache hit rate, write overhead &amp; prefix invalidation causes</div>
                     </div>
-                    <span class="pill" id="cache-origin-pill">—</span>
+                    <span class="pill" id="cache-origin-pill" style="white-space: normal">—</span>
                 </div>
 
                 <div class="mix-bar-track" aria-label="Prompt token mix">
@@ -770,6 +774,7 @@
 
             <!-- Tab 2: Top Sessions -->
             <div id="main-tab-sessions" hidden>
+                <div class="card-subtitle" id="sessions-sub">Top 20 by estimated cost, last 24h</div>
                 <div class="table-wrap">
                     <table class="data-table" id="sessionsTable">
                         <thead>
@@ -837,6 +842,7 @@
         const REFRESH_INTERVAL = 10000;
         const DETAILS_INTERVAL = 30000;
         const FETCH_TIMEOUT_MS = 9000;
+        const HANDOFF_LIMIT = 12;
         const TOKEN_HEADER = 'X-TokenPak-Dashboard-Token';
 
         const EMPTY_STATES = {
@@ -882,6 +888,19 @@
             return `${neg}$${mag.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
         }
 
+        // A number that nobody knows is not 0.
+        const isAmount = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+        const isCount = (v) => isAmount(v) && Number.isInteger(v);
+        const fmtNet = (v) => Number.isFinite(v) ? fmtUsd(v) : 'Unknown';  // It can be negative.
+        // A sum without the requests that have no price is the least amount.
+        const fmtCost = (v, unpriced) => isAmount(v) ? (unpriced > 0 ? 'At least ' : '') + fmtUsd(v) : 'Unknown';
+
+        // The values of one request. A valid price has the same limits as in the totals.
+        const fmtPrice = (v) => isAmount(v) && v <= 1e12 ? fmtUsd(v) : 'Unknown';
+        const fmtCount = (v) => isCount(v) ? fmtNum(v) : 'Unknown';
+        const fmtMs = (v) => !isAmount(v) ? 'Unknown' : v >= 1000 ? `${(v / 1000).toFixed(2)}s` : `${v}ms`;
+        const fmtInFlight = (health) => health?.in_flight_requests ?? 'unknown';
+
         function fmtPct(ratio) {
             const v = Number(ratio || 0) * 100;
             return `${v.toFixed(1)}%`;
@@ -909,6 +928,11 @@
             if (hr < 24) return `${hr}h ago`;
             return `${Math.floor(hr / 24)}d ago`;
         }
+
+        const sessionsCaption = () =>
+            `Top 20 by estimated cost, ${activeHours === 'all' ? 'all time' : `last ${windowLabel()}`}`;
+        const cacheLabel = () => `Net value of cache reads at list rates (${windowLabel()})`;
+        const costLabel = () => `Estimated cost at API list rates (${windowLabel()})`;
 
         function windowLabel() {
             if (activeHours === '1') return '1h';
@@ -1027,6 +1051,8 @@
             const label = document.getElementById('status-label');
             const cause = document.getElementById('status-cause');
             const verEl = document.getElementById('proxy-version');
+            document.getElementById('status-inflight').textContent =
+                `In-flight: ${fmtInFlight(health)}`;
 
             if (!health && !status) {
                 banner.textContent = EMPTY_STATES.disconnected;
@@ -1082,32 +1108,41 @@
                 reachable > 0 ? `Auth: ${reachable} env key(s)` : 'Auth: client OAuth / passthrough';
             document.getElementById('status-last-request').textContent =
                 `Last request: ${fmtRelTime(status?.last_request_at)}`;
-            document.getElementById('status-inflight').textContent =
-                `In-flight: ${Number(health?.in_flight_requests || 0)}`;
             document.getElementById('status-uptime').textContent =
                 `Uptime: ${fmtDuration(health?.uptime_seconds ?? status?.uptime_seconds ?? 0)}`;
         }
 
         // ── KPI 1 + KPI 3 + TokenPakGuard Tab ──────────────────────────────
-        function renderSpend(w) {
-            document.getElementById('kpi-spend-label').textContent = `API Spend (${windowLabel()})`;
+        function renderSpend(w, failedSends) {
+            document.getElementById('kpi-spend-label').textContent = costLabel();
 
             // A session total and a selected time window are different measurements.
             const spend = document.getElementById('kpi-spend-value');
             const sub = document.getElementById('kpi-spend-sub');
             const errPill = document.getElementById('kpi-errors-pill');
-            if (w?.available !== false && Number.isFinite(w?.spend_usd)) {
-                const errs = Number(w.errors || 0);
-                spend.textContent = fmtUsd(w.spend_usd);
-                sub.textContent = `${fmtNum(w.requests)} reqs · ${fmtUsd(w.burn_usd_per_hr)}/hr burn`;
-                errPill.textContent = `${errs} error${errs === 1 ? '' : 's'}`;
-                errPill.className = `pill ${errs > 0 ? 'danger' : 'ok'}`;
+            const unpriced = isCount(w?.unpriced_requests) ? w.unpriced_requests : 0;
+            if (w?.available !== false && (Number.isFinite(w?.spend_usd) || unpriced > 0)) {
+                const errs = isCount(w.errors) ? w.errors : null;
+                spend.textContent = fmtCost(w.spend_usd, unpriced);
+                const without = unpriced > 0 ? `, ${unpriced.toLocaleString()} without a price` : '';
+                sub.textContent = `${fmtNum(w.requests)} requests${without} · ` + (isAmount(w.subscription_usd)
+                    ? `${fmtUsd(w.subscription_usd)} marked as subscription use, billed cost unknown`
+                        + ' (lower bound: only Codex traffic has this mark)'
+                    : 'part of subscription use unknown');
+                errPill.textContent = errs === null
+                    ? 'Ledger errors unknown' : `${errs.toLocaleString()} error${errs === 1 ? '' : 's'} in the ledger`;
+                // The ledger does not have all failures, so 0 is no good result.
+                errPill.className = errs > 0 ? 'pill danger' : 'pill';
             } else {
                 spend.textContent = 'Unavailable';
                 sub.textContent = 'No spend summary for this window.';
                 errPill.textContent = 'No data';
                 errPill.className = 'pill';
             }
+            const records = failedSends?.retry_boundary_records;
+            const least = failedSends?.complete === true ? '' : 'at least ';
+            document.getElementById('kpi-failed-sends').textContent = 'Retry-boundary failure records: '
+                + (isCount(records) ? least + records.toLocaleString() : 'unknown') + '. Other failures may be missing.';
         }
 
         function renderSpendGuard(sg, health) {
@@ -1129,7 +1164,7 @@
             guardPill.textContent = enabled ? 'ACTIVE' : 'OFF';
             guardPill.className = `pill ${enabled ? 'ok' : 'warn'}`;
 
-            const blocks = Number(counts.blocks || 0) + Number(counts.hard_blocks || 0);
+            const blocks = ['blocks', 'hard_blocks', 'limit_blocks'].reduce((sum, kind) => sum + Number(counts[kind] || 0), 0);
             const warns = Number(counts.warns || 0);
             const softPct = cfg.soft_context_pct ?? 90;
             const hardPct = cfg.hard_context_pct ?? 100;
@@ -1138,7 +1173,7 @@
             document.getElementById('kpi-guard-value').textContent =
                 blocks > 0 ? `${blocks} blocked` : (dollarCap > 0 ? `${fmtUsd(dollarCap)} cap` : `${softPct}% / ${hardPct}% ctx`);
             document.getElementById('kpi-guard-sub').textContent =
-                `${blocks} pauses · ${warns} warns · ${Number(health?.in_flight_requests || 0)} in-flight`;
+                `${blocks} pauses · ${warns} warns · ${fmtInFlight(health)} in-flight`;
 
             // TokenPakGuard Policy Tab
             const policyGrid = document.getElementById('guard-policy-grid');
@@ -1169,7 +1204,8 @@
             } else {
                 const rows = evs.map((e) => {
                     const et = String(e.event_type || '');
-                    const pCls = et.includes('block') ? 'danger' : (et === 'warn' ? 'warn' : 'ok');
+                    const stop = et.includes('block') || et === 'limit_unmeasurable';
+                    const pCls = stop ? 'danger' : (et === 'warn' ? 'warn' : 'ok');
                     return `<tr>
                         <td>${esc(fmtRelTime(e.ts))}</td>
                         <td><span class="pill ${pCls}">${esc(et)}</span></td>
@@ -1184,9 +1220,9 @@
         }
 
         // ── KPI 2 + Prompt-Cache Forensics Panel ─────────────────────────
-        function renderCacheForensics(audit, cacheStats) {
-            const winLbl = windowLabel();
-            document.getElementById('kpi-cache-label').textContent = `Prompt-Cache Value (${winLbl})`;
+        function renderCacheForensics(audit) {
+            const during = activeHours === 'all' ? '' : ` in ${windowLabel()}`;
+            document.getElementById('kpi-cache-label').textContent = cacheLabel();
 
             const s = audit?.summary;
             const hitPill = document.getElementById('kpi-cache-hit-pill');
@@ -1194,20 +1230,22 @@
             const subEl = document.getElementById('kpi-cache-sub');
 
             const origPill = document.getElementById('cache-origin-pill');
-            if (!s?.requests) {
+            // Requests without a valid count of cached tokens are in no number here.
+            const skipped = isCount(s?.skipped_requests) ? s.skipped_requests : 0;
+            if (!s?.requests && !skipped) {
                 const empty = s?.requests === 0;
-                hitPill.textContent = empty ? '0% hit' : 'No data';
+                hitPill.textContent = 'No data';
                 hitPill.className = 'pill';
                 valEl.textContent = empty ? '$0.00' : 'Unavailable';
-                subEl.textContent = empty ? `No cached requests in ${winLbl}` : 'Cache summary unavailable.';
-                origPill.textContent = empty ? '0 hits' : 'No data';
+                subEl.textContent = empty ? `No completed requests${during}` : 'Cache summary unavailable.';
+                origPill.textContent = empty ? `TokenPak 0 · no completed requests${during}` : 'No data';
                 origPill.className = 'pill';
                 for (const id of ['mix-read', 'mix-write', 'mix-uncached']) {
                     document.getElementById(id).style.width = '0%';
                 }
                 document.getElementById('mix-legend').textContent = '';
                 document.getElementById('cache-models-wrap').textContent =
-                    empty ? 'No requests recorded in this window yet.' : 'Model data unavailable.';
+                    empty ? 'No completed requests in this window yet.' : 'Model data unavailable.';
                 document.getElementById('cache-invalidations-wrap').textContent =
                     empty ? 'No cache invalidations recorded.' : 'Cache invalidations unavailable.';
                 document.getElementById('cache-findings-wrap').textContent = '';
@@ -1216,26 +1254,26 @@
 
             const hitRate = Number(s.cache_hit_rate || 0);
             const hitCls = hitRate >= 0.75 ? 'ok' : (hitRate >= 0.4 ? 'warn' : 'danger');
-            hitPill.textContent = `${fmtPct(hitRate)} hit`;
-            hitPill.className = `pill ${hitCls}`;
-            valEl.textContent = fmtUsd(s.net_cache_savings_usd || 0);
+            hitPill.textContent = skipped ? 'Incomplete' : `${fmtPct(hitRate)} hit`;
+            hitPill.className = `pill ${skipped ? 'warn' : hitCls}`;
+            valEl.textContent = s.requests ? fmtNet(s.net_cache_savings_usd) : 'Unknown';
             const share = s.cache_read_share;
             const hasShare = Number.isFinite(share) && share >= 0 && share <= 1;
             const readLabel = hasShare ? `${fmtPct(share)} input reused` : `${fmtNum(s.cache_read_tokens)} read`;
-            subEl.textContent = `${readLabel} · -${fmtUsd(s.cache_write_overhead_usd || 0)} write overhead`;
+            const without = `${skipped.toLocaleString()} request${skipped === 1 ? '' : 's'} without a valid cache-read count`;
+            subEl.textContent = [
+                ...(s.requests ? [`${readLabel} · -${fmtUsd(s.cache_write_overhead_usd || 0)} write overhead`] : []),
+                ...(skipped ? [without] : []),
+            ].join(' · ');
 
-            // The origin endpoint only reports 24 hours.
-            const day = (activeHours === '24' && cacheStats?.window_24h) || {};
-            const orig = day.cache_read_by_origin_detail || day.cache_read_by_origin || {};
-            const origins = [['client', 'client'], ['proxy', 'proxy'], ['provider_auto', 'provider']]
-                .filter(([name]) => orig[name] > 0);
-            if (origins.length > 0) {
-                origPill.textContent = origins.map(([name, label]) => `${label} ${fmtNum(orig[name])}`).join(' · ');
-                origPill.className = 'pill ok';
-            } else {
-                origPill.textContent = `${Number(s.cache_hit_requests || 0).toLocaleString()} / ${Number(s.requests || 0).toLocaleString()} hits`;
-                origPill.className = `pill ${hitCls}`;
-            }
+            const origins = s.cache_read_by_origin_detail;
+            const reads = [['TokenPak', origins?.proxy], ['client', origins?.client],
+                           ['provider', origins?.provider_auto], ['origin unknown', origins?.unknown]];
+            origPill.textContent = s.requests && reads.every(([, tokens]) => isCount(tokens))
+                ? (skipped ? 'Incomplete: ' : '') + reads.filter(([name, tokens]) => name === 'TokenPak' || tokens > 0)
+                    .map(([name, tokens]) => `${name} ${fmtNum(tokens)}`).join(' · ')
+                : 'Origin unknown';
+            origPill.className = 'pill';
 
             // Use only records with a complete split. Older servers supply totals only.
             const mix = s.input_mix ?? s;
@@ -1272,12 +1310,12 @@
                         <td class="num">${Number(m.requests || 0).toLocaleString()}</td>
                         <td class="num"><span class="pill ${cls}">${fmtPct(hr)}</span></td>
                         <td class="num">${reused}</td>
-                        <td class="num teal">${fmtUsd(m.net_cache_savings_usd || 0)}</td>
+                        <td class="num">${fmtNet(m.net_cache_savings_usd)}</td>
                         <td class="num">${esc(ttfb)}</td>
                     </tr>`;
                 }).join('');
                 document.getElementById('cache-models-wrap').innerHTML =
-                    `<table class="data-table"><thead><tr><th>Model</th><th class="num">Reqs</th><th class="num">Hit %</th><th class="num">Reused</th><th class="num">Net Saved</th><th class="num">TTFB p50</th></tr></thead><tbody>${mRows}</tbody></table>`;
+                    `<table class="data-table"><thead><tr><th>Model</th><th class="num">Reqs</th><th class="num">Hit %</th><th class="num">Reused</th><th class="num">Net value at list rates</th><th class="num">TTFB p50</th></tr></thead><tbody>${mRows}</tbody></table>`;
             }
 
             // Invalidation causes
@@ -1325,8 +1363,11 @@
             const candidates = Number(scan.reroute_candidates || 0);
             const scanned = Number(scan.sessions_scanned || 0);
             document.getElementById('kpi-reroute-value').textContent = fmtUsd(saveable);
-            document.getElementById('kpi-reroute-sub').textContent =
-                `${candidates} candidate${candidates === 1 ? '' : 's'} of ${scanned} sessions scanned`;
+            // A scan of all time reads only the newest requests.
+            const since = scan.scanned_from ? String(scan.scanned_from).slice(0, 10) : 'an unknown time';
+            document.getElementById('kpi-reroute-sub').innerHTML =
+                `${candidates} candidate${candidates === 1 ? '' : 's'} of ${scanned.toLocaleString()} sessions scanned`
+                + (scan.complete === false ? `, <span style="white-space: nowrap">since ${esc(since)}</span>` : '');
 
             const sessions = Array.isArray(scan.sessions) ? scan.sessions.slice(0, 10) : [];
             cachedRerouteCmds = [];
@@ -1388,16 +1429,17 @@
             const items = Array.isArray(handoffs?.handoffs) ? handoffs.handoffs : [];
             const badgeEl = document.getElementById('paks-count-badge');
             const saved = items.filter((h) => !h.omitted).length;  // The others have no text.
-            badgeEl.textContent = saved > 0 ? `(${saved})` : '';
+            // The proxy does not say how many there are. A full list can be a part of them.
+            badgeEl.textContent = items.length >= HANDOFF_LIMIT ? `(newest ${items.length})` : saved > 0 ? `(${saved})` : '';
             cachedHandoffSeeds = items.map((h) => String(h.seed_prompt || ''));
             const paksWrap = document.getElementById('handoff-paks-wrap');
-            if (!handoffs) {
+            if (!handoffs || handoffs.available === false) {
                 paksWrap.innerHTML = '<p class="empty-state">Saved paks unavailable.</p>';
             } else if (items.length === 0) {
                 paksWrap.innerHTML =
                     '<p class="empty-state">No saved Handoff Paks on disk yet. Paks are written automatically when Session Reroute triggers, or on demand via <code>tokenpak reroute pack</code>.</p>';
             } else {
-                const pRows = items.slice(0, 10).map((h, i) => {
+                const pRows = items.map((h, i) => {
                     const title = h.omitted ? `Not shown: ${h.omitted}` : String(h.title || h.pak_id || 'Handoff Pak');
                     const sid = String(h.source_session_id || '—');
                     const btn = cachedHandoffSeeds[i]
@@ -1441,20 +1483,18 @@
                 return;
             }
             tbody.innerHTML = filtered.map((r) => {
-                const cr = Number(r.cache_read_tokens || 0);
-                const cw = Number(r.cache_creation_tokens || 0);
-                const latMs = Number(r.latency_ms || 0);
-                const latStr = latMs >= 1000 ? `${(latMs / 1000).toFixed(2)}s` : `${latMs}ms`;
+                const cr = r.cache_read_tokens;
+                const cw = r.cache_creation_tokens;
                 const sid = String(r.session_id || '—');
                 return `<tr>
                     <td>${esc(fmtRelTime(r.timestamp))}</td>
                     <td class="mono">${esc(r.model || 'unknown')}</td>
-                    <td class="num">${fmtNum(r.input_tokens || 0)}</td>
-                    <td class="num ${cr > 0 ? 'teal' : ''}">${fmtNum(cr)}</td>
-                    <td class="num ${cw > 0 ? 'warn-txt' : ''}">${fmtNum(cw)}</td>
-                    <td class="num">${fmtNum(r.output_tokens || 0)}</td>
-                    <td class="num">${fmtUsd(r.estimated_cost || 0)}</td>
-                    <td class="num">${esc(latStr)}</td>
+                    <td class="num">${fmtCount(r.input_tokens)}</td>
+                    <td class="num ${cr > 0 ? 'teal' : ''}">${fmtCount(cr)}</td>
+                    <td class="num ${cw > 0 ? 'warn-txt' : ''}">${fmtCount(cw)}</td>
+                    <td class="num">${fmtCount(r.output_tokens)}</td>
+                    <td class="num">${fmtPrice(r.estimated_cost)}</td>
+                    <td class="num">${fmtMs(r.latency_ms)}</td>
                     <td><span class="pill ${r.cache_origin === 'proxy' ? 'ok' : ''}">${esc(r.cache_origin || 'none')}</span></td>
                     <td class="mono" title="${esc(sid)}">${esc(sid.slice(0, 12))}</td>
                 </tr>`;
@@ -1464,25 +1504,24 @@
         // ── Top Sessions & Optional Compaction Tabs ──────────────────────
         function renderTopSessions(dashPayload) {
             const tbody = document.getElementById('sessionsBody');
+            document.getElementById('sessions-sub').textContent = sessionsCaption();
             const sessions = Array.isArray(dashPayload?.sessions) ? dashPayload.sessions : [];
             if (sessions.length === 0) {
-                const why = dashPayload ? 'No session telemetry recorded yet.' : 'Top sessions unavailable.';
+                const why = dashPayload && dashPayload.sessions_available !== false
+                    ? 'No sessions in this window.' : 'Top sessions unavailable.';
                 tbody.innerHTML = `<tr><td colspan="8" class="empty-state">${why}</td></tr>`;
                 return;
             }
-            const sorted = [...sessions].sort((a, b) => Number(b.cost || 0) - Number(a.cost || 0));
-            tbody.innerHTML = sorted.map((s) => {
+            tbody.innerHTML = sessions.map((s) => {
                 const sid = String(s.session_id || '—');
-                const p50 = Number(s.latency_p50 || 0);
-                const latStr = p50 >= 1000 ? `${(p50 / 1000).toFixed(2)}s` : `${p50}ms`;
                 return `<tr>
                     <td class="mono" title="${esc(sid)}">${esc(sid.slice(0, 22))}</td>
                     <td class="num">${Number(s.request_count || 0).toLocaleString()}</td>
-                    <td class="num">${fmtNum(s.input_tokens || 0)}</td>
-                    <td class="num teal">${fmtNum(s.cache_read_input_tokens || 0)}</td>
-                    <td class="num">${fmtNum(s.output_tokens || 0)}</td>
-                    <td class="num gold">${fmtUsd(s.cost || 0)}</td>
-                    <td class="num">${esc(latStr)}</td>
+                    <td class="num">${fmtCount(s.input_tokens)}</td>
+                    <td class="num teal">${fmtCount(s.cache_read_input_tokens)}</td>
+                    <td class="num">${fmtCount(s.output_tokens)}</td>
+                    <td class="num">${fmtCost(s.cost, s.unpriced_requests)}</td>
+                    <td class="num">${fmtMs(s.latency_p50)}</td>
                     <td>${esc(s.platform || 'unknown')}</td>
                 </tr>`;
             }).join('');
@@ -1503,12 +1542,16 @@
         function showWindowLoading() {
             const label = windowLabel();
             document.getElementById('last-update').textContent = `Loading ${label}…`;
-            document.getElementById('kpi-spend-label').textContent = `API Spend (${label})`;
-            document.getElementById('kpi-cache-label').textContent = `Prompt-Cache Value (${label})`;
+            document.getElementById('kpi-spend-label').textContent = costLabel();
+            document.getElementById('kpi-cache-label').textContent = cacheLabel();
             for (const key of ['spend', 'cache', 'guard', 'reroute']) {
                 document.getElementById(`kpi-${key}-value`).textContent = 'Loading…';
                 document.getElementById(`kpi-${key}-sub`).textContent = '';
             }
+            document.getElementById('kpi-failed-sends').textContent = '';
+            document.getElementById('sessions-sub').textContent = sessionsCaption();
+            document.getElementById('sessionsBody').innerHTML =
+                '<tr><td colspan="8" class="empty-state">Loading top sessions…</td></tr>';
             for (const id of ['kpi-errors-pill', 'kpi-cache-hit-pill', 'cache-origin-pill',
                               'kpi-guard-pill', 'kpi-reroute-pill']) {
                 const pill = document.getElementById(id);
@@ -1522,7 +1565,7 @@
             document.getElementById('cache-findings-wrap').textContent = '';
             cachedRerouteCmds = [];
             for (const id of ['cache-models-wrap', 'cache-invalidations-wrap',
-                              'guard-events-wrap', 'reroute-radar-wrap']) {
+                              'guard-events-wrap', 'reroute-radar-wrap', 'compaction-grid']) {
                 document.getElementById(id).textContent = 'Loading…';
             }
         }
@@ -1563,24 +1606,24 @@
             const panels = [
                 Promise.all([pHealth, pSummary]).then(current(([h, sum]) => renderStatus(h, sum?.status))),
                 pSummary.then(current((sum) => {
-                    renderSpend(sum?.window);
+                    document.getElementById('ledger-note').hidden = sum?.earlier_ledger_unreadable !== true;
+                    renderSpend(sum?.window, sum?.failed_sends);
                     renderCompaction(sum?.savings);
                 })),
                 withTotals(pRecent).then(current((rec) => {
-                    cachedRecentRows = Array.isArray(rec?.requests) ? rec.requests : null;
+                    cachedRecentRows = rec?.available !== false && Array.isArray(rec?.requests) ? rec.requests : null;
                     renderRecentTable();
                 })),
             ];
             if (details) {
-                const pCacheStats = load('/cache-stats');
                 const pAudit = load(`/v1/cache-audit?hours=${hParam}`);
                 const pReroute = load(`/v1/reroute/scan?hours=${hParam}`);
-                const pHandoffs = load('/v1/paks/handoffs?limit=12');
+                const pHandoffs = load(`/v1/paks/handoffs?limit=${HANDOFF_LIMIT}`);
                 const pGuard = load(`/v1/guard/summary?hours=${hParam}`);
-                const pDash = load('/metrics/dashboard');
+                const pDash = load(`/metrics/dashboard?hours=${hParam}`);
                 panels.push(
                     Promise.all([pGuard, pHealth]).then(current(([sg, h]) => renderSpendGuard(sg, h))),
-                    Promise.all([pAudit, pCacheStats]).then(current(([au, cs]) => renderCacheForensics(au, cs))),
+                    pAudit.then(current(renderCacheForensics)),
                     Promise.all([pReroute, pHandoffs]).then(current(([rr, hf]) => renderReroute(rr, hf))),
                     withTotals(pDash).then(current(renderTopSessions)),
                 );
@@ -1593,7 +1636,7 @@
                 // No panel keeps old numbers.
                 if (!details) {
                     renderSpendGuard(null, null);
-                    renderCacheForensics(null, null);
+                    renderCacheForensics(null);
                     renderReroute(null, null);
                     renderTopSessions(null);
                 }

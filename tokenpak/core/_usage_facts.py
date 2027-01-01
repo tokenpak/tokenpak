@@ -65,6 +65,18 @@ def origin_sql(columns: Container[str]) -> str:
     return f"CASE WHEN cache_origin IN ({known}) THEN cache_origin ELSE 'unknown' END"
 
 
+def cache_read_sql(columns: Container[str]) -> str:
+    """SQL for the ``cache_read_tokens`` of :func:`recorded_usage`, or NULL."""
+    read = "cache_read_tokens"
+    if "provider_usage_source" in columns and "provider_cache_read_tokens" in columns:
+        read = (
+            "CASE WHEN provider_usage_source = 'provider_usage_object'"
+            " AND provider_cache_read_tokens IS NOT NULL"
+            f" THEN provider_cache_read_tokens ELSE {read} END"
+        )
+    return f"CASE WHEN typeof({read}) = 'integer' AND {read} >= 0 THEN {read} END"
+
+
 def removed_sql(columns: Container[str]) -> str:
     """SQL for the input tokens that compression by TokenPak removed, never NULL.
 

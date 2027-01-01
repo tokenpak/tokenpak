@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from tokenpak.core._ledger_rows import is_answered
+from tokenpak.core._usage_facts import ORIGINS
 from tokenpak.models._cache_pricing import RateTable, known_lifetimes
 from tokenpak.proxy._monitor_usage import (
     LIFETIME_COLUMNS,
@@ -29,7 +30,7 @@ from tokenpak.proxy._monitor_usage import (
     metadata_rows,
     recorded_usage,
 )
-from tokenpak.telemetry._sqlite_uri import readonly_uri
+from tokenpak.telemetry._sqlite_uri import is_absent, readonly_uri
 
 
 def _quantile(sorted_vals: list[float], q: float) -> float:
@@ -70,6 +71,7 @@ _REQUEST_COLUMNS = (
     "model",
     "ttfb_ms",
     "stream_duration_ms",
+    "cache_origin",
     *USAGE_COLUMNS,
     *LIFETIME_COLUMNS,
 )
@@ -93,12 +95,14 @@ def run_cache_audit(
         "filters": {"model": model or None, "session_id": session_id or None},
         "summary": {
             "requests": 0,
+            "skipped_requests": 0,
             "cache_hit_requests": 0,
             "cache_hit_rate": 0.0,
             "cache_read_share": None,
             "share_samples": 0,
             "input_mix": InputMix().breakdown(),
             "cache_read_tokens": 0,
+            "cache_read_by_origin_detail": dict.fromkeys(ORIGINS, 0),
             "cache_creation_tokens": 0,
             "uncached_input_tokens": 0,
             "cache_saved_usd": 0.0,
@@ -109,7 +113,7 @@ def run_cache_audit(
         "invalidations": [],
         "recommendations": [],
     }
-    if path is None or not path.is_file():
+    if path is None or is_absent(path):
         empty["recommendations"].append(
             "No monitor.db found yet. Start the proxy with `tokenpak serve` and send requests first."
         )
@@ -142,6 +146,9 @@ def run_cache_audit(
         }
         if "requests" not in tables:
             raise ValueError("Expected a TokenPak requests table")
+        columns = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(requests)")}
+        if cutoff_sql is not None and "timestamp" not in columns:
+            raise ValueError("The requests have no times, so nothing is known about a window")
         raw_rows = metadata_rows(
             conn,
             "requests",
@@ -154,7 +161,7 @@ def run_cache_audit(
         per_model: dict[str, dict[str, Any]] = {}
         tot_reqs = 0
         tot_hits = 0
-        tot_cr = 0
+        reads = dict.fromkeys(ORIGINS, 0)
         tot_cc = 0
         tot_inp = 0
         mix = InputMix()
@@ -236,7 +243,8 @@ def run_cache_audit(
             tot_reqs += 1
             if is_hit:
                 tot_hits += 1
-            tot_cr += cr_i
+            origin = row.get("cache_origin")
+            reads[origin if origin in ORIGINS else "unknown"] += cr_i
             tot_cc += cc_i
             tot_inp += inp_i or 0
 
@@ -342,7 +350,8 @@ def run_cache_audit(
                 "Events without a matching model are excluded. Omit --model to inspect session events."
             )
         if tot_reqs == 0:
-            recs.append("No matching completed requests in the selected window.")
+            if not skipped:
+                recs.append("No matching completed requests in the selected window.")
         else:
             if hit_rate < 0.60:
                 recs.append(
@@ -350,7 +359,7 @@ def run_cache_audit(
                 )
             if tot_write_overhead > tot_saved and tot_cc > 0:
                 recs.append(
-                    "Cache creation overhead currently exceeds cache read savings — prefixes are churning before reuse."
+                    "The write overhead of the cache is now above the read discount — prefixes are churning before reuse."
                 )
             inv_types = {i["event_type"] for i in invalidations}
             if "tools_changed" in inv_types or "mcp_server_added" in inv_types:
@@ -363,7 +372,7 @@ def run_cache_audit(
                 )
             if not recs:
                 recs.append(
-                    f"Healthy prompt caching ({hit_rate * 100:.1f}% hit rate, est. ${net_total:.2f} net provider cache savings)."
+                    f"Healthy prompt caching ({hit_rate * 100:.1f}% hit rate, est. ${net_total:.2f} net value of cache reads at list rates)."
                 )
 
         return {
@@ -372,12 +381,15 @@ def run_cache_audit(
             "filters": {"model": model or None, "session_id": session_id or None},
             "summary": {
                 "requests": tot_reqs,
+                # These have no valid cache-read count. No other number has them in it.
+                "skipped_requests": skipped,
                 "cache_hit_requests": tot_hits,
                 "cache_hit_rate": hit_rate,
                 "cache_read_share": mix.share,
                 "share_samples": mix.samples,
                 "input_mix": mix.breakdown(),
-                "cache_read_tokens": tot_cr,
+                "cache_read_tokens": sum(reads.values()),
+                "cache_read_by_origin_detail": reads,
                 "cache_creation_tokens": tot_cc,
                 "uncached_input_tokens": tot_inp,
                 "cache_saved_usd": round(tot_saved, 4),

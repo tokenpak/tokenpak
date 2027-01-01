@@ -267,3 +267,17 @@ def test_a_lost_prefix_has_the_price_of_each_prompt(tmp_path: Path) -> None:
     # A model that wrote nothing has the price without a known lifetime.
     assert lost("d", _tokens(90_000, 90_000)) == pytest.approx(0.09 * 0.115)
     assert lost("e", _tokens(10)) == 0
+
+
+@pytest.mark.parametrize(
+    ("request_", "said"),
+    [
+        (_tokens(1_000, read=90_000), "net value of cache reads at list rates"),
+        (_tokens(1_000, read=10, short=100_000), "write overhead of the cache"),
+    ],
+)
+def test_the_findings_call_no_provider_discount_a_saving(tmp_path, request_, said):
+    """The dashboard shows them below the net value of the cache reads."""
+    (finding,) = _audit(tmp_path / "a", request_)["recommendations"]
+    assert said in finding
+    assert "saving" not in finding

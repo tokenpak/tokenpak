@@ -55,6 +55,7 @@ _OTHER_FILES = {
     "_paths.py:read_migration_receipt": 1,
     "core/runtime/_cleanup_plan.py:remove_folder": 2,
     "core/runtime/_cleanup_plan.py:running_programs": 1,
+    "proxy/_dashboard_summary.py:_failed_since": 1,
     "proxy/_handoff_check.py:saved_bytes": 1,
     "proxy/_handoff_check.py:write_private_text": 1,
     "proxy/_handoff_transfer.py:_read_delivery_status_strict": 1,

@@ -107,9 +107,40 @@ http://localhost:8766/dashboard
 ### Dashboard Views
 
 Use **Recent Requests** to filter by model or session. **Top Sessions**
-shows the busiest sessions. The other tabs cover spend policy decisions
-and optional compaction. For application-level export, see
+shows the 20 sessions with the highest estimated cost in the selected
+window. The other tabs cover spend policy decisions and optional
+compaction. For application-level export, see
 [OpenTelemetry Exporter](../observability.md#opentelemetry-exporter).
+
+The cards at the top show estimates and local records:
+
+- **Estimated cost at API list rates** is the recorded usage at public
+  prices. It is not an invoice. If the ledger has no valid price for
+  some requests, the amount says "At least". If it has no amount at all,
+  the card says "Unknown". In both cases it shows how many requests have
+  no valid price. The card also shows which part is marked as
+  subscription use, where the billed cost is unknown. Only Codex traffic
+  carries this mark, so that part is a lower bound.
+- **Errors in the ledger** and **retry-boundary failure records** are two
+  separate counts. The same failure can be in both, so do not add them.
+  Other failures may be missing from both.
+- **Net value of cache reads at list rates** is the provider's discount
+  for cached input minus the extra price of cache writes. Most of it can
+  come from your client or the provider and not from TokenPak. In each
+  window, the label in **Prompt-Cache Forensics** shows how many cached
+  tokens came from TokenPak, your client, the provider or an unknown
+  origin. Requests without a valid cache-read count are in none of these
+  numbers. If there are any, the card says "Incomplete".
+- **Reroute** scans the answered requests with a session name in a selected
+  window. For **All**, it scans the newest 100,000 of them. If there are
+  older ones, the card shows the date of the first request in the scan.
+
+For a model that is not in its price list, TokenPak uses default rates in
+all these amounts. They can differ from the real price, and the dashboard
+does not show which part they are.
+
+A value that TokenPak cannot read is shown as unknown or unavailable,
+not as zero.
 
 ---
 
@@ -195,7 +226,8 @@ tokenpak serve
 ```
 
 `TOKENPAK_DB` names a ledger that already exists. If there is no ledger at that
-path, TokenPak uses the default.
+path, TokenPak uses the default. If TokenPak cannot read the ledger there, it
+records in the default one, and the dashboard says that requests can be missing.
 
 ### Pruning Old Data
 

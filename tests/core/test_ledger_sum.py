@@ -103,8 +103,9 @@ def test_the_daily_spend_of_the_companion_is_above_each_budget(tmp_path, values)
     assert _sqlite.daily_spend_with_pending(tmp_path / "budget.db", tmp_path, today) == INF
 
 
-@pytest.mark.parametrize("values", UNCOUNTABLE)
+@pytest.mark.parametrize("values", [(2**63 - 1, 1), *UNCOUNTABLE])
 def test_the_dashboard_says_that_its_totals_are_not_available(tmp_path, values):
+    """Only whole numbers can be too large for a sum. Other values are no counts of tokens."""
     from tokenpak.proxy._dashboard_summary import window_totals
 
     path = tmp_path / "monitor.db"
@@ -117,7 +118,10 @@ def test_the_dashboard_says_that_its_totals_are_not_available(tmp_path, values):
             "INSERT INTO requests VALUES (?, 'm', 200, 1.0, ?, 0, 1)",
             [(datetime.datetime.now().isoformat(), value) for value in values],
         )
-    assert window_totals(str(path), 24, 0.0)["window"]["available"] is False
+    totals = window_totals(str(path), 24, 0.0)
+    assert totals["window"]["available"] is (values in UNCOUNTABLE)
+    if values in UNCOUNTABLE:
+        assert totals["savings"]["other_cache"] == {"tokens": 0, "usd": 0.0}
 
 
 def test_the_savings_command_shows_no_number(tmp_path, monkeypatch, capsys):
