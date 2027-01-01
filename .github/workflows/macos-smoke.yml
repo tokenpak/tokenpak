@@ -227,6 +227,7 @@ jobs:
             tests/test_cache_store_multiprocess.py
             tests/licensing/test_license_write_lock.py
             tests/licensing/test_license_is_written_owner_only.py
+            tests/creds/test_credentials_file_rights.py
             tests/companion/test_launcher.py
             tests/companion/test_codex_launcher.py
             tests/companion/test_codex_session_home.py
@@ -243,6 +244,7 @@ jobs:
             tests/cli/test_gateway_protection_all_clients.py
             tests/test_cli_uninstall_localhost.py
             tests/proxy/test_locked_ledger.py
+            tests/proxy/test_handoff_check.py
             tests/proxy/test_sqlite_connection_cleanup.py
             tests/proxy/spend_guard/test_durable_reservations.py
           )

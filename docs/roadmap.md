@@ -4,12 +4,12 @@ This roadmap separates released capabilities from proposals. It is for developer
 using TokenPak locally with coding agents or model APIs. Proposals are not release
 commitments and have no scheduled version or delivery date.
 
-## Latest published release: v1.41.0
+## Latest published release: v1.42.0
 
-As checked on December 31, 2026, [v1.41.0](https://github.com/tokenpak/tokenpak/releases/tag/v1.41.0)
+As checked on January 1, 2027, [v1.42.0](https://github.com/tokenpak/tokenpak/releases/tag/v1.42.0)
 is the latest published GitHub release and PyPI version (see the
-[v1.41.0 changelog entry](https://github.com/tokenpak/tokenpak/blob/main/CHANGELOG.md#1410--2026-12-31)
-and [release log](release-log/v1.41.0.md)). Git tags and changelog entries on
+[v1.42.0 changelog entry](https://github.com/tokenpak/tokenpak/blob/main/CHANGELOG.md#1420--2027-01-01)
+and [release log](release-log/v1.42.0.md)). Git tags and changelog entries on
 `main` do not by themselves establish package publication. Check the
 [release history](https://github.com/tokenpak/tokenpak/releases) before upgrading.
 
