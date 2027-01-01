@@ -1257,3 +1257,40 @@ def test_soft_uninstall_preserves_default_edit_with_malformed_record(
     assert _repeat_uninstall(capsys) == "noop"
     assert settings_path.read_bytes() == after
     assert {p: p.read_bytes() for p in settings_path.parent.glob("settings.json.bak*")} == snapshots
+
+
+def test_a_stopped_uninstall_has_named_the_permission_that_stays(
+    settings_path, monkeypatch, capsys
+):
+    """The settings are written and then the run is stopped. The next run cannot know it any more."""
+    seed_legacy_claude_route("integrate", DEFAULT_PROXY)
+    data = install._load_settings_for_update()
+    data["permissions"] = {"defaultMode": "acceptEdits"}  # Without a record, as 1.38 wrote it.
+    install._atomic_write_settings(data)
+    write = install._atomic_write_settings
+
+    def stopped(*args, **kwargs):
+        write(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(install, "_atomic_write_settings", stopped)
+        with pytest.raises(KeyboardInterrupt):
+            uninstall.run_uninstall(soft=True, output_json=True)
+    after = install._load_settings_for_update()
+    assert "ANTHROPIC_BASE_URL" not in after["env"]
+    assert after["permissions"] == {"defaultMode": "acceptEdits"}
+    said = capsys.readouterr()
+    assert install._UNKNOWN_MODE_NOTE in said.err and not said.out
+    assert uninstall.run_uninstall(soft=True) == 0
+    said = capsys.readouterr()
+    assert install._UNKNOWN_MODE_NOTE not in said.out + said.err
+    assert install._load_settings_for_update() == after
+
+
+def test_an_uninstall_that_removes_the_permission_has_no_warning(settings_path, capsys):
+    _apply_tier("auto")
+    capsys.readouterr()
+    assert uninstall.run_uninstall(soft=True) == 0
+    said = capsys.readouterr()
+    assert install._UNKNOWN_MODE_NOTE not in said.out + said.err

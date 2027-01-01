@@ -266,7 +266,7 @@ def _config_has_mcp_entry(codex_home: Path | None = None) -> bool | None:
         except ModuleNotFoundError:  # pragma: no cover
             import tomli as tomllib  # type: ignore[no-redef]
 
-        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, ValueError):
         return None
     if not isinstance(data, dict):
