@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from tokenpak.proxy._request_text import request_messages
+from tokenpak.proxy.tokenpak_guard._gemini import CACHE, LEFT_OUT
 from tokenpak.proxy.tokenpak_guard.intent import _NEGATIVE, _POSITIVE, _normalize
 
 #: Longest request in the handoff metadata.
@@ -907,7 +908,9 @@ def _read_chat_calls(at: int, message: Mapping[str, Any], calls: _Calls) -> None
 def _read(body: Mapping[str, Any]) -> _Conversation:
     """Read Messages, Chat Completions and Responses requests into one form."""
     found, calls = _Conversation(), _Calls()
-    found.hidden = bool(body.get("previous_response_id") or body.get("conversation"))
+    found.hidden = bool(
+        body.get("previous_response_id") or body.get("conversation") or body.get(CACHE)
+    )
     for at, message in enumerate(request_messages(body)):
         if not isinstance(message, Mapping):
             continue
@@ -959,9 +962,13 @@ def _read(body: Mapping[str, Any]) -> _Conversation:
             found.replies.extend(replies)
         elif role == "assistant":
             parts = []
+            left_out = 0
             for block in _blocks(message.get("content")):
                 _read_block_call(at, block, calls)
                 parts.append(_text_of(block, "text", "output_text"))
+                left_out += block.get("type") == LEFT_OUT
+            if left_out:
+                found.attachments.append((at, left_out))
             text = _INLINE_REASONING.sub("", "\n".join(filter(None, parts))).strip()
             if text:
                 found.statements.append((at, text))
@@ -1361,11 +1368,13 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
     found = _read(body)
     limits, changes, changed_at, shortened_items = _current_requests(found)
     changed = bool(changes)
-    latest = changes[-1:]  # What the user changed last. The two below are always the same.
+    latest = changes[-1:]  # What the user changed last. The notices below are always the same.
+    cached = body.get(CACHE)  # Google allows instructions only in the cache itself.
     # The next client may have different private instructions. Do not export
     # them, or present an incomplete task as ready for execution.
     if (
-        body.get("instructions")
+        cached
+        or body.get("instructions")
         or body.get("system")
         or any(
             isinstance(message, Mapping)
@@ -1377,6 +1386,8 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
         changes.append(
             "Private instructions omitted. Confirm applicable restrictions before acting."
         )
+    if cached:
+        changes.append("Earlier messages or files are missing. Ask the user what they contain.")
     if any(
         "@" in reply.text and redact_handoff_text(reply.text) != reply.text
         for reply in found.replies
@@ -1465,7 +1476,8 @@ def select_handoff_seed(body: Mapping[str, Any]) -> HandoffSeed:
         unfinished_work=_unique(open_items)[:20],
         uncertain_effects=_counted(uncertain),
         files=_unique([path for text in texts for path in _iter_file_paths(text)])[:20],
-        attachments_omitted=sum(count for at, count in found.attachments if at >= since),
+        # A Gemini model makes pictures, and the words after a change can still mean one of them.
+        attachments_omitted=sum(n for at, n in found.attachments if at >= since or CACHE in body),
         to_confirm=to_confirm,
     )
 

@@ -12,8 +12,10 @@ https://ai.google.dev/api/generate-content
 
 from __future__ import annotations
 
+import json
 import math
 import re
+from collections import Counter
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -33,6 +35,21 @@ FILE = "gemini_file"
 #: The estimator counts a block of this type as JSON text, whatever the data in it says.
 _JSON = "tool_use"
 _SIGNATURE = "thought signature"
+
+#: The data of a part, and its type. A part has one of them, or data of a newer kind.
+_DATA = {
+    "text": str,
+    "functionCall": dict,
+    "functionResponse": dict,
+    "inlineData": dict,
+    "fileData": dict,
+    "executableCode": dict,
+    "codeExecutionResult": dict,
+}
+#: Type of a block in :func:`handoff_view` for a part that the handoff only counts.
+LEFT_OUT = "gemini_left_out"
+#: Field of :func:`handoff_view` with the name of the cache that the request starts from.
+CACHE = "gemini_cache"
 
 _INLINE_BYTES = 100 * 1024 * 1024
 _MOST_PAGES = 1_000
@@ -145,6 +162,125 @@ def guard_view(request: dict[str, Any]) -> dict[str, Any]:
     for name, option in (("max_tokens", "maxOutputTokens"), ("n", "candidateCount")):
         if number := int(_number(_get(options, option))):
             view[name] = number
+    return view
+
+
+def _readable(content: object) -> bool:
+    """Whether the types, the roles and the fields are those of Google, so that nothing is missed."""
+    if not isinstance(content, dict) or content.keys() - {"role", "parts"}:
+        return False
+    if content.get("role") not in (None, "", "user", "model", "function", "tool"):
+        return False
+    for part in _items(content.get("parts")):
+        if not isinstance(part, dict) or not isinstance(part.get("thought"), (bool, type(None))):
+            return False
+        given = [(kind, data) for kind in _DATA if (data := _get(part, kind)) is not None]
+        if len(given) > 1 or any(not isinstance(data, _DATA[kind]) for kind, data in given):
+            return False
+        for kind, data in given:
+            if kind in ("functionCall", "functionResponse"):
+                # Only the model calls. A wrong name or ID gives the next result to another call.
+                name, by_model = data.get("name"), content.get("role") == "model"
+                if (kind == "functionCall") != by_model or not isinstance(name, str):
+                    return False
+                if not name.strip() or not isinstance(data.get("id"), (str, type(None))):
+                    return False
+    return True
+
+
+def _handoff_blocks(part: dict[str, Any]) -> list[dict[str, Any]]:
+    """Words, reasoning, a call or a result. Each other part is only counted."""
+    if (text := part.get("text")) is not None:
+        kind = "thinking" if part.get("thought") else "text"
+        return [{"type": kind, kind: text}]
+    if (call := _get(part, "functionCall")) is not None:
+        name, number = call["name"], call.get("id") or ""
+        return [{"type": "tool_use", "id": number, "name": name, "input": call.get("args")}]
+    if (result := _get(part, "functionResponse")) is None:
+        # Reasoning can be a picture, and its signature can be a part of its own.
+        empty = not part.keys() - {"thoughtSignature", "thought_signature"}
+        return [{"type": "thinking" if empty or part.get("thought") else LEFT_OUT}]
+    answer = result.get("response")
+    return [
+        {
+            "type": "tool_result",
+            "id": result.get("id") or "",
+            "name": result["name"],
+            # Google needs an object. Without one, nobody knows what the call did. An exception
+            # as JSON can be empty, so only null is no error.
+            "is_error": not isinstance(answer, dict) or answer.get("error") is not None,
+            "content": json.dumps(answer, ensure_ascii=False),
+        },
+        *({"type": LEFT_OUT} for _file in _items(result.get("parts"))),
+    ]
+
+
+def _pair(blocks: list[dict[str, Any]], turn: int) -> None:
+    """Give each result in a turn the key of its call. With a doubt about a name, no result gets one.
+
+    Google accepts a result without the ID of its call. Then the order counts, but only with as
+    many results as calls of that name, and if no ID says something else.
+    """
+    sent: dict[str, dict[str, list[dict[str, Any]]]] = {"tool_use": {}, "tool_result": {}}
+    ids: dict[str, set[str]] = {"tool_use": set(), "tool_result": set()}
+    for block in blocks:
+        if (kind := block["type"]) in sent:
+            sent[kind].setdefault(block["name"], []).append(block)
+            ids[kind] |= {block["id"]} - {""}
+    for name, calls in sent["tool_use"].items():
+        results = sent["tool_result"].get(name, [])
+        asked, answered = [call["id"] for call in calls], [result["id"] for result in results]
+        for place, call in enumerate(calls):
+            call["id"] = f"{turn}:{place}:{name}"
+        if any(n > 1 for given in (asked, answered) for i, n in Counter(given).items() if i):
+            continue
+        pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        if all(asked) and all(answered):
+            by_id = dict(zip(asked, calls))
+            pairs = [(by_id[i], result) for i, result in zip(answered, results) if i in by_id]
+        elif len(calls) == len(results) and not any(
+            a != b and (a and b or a in ids["tool_result"] or b in ids["tool_use"])
+            for a, b in zip(asked, answered)
+        ):
+            pairs = list(zip(calls, results))
+        for call, result in pairs:
+            result["tool_use_id"] = call["id"]
+
+
+def handoff_view(request: dict[str, Any]) -> dict[str, Any]:
+    """The request as messages for a handoff into a new session, with each call and its result.
+
+    Only a handoff reads this copy. A request of another provider comes back unchanged.
+    Raises ValueError for a content that cannot be read: its words can change an older request.
+    """
+    view = guard_view(request)
+    if view is request:
+        return request
+    contents = _items(request["contents"])
+    if not all(map(_readable, contents)):
+        raise ValueError("a content or a part of it has the wrong type")
+    # A turn of the model, and what comes before the next one. Each result belongs to a call in
+    # its turn: an ID or a name can come back later.
+    turns: list[list[dict[str, Any]]] = [[]]
+    for content in contents:
+        if content.get("role") == "model" and turns[-1] and turns[-1][-1].get("role") != "model":
+            turns.append([])
+        turns[-1].append(content)
+    view["messages"] = messages = []
+    for number, turn in enumerate(turns):
+        sent: list[dict[str, Any]] = []
+        for content in turn:
+            blocks: list[dict[str, Any]] = []
+            for part in _items(content.get("parts")):
+                blocks += _handoff_blocks(part)
+            role = content.get("role")
+            if role in ("function", "tool"):  # no words of the user
+                blocks = [b if b["type"] == "tool_result" else {"type": LEFT_OUT} for b in blocks]
+            sender = "assistant" if role == "model" else "user"
+            messages.append({"role": sender, "content": blocks})
+            sent += blocks
+        _pair(sent, number)
+    view[CACHE] = _get(request, "cachedContent")
     return view
 
 
