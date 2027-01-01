@@ -259,7 +259,8 @@ def _test_files(base: str, filename: Path) -> tuple[list[str], list[str]]:
 
 
 def _checkout(tree: Path, commit: str) -> Path:
-    _run(Path.cwd(), ["git", "clone", "--quiet", "--no-checkout", "--local", ".", str(tree)])
+    # Without --local, which stops if the temporary folder is on another disk and cannot get links.
+    _run(Path.cwd(), ["git", "clone", "--quiet", "--no-checkout", ".", str(tree)])
     _run(tree, ["git", "checkout", "--quiet", "--detach", commit])
     return tree
 
