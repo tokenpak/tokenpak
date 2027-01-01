@@ -874,11 +874,12 @@ class ContextStore:
                 scope_binding=str(scope_binding or ""),
             )
             prepared.append((raw, grant))
-            summaries.append(summary)
+            summaries += (summary, grant.summary)
         _check.no_credential(
             [scoped_id, validated_writer, validated_recipients, scope_binding],
             *(part for raw, grant in prepared for part in (raw, grant.kind)),
-            *summaries,  # Complete: a part of a key looks like no key.
+            # Complete and shortened: each of them can have a key that the other one hides.
+            *summaries,
         )
 
         entries: List[ChunkManifestEntry] = []
@@ -963,8 +964,8 @@ class ContextStore:
             scope_binding=str(scope_binding or ""),
         )
         _check.no_credential(
-            # The complete summary: a part of a key looks like no key.
-            *(raw, new.kind, summary),
+            # The complete summary can have a key that the shortened one hides, and the reverse.
+            *(raw, new.kind, summary, new.summary),
             [new.writer, new.recipients, scoped_id, new.scope_binding],
         )
         with self._connect(write_at=ts) as conn:

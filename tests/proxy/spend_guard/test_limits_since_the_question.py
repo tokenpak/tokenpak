@@ -144,10 +144,9 @@ every_api = pytest.mark.parametrize("api", APIS)
         ([HIGH, "[TPK: max=1_tokens]"], (1, 5.0)),
         (["[TPK: max=$0.0001 max=$5]"], (None, 0.0001)),
         (["[TPK: max=9k_tokens max=1_tokens max=2]"], (1, None)),
-        (['[TPK: reason="[ABC-1] for now" max=1_tokens]'], (1, None)),
     ],
     ids=["low", "tokens", "high", "low high", "high low", "dollars and tokens"]
-    + ["two in one", "three in one", "behind a bracket"],
+    + ["two in one", "three in one"],
 )
 def test_a_yes_sends_only_within_the_lowest_limit(cfg, limits, api, form, words, had):  # noqa: F811
     client = Client(cfg, api, form)

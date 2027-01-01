@@ -290,12 +290,13 @@ def test_a_key_apart_from_its_name_is_refused(name, form, capsys) -> None:
     ],
     ids=["--summary", "put", "put with a grant", "put batch", "signed handoff"],
 )
-@pytest.mark.parametrize("cut", [1, 20, len(SHORT_KEY)])
+@pytest.mark.parametrize("cut", [0, 1, 20, len(SHORT_KEY)])
 def test_a_key_at_the_end_of_a_short_summary_is_refused(way, cut, capsys) -> None:
-    """The store keeps 200 characters, and a part of a key is not a complete one."""
-    text = "x" * (199 + cut - len(SHORT_KEY)) + " " + SHORT_KEY
-    assert text[:200].endswith(SHORT_KEY[:-cut] or " ")
-    assert refuses(lambda: way(text), capsys, SHORT_KEY[:-cut] or SHORT_KEY, "google-api-key") == ""
+    """The store keeps 200 characters. A part of a key, or a key with a letter behind, is none."""
+    kept = SHORT_KEY[: len(SHORT_KEY) - cut]
+    text = "x" * (199 - len(kept)) + " " + SHORT_KEY + "x" * (cut == 0)
+    assert text[:200].endswith(f" {kept}") and len(text) > 200
+    assert refuses(lambda: way(text), capsys, kept or SHORT_KEY, "google-api-key") == ""
 
 
 PLACES = {

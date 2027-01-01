@@ -144,11 +144,9 @@ DIRECTIVE_REGISTRY: dict[str, tuple[Callable[[ProtocolDirective, Optional[str]],
 # ---------------------------------------------------------------------------
 
 # Match `[TPK: ...]` or legacy TIP-prefixed headers at the very beginning of a user-text
-# segment, allowing only leading whitespace before the bracket. Capture the inside. A "]"
-# between the quotes of a value, such as reason="[ABC-1] x", does not end it. Quotes without
-# a "]" need no rule of their own, so the pattern tries each place once.
-_INSIDE = r"[^\]=]*(?:=(?:\"[^\"\]\n]*\][^\"\n]*\"(?=[\s,;\]])|'[^'\]\n]*\][^'\n]*'(?=[\s,;\]]))?[^\]=]*)*"
-_DIRECTIVE_RE = re.compile(rf"^\s*\[(?:TPK|TIP):({_INSIDE})\]\s*", re.IGNORECASE)
+# segment, allowing only leading whitespace before the bracket. Capture the inside. The first
+# "]" ends it, also between quotes: no word of a prompt can count as a part of it.
+_DIRECTIVE_RE = re.compile(r"^\s*\[(?:TPK|TIP):([^\]]*)\]\s*", re.IGNORECASE)
 _TIP_RE = _DIRECTIVE_RE
 
 # Tokenize key=value pairs inside the directive body. Values can be:

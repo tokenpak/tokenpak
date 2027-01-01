@@ -479,6 +479,8 @@ If nothing is left of a message behind a tool result, the message in front of it
 The rest of the request keeps its bytes, also on a route that TokenPak does not change otherwise. TokenPak does
 not change the other earlier messages. So when your client sends the conversation again, the model can see a directive
 of an earlier message there. Do not write a secret in a `reason`.
+A directive ends at its first `]`, also between quotes. What you write behind it, such as the rest of a `reason`
+or a `max`, is part of your question. So write no `]` in a `reason`.
 TokenPak reads and removes directives only in a request in UTF-8 without a byte order mark, as coding clients
 send it. In another encoding, a directive has no effect and goes out with the request.
 
@@ -503,7 +505,7 @@ does not count there, and its directive does not go out either.
 | `estimate` | `on` (default if bare) | Return RiskEstimate JSON, no provider call. |
 | `cancel` | `on` (default if bare) | Discard any pending request of this agent thread, and end the persistent grants of the session. |
 | `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. In a sub-agent it does not skip that pause. |
-| `reason` | `"text"` | Annotation written to the audit log. A text with `]` needs the quotes, on one line. |
+| `reason` | `"text"` | Annotation written to the audit log. |
 
 Mid-sentence `[TPK: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
 
