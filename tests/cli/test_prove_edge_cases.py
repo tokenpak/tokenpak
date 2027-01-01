@@ -1,6 +1,6 @@
 """Edge-case tests for the tokenpak prove command.
 
-Covers PROVE-TEST-01 acceptance criteria:
+Covers these edge cases:
   (a) missing provider config — unknown provider, missing API key
   (b) invalid model name — unrecognised model falls back gracefully
   (c) no providers available — empty matrix, unresolvable API key

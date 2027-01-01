@@ -20,6 +20,12 @@ For bugs or install failures, include:
 - the full error text;
 - a minimal reproduction when possible.
 
+Issues are public. Before you paste output, a log, a config file or a
+screenshot, remove API keys and tokens, email addresses, user and computer
+names (also in the names of folders), private addresses, and text
+from your prompts or files. Replace them with neutral words such as `user` and
+`host-1`.
+
 For feature requests, describe the workflow you are trying to complete and the
 current workaround, if one exists.
 

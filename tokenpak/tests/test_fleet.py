@@ -40,8 +40,8 @@ def sample_machine():
 def sample_machines():
     """Sample list of FleetMachines."""
     return [
-        FleetMachine(name="sue", host="192.168.1.100", port=8766),
-        FleetMachine(name="trix", host="192.168.1.101", port=8766),
+        FleetMachine(name="laptop", host="192.168.1.100", port=8766),
+        FleetMachine(name="desktop", host="192.168.1.101", port=8766),
     ]
 
 
@@ -66,7 +66,7 @@ def sample_fleet_agent_rows():
     """Sample FleetAgentRow list."""
     return [
         FleetAgentRow(
-            machine="sue",
+            machine="laptop",
             agent="claude",
             model="sonnet",
             requests=50,
@@ -75,8 +75,8 @@ def sample_fleet_agent_rows():
             saved=0.50,
         ),
         FleetAgentRow(
-            machine="trix",
-            agent="cali",
+            machine="desktop",
+            agent="carol",
             model="haiku",
             requests=25,
             tokens=1000,
@@ -101,14 +101,14 @@ class TestFleetMachine:
 
     def test_fleet_machine_to_dict(self):
         """Test FleetMachine.to_dict()."""
-        machine = FleetMachine(name="sue", host="192.168.1.100", port=9000)
+        machine = FleetMachine(name="laptop", host="192.168.1.100", port=9000)
         d = machine.to_dict()
-        assert d == {"name": "sue", "host": "192.168.1.100", "port": 9000}
+        assert d == {"name": "laptop", "host": "192.168.1.100", "port": 9000}
 
     def test_fleet_machine_multiple_ports(self):
         """Test FleetMachine with different ports."""
-        machine1 = FleetMachine(name="trix", host="agent-2", port=8766)
-        machine2 = FleetMachine(name="sue", host="agent-1", port=9000)
+        machine1 = FleetMachine(name="desktop", host="agent-2", port=8766)
+        machine2 = FleetMachine(name="laptop", host="agent-1", port=9000)
         assert machine1.port == 8766
         assert machine2.port == 9000
 
@@ -163,8 +163,8 @@ class TestFleetConfig:
         """Test loading fleet.yaml with valid config."""
         config_data = {
             "fleet": [
-                {"name": "sue", "host": "192.168.1.100", "port": 8766},
-                {"name": "trix", "host": "192.168.1.101", "port": 8767},
+                {"name": "laptop", "host": "192.168.1.100", "port": 8766},
+                {"name": "desktop", "host": "192.168.1.101", "port": 8767},
             ]
         }
 
@@ -178,9 +178,9 @@ class TestFleetConfig:
                 machines = load_fleet_config()
 
         assert len(machines) == 2
-        assert machines[0].name == "sue"
+        assert machines[0].name == "laptop"
         assert machines[0].host == "192.168.1.100"
-        assert machines[1].name == "trix"
+        assert machines[1].name == "desktop"
         assert machines[1].port == 8767
 
     def test_save_fleet_config(self, sample_machines):
@@ -198,7 +198,7 @@ class TestFleetConfig:
 
             assert "fleet" in data
             assert len(data["fleet"]) == 2
-            assert data["fleet"][0]["name"] == "sue"
+            assert data["fleet"][0]["name"] == "laptop"
             assert data["fleet"][1]["port"] == 8766
 
     def test_load_fleet_config_legacy_agents_key(self):
@@ -356,8 +356,8 @@ class TestQueryFleet:
             results = query_fleet(sample_machines)
 
         assert len(results) == 2
-        assert results[0].name == "sue"
-        assert results[1].name == "trix"
+        assert results[0].name == "laptop"
+        assert results[1].name == "desktop"
 
 
 class TestQueryMachineAggregate:
@@ -369,7 +369,7 @@ class TestQueryMachineAggregate:
             "rows": [
                 {
                     "machine": "test-machine",
-                    "agent": "sue",
+                    "agent": "bob",
                     "model": "sonnet",
                     "requests": 100,
                     "tokens": 10000,
@@ -390,7 +390,7 @@ class TestQueryMachineAggregate:
             rows, err = _query_machine_aggregate(sample_machine)
 
         assert len(rows) == 1
-        assert rows[0]["agent"] == "sue"
+        assert rows[0]["agent"] == "bob"
         assert err is None
 
     def test_query_machine_aggregate_error(self, sample_machine):
@@ -408,7 +408,7 @@ class TestQueryMachineAggregate:
             {
                 "rows": [
                     {
-                        "machine": "sue",
+                        "machine": "laptop",
                         "agent": "a1",
                         "model": "sonnet",
                         "requests": 50,
@@ -421,7 +421,7 @@ class TestQueryMachineAggregate:
             {
                 "rows": [
                     {
-                        "machine": "trix",
+                        "machine": "desktop",
                         "agent": "a2",
                         "model": "haiku",
                         "requests": 30,
@@ -533,7 +533,7 @@ class TestRenderFleetTable:
     def test_render_fleet_table_multiple(self):
         """Test rendering multiple machines."""
         stats1 = FleetStats(
-            name="sue",
+            name="laptop",
             requests=100,
             health="✅",
             cost=10.0,
@@ -541,7 +541,7 @@ class TestRenderFleetTable:
             cache_read_tokens=1000000,
         )
         stats2 = FleetStats(
-            name="trix",
+            name="desktop",
             requests=50,
             health="✅",
             cost=5.0,
@@ -549,8 +549,8 @@ class TestRenderFleetTable:
             cache_read_tokens=500000,
         )
         output = render_fleet_table([stats1, stats2])
-        assert "sue" in output
-        assert "trix" in output
+        assert "laptop" in output
+        assert "desktop" in output
         assert "Fleet:" in output
 
     def test_render_fleet_agent_table_empty(self):
@@ -561,11 +561,11 @@ class TestRenderFleetTable:
     def test_render_fleet_agent_table(self, sample_fleet_agent_rows):
         """Test rendering agent rows."""
         output = render_fleet_agent_table(sample_fleet_agent_rows)
-        assert "sue" in output
-        assert "trix" in output
+        assert "laptop" in output
+        assert "desktop" in output
         assert "TOTAL" in output
         assert "claude" in output
-        assert "cali" in output
+        assert "carol" in output
 
     def test_render_fleet_json(self, sample_stats):
         """Test JSON rendering."""
@@ -612,9 +612,9 @@ class TestInteractiveAddMachine:
 
     def test_interactive_add_machine_duplicate(self):
         """Test adding a duplicate machine."""
-        existing = [FleetMachine(name="sue", host="localhost", port=8766)]
+        existing = [FleetMachine(name="laptop", host="localhost", port=8766)]
         with patch("builtins.input") as mock_input:
-            mock_input.return_value = "sue"
+            mock_input.return_value = "laptop"
             machine = interactive_add_machine(existing)
 
         assert machine is None

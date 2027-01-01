@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from tests.ci._bash import workflow_bash
+from tests.ci._steps import refusing_step
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -22,12 +23,14 @@ REHEARSAL = (WORKFLOWS / "release-rehearsal.yml").read_text(encoding="utf-8")
 BASH = workflow_bash()
 needs_bash = pytest.mark.skipif(BASH is None, reason="needs bash")
 
+TERMS = {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"}
 SCAN = {
     "name": "Scan the release files",
+    "env": TERMS,
     "run": "set -euo pipefail\n"
-    "python scripts/release_gate/check_release_files.py dist/\n"
-    "python scripts/release_gate/check_release_leaks.py --dist dist/\n"
-    "python scripts/release_gate/public_safety_scan.py --dist dist/ --profile release\n",
+    "python -S scripts/release_gate/check_release_files.py dist/\n"
+    "python -S scripts/release_gate/check_release_leaks.py --dist dist/ --require-private-list\n"
+    "python -S scripts/release_gate/public_safety_scan.py --dist dist/ --profile release\n",
 }
 TAG_PUSH = "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}"
 SUMS = "Generate checksums (outside dist/)"
@@ -78,8 +81,7 @@ def _action(step: dict, action: str, /, **values: str) -> None:
 
 def _without_terms(step: dict) -> dict:
     """A check may get the list of private words, and no other variable."""
-    env = {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"}
-    return {key: value for key, value in step.items() if (key, value) != ("env", env)}
+    return {key: value for key, value in step.items() if (key, value) != ("env", TERMS)}
 
 
 def _plain(steps: list, names: list[str]) -> None:
@@ -104,10 +106,11 @@ def check_release(workflow: dict) -> None:
     assert build["outputs"] == OUTPUTS
     steps = build["steps"]
     _action(steps[0], "actions/checkout")
-    _plain(steps[1:2], ["Validate tag source on origin/main"])
-    _action(steps[2], "actions/setup-python", **{"python-version": "3.12"})
+    assert steps[1] == refusing_step("dist SHA256SUMS")
+    _plain(steps[2:3], ["Validate tag source on origin/main"])
+    _action(steps[3], "actions/setup-python", **{"python-version": "3.12"})
     _plain(
-        steps[3:12],
+        steps[4:13],
         [
             "Install build tools",
             "Compute reproducible build timestamp",
@@ -120,9 +123,9 @@ def check_release(workflow: dict) -> None:
             "Verify byte-reproducibility across a different umask",
         ],
     )
-    install, scan, sums, files, checksums = steps[12:]
+    install, scan, sums, files, checksums = steps[13:]
     assert install == INSTALL
-    assert _without_terms(scan) == SCAN
+    assert scan == SCAN
     assert sums == {
         "name": SUMS,
         "id": "sums",
@@ -138,7 +141,8 @@ def check_release(workflow: dict) -> None:
     assert set(gate) == {"name", "runs-on", "needs", "if", "permissions", "steps"}
     assert gate["needs"] == "build" and gate["runs-on"] == "ubuntu-latest"
     assert gate["if"] == jobs["publish"]["if"]
-    checkout, python, files, checksums, compare, guides, _ = gate["steps"]
+    checkout, refuse, python, files, checksums, compare, guides, _ = gate["steps"]
+    assert refuse == refusing_step("artifact-docs-manifest.json")
     _action(checkout, "actions/checkout")
     _action(python, "actions/setup-python", **{"python-version": "3.12"})
     _action(files, "actions/download-artifact", name="dist", path="dist/")
@@ -179,8 +183,9 @@ def check_rehearsal(workflow: dict) -> None:
     build = workflow["jobs"]["build-artifacts"]
     assert set(build) == {"name", "needs", "runs-on", "outputs", "steps"}
     assert build["outputs"] == OUTPUTS
+    assert build["steps"][1] == refusing_step("dist artifact-docs-manifest.json")
     first = build["steps"].index(_named(build, "Install gitleaks"))
-    assert [_without_terms(step) for step in build["steps"][first : first + 3]] == [
+    assert build["steps"][first : first + 3] == [
         INSTALL,
         SCAN,
         {
@@ -234,6 +239,9 @@ STEP_WAYS = {
     "other shell": _set(shell="bash {0}"),
     "other folder": _set(**{"working-directory": "docs"}),
     "other environment": _set(env={"PATH": "/tmp", "SUMS": "x"}),
+    "one more variable": lambda steps, index: steps[index].update(
+        env={**steps[index].get("env", {}), "PYTHONPATH": "/tmp"}
+    ),
     "after the use": lambda steps, index: steps.append(steps.pop(index)),
     "a command before": _insert(0, {"name": "x", "run": "true"}),
     "an action before": _insert(0, {"uses": f"a/b@{'0' * 40}"}),
@@ -252,7 +260,10 @@ JOB_WAYS = {
 CHECKED = [("build", "Install gitleaks"), ("build", SCAN_NAME), ("build", SUMS)]
 CHECKED += [(job, COMPARE_NAME) for job in ("docs-gate", "publish", "release")]
 OTHER_WAYS = [
-    ("build", SCAN_NAME, _replace("python scripts/release_gate/check_release_leaks.py", ": ")),
+    ("build", SCAN_NAME, _replace("python -S scripts/release_gate/check_release_leaks.py", ": ")),
+    ("build", SCAN_NAME, lambda steps, index: steps[index].pop("env")),
+    ("build", SCAN_NAME, _set(env={"PRIVATE_TERMS": ""})),
+    ("build", SCAN_NAME, _replace(" --require-private-list", "")),
     ("build", SCAN_NAME, _replace("--profile release", "--profile release --recommended")),
     ("build", "Verify package", _append('\necho /tmp >> "$GITHUB_PATH"')),
     ("build", "Verify package", _append('\necho "PYTHONPATH=/tmp" >> "$GITHUB_ENV"')),

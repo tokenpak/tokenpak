@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/smoketest_integrate_apply.sh — GTM-02: verify `tokenpak integrate --apply`
+# scripts/smoketest_integrate_apply.sh — verify `tokenpak integrate --apply`
 # on per-client fresh fake configs (tmpdir isolation, never touches real $HOME).
 #
 # Usage:

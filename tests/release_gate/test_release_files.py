@@ -26,7 +26,8 @@ ALLOWED = [f"{name}@{place}" for name, place in (("hello", "tokenpak.ai"), ("you
 ALLOWED += ["git" + "@github.com:tokenpak/tokenpak.git"]
 # Stands in for gitleaks: it writes a finding for each file with the marker.
 STAND_IN = """
-import json, pathlib, sys
+import json, os, pathlib, sys
+assert "PRIVATE_TERMS" not in os.environ
 value = lambda name: sys.argv[sys.argv.index(name) + 1]
 assert "detect" in sys.argv and "--redact" in sys.argv and pathlib.Path(value("--config")).is_file()
 found = [
@@ -166,6 +167,24 @@ def test_a_name_cannot_write_a_command_for_the_workflow(tmp_path, capsys) -> Non
     dist = _dist(tmp_path, source={f"{SOURCE}/a\n::set-output name=x::y": b"x\n"})
     assert _run(tmp_path, dist) == 1
     assert "\n::set-output" not in capsys.readouterr().out
+
+
+def test_a_private_term_in_a_file_name_is_hidden(tmp_path, monkeypatch, capsys) -> None:
+    # The name of the rule comes from .gitleaks.toml, which a change can edit.
+    monkeypatch.setenv("PRIVATE_TERMS", "host: zorbnode\nhost: marker\n")
+    files = {"tokenpak/_internal/zorbnode.md": b"x\n", "tokenpak/zorbnode.py": MARKER.encode()}
+    assert _run(tmp_path, _dist(tmp_path, wheel=files)) == 1
+    output = capsys.readouterr().out
+    assert "tokenpak/_internal/********.md: refused file name" in output
+    assert "tokenpak/********.py:1: key: ******" in output
+    assert "zorbnode" not in output
+
+
+def test_a_wrong_private_list_stops_the_release(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("PRIVATE_TERMS", "zorbnode\n")
+    assert _run(tmp_path, _dist(tmp_path)) == 2
+    output = capsys.readouterr().out
+    assert "The release files were not checked." in output and "zorbnode" not in output
 
 
 def _no_wheel(dist: Path) -> None:

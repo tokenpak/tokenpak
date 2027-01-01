@@ -10,6 +10,8 @@ body:
         This template is for **experience feedback** during the OSS beta — not specific bugs or feature proposals.
         Tell us what your first day with TokenPak was like.
 
+        **This issue is public.** Remove API keys, email addresses, user and computer names, and text from your prompts or files before you paste output.
+
         - For a reproducible bug, use the **Bug Report** template instead.
         - For a concrete feature proposal, use the **Feature Request** template instead.
         - For open-ended questions, use [GitHub Discussions](https://github.com/tokenpak/tokenpak/discussions).

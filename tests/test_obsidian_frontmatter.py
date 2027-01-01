@@ -12,7 +12,7 @@ def _connector() -> ObsidianConnector:
 def test_duplicate_keys_detected_in_lenient_mode():
     connector = _connector()
     content = """---
-assigned_to: sue
+assigned_to: bob
 assigned_to: alice
 priority: p1
 ---
@@ -30,7 +30,7 @@ Body
 def test_strict_mode_rejects_duplicate_keys():
     connector = _connector()
     content = """---
-assigned_to: sue
+assigned_to: bob
 assigned_to: alice
 ---
 Body
@@ -85,13 +85,13 @@ Body
 def test_multi_assignee_normalizes_to_list():
     connector = _connector()
     content = """---
-assigned_to: sue, alice, trix
+assigned_to: bob, alice, dave
 ---
 Body
 """
 
     data = connector.extract_frontmatter(content)
-    assert data["assigned_to"] == ["sue", "alice", "trix"]
+    assert data["assigned_to"] == ["bob", "alice", "dave"]
 
 
 def test_clean_frontmatter_backward_compatible():

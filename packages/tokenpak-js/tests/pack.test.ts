@@ -88,7 +88,7 @@ describe('TokenPak', () => {
   });
 
   test('round-trips JSON', () => {
-    const pack = new TokenPak({ budget: 4000, metadata: { task: 'test', source: 'agent:cali' } });
+    const pack = new TokenPak({ budget: 4000, metadata: { task: 'test', source: 'agent:carol' } });
     pack.add(new Block({ type: 'instructions', id: 's1', content: 'hello', priority: 'high' }));
     const wire = pack.toWire();
     const pack2 = TokenPak.fromWire(wire);

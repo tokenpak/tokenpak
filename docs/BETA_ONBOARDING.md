@@ -451,9 +451,9 @@ are read; what happens next depends on severity and what else is in flight.
 ### What to include
 
 1. `tokenpak --version` output.
-2. Your platform (`uname -a` on Linux/macOS).
-3. The exact command you ran + the full output.
-4. `tokenpak home path` output (so we know which home is active).
+2. Your platform (`uname -srm` on Linux/macOS).
+3. The exact command you ran + the full output, without keys, names and private text.
+4. `tokenpak home path` output (so we know which home is active), without your user name.
 5. `tokenpak doctor --conformance --json` output (if relevant).
 
 Piped or redirected output is plain text automatically, so pasting a redirected log will not

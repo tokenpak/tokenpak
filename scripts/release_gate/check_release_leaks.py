@@ -18,10 +18,15 @@ every release tag build, *before* the distribution is built and published.
 Scope of the pattern register
 ------------------------------
 This gate intentionally mirrors the delta gate's register and allowlists
-exactly (agent identities, private home paths, internal task-ID prefixes,
-internal standard-number references, and the ``openclaw`` / ``fleet``
-path-scoped public-surface allowlists). That is the proven, soaked set and it
-directly covers the internal-development-reference class of leak.
+exactly (home paths, ticket references, internal standard-number references,
+and the ``openclaw`` / ``fleet`` path-scoped public-surface allowlists). That
+is the proven, soaked set and it directly covers the
+internal-development-reference class of leak.
+
+Agent, machine and personal names and the prefixes of private ticket numbers
+are not in this file. They come from the private term list, see
+``private_terms.py``. Without that list the result says that it is not
+complete. With ``--require-private-list``, as in a release, it then fails.
 
 It does NOT (yet) implement the broader personal-identifier or credential-shape
 categories of the public-safe-defaults policy; extending the register to those
@@ -75,36 +80,22 @@ FLEET = r"\bfleet\b"
 OPENCLAW = r"\bopenclaw\b"
 CLAUDE_PROJECTS = r"\.claude/projects"
 SECTION = r"§[0-9]"
+HOME_DIR = r"/hom[e]/[a-z][a-z0-9_-]*/"
+NEUTRAL_HOMES = r"/hom[e]/(user|runner)/"
 
 PATTERNS: list[str] = [
-    r"\bSue\b",
-    r"\bCali\b",
-    r"\bTrix\b",
-    r"\bSuki\b",
-    r"\bAya\b",
-    r"\bDee\b",
-    r"\bReiPo\b",
     OPENCLAW,
     FLEET,
-    r"TSR-[0-9]",
-    r"TPS-[0-9]",
-    r"CCI-[0-9]",
-    r"MTC-[0-9]",
-    r"OAS-[0-9]",
-    r"TIP7-[0-9]",
-    r"TRIX-MTC",
-    r"WS-[0-9]",
-    r"CCG-[0-9]",
-    r"CCP-[0-9]",
-    r"VDS-[0-9]",
-    r"FIN-[0-9]",
-    r"TSG-[0-9]",
+    r"TIP[0-9]-[0-9]",
     r"TIP-[0-9][0-9]",
+    # A reference to a ticket of any tracker. The prefixes of the private
+    # tracker, names and hosts are in the private term list and the hashed
+    # register (private_terms.py, see scan_files), never in a pattern here.
+    r"([Tt]racked in|[Tt]icket|[Tt]ask|[Pp]acket|[Ii]nitiative) [A-Z]{2,8}[0-9]?-[0-9]",
     CLAUDE_PROJECTS,
-    # Private home directories of the internal agent accounts. Personal
-    # names and host handles are matched through the hashed register in
-    # private_terms.py (see scan_files), never by literal pattern.
-    r"/home/(sue|trix|cali|dee|aya|reipo|suki)/",
+    # A home directory with a user name. The neutral examples in
+    # NEUTRAL_HOMES are masked.
+    HOME_DIR,
     r"[~]/vault/[0-9][0-9]_",
     # Internal standard / section / artifact citations. Widened 2026-06-28
     # (leak-gate Std/§ scanner extension) from the old range-limited
@@ -118,7 +109,7 @@ PATTERNS: list[str] = [
     r"\bStd [0-9]{2}\b",
     SECTION,
     r"Standards[ ]Delta",
-    r"Suki: auto-commit",
+    r"[A-Z][a-z]+: auto-commit",
 ]
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -418,6 +409,8 @@ def mask_content(pattern: str, path: str, text: str) -> str:
         return _mask_openclaw_functional(text)
     if pattern == CLAUDE_PROJECTS:
         return re.sub(r"~/\.claude/projects", "~/__FUNC_CLAUDE_TRANSCRIPT_DIR__", text)
+    if pattern == HOME_DIR:
+        return re.sub(NEUTRAL_HOMES, "__EXAMPLE_HOME__/", text)
     return text
 
 
@@ -517,7 +510,7 @@ def _looks_binary(abspath: str, rel: str) -> bool:
     except (UnicodeDecodeError, OSError):
         readable = False
     if not readable:
-        print(f"::warning file={rel}::Not scanned: this file cannot be read as text.")
+        _load_private_terms().report_not_scanned(rel)
     return not readable
 
 
@@ -597,7 +590,6 @@ class Finding:
     path: str
     line: int
     pattern: str
-    text: str
 
 
 def _load_private_terms():
@@ -617,6 +609,7 @@ def _load_private_terms():
 
 def scan_files(files: list[ScanFile]) -> list[Finding]:
     register = _load_private_terms()
+    private = register.load_private_list()
     compiled = [(p, re.compile(p)) for p in PATTERNS]
     findings: list[Finding] = []
     for sf in files:
@@ -624,17 +617,15 @@ def scan_files(files: list[ScanFile]) -> list[Finding]:
             with open(sf.abspath, encoding="utf-8") as fh:
                 content = fh.read()
         except UnicodeDecodeError:
-            print(f"::warning file={sf.relpath}::Not scanned: this file cannot be read as text.")
+            register.report_not_scanned(sf.relpath)
             continue
-        orig_lines = content.split("\n")
-        for idx, line in enumerate(orig_lines):
-            for hit in register.find_private_terms(line):
+        for idx, line in enumerate(content.split("\n")):
+            for hit in register.find_private_terms(line, private=private):
                 findings.append(
                     Finding(
                         path=sf.relpath,
                         line=idx + 1,
-                        pattern=f"private-{hit.kind} (hashed register)",
-                        text="<redacted>",
+                        pattern=f"private-{hit.kind}",
                     )
                 )
         for pat, rx in compiled:
@@ -646,7 +637,6 @@ def scan_files(files: list[ScanFile]) -> list[Finding]:
                             path=sf.relpath,
                             line=idx + 1,
                             pattern=pat,
-                            text=orig_lines[idx] if idx < len(orig_lines) else "",
                         )
                     )
     return findings
@@ -665,6 +655,11 @@ def main(argv: list[str] | None = None) -> int:
         metavar="DIR",
         help="directory tree to scan (repo-relative paths computed from DIR)",
     )
+    ap.add_argument(
+        "--require-private-list",
+        action="store_true",
+        help="fail when the private term list is not available",
+    )
     args = ap.parse_args(argv)
 
     with tempfile.TemporaryDirectory() as workdir:
@@ -675,21 +670,18 @@ def main(argv: list[str] | None = None) -> int:
             files = collect_tree(args.tree)
             source_desc = f"tree {args.tree}"
 
+        register = _load_private_terms()
+        private = register.load_private_list()
+        complete = register.report_status(private)
         findings = scan_files(files)
 
     if findings:
         # GitHub-annotation lines + human summary.
-        seen = set()
-        for f in findings:
-            key = (f.path, f.line, f.pattern)
-            if key in seen:
-                continue
-            seen.add(key)
-            print(
-                f"::error file={f.path},line={f.line}::"
-                f"Forbidden pattern '{f.pattern}' in shipped file."
-            )
-            print(f"  {f.path}:{f.line}: {f.text.strip()}")
+        seen = {
+            (f.path, f.line, f"Forbidden pattern '{f.pattern}' in shipped file."): None
+            for f in findings
+        }
+        register.show_findings(seen, private)
         print()
         print(
             f"FAIL: {len(seen)} forbidden-pattern match(es) in {source_desc}.\n"
@@ -698,8 +690,12 @@ def main(argv: list[str] | None = None) -> int:
             "allowlist entry (and keep it in sync with the delta gate)."
         )
         return 1
+    if args.require_private_list and not complete:
+        print("::error::This check needs the private term list. Set the secret PRIVATE_TERMS.")
+        return 1
 
-    print(f"OK: scanned {len(files)} shipped file(s) in {source_desc}; no leaks found.")
+    result = "OK" if complete else "OK for the generic patterns only"
+    print(f"{result}: scanned {len(files)} shipped file(s) in {source_desc}; no leaks found.")
     return 0
 
 

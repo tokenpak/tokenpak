@@ -62,7 +62,7 @@ def test_each_event_uses_its_own_sha_pair_and_fails_closed():
     diff_line = next(line for line in script.splitlines() if "git diff" in line)
     assert "|| true" not in diff_line
     assert "> all-changed-files.txt" in diff_line
-    assert script.index("git diff") < script.index("grep -vE")
+    assert script.index("git diff") < script.index("grep -zavE")
 
     # SHA selection has no ref-based fallback that could turn a missing event
     # payload into an apparently successful scan of the wrong comparison.

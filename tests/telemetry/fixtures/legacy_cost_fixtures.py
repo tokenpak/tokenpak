@@ -1,5 +1,5 @@
 """
-Synthetic legacy telemetry fixture builder for FORENSIC-70-137-184.
+Synthetic legacy telemetry fixture builder.
 
 Constructs deterministic in-memory SQLite DBs covering the six scenarios
 the forensic cost.py repair must be tested against.  No wall-clock or

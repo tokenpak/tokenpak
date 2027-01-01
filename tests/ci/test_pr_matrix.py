@@ -16,6 +16,7 @@ import yaml
 from scripts.ci import classify_changes as classifier
 from scripts.ci import verify_selected_jobs as verifier
 from tests.ci._bash import workflow_bash
+from tests.ci._steps import NO_OUTPUTS
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/risk-selected-ci.yml"
@@ -245,7 +246,7 @@ def test_single_instrumented_matrix_supplies_pr_evidence():
         assert re.fullmatch(r"actions/upload-artifact@[a-f0-9]{40}", step["uses"])
     assert [(s["if"], s["with"]) for s in reports[2:]] == [
         (
-            "always()",
+            f"always() && {NO_OUTPUTS}",
             {
                 "name": "test-results-py${{ matrix.python-version }}",
                 "path": "reports/test-results-py${{ matrix.python-version }}.xml",
@@ -253,7 +254,7 @@ def test_single_instrumented_matrix_supplies_pr_evidence():
             },
         ),
         (
-            "always() && matrix.python-version == '3.11'",
+            f"always() && matrix.python-version == '3.11' && {NO_OUTPUTS}",
             {
                 "name": "test-results-phase2-py${{ matrix.python-version }}",
                 "path": "reports/test-results-phase2-py${{ matrix.python-version }}.xml",
@@ -318,7 +319,7 @@ def test_slim_matrix_matches_the_actual_release_environment():
                 },
             },
             {
-                "uses": steps[1]["uses"],
+                "uses": steps[2]["uses"],
                 "with": {"python-version": "${{ matrix.python-version }}", "cache": "pip"},
             },
             {

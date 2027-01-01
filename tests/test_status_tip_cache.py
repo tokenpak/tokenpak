@@ -1,7 +1,7 @@
 """Tests for TIP cache attribution in `tokenpak status`.
 
-Regression: TCM-09 requires platform cache, TokenPak compression,
-TokenPak managed-cache, and companion enrichment to render as distinct
+Regression: platform cache, TokenPak compression,
+TokenPak managed-cache, and companion enrichment must render as distinct
 status lanes without hardcoding provider/model/platform names.
 """
 
@@ -82,7 +82,7 @@ def _isolate_tokenpak_home(monkeypatch, home: Path) -> None:
 
 
 def test_tip_cache_json_has_four_distinct_lanes(tmp_path, monkeypatch):
-    """`--json` exposes the TCM-09 attribution lanes with independent values."""
+    """`--json` exposes the attribution lanes with independent values."""
     db = tmp_path / "monitor.db"
     _create_monitor_db(db)
     _isolate_tokenpak_home(monkeypatch, tmp_path)
@@ -143,7 +143,7 @@ def test_tip_cache_compact_output_renders_four_lanes(tmp_path, monkeypatch):
 
 
 def test_tip_cache_prefers_rollup_daily_when_available(tmp_path, monkeypatch):
-    """FTA-06-style rollup_daily is used when it exposes TIP lane columns."""
+    """A rollup_daily table is used when it exposes TIP lane columns."""
     db = tmp_path / "monitor.db"
     conn = sqlite3.connect(db)
     try:

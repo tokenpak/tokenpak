@@ -45,7 +45,7 @@ def test_documented_vault_index_default_is_allowed(vault_pattern, text):
     [
         "see ~/vault/",
         "see ~/vault",
-        "spec lives at ~/vault/01_PROJECTS/x.md",
+        "spec lives at ~/vault/01_NOTES/x.md",
         "path: /home/someone/vault/notes.md",
         "path: /Users/someone/vault/notes.md",
         "path: ~/vault/.tokenpak-extra",

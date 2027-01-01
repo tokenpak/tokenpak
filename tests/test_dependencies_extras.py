@@ -5,10 +5,8 @@ dependencies for core functionality") on the packaging metadata. If a heavy
 package ever creeps back into ``[project.dependencies]`` — or a named extra
 disappears — these tests fail loudly so a reviewer sees it before publish.
 
-Pairs with proposal
-``02_COMMAND_CENTER/proposals/2026-05-01-tokenpak-install-footprint-extras-split.md``
-which moved torch/scipy/pandas/litellm/llmlingua/tree-sitter/sentence-transformers
-out of the slim core and into named optional extras.
+The slim core has no torch/scipy/pandas/litellm/llmlingua/tree-sitter/sentence-transformers:
+they are in named optional extras.
 """
 
 from __future__ import annotations

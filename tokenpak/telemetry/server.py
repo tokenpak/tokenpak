@@ -100,7 +100,7 @@ _MAX_REBUILD_DAYS = 3660  # Ten years. Each day is several queries.
 def parse_filter(filter_str: Optional[str]) -> dict[str, str]:
     """Parse a filter DSL string into a dict of field:value pairs.
 
-    Format: ``"provider:anthropic,model:opus,agent:sue"``
+    Format: ``"provider:anthropic,model:opus,agent:bob"``
 
     Parameters
     ----------

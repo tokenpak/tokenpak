@@ -8,6 +8,8 @@ body:
     attributes:
       value: |
         Thanks for taking the time to report a bug! Please fill in as much detail as possible.
+
+        **This issue is public.** Before you paste output, a log, a config file or a screenshot, remove API keys and tokens, email addresses, user and computer names (also in the names of folders), private addresses, and text from your prompts or files.
   - type: textarea
     id: description
     attributes:
@@ -39,7 +41,7 @@ body:
     id: actual
     attributes:
       label: Actual Behavior
-      description: What actually happened. Include full error output if available.
+      description: What actually happened. Include the full error output if available. Remove keys, email addresses, user and computer names, and private text first.
     validations:
       required: true
   - type: input
@@ -74,10 +76,10 @@ body:
     id: logs
     attributes:
       label: Logs / Output
-      description: Paste relevant logs or terminal output.
+      description: Paste relevant logs or terminal output. Remove keys, email addresses, user and computer names, and private text first.
       render: shell
   - type: textarea
     id: context
     attributes:
       label: Additional Context
-      description: Any other context, screenshots, or config snippets that might help.
+      description: Any other context, screenshots, or config snippets that might help. Remove keys, email addresses, user and computer names, and private text first.
