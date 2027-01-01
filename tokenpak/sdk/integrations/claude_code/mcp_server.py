@@ -299,19 +299,18 @@ def _handle_search_corpus(params: Dict[str, Any]) -> Dict[str, Any]:
     if not query:
         return {"status": "error", "error": "query is required and must be non-empty"}
 
-    from tokenpak.vault.retrieval.vault_index import VaultIndex  # lazy
+    from tokenpak.vault.retrieval.vault_index import _folder_index  # lazy
 
     tokenpak_dir = os.path.join(vault_root, ".tokenpak")
-    index = VaultIndex(tokenpak_dir)
 
     # LOCK_SH: allow concurrent readers; blocks exclusive index rebuilders
     with _shared_index_lock(tokenpak_dir):
-        index.maybe_reload()
+        index, hint = _folder_index(vault_root)
 
         if not index.available:
             return {
                 "status": "no-index",
-                "hint": f"No .tokenpak index found at {tokenpak_dir}. Run 'tokenpak index' first.",
+                "hint": hint,
                 "query": query,
                 "results": [],
             }
@@ -386,20 +385,19 @@ def _handle_summarize_related_issues(params: Dict[str, Any]) -> Dict[str, Any]:
     if not query:
         return {"status": "error", "error": "query is required and must be non-empty"}
 
-    from tokenpak.vault.retrieval.vault_index import VaultIndex  # lazy
+    from tokenpak.vault.retrieval.vault_index import _folder_index  # lazy
     from tokenpak.vault.search import extract_must_hit_terms  # lazy
 
     tokenpak_dir = os.path.join(vault_root, ".tokenpak")
-    index = VaultIndex(tokenpak_dir)
 
     # LOCK_SH: allow concurrent readers; blocks exclusive index rebuilders
     with _shared_index_lock(tokenpak_dir):
-        index.maybe_reload()
+        index, hint = _folder_index(vault_root)
 
         if not index.available:
             return {
                 "status": "no-index",
-                "hint": f"No .tokenpak index found at {tokenpak_dir}. Run 'tokenpak index' first.",
+                "hint": hint,
                 "query": query,
                 "related": [],
             }

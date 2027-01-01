@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tokenpak.core.registry import Block, BlockRegistry
 from tokenpak.sdk.integrations.claude_code.mcp_server import (
     HANDLERS,
     TOOLS,
@@ -25,6 +26,7 @@ from tokenpak.sdk.integrations.claude_code.mcp_server import (
     _resolve_vault_root,
     _shared_index_lock,
 )
+from tokenpak.vault.walker import MAX_FILE_SIZE
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -172,8 +174,8 @@ class TestSharedIndexLock:
         assert calls[0][0].closed
 
 
-def _serve(tmp_path, lines, **extra):
-    """Send *lines* (bytes) to a real server process and return its replies."""
+def _env(tmp_path, **extra):
+    """An empty home for a process of its own."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("TOKENPAK_", "CLAUDE_"))}
     env.pop("PYTHONUTF8", None)
     env.update(
@@ -184,10 +186,18 @@ def _serve(tmp_path, lines, **extra):
         TOKENPAK_COMPANION_JOURNAL_DIR=str(tmp_path / "journal"),
         **extra,
     )
+    return env
+
+
+SERVER = ["-m", "tokenpak.sdk.integrations.claude_code.mcp_server"]
+
+
+def _serve(tmp_path, lines, *, args=SERVER, **extra):
+    """Send *lines* (bytes) to a real server process and return its replies."""
     done = subprocess.run(
-        [sys.executable, "-m", "tokenpak.sdk.integrations.claude_code.mcp_server"],
+        [sys.executable, *args],
         input=b"".join(line + b"\n" for line in lines),
-        env=env,
+        env=_env(tmp_path, **extra),
         cwd=tmp_path,
         capture_output=True,
         timeout=60,
@@ -249,6 +259,267 @@ def test_stdio_server_searches_the_vault(tmp_path):
     result = json.loads(found["result"]["content"][0]["text"])
     assert result["status"] == "ok"
     assert result["results"][0]["source_path"] == "one.md"
+
+
+def _ask(tmp_path, folder, query="PaymentGateway"):
+    """Search *folder* with a real server process."""
+    call = {"name": "search_corpus", "arguments": {"query": query}}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call}
+    (reply,) = _serve(tmp_path, [json.dumps(request).encode()], TOKENPAK_VAULT_ROOT=str(folder))
+    return json.loads(reply["result"]["content"][0]["text"])
+
+
+def _index(tmp_path, *folders):
+    """Run `tokenpak index` for each folder as a user does."""
+    for folder in folders:
+        done = subprocess.run(
+            [sys.executable, "-m", "tokenpak", "index", str(folder)],
+            env=_env(tmp_path, PYTHONIOENCODING="utf-8"),
+            cwd=tmp_path,
+            capture_output=True,
+            timeout=60,
+        )
+        assert done.returncode == 0, done.stderr
+
+
+def _notes(folder, **texts):
+    folder.mkdir(parents=True)
+    for name, text in texts.items():
+        (folder / f"{name}.md").write_text(text, encoding="utf-8")
+    return folder
+
+
+def _link(path, target):
+    try:
+        path.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"No right to make a link: {exc!r}")
+
+
+@pytest.fixture
+def found(monkeypatch, tmp_path):
+    """The names of the files that a search of a folder gives, in this process."""
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+
+    def search(folder, query="PaymentGateway"):
+        monkeypatch.setenv("TOKENPAK_VAULT_ROOT", str(folder))
+        result = _handle_search_corpus({"query": query, "top_k": 50})
+        return sorted(hit["source_path"] for hit in result["results"])
+
+    return search
+
+
+REFUNDS = "Decision: PaymentGateway keeps refund receipts for seven days."
+
+
+@pytest.mark.timeout(180)  # Several processes on a busy computer
+def test_search_finds_what_tokenpak_index_stored(tmp_path):
+    """The hint of the server names a command. After that command the search works."""
+    notes = _notes(tmp_path / "my notes", refunds=REFUNDS, sprint="Plan of the sprint")
+    before = _ask(tmp_path, notes)
+    assert before["status"] == "no-index"
+    _index(tmp_path, notes)
+    after = _ask(tmp_path, notes)
+    assert after["status"] == "ok", after
+    assert [(hit["source_path"], hit["snippet"]) for hit in after["results"]] == [
+        ("refunds.md", REFUNDS)
+    ]
+    assert f'tokenpak index "{notes}"' in before["hint"]
+
+
+@pytest.mark.timeout(180)
+def test_each_tool_reads_the_index_of_tokenpak_index(monkeypatch, tmp_path):
+    notes = _notes(tmp_path / "notes", refunds=REFUNDS, sprint="Plan of the sprint")
+    _index(tmp_path, notes)
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("TOKENPAK_VAULT_ROOT", str(notes))
+    question = {"query": "PaymentGateway", "diff": "+ PaymentGateway.keep()"}
+    for tool, hits in {
+        "search_corpus": "results",
+        "summarize_related_issues": "related",
+        "build_context_pack": "corpus_hits",
+        "prepare_review_packet": "corpus_hits",
+    }.items():
+        assert [hit["source_path"] for hit in HANDLERS[tool](question)[hits]] == ["refunds.md"]
+
+
+@pytest.mark.timeout(180)
+def test_a_link_that_leaves_the_folder_is_not_searched(tmp_path, found):
+    """The index of the parent folder takes the link, because it does not leave the parent."""
+    notes = _notes(tmp_path / "work/notes", own=REFUNDS)
+    _notes(tmp_path / "work/private", plan=REFUNDS)
+    _link(notes / "plan.md", tmp_path / "work/private/plan.md")
+    _index(tmp_path, tmp_path / "work")
+    assert os.path.join("notes", "plan.md") in found(tmp_path / "work")
+    assert found(notes) == ["own.md"]
+
+
+@pytest.mark.timeout(180)
+def test_a_file_that_became_a_link_is_not_searched(tmp_path, found):
+    notes = _notes(tmp_path / "notes", own=REFUNDS, plan=REFUNDS)
+    private = _notes(tmp_path / "private", plan=REFUNDS)
+    _index(tmp_path, notes)
+    assert found(notes) == ["own.md", "plan.md"]
+    (notes / "plan.md").unlink()
+    _link(notes / "plan.md", private / "plan.md")
+    assert found(notes) == ["own.md"]
+
+
+@pytest.mark.timeout(180)
+def test_an_ignored_folder_with_its_own_index_is_not_searched(tmp_path, found):
+    project = _notes(tmp_path / "project", own=REFUNDS)
+    private = _notes(project / "private", plan=REFUNDS)
+    (project / ".gitignore").write_text("private/\n", encoding="utf-8")
+    _index(tmp_path, project, private)
+    assert found(private) == ["plan.md"]
+    assert found(project) == ["own.md"]
+
+
+@pytest.mark.timeout(180)
+def test_a_deleted_file_is_not_searched(tmp_path, found):
+    notes = _notes(tmp_path / "notes", own=REFUNDS, plan=REFUNDS)
+    _index(tmp_path, notes)
+    (notes / "plan.md").unlink()
+    assert found(notes) == ["own.md"]
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("size", [0, MAX_FILE_SIZE + 1], ids=["empty", "too_large"])
+def test_a_file_that_the_index_skips_now_is_not_searched(tmp_path, found, size):
+    """`tokenpak index` skips a file of this size, and its old text stays in the registry."""
+    notes = _notes(tmp_path / "notes", own=REFUNDS, plan=REFUNDS)
+    _index(tmp_path, notes)
+    os.truncate(notes / "plan.md", size)
+    assert found(notes) == ["own.md"]
+    _index(tmp_path, notes)
+    assert found(notes) == ["own.md"]
+    os.truncate(notes / "plan.md", MAX_FILE_SIZE)
+    assert found(notes) == ["own.md", "plan.md"]
+
+
+def _store(tmp_path, *paths):
+    """Put files into the registry, also those that `tokenpak index` of today leaves out."""
+    (tmp_path / "home").mkdir(exist_ok=True)
+    with BlockRegistry(str(tmp_path / "home" / "registry.db")) as registry:
+        for path in paths:
+            registry.add_block(Block(str(path), "0", 1, "text", 9, 9, REFUNDS))
+
+
+def test_search_has_only_files_of_its_folder(monkeypatch, tmp_path, found):
+    """The registry holds each folder that the user indexed. The server is for one of them."""
+    notes = _notes(tmp_path / "notes", refunds=REFUNDS)
+    _notes(notes / "old", refunds=REFUNDS)
+    _notes(notes / ".hidden", refunds=REFUNDS)
+    _notes(tmp_path / "notes-private", refunds=REFUNDS)
+    for name in (".env", "credentials.json"):  # From an older version
+        (notes / name).write_text(REFUNDS, encoding="utf-8")
+    files = [path for path in tmp_path.rglob("*") if path.is_file()]
+    monkeypatch.chdir(tmp_path)
+    _store(tmp_path, *files, os.path.join("notes", "refunds.md"))  # Relative to an unknown folder
+    assert found(notes) == [os.path.join("old", "refunds.md"), "refunds.md"]
+
+
+def test_a_name_that_is_not_utf8_does_not_break_the_reply(tmp_path, found):
+    notes = _notes(tmp_path / "notes")
+    path = notes / "refunds\udcff.md"
+    try:
+        path.write_text(REFUNDS, encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        pytest.skip(f"The file system refuses this name: {exc!r}")
+    _store(tmp_path, path)
+    assert found(notes) == [r"refunds\udcff.md"]
+
+
+def test_the_memory_limit_ends_the_search(monkeypatch, tmp_path, found, capsys):
+    notes = _notes(tmp_path / "notes", a=REFUNDS, b=REFUNDS, c=REFUNDS)
+    _store(tmp_path, *notes.iterdir())
+    limit = "tokenpak.vault.retrieval.vault_index.VAULT_CACHE_MAX_BYTES"
+    monkeypatch.setattr(limit, 2 * len(REFUNDS))
+    assert found(notes) == ["a.md", "b.md"]
+    assert "no search in c.md" in capsys.readouterr().out
+    monkeypatch.setattr(limit, 3 * len(REFUNDS))
+    assert found(notes) == ["a.md", "b.md", "c.md"]
+
+
+def _index_json(folder, text):
+    (folder / ".tokenpak").mkdir()
+    (folder / ".tokenpak" / "index.json").write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("text", ['{"blocks": {}}', "", '{"blocks"', "unreadable"], ids=str.__len__)
+def test_an_index_file_without_files_stays_the_index(monkeypatch, tmp_path, text):
+    notes = _notes(tmp_path / "notes", refunds=REFUNDS)
+    _store(tmp_path, notes / "refunds.md")
+    _index_json(notes, text)
+    if text == "unreadable":
+        (notes / ".tokenpak" / "index.json").chmod(0)
+    monkeypatch.setenv("TOKENPAK_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("TOKENPAK_VAULT_ROOT", str(notes))
+    result = _handle_search_corpus({"query": "PaymentGateway"})
+    assert (result["status"], result["results"]) == ("no-index", [])
+    hint = f"No .tokenpak index found at {notes / '.tokenpak'}. Run 'tokenpak index' first."
+    assert result["hint"] == hint
+
+
+@pytest.mark.parametrize("registry", [False, True], ids=["index_json", "registry"])
+def test_search_finds_a_word_such_as_get(tmp_path, found, registry):
+    """The rule for an explicit search drops common words. HTTP methods are among them."""
+    words = "POST PUT PATCH DELETE HEAD TRACE OPTIONS CONNECT LINK MOVE COPY GET".split()
+    texts = {word.lower(): f"The {word} method of the service" for word in words}
+    notes = _notes(tmp_path / "notes", **texts)
+    if registry:
+        (tmp_path / "home").mkdir()
+        with BlockRegistry(str(tmp_path / "home" / "registry.db")) as store:
+            for name, text in texts.items():
+                store.add_block(Block(str(notes / f"{name}.md"), "0", 1, "text", 9, 9, text))
+    else:
+        blocks = {name: {"block_id": name, "source_path": f"{name}.md"} for name in texts}
+        _index_json(notes, json.dumps({"blocks": blocks}))
+        (notes / ".tokenpak" / "blocks").mkdir()
+        for name, text in texts.items():
+            (notes / ".tokenpak" / "blocks" / f"{name}.txt").write_text(text, encoding="utf-8")
+    assert found(notes, "GET") == ["get.md"]
+
+
+def test_a_damaged_registry_is_an_error_and_not_a_missing_index(tmp_path):
+    notes = _notes(tmp_path / "notes")
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home" / "registry.db").write_bytes(b"no database" * 200)
+    call = {"name": "search_corpus", "arguments": {"query": "PaymentGateway"}}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call}
+    line = json.dumps(request).encode()
+    replies = _serve(tmp_path, [line, line], TOKENPAK_VAULT_ROOT=str(notes))
+    assert ["not a database" in reply["error"]["message"] for reply in replies] == [True, True]
+
+
+# ---------------------------------------------------------------------------
+# Claude Code plugin
+# ---------------------------------------------------------------------------
+
+PLUGIN = Path(__file__).resolve().parents[2] / "tokenpak/sdk/integrations/claude_code/plugin"
+
+
+@pytest.mark.parametrize("name", [".mcp.json", "mcp.json"])
+def test_plugin_entry_starts_the_server(tmp_path, name):
+    (server,) = json.loads((PLUGIN / name).read_text(encoding="utf-8"))["mcpServers"].values()
+    (reply,) = _serve(
+        tmp_path, [b'{"jsonrpc": "2.0", "id": 1, "method": "initialize"}'], args=server["args"]
+    )
+    assert reply["result"]["serverInfo"]["name"] == "tokenpak-claude-code"
+    # Claude Code puts the option of the user here. It does not know ${pluginConfigs...}.
+    assert server["env"] == {"TOKENPAK_VAULT_ROOT": "${user_config.vault_root}"}
+
+
+def test_claude_code_accepts_the_plugin_files():
+    """Claude Code loads nothing of a plugin when one of these has another form."""
+    manifest = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert manifest["author"] == {"name": "tokenpak"}
+    options = manifest["userConfig"]
+    assert list(options) == ["tokenpak_proxy_url", "vault_root", "license_key"]
+    assert all(option["title"] for option in options.values())
+    # The hooks never ran. None may start with the repair of the form.
+    hooks = json.loads((PLUGIN / "hooks/hooks.json").read_text(encoding="utf-8"))
+    assert hooks == {"hooks": {}}
 
 
 # ---------------------------------------------------------------------------
