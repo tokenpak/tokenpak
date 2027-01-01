@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.ci._bash import workflow_bash
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/latest-dependencies.yml"
 RISK = ROOT / ".github/workflows/risk-selected-ci.yml"
@@ -171,15 +173,13 @@ def test_action_inputs_are_rejected(index):
 
 
 def test_summary_write_failure_is_not_masked(tmp_path):
+    bash = workflow_bash()
+    assert bash
     env = dict(os.environ, GITHUB_STEP_SUMMARY=str(tmp_path / "missing" / "summary"))
-    assert (
-        subprocess.run(["bash", "-e", "-c", SUMMARY], env=env, capture_output=True).returncode != 0
-    )
+    assert subprocess.run([bash, "-e", "-c", SUMMARY], env=env, capture_output=True).returncode != 0
     target = tmp_path / "summary"
     env["GITHUB_STEP_SUMMARY"] = str(target)
-    assert (
-        subprocess.run(["bash", "-e", "-c", SUMMARY], env=env, capture_output=True).returncode == 0
-    )
+    assert subprocess.run([bash, "-e", "-c", SUMMARY], env=env, capture_output=True).returncode == 0
     assert "newest dependency releases" in target.read_text()
 
 

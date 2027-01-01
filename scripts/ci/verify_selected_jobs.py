@@ -92,6 +92,8 @@ def _from_environment() -> tuple[dict[str, bool], dict[str, str]]:
 def main() -> int:
     try:
         selections, results = _from_environment()
+        if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and not selections["full_python"]:
+            raise ValueError("pull requests must select the full Python matrix")
         errors = verify_selected_jobs(
             classifier_ok=parse_bool(os.environ.get("CLASSIFIER_OK", ""), label="CLASSIFIER_OK"),
             full_conservative=parse_bool(

@@ -16,6 +16,7 @@ import yaml
 
 from scripts.ci.classify_changes import CATEGORY_NAMES
 from scripts.ci.verify_selected_jobs import JOB_NAMES
+from tests.ci._bash import workflow_bash
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "risk-selected-ci.yml"
@@ -99,7 +100,10 @@ def test_every_selectable_job_uses_a_job_level_condition() -> None:
     for name in JOB_NAMES:
         job = jobs[name]
         assert job["needs"] == "changes"
-        assert job["if"] == ("${{ always() && needs.changes.outputs.run_" + name + " == 'true' }}")
+        guard = "github.event_name == 'workflow_dispatch' && " if name == "full_python" else ""
+        assert job["if"] == (
+            "${{ always() && " + guard + "needs.changes.outputs.run_" + name + " == 'true' }}"
+        )
 
 
 def test_aggregator_depends_on_and_verifies_every_job() -> None:
@@ -110,6 +114,8 @@ def test_aggregator_depends_on_and_verifies_every_job() -> None:
         "trust_baseline",
         "frozen_root_dependencies",
         "frozen_optional_integrations",
+        "pr_python",
+        "push_python",
         *JOB_NAMES,
     }
 
@@ -117,7 +123,13 @@ def test_aggregator_depends_on_and_verifies_every_job() -> None:
     for name in JOB_NAMES:
         key = name.upper()
         assert env[f"SELECTED_{key}"] == f"${{{{ needs.changes.outputs.run_{name} }}}}"
-        assert env[f"RESULT_{key}"] == f"${{{{ needs.{name}.result }}}}"
+        expected = f"${{{{ needs.{name}.result }}}}"
+        if name == "full_python":
+            expected = (
+                "${{ github.event_name == 'pull_request' && needs.pr_python.result || "
+                "github.event_name == 'push' && needs.push_python.result || needs.full_python.result }}"
+            )
+        assert env[f"RESULT_{key}"] == expected
     assert job["steps"][-1]["run"] == "python3 scripts/ci/verify_selected_jobs.py"
 
 
@@ -220,6 +232,28 @@ BUILD_CHECK_MESSAGE = (
     "run `npm run build` in `sdk/` and commit `sdk/dist`."
 )
 CHANGES_HEADER = "Files that differ from a fresh build:"
+# Only the runtime packages, on the oldest Node that sdk/package.json names.
+SDK_SMOKE_RUN = """\
+node -e '
+  const assert = require("assert");
+  const sdk = require("./dist/index.js");
+  assert.equal(process.version, "v18.0.0");
+  assert(!require("fs").existsSync("node_modules/jest"));
+  const server = require("http").createServer((request, response) => {
+    response.setHeader("Connection", "close");
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ path: request.url }));
+  });
+  server.listen(0, "127.0.0.1", async () => {
+    const baseUrl = "http://127.0.0.1:" + server.address().port;
+    for (const Client of [sdk.TokenPakControlClient, sdk.TokenPakHttpClient]) {
+      assert.equal((await new Client({ baseUrl }).health()).path, "/health");
+    }
+    server.close();
+    console.log("Both clients answered on", process.version);
+  });
+'
+"""
 NOT_FILES_HEADER = "Committed entries in sdk/dist that are not plain files (mode 100644):"
 EMPTY_DIST = "(sdk/dist has no committed files)"
 BUILD_CHECK_RUN = r"""# The whole repository, so build output that tsconfig sends outside dist
@@ -278,6 +312,10 @@ def _assert_pr_audit_topology(workflow: dict) -> None:
     checkout, setup_node = (step.get("uses", "") for step in job["steps"][:2])
     assert re.fullmatch(r"actions/checkout@[0-9a-fA-F]{40}", checkout)
     assert re.fullmatch(r"actions/setup-node@[0-9a-fA-F]{40}", setup_node)
+    floor_node = next(
+        (s.get("uses", "") for s in job["steps"] if s.get("name") == "Use minimum Node"), ""
+    )
+    assert re.fullmatch(r"actions/setup-node@[0-9a-fA-F]{40}", floor_node)
     assert job == {
         "name": "JavaScript SDK frozen install and audit (${{ matrix.package-name }})",
         "needs": "changes",
@@ -326,6 +364,28 @@ def _assert_pr_audit_topology(workflow: dict) -> None:
             },
             {"name": "Run SDK tests", "run": "npm test -- --runInBand"},
             {"name": "Audit production and development dependencies", "run": AUDIT_COMMAND},
+            {
+                "name": "Use minimum Node",
+                "uses": floor_node,
+                "with": {"node-version": "18.0.0", "package-manager-cache": "false"},
+            },
+            {
+                "name": "Install SDK runtime dependencies on minimum Node",
+                "if": COMMITTED_BUILD_CONDITION,
+                "run": "npx --yes npm@9.9.4 ci --omit=dev --ignore-scripts --no-audit --no-fund",
+            },
+            {
+                "name": "Use the built SDK on minimum Node",
+                "if": COMMITTED_BUILD_CONDITION,
+                "timeout-minutes": "5",
+                "run": SDK_SMOKE_RUN,
+            },
+            {
+                "name": "Verify package tooling on minimum Node",
+                "if": "${{ matrix.package-directory == 'packages/tokenpak-js' }}",
+                "run": "npm ci --ignore-scripts --engine-strict --no-audit --no-fund\n"
+                "npm run build\nnpm test -- --runInBand\n",
+            },
         ],
     }, "javascript_sdk audit job context changed"
 
@@ -373,7 +433,7 @@ def test_javascript_audit_checkout(tmp_path: Path, pull_request: bool) -> None:
 
     git("init", "--initial-branch=main")
     git("config", "user.name", "Test")
-    git("config", "user.email", "test@example.invalid")
+    git("config", "user.email", "fixture")
     write_lockfiles("1.0.0")
     git("add", ".")
     git("commit", "-m", "Initial lockfiles")
@@ -486,7 +546,7 @@ def _override_target(workflow: dict, level: str) -> dict:
         "job-defaults": lambda: job["defaults"]["run"],
         "matrix": lambda: job["strategy"]["matrix"],
         "sdk-entry": lambda: job["strategy"]["matrix"]["include"][0],
-        "audit": lambda: steps[-1],
+        "audit": lambda: steps[_step_index(steps, "Audit production and development dependencies")],
         "checkout-inputs": lambda: steps[0]["with"],
         "setup-inputs": lambda: steps[1]["with"],
         "install": lambda: steps[_step_index(steps, "Frozen dependency install")],
@@ -671,7 +731,7 @@ def _build_check_repository(root: Path, committed: dict[str, str] = FRESH_BUILD)
     _write_files(root, {**SOURCES, **committed})
     _git(root, "init", "--initial-branch=main")
     _git(root, "config", "user.name", "Test")
-    _git(root, "config", "user.email", "test@example.invalid")
+    _git(root, "config", "user.email", "fixture")
     _git(root, "config", "core.autocrlf", "false")
     _git(root, "add", "--force", ".gitignore", "sdk", *{name.split("/")[0] for name in committed})
     _git(root, "commit", "-m", "Committed build")
@@ -682,7 +742,7 @@ def _run_step(package: Path, name: str, **kwargs: object) -> subprocess.Complete
     steps = _workflow()["jobs"]["javascript_sdk"]["steps"]
     # GitHub runs a step without a shell key as `bash -e {0}`.
     return subprocess.run(
-        ["bash", "-e", "-c", steps[_step_index(steps, name)]["run"]],
+        [workflow_bash() or "bash", "-e", "-c", steps[_step_index(steps, name)]["run"]],
         cwd=package,
         check=False,
         capture_output=True,
@@ -820,8 +880,18 @@ def test_clean_build_and_check_reject_stale_committed_build(
     package = _build_check_repository(tmp_path, committed)
     if link:
         _git(tmp_path, "mv", "sdk/dist", "sdk/dist-copy")
-        (package / "dist").symlink_to("dist-copy", target_is_directory=True)
-        _git(tmp_path, "add", "sdk/dist")
+        try:
+            (package / "dist").symlink_to("dist-copy", target_is_directory=True)
+        except OSError as error:
+            if getattr(error, "winerror", None) != 1314:
+                raise
+            # Reproduce a Git for Windows checkout with core.symlinks=false.
+            # The index still records the link and the working file holds its target.
+            (package / "dist").write_bytes(b"dist-copy")
+            blob = _git(tmp_path, "hash-object", "-w", "sdk/dist").strip()
+            _git(tmp_path, "update-index", "--add", "--cacheinfo", f"120000,{blob},sdk/dist")
+        else:
+            _git(tmp_path, "add", "sdk/dist")
         _git(tmp_path, "commit", "-m", "Link the build folder")
 
     clean = _run_step(package, CLEAN_STEP_NAME)
@@ -839,7 +909,7 @@ def test_clean_build_and_check_reject_stale_committed_build(
 
 def test_committed_build_check_fails_when_git_fails(tmp_path: Path) -> None:
     package = _build_check_repository(tmp_path)
-    shutil.rmtree(tmp_path / ".git")
+    (tmp_path / ".git").rename(tmp_path / "unavailable-git")
     result = _run_step(
         package,
         BUILD_CHECK_NAME,
@@ -854,7 +924,8 @@ def test_committed_build_check_fails_when_only_git_status_fails(tmp_path: Path) 
     (package / "dist" / "client.js").write_text("exports.timeout = 60;\n", encoding="utf-8")
     # git status needs the commit's tree; git ls-files reads only the index.
     tree = _git(tmp_path, "rev-parse", "HEAD^{tree}").strip()
-    (tmp_path / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+    tree_path = tmp_path / ".git" / "objects" / tree[:2] / tree[2:]
+    tree_path.rename(tmp_path / "unavailable-tree")
     assert _git(tmp_path, "ls-files", "--", "sdk/dist")
 
     result = _run_step(package, BUILD_CHECK_NAME)
@@ -935,10 +1006,44 @@ def test_pr_audit_requires_expected_sha_pinned_actions(
         _assert_pr_audit_topology(workflow)
 
 
+@pytest.mark.parametrize(
+    "step,key,value",
+    [
+        ("Use minimum Node", "with", {"node-version": "22"}),
+        ("Use minimum Node", "continue-on-error", "true"),
+        ("Use the built SDK on minimum Node", "if", "false"),
+        ("Use the built SDK on minimum Node", "run", "node -e \"require('./dist/index.js')\""),
+        ("Install SDK runtime dependencies on minimum Node", "run", "npm ci"),
+        ("Verify package tooling on minimum Node", "run", "npm ci || true"),
+        ("Verify package tooling on minimum Node", "env", {"NODE_OPTIONS": "unexpected"}),
+    ],
+)
+def test_pr_checks_minimum_node(step, key, value):
+    workflow = _workflow()
+    steps = workflow["jobs"]["javascript_sdk"]["steps"]
+    steps[_step_index(steps, step)][key] = value
+    with pytest.raises(AssertionError, match="audit job context changed"):
+        _assert_pr_audit_topology(workflow)
+
+
+def test_minimum_node_matches_the_sdk_manifest() -> None:
+    package = json.loads((ROOT / "sdk/package.json").read_bytes())
+    steps = _workflow()["jobs"]["javascript_sdk"]["steps"]
+    floor = steps[_step_index(steps, "Use minimum Node")]["with"]["node-version"]
+    assert package["engines"] == {"node": f">={floor}"}
+    names = [step.get("name") for step in steps]
+    # A step before the switch would use the Node of the build tools.
+    assert names.index("Run SDK tests") < names.index("Use minimum Node")
+    assert names.index("Use minimum Node") < names.index(
+        "Install SDK runtime dependencies on minimum Node"
+    )
+
+
 def test_pr_audit_accepts_action_sha_updates() -> None:
     workflow = _workflow()
-    for step in workflow["jobs"]["javascript_sdk"]["steps"][:2]:
-        step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
+    for step in workflow["jobs"]["javascript_sdk"]["steps"]:
+        if "uses" in step:
+            step["uses"] = step["uses"].split("@")[0] + "@" + "a" * 40
     _assert_pr_audit_topology(workflow)
 
 
@@ -1106,8 +1211,16 @@ def test_action_pin_checker_rejects_unverified_release_fetches(
         encoding="utf-8",
     )
 
+    env = os.environ.copy()
+    if os.name == "nt":
+        # The Windows python3 alias can open the store instead of this interpreter.
+        _write_executable(
+            script_dir / "python3", f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "$@"\n'
+        )
+        env["PATH"] = str(script_dir) + os.pathsep + env.get("PATH", "")
     result = subprocess.run(
-        ["bash", str(script_dir / "check-action-pins.sh")],
+        [workflow_bash() or "bash", str(script_dir / "check-action-pins.sh")],
+        env=env,
         cwd=tmp_path,
         check=False,
         capture_output=True,
@@ -1129,6 +1242,12 @@ def test_release_check_jobs_fetch_the_comparison_history() -> None:
     jobs = _workflow()["jobs"]
 
     for name, job in jobs.items():
+        if name in {"pr_python", "push_python"}:
+            assert job["uses"] == "./.github/workflows/python-unit.yml"
+            called = WORKFLOWS / "python-unit.yml"
+            job = yaml.load(called.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"][
+                "test"
+            ]
         if "scripts/release_check/release_check.py" not in _commands(job):
             continue
         checkout = next(
@@ -1554,7 +1673,11 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
         {
             "name": "Checkout exact change head",
             "uses": checkout,
-            "with": {"fetch-depth": "0", "ref": "${{ needs.changes.outputs.head || github.sha }}"},
+            "with": {
+                "fetch-depth": "0",
+                "ref": "${{ needs.changes.outputs.head || github.sha }}",
+                "persist-credentials": "false",
+            },
         },
         {"name": "Set up Python", "uses": setup, "with": {"python-version": "3.11"}},
         {"name": "Install trust-test dependencies", "run": 'python -m pip install -e ".[dev]"'},
@@ -1612,18 +1735,29 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
         },
         {
             "name": "Scan incoming commits for secrets",
-            "run": 'range="${{ needs.changes.outputs.base }}..${{ needs.changes.outputs.head }}"\n'
+            "env": {"PR_RULES_REF": "refs/remotes/origin/${{ github.base_ref }}"},
+            "run": "set -euo pipefail\n"
+            'range="${{ needs.changes.outputs.base }}..${{ needs.changes.outputs.head }}"\n'
             'octopus="$(git rev-list --min-parents=3 --max-count=1 "$range")"\n'
             'if [ -n "$octopus" ]; then\n'
             '  echo "::error::Merge $octopus has more than two parents and cannot be scanned. '
             'Merge the branches one at a time." >&2\n'
             "  exit 1\n"
             "fi\n"
+            'workspace="$PWD"\n'
+            'if [ "${{ github.event_name }}" = "pull_request" ]; then\n'
+            "  # The event can retain an older base. Use the fetched target for rules.\n"
+            '  revision="${PR_RULES_REF:-${{ github.event.pull_request.base.sha }}}"\n'
+            '  rules="$(mktemp -d)"\n'
+            '  git worktree add --quiet --detach "$rules" "$revision"\n'
+            '  trap \'cd "$workspace" && git worktree remove -- "$rules"\' EXIT\n'
+            '  cd "$rules"\n'
+            "fi\n"
             "gitleaks detect \\\n"
             "  --source . \\\n"
             '  --log-opts="$range --remerge-diff" \\\n'
             "  --redact --no-banner --exit-code 1 \\\n"
-            "  --report-format sarif --report-path gitleaks-report.sarif\n",
+            '  --report-format sarif --report-path "$workspace/gitleaks-report.sarif"\n',
         },
         {
             "name": "Upload trust evidence",
@@ -1681,6 +1815,51 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
 def test_benchmark_and_trust_gate_topology() -> None:
     _assert_benchmark_gate_topology(_benchmarks_workflow())
     _assert_trust_gate_topology(_workflow())
+
+
+def test_trust_scan_reads_the_fetched_target_after_main_advances(tmp_path: Path) -> None:
+    shell = workflow_bash()
+    if not shell:
+        pytest.skip("needs bash")
+    _git(tmp_path, "init", "--initial-branch=main")
+    _git(tmp_path, "config", "user.name", "Test")
+    _git(tmp_path, "config", "user.email", "fixture")
+
+    def commit(label: str) -> str:
+        _git(tmp_path, "commit", "--allow-empty", "-m", label)
+        return _git(tmp_path, "rev-parse", "HEAD").strip()
+
+    recorded = commit("Recorded comparison base")
+    fetched = commit("Updated rules on main")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/main", fetched)
+    _git(tmp_path, "checkout", "--detach", recorded)
+    head = commit("Proposed change")
+    steps = _workflow()["jobs"]["trust_baseline"]["steps"]
+    step = next(s for s in steps if s.get("name") == "Scan incoming commits for secrets")
+    values = {
+        "github.event_name": "pull_request",
+        "github.event.pull_request.base.sha": recorded,
+        "needs.changes.outputs.base": recorded,
+        "needs.changes.outputs.head": head,
+        "github.base_ref": "main",
+    }
+
+    def render(text: str) -> str:
+        return re.sub(r"\$\{\{ (.*?) \}\}", lambda m: values[m[1]], text)
+
+    # Exercise the actual checkout logic and record only its revision and range.
+    selection, scanner, _ = step["run"].partition("gitleaks detect")
+    assert scanner
+    result = subprocess.run(
+        [shell, "-e", "-c", render(selection) + 'git rev-parse HEAD\necho "$range"\n'],
+        cwd=tmp_path,
+        env={**os.environ, **{k: render(v) for k, v in step.get("env", {}).items()}},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.splitlines() == [fetched, f"{recorded}..{head}"]
+    assert _git(tmp_path, "worktree", "list", "--porcelain").count("worktree ") == 1
 
 
 def _gate_target(workflow: dict, gate: str, level: str) -> dict:
@@ -2370,7 +2549,7 @@ def _run_gate_steps(
     ]
     assert steps and steps[0]["name"] == step_names[0], step_names
     result = JobResult(job)
-    bash = shutil.which("bash")
+    bash = workflow_bash()
     assert bash, "bash is required to run workflow steps"
     for index, step in enumerate(steps):
         for scope in (workflow, job, step):

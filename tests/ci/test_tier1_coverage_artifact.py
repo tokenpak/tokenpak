@@ -5,51 +5,18 @@ from pathlib import Path
 
 import yaml
 
-WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/python-unit.yml"
 
 EXPECTED = r"""
-name: CI — Lint & Test
+name: Python unit tests and coverage
 'on':
-  push:
-    branches:
-    - main
-    - develop
-    paths:
-    - tokenpak/**
-    - tests/**
-    - .github/workflows/ci.yml
-    - pyproject.toml
-    - docs/cli-reference.md
-    - scripts/generate-cli-docs.py
-    - scripts/ci_ruff.py
-    - scripts/slim-install-smoke.sh
-    - .importlinter
-    - docs/import-debt-ledger.md
-  pull_request:
-    branches:
-    - main
-    - develop
-    paths:
-    - tokenpak/**
-    - tests/**
-    - .github/workflows/ci.yml
-    - pyproject.toml
-    - docs/cli-reference.md
-    - scripts/generate-cli-docs.py
-    - scripts/ci_ruff.py
-    - scripts/slim-install-smoke.sh
-    - .importlinter
-    - docs/import-debt-ledger.md
-  workflow_dispatch: ''
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: 'true'
+  workflow_call: ''
 permissions:
   contents: read
-  id-token: write
 test:
   name: Test (Python ${{ matrix.python-version }})
   runs-on: ubuntu-latest
+  timeout-minutes: '150'
   strategy:
     fail-fast: 'false'
     matrix:
@@ -60,6 +27,9 @@ test:
   steps:
   - name: Checkout repository
     uses: actions/checkout
+    with:
+      ref: ${{ github.sha }}
+      persist-credentials: 'false'
   - name: Set up Python ${{ matrix.python-version }}
     uses: actions/setup-python
     with:
@@ -72,6 +42,7 @@ test:
   - name: Run unit tests
     run: |
       python -m pytest tests/ -v --tb=short \
+        --continue-on-collection-errors \
         -m "not integration and not chaos and not slow and not needs_fast_host" \
         --junitxml=reports/test-results-py${{ matrix.python-version }}.xml \
         --cov=tokenpak \
@@ -112,14 +83,15 @@ test:
         echo "::warning::Overall coverage below 45% baseline — monitoring (non-blocking)"
         exit 0
       }
-  - name: Upload coverage (Tier-1)
-    uses: codecov/codecov-action
+  - name: Keep coverage for the upload
+    uses: actions/upload-artifact
     if: matrix.python-version == '3.11'
     with:
-      files: ./coverage.xml,./coverage-tier1.xml
-      fail_ci_if_error: 'false'
-      flags: phase2-coverage
-      use_oidc: 'true'
+      name: codecov-unit
+      path: |
+        coverage.xml
+        coverage-tier1.xml
+      retention-days: '1'
   - name: Preserve failed Tier-1 coverage report
     if: ${{ failure() && !cancelled() && matrix.python-version == '3.11' && hashFiles('coverage-tier1.xml') != '' }}
     uses: actions/upload-artifact
@@ -127,6 +99,7 @@ test:
       name: coverage-tier1
       path: coverage-tier1.xml
       if-no-files-found: ignore
+      retention-days: '30'
 """
 
 
