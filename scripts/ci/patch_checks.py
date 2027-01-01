@@ -118,10 +118,13 @@ def changed_lines(base: str) -> Changes:
             for line in {0, *now}
         }
         deletions = set()
+        # Each block with its previous header. A changed header has the one of the
+        # first statement that stays in its block.
+        blocks = {line: old for line, old in place.items() if line not in lines}
         for line in kept:
             words, header = now[line]
             old_words, old_header = before.get(place[line], ((), 0))
-            if old_words != words or (header not in lines and old_header != place[header]):
+            if old_words != words or blocks.setdefault(header, old_header) != old_header:
                 deletions.add(line)
         if lines or deletions:
             result[name] = lines | deletions
