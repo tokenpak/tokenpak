@@ -16,6 +16,7 @@ When TokenPakGuard stops a request, it now says which limit applied, with its nu
 - **You send `[TPK: estimate]` alone while a request is held:** a later `yes` sends nothing then. Reply `[TPK: allow=once]`. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
 - **You send `[TPK: allow=session]` alone before your question:** it approves nothing then. Write it in front of the question. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
 - **A script uses `tokenpak pak create --ttl`:** the value must be a duration, such as `12h`, `7d` or `2w`. After its end, the Pak cannot be exported. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- **You use `tokenpak cleanup --apply`:** it now also deletes the automatic handoffs of Session Reroute that are more than 30 days old. `tokenpak cleanup` lists them first and deletes nothing. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
 - **You use Codex on Windows with the session mode `workspace` or `isolated`:** `tokenpak codex` refuses these modes at the start. They never worked there. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
 
 ### Added
