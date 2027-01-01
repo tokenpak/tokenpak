@@ -233,17 +233,17 @@ def test_single_instrumented_matrix_supplies_pr_evidence():
     _assert_callers(risk, ci)
     called = _load("python-unit.yml")
     assert called["on"] == {"workflow_call": ""}
-    assert set(called["jobs"]) == {"test", "slim"}
+    assert set(called["jobs"]) == {"test", "slim", "coverage-upload"}
     job = called["jobs"]["test"]
     assert job["strategy"] == risk["jobs"]["full_python"]["strategy"]
     assert "if" not in job and "continue-on-error" not in job
     reports = [
         step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@")
     ]
-    assert len(reports) == 3
+    assert len(reports) == 4
     for step in reports:
         assert re.fullmatch(r"actions/upload-artifact@[a-f0-9]{40}", step["uses"])
-    assert [(s["if"], s["with"]) for s in reports[1:]] == [
+    assert [(s["if"], s["with"]) for s in reports[2:]] == [
         (
             "always()",
             {

@@ -20,7 +20,7 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
     gate = workflow["jobs"]["coverage-gate"]
     required = workflow["jobs"]["integration-required"]
     (results,) = required["steps"]
-    checkout, setup, install, coverage, patch, codecov, artifact = gate["steps"]
+    checkout, setup, install, coverage, patch, kept, artifact = gate["steps"]
     assert artifact == {
         "name": "Preserve failed combined coverage report",
         "if": (
@@ -38,7 +38,7 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
     for action, step in (
         ("actions/checkout", checkout),
         ("actions/setup-python", setup),
-        ("codecov/codecov-action", codecov),
+        ("actions/upload-artifact", kept),
         ("actions/upload-artifact", artifact),
     ):
         name, _, sha = step["uses"].partition("@")
@@ -49,7 +49,6 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
     assert gate == {
         "name": "Full package coverage",
         "runs-on": "ubuntu-latest",
-        "permissions": {"contents": "read", "id-token": "write"},
         "steps": gate["steps"],
     }
     assert required == {
@@ -103,16 +102,82 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
         'GITHUB_EVENT_PATH="$RUNNER_TEMP/event.json" '
         'python -I -B "$RUNNER_TEMP/patch_checks.py" coverage\n',
     }
-    assert codecov == {
-        "name": "Upload combined coverage",
-        "uses": codecov["uses"],
-        "with": {
-            "files": REPORT,
-            "flags": "combined",
-            "fail_ci_if_error": "false",
-            "use_oidc": "true",
-        },
+    assert kept == {
+        "name": "Keep combined coverage for the upload",
+        "uses": kept["uses"],
+        "with": {"name": "codecov-combined", "path": REPORT, "retention-days": "1"},
     }
+
+
+@pytest.mark.parametrize(
+    ("name", "needs", "reports"),
+    [
+        (
+            "integration.yml",
+            ["integration", "chaos", "coverage-gate"],
+            {
+                "Upload integration coverage": ("integration", "coverage-integration.xml"),
+                "Upload chaos coverage": ("chaos", "coverage-chaos.xml"),
+                "Upload combined coverage": ("combined", REPORT),
+            },
+        ),
+        (
+            "python-unit.yml",
+            "test",
+            {"Upload coverage (Tier-1)": ("phase2-coverage", "coverage.xml", "coverage-tier1.xml")},
+        ),
+    ],
+)
+def test_one_job_without_package_code_signs_in_to_codecov(name, needs, reports) -> None:
+    path = WORKFLOW.with_name(name)
+    jobs = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"]
+    job = jobs["coverage-upload"]
+    actions = [step["uses"].partition("@") for step in job["steps"]]
+    assert all(len(sha) == 40 and set(sha) <= set("0123456789abcdef") for _, _, sha in actions)
+    checkout, download, *uploads = [step["uses"] for step in job["steps"]]
+    assert [action for action, _, _ in actions] == [
+        "actions/checkout",
+        "actions/download-artifact",
+        *["codecov/codecov-action"] * len(reports),
+    ]
+    assert job == {
+        "name": "Upload coverage",
+        "needs": needs,
+        "if": "${{ !cancelled() }}",
+        "runs-on": "ubuntu-latest",
+        "permissions": {"contents": "read", "id-token": "write"},
+        "timeout-minutes": "10",
+        "steps": [
+            {"uses": checkout, "with": {"persist-credentials": "false"}},
+            {
+                "uses": download,
+                "with": {"pattern": "codecov-*", "path": "coverage", "merge-multiple": "true"},
+            },
+            *(
+                {
+                    "name": title,
+                    "if": f"${{{{ hashFiles('coverage/{files[-1]}') != '' }}}}",
+                    "uses": action,
+                    "with": {
+                        "files": ",".join(f"coverage/{file}" for file in files),
+                        "flags": flag,
+                        "disable_search": "true",
+                        "fail_ci_if_error": "false",
+                        "use_oidc": "true",
+                    },
+                }
+                for action, (title, (flag, *files)) in zip(uploads, reports.items(), strict=True)
+            ),
+        ],
+    }
+    # Each report that this job sends is one that another job keeps for it.
+    kept = [
+        step["with"]["path"].split()
+        for other in jobs.values()
+        for step in other["steps"]
+        if step.get("with", {}).get("name", "").startswith("codecov-")
+    ]
+    assert kept == [files for _, *files in reports.values()]
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")

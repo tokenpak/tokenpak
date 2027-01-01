@@ -39,6 +39,8 @@ def test_only_distributed_python_is_measured(monkeypatch):
 CALL = "first()\nsecond(\n    1,\n    2,\n)\nthird()\n"
 TWICE = CALL + CALL.replace("    2,\n", "")
 TEXT = 'def f():\n    """\n    run()\n    """\n'
+METHOD = "class A:\n    @first\n    @second\n    def f(self):\n        return 1\n"
+BRANCH = "if a:\n    first()\nelse:\n    second()\n    third()\n"
 
 
 @pytest.mark.parametrize(
@@ -55,6 +57,15 @@ TEXT = 'def f():\n    """\n    run()\n    """\n'
         ("value = \\\n    1\nrun()\n", "    1\nrun()\n".lstrip(), {1}),
         (CALL, "import a\n\n" + CALL.replace("    2,\n", ""), {1, 2, 4}),
         (TWICE, CALL.replace("    2,\n", "") + CALL, {2, 9}),
+        (METHOD, METHOD.replace("    @first\n    @second\n", ""), {2}),
+        (METHOD, METHOD.replace("    @second\n", ""), {3}),
+        (METHOD, METHOD.replace("    @first\n", ""), {3}),
+        (METHOD.replace("    @first\n", ""), METHOD, {2, 4}),
+        (METHOD, METHOD.replace("return 1", "return 2"), {5}),
+        (BRANCH, BRANCH.replace("else:\n", ""), {3, 4}),
+        (BRANCH, BRANCH.replace("else:", "elif b:"), {3}),
+        (BRANCH, BRANCH.replace("if a:", "if b:"), {1}),
+        (BRANCH, BRANCH.replace("    first()\nelse:\n", "    # None\n"), {2, 3, 4}),
         (None, "", None),
         (None, "run()\n", {1}),
         ("", "run()\n", {1}),
@@ -71,6 +82,15 @@ TEXT = 'def f():\n    """\n    run()\n    """\n'
         "continued-line",
         "argument-after-a-new-first-line",
         "argument-moved-to-an-equal-statement",
+        "decorators",
+        "decorator-nearest",
+        "decorator-first",
+        "new-decorator",
+        "decorators-kept",
+        "branch",
+        "branch-with-another-test",
+        "first-test",
+        "branch-with-an-added-line",
         "new-empty-file",
         "new-file",
         "empty-file",
@@ -361,10 +381,17 @@ def test_blank_lines_and_comments_between_statements_need_no_run(monkeypatch, tm
     assert gates.check_coverage({NAME: set(range(1, 9))}, report)
 
 
-def test_a_changed_docstring_needs_no_run(monkeypatch, tmp_path):
-    # Coverage leaves out all of a docstring that has an ellipsis on its own line.
-    source = 'def f():\n    """Text.\n\n    ...\n    """\n    return 1\n'
-    report = measure(monkeypatch, tmp_path, source)
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Coverage leaves out all of a docstring that has an ellipsis on its own line.
+        '    """Text.\n\n    ...\n    """\n',
+        '    (\n        "Text.\\n"\n        R"\\n"\n    )\n',
+    ],
+    ids=["ellipsis", "parentheses"],
+)
+def test_a_changed_docstring_needs_no_run(monkeypatch, tmp_path, text):
+    report = measure(monkeypatch, tmp_path, f"def f():\n{text}    return 1\n")
     assert gates.check_coverage({NAME: {2, 3, 4, 5}}, report)
     assert not gates.check_coverage({NAME: {6}}, report)
 
@@ -373,6 +400,11 @@ def test_a_guard_that_coverage_measures_must_run(monkeypatch, tmp_path):
     source = STANDARD + "def f():\n    if (\n        TYPE_CHECKING\n    ):\n        import a\n"
     report = measure(monkeypatch, tmp_path, source)
     assert not gates.check_coverage({NAME: {3, 4, 5, 6}}, report)
+
+
+def test_an_f_string_is_not_only_text(monkeypatch, tmp_path):
+    report = measure(monkeypatch, tmp_path, "def f():\n    f'{run()}'\n")
+    assert not gates.check_coverage({NAME: {2}}, report)
 
 
 @pytest.mark.parametrize(

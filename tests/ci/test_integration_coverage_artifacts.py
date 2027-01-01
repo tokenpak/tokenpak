@@ -110,7 +110,6 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
     assert {key: value for key, value in job.items() if key != "steps"} == {
         "name": f"{label} Tests (Python {MATRIX_VERSION})",
         "runs-on": "ubuntu-latest",
-        "permissions": {"contents": "read", "id-token": "write"},
         "strategy": {
             "fail-fast": "false",
             "matrix": {"python-version": ["3.11", "3.12", "3.13"]},
@@ -118,11 +117,11 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
     }
 
     assert len(job["steps"]) == 6, f"{suite} is missing its failed coverage artifact step"
-    checkout, setup, install, tests, codecov, artifact = job["steps"]
+    checkout, setup, install, tests, kept, artifact = job["steps"]
     for action, step in (
         ("actions/checkout", checkout),
         ("actions/setup-python", setup),
-        ("codecov/codecov-action", codecov),
+        ("actions/upload-artifact", kept),
         ("actions/upload-artifact", artifact),
     ):
         assert re.fullmatch(re.escape(action) + r"@[0-9a-f]{40}", step["uses"])
@@ -149,16 +148,11 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
         ),
         "env": {"TOKENPAK_TEST_MODE": "1"},
     }
-    assert codecov == {
-        "name": f"Upload {suite} coverage",
-        "uses": codecov["uses"],
+    assert kept == {
+        "name": f"Keep {suite} coverage for the upload",
+        "uses": kept["uses"],
         "if": "matrix.python-version == '3.12'",
-        "with": {
-            "files": report,
-            "flags": suite,
-            "fail_ci_if_error": "false",
-            "use_oidc": "true",
-        },
+        "with": {"name": f"codecov-{suite}", "path": report, "retention-days": "1"},
     }
     assert artifact == {
         "name": f"Preserve failed {suite} coverage report",

@@ -21,6 +21,7 @@ from typing import NamedTuple
 
 PRAGMA = re.compile(rb"pragma[:\s]?\s*no\s*cover", re.I)
 HUNK = re.compile(rb"^@@ -[0-9]+(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@", re.M)
+TEXT = re.compile(r"[()]|[bru]*[\"']", re.I)  # A word of a statement that is only text
 LAYOUT = {tokenize.COMMENT, tokenize.DEDENT, tokenize.INDENT, tokenize.NL}
 Changes = dict[str, set[int]]
 Error = tuple[str, int, str, str]
@@ -71,6 +72,26 @@ def statements(source: bytes) -> list[Statement]:
     return result
 
 
+def outline(source: bytes) -> dict[int, tuple[tuple[str, ...], int]]:
+    """For each first line, the words and the line of the block's header.
+
+    The words of a definition begin with those of its decorators.
+    """
+    result: dict[int, tuple[tuple[str, ...], int]] = {}
+    headers: list[tuple[int, int]] = []
+    words: tuple[str, ...] = ()
+    for (line, *_), column, own in statements(source):
+        headers = [header for header in headers if header[1] < column]
+        words += own
+        decorator = own[0] == "@"
+        result[line] = own if decorator else words, headers[-1][0] if headers else 0
+        if own[-1] == ":":
+            headers.append((line, column))
+        if not decorator:
+            words = ()
+    return result
+
+
 def changed_lines(base: str) -> Changes:
     """Added and replaced lines, and each statement that a deletion alone has changed."""
     diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color")
@@ -85,16 +106,25 @@ def changed_lines(base: str) -> Changes:
         hunks = [[int(number or b"1") for number in hunk] for hunk in HUNK.findall(patch)]
         for _, first, added in hunks:
             lines.update(range(first, first + added))
-        # Without an added line, a deletion can still shorten a statement or turn
-        # text into code. Look for each other statement at its previous place.
-        kept = [s for s in statements(blob("HEAD", name)) if lines.isdisjoint(s.lines)]
-        before = {s.lines.start: s.words for s in statements(blob(base, name))} if kept else {}
-        for start, words in ((s.lines.start, s.words) for s in kept):
-            moved = sum(removed - added for removed, first, added in hunks if first < start)
-            if before.get(start + moved) != words:
-                lines.add(start)
-        if lines:
-            result[name] = lines
+        # Without an added line, a deletion can still shorten a statement, turn text
+        # into code, or take away a decorator or the header of a block. Look for
+        # each other statement at its previous place.
+        source = blob("HEAD", name)
+        now = outline(source)
+        kept = [s.lines.start for s in statements(source) if lines.isdisjoint(s.lines)]
+        before = outline(blob(base, name)) if kept else {}
+        place = {
+            line: line + sum(removed - added for removed, first, added in hunks if first < line)
+            for line in {0, *now}
+        }
+        deletions = set()
+        for line in kept:
+            words, header = now[line]
+            old_words, old_header = before.get(place[line], ((), 0))
+            if old_words != words or (header not in lines and old_header != place[header]):
+                deletions.add(line)
+        if lines or deletions:
+            result[name] = lines | deletions
     return result
 
 
@@ -277,7 +307,7 @@ def check_coverage(changes: Changes, report: Path) -> bool:
         first = first_lines(source)
         # Blank lines, comments and text such as a docstring do nothing. Coverage can
         # leave them out, for example the blank lines above a type-checking block.
-        text = {s.lines.start for s in statements(source) if all(w[-1] in "\"'" for w in s.words)}
+        text = {s.lines.start for s in statements(source) if all(map(TEXT.match, s.words))}
         lines = {
             n for line in lines if first.get(line, 0) not in {0, *text} for n in (line, first[line])
         }

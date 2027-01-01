@@ -15,9 +15,6 @@ permissions:
   contents: read
 test:
   name: Test (Python ${{ matrix.python-version }})
-  permissions:
-    contents: read
-    id-token: write
   runs-on: ubuntu-latest
   timeout-minutes: '150'
   strategy:
@@ -86,14 +83,15 @@ test:
         echo "::warning::Overall coverage below 45% baseline — monitoring (non-blocking)"
         exit 0
       }
-  - name: Upload coverage (Tier-1)
-    uses: codecov/codecov-action
+  - name: Keep coverage for the upload
+    uses: actions/upload-artifact
     if: matrix.python-version == '3.11'
     with:
-      files: ./coverage.xml,./coverage-tier1.xml
-      fail_ci_if_error: 'false'
-      flags: phase2-coverage
-      use_oidc: 'true'
+      name: codecov-unit
+      path: |
+        coverage.xml
+        coverage-tier1.xml
+      retention-days: '1'
   - name: Preserve failed Tier-1 coverage report
     if: ${{ failure() && !cancelled() && matrix.python-version == '3.11' && hashFiles('coverage-tier1.xml') != '' }}
     uses: actions/upload-artifact

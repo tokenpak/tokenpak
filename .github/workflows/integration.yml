@@ -17,9 +17,6 @@ jobs:
   integration:
     name: Integration Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write  # Upload to Codecov without a stored token
     strategy:
       fail-fast: false
       matrix:
@@ -50,14 +47,13 @@ jobs:
           # No real API keys — tests use mocks only
           TOKENPAK_TEST_MODE: "1"
 
-      - name: Upload integration coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      - name: Keep integration coverage for the upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: matrix.python-version == '3.12'
         with:
-          files: coverage-integration.xml
-          flags: integration
-          fail_ci_if_error: false
-          use_oidc: true
+          name: codecov-integration
+          path: coverage-integration.xml
+          retention-days: 1
 
       - name: Preserve failed integration coverage report
         if: ${{ failure() && !cancelled() && steps.integration-tests.outcome == 'failure' && hashFiles('coverage-integration.xml') != '' }}
@@ -71,9 +67,6 @@ jobs:
   chaos:
     name: Chaos Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write  # Upload to Codecov without a stored token
     strategy:
       fail-fast: false
       matrix:
@@ -101,14 +94,13 @@ jobs:
         env:
           TOKENPAK_TEST_MODE: "1"
 
-      - name: Upload chaos coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      - name: Keep chaos coverage for the upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: matrix.python-version == '3.12'
         with:
-          files: coverage-chaos.xml
-          flags: chaos
-          fail_ci_if_error: false
-          use_oidc: true
+          name: codecov-chaos
+          path: coverage-chaos.xml
+          retention-days: 1
 
       - name: Preserve failed chaos coverage report
         if: ${{ failure() && !cancelled() && steps.chaos-tests.outcome == 'failure' && hashFiles('coverage-chaos.xml') != '' }}
@@ -186,9 +178,6 @@ jobs:
   coverage-gate:
     name: Full package coverage
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write  # Upload to Codecov without a stored token
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -241,13 +230,12 @@ jobs:
           printf '{"pull_request":{"base":{"sha":"%s"},"head":{"sha":"%s"}}}' "$(git rev-parse HEAD^1)" "$HEAD_SHA" > "$RUNNER_TEMP/event.json"
           GITHUB_EVENT_PATH="$RUNNER_TEMP/event.json" python -I -B "$RUNNER_TEMP/patch_checks.py" coverage
 
-      - name: Upload combined coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      - name: Keep combined coverage for the upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          files: coverage-combined.xml
-          flags: combined
-          fail_ci_if_error: false
-          use_oidc: true
+          name: codecov-combined
+          path: coverage-combined.xml
+          retention-days: 1
 
       - name: Preserve failed combined coverage report
         if: ${{ failure() && !cancelled() && steps.combined-coverage.outcome == 'failure' && hashFiles('coverage-combined.xml') != '' }}
@@ -257,6 +245,53 @@ jobs:
           path: coverage-combined.xml
           if-no-files-found: ignore
           retention-days: 30
+
+  # Only this job can sign in to Codecov. It runs no code of the package.
+  coverage-upload:
+    name: Upload coverage
+    needs: [integration, chaos, coverage-gate]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # Upload to Codecov without a stored token
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: codecov-*
+          path: coverage
+          merge-multiple: true
+      - name: Upload integration coverage
+        if: ${{ hashFiles('coverage/coverage-integration.xml') != '' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: coverage/coverage-integration.xml
+          flags: integration
+          disable_search: true
+          fail_ci_if_error: false
+          use_oidc: true
+      - name: Upload chaos coverage
+        if: ${{ hashFiles('coverage/coverage-chaos.xml') != '' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: coverage/coverage-chaos.xml
+          flags: chaos
+          disable_search: true
+          fail_ci_if_error: false
+          use_oidc: true
+      - name: Upload combined coverage
+        if: ${{ hashFiles('coverage/coverage-combined.xml') != '' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: coverage/coverage-combined.xml
+          flags: combined
+          disable_search: true
+          fail_ci_if_error: false
+          use_oidc: true
 
   integration-required:
     name: Integration and coverage required
