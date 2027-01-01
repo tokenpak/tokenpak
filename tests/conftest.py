@@ -74,11 +74,13 @@ def pytest_addoption(parser):
 #     per-test patches override this process-scoped value.
 # ---------------------------------------------------------------------------
 import atexit as _atexit
+import functools as _functools
 import os as _os
 import shutil as _shutil
 import socketserver as _socketserver
 import sys as _sys
 import tempfile as _tempfile
+from hashlib import sha256 as _sha256
 from json import dumps as _dumps
 from json import loads as _loads
 from pathlib import Path as _Path
@@ -154,6 +156,70 @@ def pytest_warning_recorded(warning_message):
     connection that nobody closed, so all of them stayed open: thousands of files.
     """
     warning_message.source = None
+
+
+# ---------------------------------------------------------------------------
+# A failure report never shows a complete key.
+#
+# Many tests build a synthetic key at run time. pytest puts such a value into the
+# test ID and into the explanation of a failed assertion, and both land in CI logs.
+# Whoever reads that log in an AI client has the text in the conversation, and the
+# DLP scan of TokenPak then stops each request. So the same scan decides here.
+# ---------------------------------------------------------------------------
+@_functools.cache
+def _key_scan():
+    """The scan as it is before a test replaces a part of it, with no setting of the caller."""
+    from tokenpak.security.dlp import DLPScanner
+
+    return DLPScanner("block-keys", pii_email=False).scan
+
+
+def _keys_in(text):
+    """Where *text* has a complete key, the last one first. A mask never breaks a report."""
+    try:
+        found = [(key.start, key.end) for key in _key_scan()(text) if key._is_key]
+    except Exception:  # Also without the package.
+        return []
+    return sorted(found, reverse=True)
+
+
+def _without_keys(value):
+    """*value* with each key masked. The parts of a pytest report keep their types."""
+    if isinstance(value, str):
+        left = len(value)
+        for start, end in _keys_in(value):
+            if start < left:
+                value = f"{value[:start]}<key>{value[min(end, left) :]}"
+                left = start
+        return value
+    if isinstance(value, list) and value and all(isinstance(line, str) for line in value):
+        # A key can have several lines. Those of a native traceback have their own line ends.
+        end = "" if value[0].endswith("\n") else "\n"
+        masked = _without_keys(text := end.join(value))
+        return value if masked == text else masked.split(end) if end else [masked]
+    if isinstance(value, (list, tuple)):
+        return type(value)(_without_keys(part) for part in value)
+    if type(value).__module__ == "_pytest._code.code":
+        for name, part in vars(value).items():
+            object.__setattr__(value, name, _without_keys(part))
+    return value
+
+
+def pytest_make_parametrize_id(val, argname):
+    """Name a key of a parametrized test by its argument and a short hash."""
+    text = val.decode("latin-1") if isinstance(val, bytes) else val
+    if not isinstance(text, str) or not _keys_in(text):
+        return None
+    return f"{argname}-key-{_sha256(text.encode('utf-8', 'replace')).hexdigest()[:8]}"
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_makereport():
+    """Mask the finished report, so that the terminal and the XML file get the same text."""
+    report = (yield).get_result()
+    for name in ("longrepr", "sections", "wasxfail"):
+        if hasattr(report, name):
+            setattr(report, name, _without_keys(getattr(report, name)))
 
 
 @pytest.hookimpl(tryfirst=True)
