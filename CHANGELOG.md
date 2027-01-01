@@ -6,6 +6,78 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.42.0] — 2027-01-01
+
+When TokenPakGuard stops a request, it now says which limit applied, with its numbers, and that nothing was sent. A limit or an estimate that you send alone while a request is held now counts for your next approval. Codex says once when a conversation is nearly full. Texts that you share between agents are checked for provider keys, and a Pak can have an end. The [release log](docs/release-log/v1.42.0.md) has the details.
+
+**Read this before you upgrade:**
+
+- **You approve with a limit that TokenPak cannot read:** `[TPK: allow=once max=100k]` or `max=5$` sends nothing now. Before, it sent the request without a limit. Write `max=100000_tokens` or `max=$5`. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- **You send `[TPK: estimate]` alone while a request is held:** a later `yes` sends nothing then. Reply `[TPK: allow=once]`. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- **You send `[TPK: allow=session]` alone while no request is held:** it approves nothing then. Write it in front of your question, in the same message. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- **A script uses `tokenpak pak create --ttl`:** the value must be a duration, such as `12h`, `7d` or `2w`. After its end, the Pak cannot be exported. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- **You use `tokenpak cleanup --apply`:** it now also deletes the automatic handoffs of Session Reroute in the TokenPak home that were written and last changed at least 30 days ago. `tokenpak cleanup` lists them first and deletes nothing. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- **You use Codex on Windows with the session mode `workspace` or `isolated`:** `tokenpak codex` refuses these modes at the start. They never worked there. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+
+### Added
+
+- A refusal of TokenPakGuard says which limit applied, with its numbers, what the estimate is made of, and whether something was sent. The field `explanation` has the same facts for programs. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- The dashboard and `GET /v1/guard/summary` show why a request was warned about or refused. The answer after a warning has the header `X-TokenPak-Guard-Notice`. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- TokenPak says once in Codex that a conversation is nearly full, at 80% and at 90% of the window that Codex reports. It blocks nothing. `TOKENPAK_COMPANION_SHOW_COST=0` turns it off. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- `tokenpak context store withdraw` ends the grant of one writer for a stored object before its time, and removes the text. The text stays while another writer or a signed handoff shares it. If another program reads the store at that moment, the text goes at the next use after that. The command says which of these it is. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+
+### Fixed
+
+- `[TPK: max=...]` or `[TPK: estimate]`, sent alone while a request is held, now counts for a later `yes`. The held request is sent only within the lowest limit, and after an estimate a `yes` sends nothing. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- An approval with a `max` that TokenPakGuard cannot read, such as `[TPK: allow=once max=5$]` or `max=100k`, no longer sends the request without a limit. Nothing is sent, and the answer names the value and shows a correct form. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- When several `[TPK: ...]` are at the front of a message, the `max` of each one counts, and the lowest one applies. Before, only the first one counted. The same is true for more than one `max` in one directive, where the last one counted. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- Each `[TPK: ...]` at the front of a text of your newest message is removed before the request goes to the provider, also with TokenPakGuard off. Before, only the first one was removed, and with TokenPakGuard off none, so the provider got the others with their reasons. In a client that sends its history again, older messages still have theirs. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- A message with only a `[TPK: ...]`, while no request is held, sends nothing. TokenPak answers it itself and asks for your question. A hard limit answers first. Before, an empty text or the directive itself went to the provider. With TokenPakGuard on, `estimate` and `cancel` have answers of their own, as before. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- When you used a reply such as `yes` before, TokenPakGuard now offers an approval that still works. Before, it offered the same reply again and refused it. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- An approval that TokenPakGuard refuses is now in its log and in the summary, and a `max` of 0 stays in the log. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- A refusal no longer offers an approval that cannot release the request. A refusal by durable reservations offers only what can. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- When TokenPakGuard cannot write its records, its refusal now also reaches a client that is still sending a large request. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- Two proxies that open the same new guard store or usage database at the same moment no longer refuse a request because of that. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- A request with text that UTF-8 cannot write, such as half of a surrogate pair, keeps its compression. Before, it went on uncompressed, and the proxy reported a fault. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- With `spend_guard.rolling_caps` off, the proxy kept the agent of each session in memory until it stopped. It now forgets sessions that are older than the window. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- The preview of a transfer to a new session says that a session limit starts again there and that rolling limits continue. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- `tokenpak agent handoff create` keeps the text of `--next`, and keeps a URL or a Windows path in `--ref` whole. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- On Windows, `tokenpak codex uninstall` no longer calls the TokenPak folder unsafe, and removes the skills of TokenPak. On each system, it keeps them while a private Codex home in a TokenPak folder that is still read can use them. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- With `TOKENPAK_DLP_MODE=warn`, the log of the proxy has a warning when the secret scan fails and the request goes on unread. Before, there was only a line in the debug log, or none. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+
+### Changed
+
+- Above your own `max`, TokenPakGuard says that the request will not be sent with this limit, and offers only what works. `explanation.state` is then `hard_stop`. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- `tokenpak cleanup --apply` deletes the automatic handoffs of Session Reroute in the TokenPak home that were written and last changed at least 30 days ago. Without `--apply` it only lists them. Confirmed transfers, files that you made or renamed, and files in a handoff folder that you set stay. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- The guides and the tool description of `load_pak` say what `verified` means in its answer: the signed manifest of a handoff, its scope and the authorization, and not the bytes of its artifacts. `resolve_ctx` checks those. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- The guides say which requests TokenPakGuard does not check, such as embeddings, images and files, and that the secret scan reads no headers. The storage policy says what stays in records of earlier versions and in older copies. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- `tokenpak pak create --ttl` sets the end of the Pak. After that time, `tokenpak pak export` refuses the Pak. A Pak from an earlier version keeps its note and has no end. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+
+### Compatibility
+
+- `tokenpak pak export` refuses a Pak with an unknown privacy class, also with `--allow-secrets`. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- `tokenpak pak create --ttl` refuses a text that is no duration, for example `1 month`, `1y` or `30m`. Earlier versions kept any text as a note. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- An approval with a `max` that TokenPakGuard cannot read, such as `[TPK: allow=once max=100k]`, is refused. Earlier versions sent it without a limit. Write `max=$5` or `max=100000_tokens`. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- An approval for a longer time, such as `[TPK: allow=session]` or `[TPK: allow=15m]`, sent alone while no request is held, no longer starts. Write it in front of your question. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- After `[TPK: estimate]` alone, a later `yes` no longer sends the held request. Use `[TPK: allow=once]`. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- On Windows, `tokenpak codex` refuses the session modes `workspace` and `isolated` at the start, with one line that says what to do. `tokenpak codex uninstall` does this too while such a mode is set. These modes never worked there: they stopped with "Permission denied". Linux, macOS and WSL do not change. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+
+### Known issues
+
+- An approval answers a limit that is in the question itself. So a plain `yes` sends a request that was held because of its own `max`. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- A `max` that TokenPakGuard cannot read has no effect on a new request without an approval. Only your other limits count. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- A `[TPK: ...]` ends at its first `]`, also between quotes, as before. What is behind it goes to the provider, and a `max` there does not count. Write no `]` in a `reason`. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- Shared texts that were stored before the update are not checked again. In the default scan mode, a password alone in a shared text is stored. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- The [release log](docs/release-log/v1.42.0.md#known-issues) has the full list.
+
+### Security
+
+- Agent handoffs, templates, blocks of the shared vault and stored objects with a complete key are refused before they are stored. In Python, this is a `ValueError`. A refusal does not repeat the text. In the default mode, a password alone is still stored. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- `tokenpak home migrate` now takes signed handoffs together with their revocations and texts. Before, it left them out, so a handoff that was revoked in the old home could stay valid in the new one. If you migrated with an earlier version and use signed handoffs, run `tokenpak home migrate` once more, and then with `--apply` if it lists `ctx_store.db`. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- The WebSocket server that you can start in your own code scans the text again after compression, except in the mode `warn`. No `tokenpak` command starts it. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- The errors of `tokenpak pak create`, `pak export` and `context store` leave out a key that was typed as a name or a path. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+- The lock file of the JavaScript SDK has glob 15.0.20. Older versions have an advisory of medium severity (GHSA-ph72-6qx5-m2gq). Only the test tools of the SDK use glob, and no published package has it. ([#985](https://github.com/tokenpak/tokenpak/pull/985))
+
 ## [1.41.0] — 2026-12-31
 
 Session Reroute judges a sub-agent by its own request, and the text of an agent can no longer skip an enforced pause. A handoff lists your requests and lets you choose, and never names one as the task. The footers of Claude Code, Codex and Antigravity have the same form. In texts, guides and commands, the short name of the TokenPak Protocol is now TPK. The earlier name TIP still works. TokenPak stores less of your text, and `tokenpak uninstall --hard` also deletes your stored provider keys and names what stays.

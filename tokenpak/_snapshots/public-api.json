@@ -1,7 +1,7 @@
 {
   "version": "1.0",
-  "generated_at": "2026-12-31T04:55:47Z",
-  "package_version": "1.41.0",
+  "generated_at": "2027-01-01T03:53:34Z",
+  "package_version": "1.42.0",
   "symbols": [
     {
       "module": "tokenpak",
@@ -910,6 +910,10 @@
     {
       "module": "tokenpak.cli.commands.context",
       "name": "cmd_context_store_resolve"
+    },
+    {
+      "module": "tokenpak.cli.commands.context",
+      "name": "cmd_context_store_withdraw"
     },
     {
       "module": "tokenpak.cli.commands.cost",
