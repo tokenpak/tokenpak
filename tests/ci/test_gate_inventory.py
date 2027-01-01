@@ -209,6 +209,19 @@ def test_git_checkout_conversion(inventory_checkout: tuple[Path, Path], tmp_path
 
 def test_secret_scan_keeps_all_paths_in_scope() -> None:
     config = tomllib.loads((ROOT / ".gitleaks.toml").read_text(encoding="utf-8"))
+    # A rule with the ID of a default rule would replace it, and a rule can have
+    # its own exceptions. tests/ci/test_secret_rules.py checks what the rules find.
+    rules = config.pop("rules")
+    assert [rule["id"] for rule in rules] == [
+        "anthropic-value",
+        "openai-value",
+        "google-value",
+        "service-value",
+        "aws-secret-value",
+        "private-key-base64",
+    ]
+    for rule in rules:
+        assert set(rule) - {"entropy"} == {"id", "description", "regex", "keywords"}
     assert config == {
         "extend": {"useDefault": True},
         "allowlist": {
@@ -507,6 +520,8 @@ def assert_inventory_failure_propagates(workflow: dict) -> None:
         "trust_baseline",
         "frozen_root_dependencies",
         "frozen_optional_integrations",
+        "pr_python",
+        "push_python",
         *JOB_NAMES,
     }
     checkout, root_result, optional_result, final = required["steps"]
@@ -559,6 +574,10 @@ esac
     for job in JOB_NAMES:
         expected_env[f"SELECTED_{job.upper()}"] = f"${{{{ needs.changes.outputs.run_{job} }}}}"
         expected_env[f"RESULT_{job.upper()}"] = f"${{{{ needs.{job}.result }}}}"
+    expected_env["RESULT_FULL_PYTHON"] = (
+        "${{ github.event_name == 'pull_request' && needs.pr_python.result || "
+        "github.event_name == 'push' && needs.push_python.result || needs.full_python.result }}"
+    )
     assert final["env"] == expected_env
 
 

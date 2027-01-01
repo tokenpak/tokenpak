@@ -28,11 +28,16 @@ def test_matrix_contract_runs_without_repository_pytest_configuration():
         "name": "Breaking Change Detection",
         "runs-on": "ubuntu-latest",
         "if": "github.event_name == 'pull_request'",
+        "permissions": {"contents": "read"},
+        "timeout-minutes": "30",
     }
     checkout, setup, install, contract = job["steps"][:4]
     assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
     assert re.fullmatch(r"actions/setup-python@[0-9a-f]{40}", setup["uses"])
-    assert checkout == {"uses": checkout["uses"], "with": {"fetch-depth": "0"}}
+    assert checkout == {
+        "uses": checkout["uses"],
+        "with": {"fetch-depth": "0", "persist-credentials": "false"},
+    }
     assert setup == {
         "name": "Set up Python 3.12",
         "uses": setup["uses"],
@@ -47,6 +52,39 @@ def test_matrix_contract_runs_without_repository_pytest_configuration():
         ),
         "env": {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
     }
+    assert job["steps"][4:] == [
+        {
+            "name": "Replay the fixed corpus and run the parser properties",
+            "env": {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+            "run": 'git worktree add --detach "$RUNNER_TEMP/pr-base" HEAD^1\n'
+            'python -I -B "$RUNNER_TEMP/pr-base/scripts/ci/lossless_replay.py" "$RUNNER_TEMP/pr-base" .\n'
+            'python -m pip install -r "$RUNNER_TEMP/pr-base/tests/ci/requirements-properties.txt"\n'
+            "python -c 'import hypothesis'\n"
+            'python -m pytest --import-mode=importlib -c /dev/null --noconftest -q "$RUNNER_TEMP/pr-base/tests/ci/test_parser_properties.py"\n',
+        },
+        {"name": "Check config schema version", "run": "python scripts/check_schema_version.py"},
+        {
+            "name": "Detect CLI command renames (deprecation check)",
+            "run": "python scripts/check_cli_compat.py",
+        },
+        {
+            "name": "Detect required config field additions (migration check)",
+            "run": "python scripts/check_config_migration.py",
+        },
+        {
+            "name": "Enforce formatting, lint and import boundaries",
+            "run": "python scripts/ci_ruff.py\nlint-imports\n",
+        },
+        {
+            "name": "Require strict typing on changes and no new diagnostics",
+            "env": {"HEAD_SHA": "${{ github.event.pull_request.head.sha }}"},
+            "run": "python -m pip install mypy==2.5.0\n"
+            'printf \'{"pull_request":{"base":{"sha":"%s"},"head":{"sha":"%s"}}}\' '
+            '"$(git rev-parse HEAD^1)" "$HEAD_SHA" > "$RUNNER_TEMP/event.json"\n'
+            'GITHUB_EVENT_PATH="$RUNNER_TEMP/event.json" '
+            'python -I -B "$RUNNER_TEMP/pr-base/scripts/ci/patch_checks.py" types\n',
+        },
+    ]
 
 
 @pytest.mark.parametrize(
@@ -65,7 +103,7 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
             "group": "${{ github.workflow }}-${{ github.ref }}",
             "cancel-in-progress": "true",
         },
-        "permissions": {"contents": "read", "id-token": "write"},
+        "permissions": {"contents": "read"},
     }
 
     job = workflow["jobs"][suite]
@@ -74,16 +112,16 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
         "runs-on": "ubuntu-latest",
         "strategy": {
             "fail-fast": "false",
-            "matrix": {"python-version": ["3.11", "3.12"]},
+            "matrix": {"python-version": ["3.11", "3.12", "3.13"]},
         },
     }
 
     assert len(job["steps"]) == 6, f"{suite} is missing its failed coverage artifact step"
-    checkout, setup, install, tests, codecov, artifact = job["steps"]
+    checkout, setup, install, tests, kept, artifact = job["steps"]
     for action, step in (
         ("actions/checkout", checkout),
         ("actions/setup-python", setup),
-        ("codecov/codecov-action", codecov),
+        ("actions/upload-artifact", kept),
         ("actions/upload-artifact", artifact),
     ):
         assert re.fullmatch(re.escape(action) + r"@[0-9a-f]{40}", step["uses"])
@@ -110,16 +148,11 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
         ),
         "env": {"TOKENPAK_TEST_MODE": "1"},
     }
-    assert codecov == {
-        "name": f"Upload {suite} coverage",
-        "uses": codecov["uses"],
+    assert kept == {
+        "name": f"Keep {suite} coverage for the upload",
+        "uses": kept["uses"],
         "if": "matrix.python-version == '3.12'",
-        "with": {
-            "files": report,
-            "flags": suite,
-            "fail_ci_if_error": "false",
-            "use_oidc": "true",
-        },
+        "with": {"name": f"codecov-{suite}", "path": report, "retention-days": "1"},
     }
     assert artifact == {
         "name": f"Preserve failed {suite} coverage report",
@@ -133,6 +166,7 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
             "name": f"coverage-{suite}-{MATRIX_VERSION}",
             "path": report,
             "if-no-files-found": "ignore",
+            "retention-days": "30",
         },
     }
 

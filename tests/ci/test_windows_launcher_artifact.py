@@ -25,6 +25,11 @@ def _assert_artifact_contract(workflow: dict) -> None:
     assert set(workflow) == {"name", "on", "permissions", "concurrency", "jobs"}
     assert workflow["on"]["pull_request"] == ""
     job = workflow["jobs"]["windows-launchers"]
+    assert job["runs-on"] == "windows-latest"
+    assert job["strategy"] == {
+        "fail-fast": "false",
+        "matrix": {"python-version": ["3.11", "3.12", "3.13"]},
+    }
     assert set(job) == {"name", "runs-on", "timeout-minutes", "strategy", "defaults", "steps"}
     assert job["defaults"] == {"run": {"shell": "pwsh"}}
     checkout, setup, build, *others, upload = job["steps"]
@@ -60,6 +65,8 @@ def test_artifact_records_the_pull_request_head() -> None:
     ("old", "new"),
     [
         (RECORD, ""),
+        ("['3.11', '3.12', '3.13']", "['3.11', '3.13']"),
+        ("windows-latest", "ubuntu-latest"),
         (RECORD, "git rev-parse HEAD | Out-File dist/pr-head-sha.txt"),
         (SOURCE, "$env:PR_HEAD_SHA = $null\n          " + SOURCE),
         ("github.event.pull_request.head.sha", "github.sha"),

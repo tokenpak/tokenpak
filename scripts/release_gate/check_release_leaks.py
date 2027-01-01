@@ -57,7 +57,6 @@ Exit status: ``0`` if no unallowlisted match is found, ``1`` otherwise.
 from __future__ import annotations
 
 import argparse
-import codecs
 import importlib.util
 import os
 import re
@@ -505,24 +504,21 @@ class ScanFile:
     abspath: str
 
 
-_PROBE_BYTES = 4096
-
-
-def _looks_binary(abspath: str) -> bool:
+def _looks_binary(abspath: str, rel: str) -> bool:
+    """True for a file that is not scanned. Unless its type says so, the log names it."""
     ext = os.path.splitext(abspath)[1].lower()
     if ext in _BINARY_EXT:
         return True
     try:
         with open(abspath, "rb") as fh:
-            chunk = fh.read(_PROBE_BYTES)
-        if b"\x00" in chunk:
-            return True
-        # The probe may end inside a multibyte character. That is valid text, not a
-        # decoding error, so only a probe that holds the whole file must decode strictly.
-        codecs.getincrementaldecoder("utf-8")().decode(chunk, final=len(chunk) < _PROBE_BYTES)
+            content = fh.read()
+        content.decode("utf-8")
+        readable = b"\x00" not in content
     except (UnicodeDecodeError, OSError):
-        return True
-    return False
+        readable = False
+    if not readable:
+        print(f"::warning file={rel}::Not scanned: this file cannot be read as text.")
+    return not readable
 
 
 def collect_tree(root: str, prefix_strip: str = "") -> list[ScanFile]:
@@ -543,7 +539,7 @@ def collect_tree(root: str, prefix_strip: str = "") -> list[ScanFile]:
                 rel = rel[len(prefix_strip) :]
             if _is_excluded(rel):
                 continue
-            if _looks_binary(abspath):
+            if _looks_binary(abspath, rel):
                 continue
             out.append(ScanFile(relpath=rel, abspath=abspath))
     return out
@@ -589,7 +585,8 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: str) -> None:
         target = os.path.abspath(os.path.join(dest, member.name))
         if not (target == dest_abs or target.startswith(dest_abs + os.sep)):
             raise SystemExit(f"error: unsafe path in archive: {member.name!r}")
-    tf.extractall(dest)
+    # Without the permissions in the archive: with them, a file could be unreadable here.
+    tf.extractall(dest, filter="data")
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -627,6 +624,7 @@ def scan_files(files: list[ScanFile]) -> list[Finding]:
             with open(sf.abspath, encoding="utf-8") as fh:
                 content = fh.read()
         except UnicodeDecodeError:
+            print(f"::warning file={sf.relpath}::Not scanned: this file cannot be read as text.")
             continue
         orig_lines = content.split("\n")
         for idx, line in enumerate(orig_lines):
