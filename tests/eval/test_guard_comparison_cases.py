@@ -403,7 +403,10 @@ def test_the_alternative_has_no_price_and_no_decision():
 
 def _names(path: Path) -> set[str]:
     """What a file takes from the module of the alternative, in each way to name it."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    source = path.read_text(encoding="utf-8")
+    if "shadow" not in source:  # Each way to name it has this word. This saves most of the time.
+        return set()
+    tree = ast.parse(source)
     local, found = set(), set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
