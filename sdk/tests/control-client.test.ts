@@ -168,6 +168,61 @@ describe('TIP Control-Plane TypeScript SDK', () => {
     expect(handoffs.count).toBe(1);
   });
 
+  test('only handoffs() sends TOKENPAK_PROXY_KEY, and a header of the user wins', async () => {
+    const before = process.env.TOKENPAK_PROXY_KEY;
+    const sent = async (Client: typeof TokenPakControlClient, headers?: Record<string, string>) => {
+      const client = new Client({ baseUrl, headers });
+      await client.cacheAudit();
+      expect(lastHeaders['x-tpk-key']).toBe(headers?.['x-tpk-key']);
+      await client.handoffs();
+      return lastHeaders['x-tpk-key'];
+    };
+    try {
+      // The source, and the package as others load it.
+      for (const Client of [TokenPakControlClient, built.TokenPakControlClient as never]) {
+        process.env.TOKENPAK_PROXY_KEY = ' synthetic-key ';
+        expect(await sent(Client)).toBe('synthetic-key');
+        expect(await sent(Client, { 'x-tpk-key': 'own' })).toBe('own');
+        for (const none of ['', '  ', 'a\nb']) {
+          process.env.TOKENPAK_PROXY_KEY = none;
+          expect(await sent(Client)).toBeUndefined();
+        }
+      }
+    } finally {
+      if (before === undefined) delete process.env.TOKENPAK_PROXY_KEY;
+      else process.env.TOKENPAK_PROXY_KEY = before;
+    }
+  });
+
+  test('handoffs() sends the key to no proxy of the environment', async () => {
+    const seen: (string | undefined)[] = [];
+    const forward = http.createServer((req, res) => {
+      seen.push(req.headers['x-tpk-key'] as string | undefined);
+      res.end('{"count": 7}');
+    });
+    await new Promise<void>((done) => forward.listen(0, '127.0.0.1', done));
+    const address = `http://127.0.0.1:${(forward.address() as AddressInfo).port}`;
+    const before = { ...process.env };
+    try {
+      for (const name of ['HTTP_PROXY', 'http_proxy']) process.env[name] = address;
+      for (const name of ['NO_PROXY', 'no_proxy']) delete process.env[name];
+      for (const Client of [TokenPakControlClient, built.TokenPakControlClient as never]) {
+        const client = new (Client as typeof TokenPakControlClient)({ baseUrl });
+        process.env.TOKENPAK_PROXY_KEY = 'synthetic-key';
+        expect((await client.handoffs()).count).toBe(1);
+        expect(lastHeaders['x-tpk-key']).toBe('synthetic-key');
+        expect(seen).toEqual([]);
+        // Without the key, the request goes as before.
+        delete process.env.TOKENPAK_PROXY_KEY;
+        expect((await client.handoffs()).count).toBe(7);
+        expect(seen.splice(0)).toEqual([undefined]);
+      }
+    } finally {
+      process.env = before;
+      await new Promise((done) => forward.close(done));
+    }
+  });
+
   test('decodes HTTP 402 SessionRerouteError from proxy', async () => {
     const client = new TokenPakControlClient({ baseUrl });
     await expect(

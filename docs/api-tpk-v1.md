@@ -11,7 +11,8 @@ the endpoints the companion MCP server calls — and that external tooling
  `127.0.0.1` / `::1` / `localhost` are rejected with `401`.
 - **Optional key auth.** If `TOKENPAK_PROXY_KEY` is set in the proxy's
  environment, all `/tpk/v1/*` requests must include the header
- `X-TPK-Key: <same-value>`.
+ `X-TPK-Key: <same-value>`. The list of saved handoffs, `GET /v1/paks/handoffs`,
+ then needs this header too, or the token of a web dashboard that asks for one.
 - **The token of the web dashboard.** With `TOKENPAK_DASHBOARD_AUTH=1` and without
  `TOKENPAK_PROXY_KEY`, a browser or a forwarded request must include the header
  `X-TokenPak-Dashboard-Token` (otherwise `401`). See

@@ -193,6 +193,7 @@ export declare class TokenPakControlClient {
     private readonly timeoutMs;
     /** The proxy does not read ``[TPK: ...]``. */
     private earlierProxy;
+    private readonly ownHeaders;
     readonly baseUrl: string;
     readonly sessionId?: string;
     readonly agentId?: string;
@@ -234,6 +235,7 @@ export declare class TokenPakControlClient {
         tools?: unknown[];
     }): Promise<Record<string, unknown>>;
     cacheAudit(options?: CacheAuditOptions): Promise<Record<string, unknown>>;
+    /** If ``TOKENPAK_PROXY_KEY`` is set, this call sends it: the proxy asks for the same key. */
     handoffs(options?: HandoffListOptions): Promise<Record<string, unknown>>;
 }
 //# sourceMappingURL=ControlClient.d.ts.map

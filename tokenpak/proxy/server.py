@@ -135,6 +135,7 @@ from tokenpak.telemetry.monitoring.request_logger import new_request_id as _new_
 from . import _compliance_route, _estimate_pairs, _model_gateway, _named_routes, _sdk_transforms
 from . import creds_injection as _creds_injection_mod
 from ._cache_attribution import cache_markers, cache_origin, price_request, whole_prompt
+from ._dashboard_access import has_token as _has_dashboard_token
 from ._dashboard_access import is_from_web_page as _is_from_web_page
 from ._dashboard_access import refusal as _dashboard_refusal
 from ._failed_send import Send, connection_ended, origin
@@ -2313,8 +2314,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from urllib.parse import urlparse as _up_hf
 
             from tokenpak.proxy._handoff_check import older_files, read_saved_handoffs
+            from tokenpak.proxy.app_endpoints import _has_key, _send_error
             from tokenpak.proxy.reroute import load_reroute_config as _rr_cfg_load
 
+            if not _has_key(self) and not _has_dashboard_token(self.headers):
+                detail = "TOKENPAK_PROXY_KEY protects saved handoffs; send it in X-TPK-Key"
+                _send_error(self, 401, "unauthorized", detail)
+                return
             qs = _pqs_hf(_up_hf(path).query)
             try:
                 limit_v = max(1, min(100, int(qs.get("limit", ["20"])[0])))

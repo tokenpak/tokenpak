@@ -15,6 +15,8 @@
  * directive formatting helpers.
  */
 
+import { Agent as HttpAgent } from 'http';
+import { Agent as HttpsAgent } from 'https';
 import axios, { AxiosError, AxiosInstance } from 'axios';
 import {
   HealthStatus,
@@ -462,11 +464,20 @@ export const tipDirective = tpkDirective;
 /** The earlier name of {@link prependTpkDirective}. It is the same function. */
 export const prependTipDirective = prependTpkDirective;
 
+/** The key that protects saved handoffs, if it is set and the headers in `own` have none. */
+function localKey(own: Record<string, string>): Record<string, string> | undefined {
+  const key = (process.env.TOKENPAK_PROXY_KEY ?? '').trim();
+  const given = Object.keys(own).some((name) => name.toLowerCase() === 'x-tpk-key');
+  // A header cannot have each character.
+  return !given && /^[\x20-\x7e]+$/.test(key) ? { 'X-TPK-Key': key } : undefined;
+}
+
 export class TokenPakControlClient {
   private readonly http: AxiosInstance;
   private readonly timeoutMs: number;
   /** The proxy does not read ``[TPK: ...]``. */
   private earlierProxy = false;
+  private readonly ownHeaders: Record<string, string>;
   readonly baseUrl: string;
   readonly sessionId?: string;
   readonly agentId?: string;
@@ -476,6 +487,7 @@ export class TokenPakControlClient {
     this.timeoutMs = config.timeout ?? DEFAULT_CONTROL_TIMEOUT_MS;
     this.sessionId = config.sessionId;
     this.agentId = config.agentId;
+    this.ownHeaders = config.headers ?? {};
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -524,7 +536,8 @@ export class TokenPakControlClient {
 
   private async get<T>(
     path: string,
-    params?: Record<string, string | number | undefined>
+    params?: Record<string, string | number | undefined>,
+    key?: Record<string, string>
   ): Promise<T> {
     try {
       const cleanParams: Record<string, string | number> = {};
@@ -537,6 +550,14 @@ export class TokenPakControlClient {
       }
       const resp = await this.http.get<T>(path, {
         params: Object.keys(cleanParams).length > 0 ? cleanParams : undefined,
+        // No HTTP proxy of the environment may see the key. Newer releases of
+        // Node.js can put such a proxy into the default agents too.
+        ...(key && {
+          headers: key,
+          proxy: false as const,
+          httpAgent: new HttpAgent(),
+          httpsAgent: new HttpsAgent(),
+        }),
       });
       return resp.data;
     } catch (err) {
@@ -706,12 +727,14 @@ export class TokenPakControlClient {
     return this.get<Record<string, unknown>>('/v1/cache-audit', params);
   }
 
+  /** If ``TOKENPAK_PROXY_KEY`` is set, this call sends it: the proxy asks for the same key. */
   async handoffs(
     options: HandoffListOptions = {}
   ): Promise<Record<string, unknown>> {
-    return this.get<Record<string, unknown>>('/v1/paks/handoffs', {
-      limit: options.limit ?? 20,
-      session_id: options.sessionId,
-    });
+    return this.get<Record<string, unknown>>(
+      '/v1/paks/handoffs',
+      { limit: options.limit ?? 20, session_id: options.sessionId },
+      localKey(this.ownHeaders)
+    );
   }
 }

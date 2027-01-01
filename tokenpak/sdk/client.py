@@ -691,6 +691,20 @@ def _base_headers(
     return headers
 
 
+def _local_key(client: TokenPakClient | AsyncTokenPakClient) -> dict[str, str]:
+    """The key that protects saved handoffs, if it is set and the headers of the user have none.
+
+    A client that the user made can send its requests to any address, so it gets no key.
+    """
+    own = client._client.headers
+    key = os.environ.get("TOKENPAK_PROXY_KEY", "").strip()
+    if not (key.isascii() and key.isprintable()):
+        return {}  # A header cannot have each character.
+    if not key or "X-TPK-Key" in own or not client._owns_client:
+        return {}
+    return {"X-TPK-Key": key}
+
+
 def _handle_http_response(resp: httpx.Response) -> dict[str, Any]:
     if resp.status_code in (401, 403):
         raise TokenPakAuthError(
@@ -754,21 +768,34 @@ class TokenPakClient:
         *,
         params: Optional[Mapping[str, Any]] = None,
         session_id: Optional[str] = None,
+        key: Optional[Mapping[str, str]] = None,
     ) -> dict[str, Any]:
         self.last_reroute = None  # Without an answer, nothing of the previous one stays.
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
+            extra=key,
         )
+        client = self._client
+        if key:  # No HTTP proxy of the environment may see it.
+            client = httpx.Client(
+                base_url=self.base_url,
+                timeout=self.timeout_s,
+                headers=self._client.headers,
+                mounts={"http://": None, "https://": None},
+            )
         try:
-            resp = self._client.get(
+            resp = client.get(
                 self._prefix + path, params=params, headers=hdrs, follow_redirects=False
             )
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"GET {path} timed out after {self.timeout_s}s.") from exc
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise TokenPakAdapterError(f"GET {path} failed: {exc}") from exc
+        finally:
+            if client is not self._client:
+                client.close()
         self.last_reroute = parse_reroute_headers(resp.headers)
         return _handle_http_response(resp)
 
@@ -943,11 +970,14 @@ class TokenPakClient:
         limit: int = 20,
         session_id: str = "",
     ) -> dict[str, Any]:
-        """List saved local TPK-1.x Session Reroute Handoff Paks."""
+        """List saved local TPK-1.x Session Reroute Handoff Paks.
+
+        If ``TOKENPAK_PROXY_KEY`` is set, this call sends it: the proxy asks for the same key.
+        """
         params: dict[str, Any] = {"limit": int(limit)}
         if session_id:
             params["session_id"] = session_id
-        return self._get("/v1/paks/handoffs", params=params)
+        return self._get("/v1/paks/handoffs", params=params, key=_local_key(self))
 
     handoffs = list_handoffs
 
@@ -991,21 +1021,34 @@ class AsyncTokenPakClient:
         *,
         params: Optional[Mapping[str, Any]] = None,
         session_id: Optional[str] = None,
+        key: Optional[Mapping[str, str]] = None,
     ) -> dict[str, Any]:
         self.last_reroute = None  # Without an answer, nothing of the previous one stays.
         hdrs = _base_headers(
             auth_token=self.auth_token,
             session_id=session_id if session_id is not None else self.session_id,
             agent_id=self.agent_id,
+            extra=key,
         )
+        client = self._client
+        if key:  # No HTTP proxy of the environment may see it.
+            client = httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=self.timeout_s,
+                headers=self._client.headers,
+                mounts={"http://": None, "https://": None},
+            )
         try:
-            resp = await self._client.get(
+            resp = await client.get(
                 self._prefix + path, params=params, headers=hdrs, follow_redirects=False
             )
         except httpx.TimeoutException as exc:
             raise TokenPakTimeoutError(f"GET {path} timed out after {self.timeout_s}s.") from exc
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise TokenPakAdapterError(f"GET {path} failed: {exc}") from exc
+        finally:
+            if client is not self._client:
+                await client.aclose()
         self.last_reroute = parse_reroute_headers(resp.headers)
         return _handle_http_response(resp)
 
@@ -1145,7 +1188,7 @@ class AsyncTokenPakClient:
         params: dict[str, Any] = {"limit": int(limit)}
         if session_id:
             params["session_id"] = session_id
-        return await self._get("/v1/paks/handoffs", params=params)
+        return await self._get("/v1/paks/handoffs", params=params, key=_local_key(self))
 
     handoffs = list_handoffs
 

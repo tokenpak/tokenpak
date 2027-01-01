@@ -13,6 +13,7 @@ import contextlib
 import hmac
 import os
 from collections.abc import Mapping
+from email.message import Message
 from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
@@ -100,12 +101,27 @@ def refusal(target: str, headers: Mapping[str, str]) -> Refusal | None:
     if "token" in parse_qs(query, keep_blank_values=True):
         # An address is stored in the history of a browser and in log files.
         return Refusal(401, "token_in_address", f"Send the token in the header {TOKEN_HEADER}.")
-    given = [value for name, value in headers.items() if name.lower() == TOKEN_HEADER.lower()]
+    given = _given(headers)
     if not given:
         names = [name.lower() for name in headers.keys()]
         forwarded = any(n in _FORWARDED or n.startswith("x-forwarded-") for n in names)
         if not forwarded and not is_from_web_page(headers):
             return None
+    return _token_refusal(given)
+
+
+def has_token(headers: Mapping[str, str] | Message[str, str]) -> bool:
+    """Whether the request has the token of a dashboard that needs one."""
+    given = _given(headers)
+    return bool(config.DASHBOARD_AUTH_ENABLED and given) and _token_refusal(given) is None
+
+
+def _given(headers: Mapping[str, str] | Message[str, str]) -> list[str]:
+    return [value for name, value in headers.items() if name.lower() == TOKEN_HEADER.lower()]
+
+
+def _token_refusal(given: list[str]) -> Refusal | None:
+    """Why the values *given* of the header are not the token, or None."""
     try:
         from tokenpak.telemetry.token_manager import load_or_create_token
 

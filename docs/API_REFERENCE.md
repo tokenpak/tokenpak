@@ -143,6 +143,7 @@ If you pass an HTTP client that has its own base URL, that one wins, also over
 `base_url`, so its credentials go to no other address. `client.base_url` shows the
 address in use. A URL can include a path prefix.
 An explicit `auth_token` takes precedence over `TOKENPAK_PROXY_AUTH_TOKEN`.
+If `TOKENPAK_PROXY_KEY` is set, `list_handoffs()` sends it in the header `X-TPK-Key`, directly and not through `HTTP_PROXY`. A client that you give as `http_client` gets no key: add the header to it yourself.
 
 | Client methods | Use |
 | --- | --- |

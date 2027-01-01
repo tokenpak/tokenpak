@@ -983,7 +983,12 @@
                 const sendable = /^[\x21-\x7e]+$/.test(accessToken);
                 const headers = sendable ? { [TOKEN_HEADER]: accessToken } : {};
                 const resp = await fetch(url, { signal, headers });
-                if (resp.status === 401) tokenRefused = true;
+                if (resp.status === 401) {
+                    const refused = await resp.json().catch(() => null);
+                    // A list that TOKENPAK_PROXY_KEY protects does not lock the page.
+                    if (refused?.error === 'unauthorized') return { available: false, needs_key: true };
+                    tokenRefused = true;
+                }
                 if (!resp.ok) return null;
                 return await resp.json();
             } catch (_) {
@@ -1433,7 +1438,10 @@
             badgeEl.textContent = items.length >= HANDOFF_LIMIT ? `(newest ${items.length})` : saved > 0 ? `(${saved})` : '';
             cachedHandoffSeeds = items.map((h) => String(h.seed_prompt || ''));
             const paksWrap = document.getElementById('handoff-paks-wrap');
-            if (!handoffs || handoffs.available === false) {
+            if (handoffs?.needs_key) {
+                paksWrap.innerHTML =
+                    '<p class="empty-state">Not shown: <code>TOKENPAK_PROXY_KEY</code> is set, and this key protects saved handoffs. This page can show them only with the access token of the dashboard (<code>TOKENPAK_DASHBOARD_AUTH=1</code>).</p>';
+            } else if (!handoffs || handoffs.available === false) {
                 paksWrap.innerHTML = '<p class="empty-state">Saved paks unavailable.</p>';
             } else if (items.length === 0) {
                 paksWrap.innerHTML =

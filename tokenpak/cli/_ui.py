@@ -18,7 +18,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from tokenpak._console import console_output, console_text, unicode_safe
 
@@ -177,6 +177,11 @@ def next_steps(items: Sequence[tuple[str, str]], *, title: str = "Next steps:") 
     return lines
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: Any, **_options: Any) -> None:
+        """Another address must not get the key. The redirect is then an HTTP error."""
+
+
 def _fetch_json(
     url: str, *, method: str = "GET", body: Mapping[str, Any] | None = None
 ) -> dict[str, Any] | None:
@@ -187,8 +192,14 @@ def _fetch_json(
     token = os.environ.get("TOKENPAK_PROXY_AUTH_TOKEN", "").strip()
     if token:
         req.add_header("Authorization", f"Bearer {token}")
+    key = os.environ.get("TOKENPAK_PROXY_KEY", "").strip()
+    send: Callable[..., Any] = urllib.request.urlopen
+    if key and "/v1/paks/handoffs" in url:  # This key protects saved handoffs.
+        req.add_header("X-TPK-Key", key)
+        direct = urllib.request.ProxyHandler({})  # Not through HTTP_PROXY.
+        send = urllib.request.build_opener(direct, _NoRedirect).open
     try:
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
+        with send(req, timeout=2.5) as resp:
             parsed = json.loads(resp.read().decode("utf-8"))
             return parsed if isinstance(parsed, dict) else None
     except (urllib.error.URLError, TimeoutError, ValueError, OSError):
@@ -238,7 +249,7 @@ def render_watch_frame(
             audit = run_cache_audit(db, hours=24) if db is not None else {}
         except Exception:
             audit = {}
-    handoffs = _fetch_json(f"{base}/v1/paks/handoffs?limit=3") or {}
+    handoffs = _fetch_json(f"{base}/v1/paks/handoffs?limit=3") or {"available": False}
 
     summary = audit.get("summary") or {}
     hit_rate = float(summary.get("cache_hit_rate") or 0.0)
@@ -262,7 +273,9 @@ def render_watch_frame(
     if answer is None:  # The proxy is busy or slow. No answer is not a zero.
         guard_state, guard_role, session_text = "UNKNOWN", "dim", "session unavailable"
 
-    handoff_cnt = int(handoffs.get("count") or 0)
+    # Without the key or a readable folder, the number is not known.
+    unread = handoffs.get("available") is False
+    handoff_cnt = "unknown" if unread else int(handoffs.get("count") or 0)
     in_flight = int(health.get("in_flight_requests") or 0)
     inv_list = audit.get("invalidations") or []
     top_inv = inv_list[0]["event_type"] if inv_list else "none"
