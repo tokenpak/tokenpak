@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from tokenpak.compression.compiler import compile_with_refs
+from tokenpak.compression.wire import make_slice_id, pack
 from tokenpak.core.registry import Block, BlockRegistry
 
 
@@ -357,6 +359,70 @@ def test_index_undecodable_names(tmp_path, workers, folder_name):
     assert "Traceback" not in status.stdout + status.stderr
     assert "UnicodeEncodeError" not in status.stdout + status.stderr
     assert str(db).encode("utf-8", "backslashreplace").decode("utf-8") in status.stdout
+
+
+@pytest.mark.timeout(180)  # Several processes on a busy computer
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX undecodable byte names")
+@pytest.mark.parametrize("options", [[], ["--inject-refs"]], ids=["default", "inject_refs"])
+def test_search_shows_undecodable_names(tmp_path, options):
+    folder = tmp_path / "input"
+    folder.mkdir()
+    try:
+        (folder / os.fsdecode(b"note\xff.txt")).write_text("searchneedle", encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        pytest.skip(f"Filesystem refuses undecodable byte names: {exc!r}")
+    (folder / "café.txt").write_text("searchneedle", encoding="utf-8")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("TOKENPAK_")}
+    env |= {
+        "HOME": str(tmp_path),
+        "TOKENPAK_HOME": str(tmp_path / "home"),
+        "PYTHONIOENCODING": "utf-8:strict",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+    }
+    for command in (["index", str(folder)], ["search", "searchneedle", *options]):
+        result = subprocess.run(
+            [sys.executable, "-m", "tokenpak", *command],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+    shown = result.stdout.decode("utf-8")
+    assert f"[REF: {folder}/note\\udcff.txt#v1]" in shown
+    assert f"[REF: {folder}/café.txt#v1]" in shown
+
+
+@pytest.mark.parametrize(
+    "ref, shown",
+    [
+        ("notes/a\udcff.txt#v1", r"notes/a\udcff.txt#v1"),
+        ("notes/a\ud800é.txt#v1", r"notes/a\ud800é.txt#v1"),
+        # Each valid name stays as it is, also with a backslash.
+        ("notes/café 日本語 🙂.txt#v1", "notes/café 日本語 🙂.txt#v1"),
+        (r"C:\notes\udcff.txt#v1", r"C:\notes\udcff.txt#v1"),
+    ],
+)
+@pytest.mark.parametrize("compile_blocks", [False, True], ids=["pack", "compile_with_refs"])
+def test_packed_names_can_be_sent(ref, shown, compile_blocks):
+    block = {"ref": ref, "type": "text", "tokens": 3, "content": "café 🙂"}
+    if compile_blocks:
+        output = compile_with_refs([block], "notes", 8000, _inject_refs=False)
+    else:
+        output = pack([block], 8000)
+    assert f"[REF: {shown}] " in output
+    assert output.encode("utf-8").decode("utf-8") == output
+    assert f"[SLICE: {make_slice_id('café 🙂', ref)}]\ncafé 🙂\n" in output
+
+
+def test_packed_sources_and_metadata_can_be_sent():
+    """The name of a file can also be its source, and a search word can be half of a pair."""
+    source = {"source_type": "filesystem", "source_id": "a\udcff.txt", "source_version": "1"}
+    block = {"ref": "a", "content": "text", "provenance": source}
+    output = pack([block], 8000, {"query": "b\udcfe"})
+    assert r"[SOURCE: filesystem:a\udcff.txt] [VERSION: 1]" in output
+    assert r"META: query=b\udcfe" in output
+    assert output.encode("utf-8")
 
 
 @pytest.mark.slow
