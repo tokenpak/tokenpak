@@ -7,10 +7,10 @@ Embedded local web UI served directly by the TokenPak proxy at `http://127.0.0.1
 Built around TokenPak's **TPK Control Plane** for coding agents rather than legacy compression-ratio counters:
 
 1. **Command Bar & OAuth-Aware Status Strip** — time-window switcher (`1h`, `24h`, `7d`, `All`), proxy health, OAuth/passthrough awareness (no false credential errors when Claude Code / Codex authenticate per-request), live in-flight count, and uptime.
-2. **Executive KPI Strip** — **API Spend & Burn Rate**, **Prompt-Cache Net Value & Hit Rate**, **TokenPakGuard Policy/Interventions**, and **Session Reroute Saveable USD**.
+2. **Executive KPI Strip** — **Estimated Cost at API List Rates** (with the ledger errors and the retry-boundary failure records, never added together), **Net Value of Cache Reads at List Rates & Hit Rate**, **TokenPakGuard Policy/Interventions**, and **Session Reroute Saveable USD**.
 3. **Prompt-Cache Forensics** (`GET /v1/cache-audit`) — stacked token mix bar (cached read vs. cache write vs. uncached input), per-model hit rate & TTFB p50 table, and top cache-invalidation root causes with estimated USD rewrite impact.
 4. **Session Reroute Radar & Handoff Paks** (`GET /v1/reroute/scan`, `GET /v1/paks/handoffs`) — live continue-vs-cold-start opportunities with 1-click CLI check copy, plus saved TPK-1.0 Handoff Paks with 1-click **Copy Seed** resume.
-5. **Request Log, Top Sessions & TokenPakGuard Policy** — filterable last-30 request log (Uncached In, Cache Read, Cache Write, Output, Cost, Latency, Origin), cost-sorted Top Sessions, TokenPakGuard bands & recent interventions with clickable `[TPK: ...]` directive chips, and Optional Context Compaction clearly separated.
+5. **Request Log, Top Sessions & TokenPakGuard Policy** — filterable log of the newest 20 requests (Uncached In, Cache Read, Cache Write, Output, Cost, Latency, Origin), the 20 sessions with the highest estimated cost in the window, TokenPakGuard bands & recent interventions with clickable `[TPK: ...]` directive chips, and Optional Context Compaction clearly separated.
 
 ## Architecture
 

@@ -66,7 +66,7 @@ from tokenpak.proxy._monitor_usage import answered as _answered
 from tokenpak.proxy._monitor_usage import count as _count
 from tokenpak.proxy._monitor_usage import history_select as _history_select
 from tokenpak.proxy._request_text import output_limit, request_messages, request_parts
-from tokenpak.telemetry._sqlite_uri import connect_readonly
+from tokenpak.telemetry._sqlite_uri import begin_read, connect_readonly, is_absent
 
 RerouteMode = Literal["off", "advise", "enforce"]
 RerouteAction = Literal["continue", "warn_reroute", "reroute"]
@@ -1774,13 +1774,24 @@ def _record_subagent(decision: RerouteDecision, agent: str, *, paused: bool) -> 
         )
 
 
+#: A scan without a window reads this many of the newest requests. Like each scan, it
+#: takes only answered requests with a session name.
+_SCANNED_REQUESTS = 100_000
+
+
 def scan_recent_reroute_opportunities(
     db_path: Union[str, Path],
     *,
     hours: int = 24,
     config: Optional[RerouteConfig] = None,
 ) -> dict[str, Any]:
-    """Read-only retrospective scan of ``monitor.db`` sessions to quantify reroute savings."""
+    """Read-only retrospective scan of ``monitor.db`` sessions to quantify reroute savings.
+
+    ``available`` is false when the ledger cannot be read, and when a ledger without times
+    is asked for a window. Then ``reason`` is ``no_request_times``. ``complete`` is false when
+    the ledger has more requests than a scan without a window reads. Then ``scanned_from`` is
+    the time of the first request that was read.
+    """
     cfg = config or load_reroute_config()
     path = Path(db_path)
     empty = {
@@ -1790,25 +1801,32 @@ def scan_recent_reroute_opportunities(
         "reroute_candidates": 0,
         "estimated_saveable_usd": 0.0,
         "sessions": [],
+        "available": True,
+        "complete": True,
     }
-    if not path.is_file():
+    if is_absent(path):
         return empty
+    unreadable = {**empty, "available": False, "complete": False}
 
     try:
         conn = connect_readonly(path, timeout=3.0)
     except Exception:
-        return empty
+        return unreadable
 
     try:
+        begin_read(conn)
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
         if not cols or "session_id" not in cols or "input_tokens" not in cols:
-            return empty
+            return unreadable
         conn.row_factory = sqlite3.Row
         has_ts = "timestamp" in cols
         select = _history_select(cols, reroute=True)
         where = f" WHERE session_id IS NOT NULL AND TRIM(session_id) != ''{_answered(cols)} "
         cutoff_local = cutoff_utc = ""
-        if has_ts and hours > 0:
+        part: dict[str, Any] = {"complete": True}
+        if hours > 0:
+            if not has_ts:
+                return {**unreadable, "reason": "no_request_times"}
             from datetime import timedelta
 
             delta = timedelta(hours=int(hours))
@@ -1821,7 +1839,20 @@ def scan_recent_reroute_opportunities(
                 (min(cutoff_local, cutoff_utc),),
             )
         else:
-            rows = conn.execute(select + where + "ORDER BY id ASC LIMIT 2000")
+            (last,) = conn.execute("SELECT MAX(id) FROM requests").fetchone()
+            # The first request of the scan, and the one before it.
+            first_two = conn.execute(
+                f"SELECT id, {'timestamp' if has_ts else 'NULL'} "  # nosec B608 - fixed names
+                f"FROM requests{where}AND id <= ? ORDER BY id DESC LIMIT 2 OFFSET ?",
+                (last, _SCANNED_REQUESTS - 1),
+            ).fetchall()
+            if len(first_two) == 2:
+                when = first_two[0][1]
+                part = {"complete": False, "scanned_from": None if when is None else str(when)}
+            rows = conn.execute(
+                select + where + "AND id BETWEEN ? AND ? ORDER BY id ASC",
+                (first_two[0][0] if first_two else 0, last),
+            )
 
         # Each session's estimate needs only its first input size, last observation,
         # turn count and the last use of each model's cache. Stream through the
@@ -1928,9 +1959,11 @@ def scan_recent_reroute_opportunities(
             "reroute_candidates": n_cand,
             "estimated_saveable_usd": round(total_saveable, 4),
             "sessions": sess_rows[:20],
+            "available": True,
+            **part,
         }
     except Exception:
-        return empty
+        return unreadable
     finally:
         conn.close()
 

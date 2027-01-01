@@ -116,9 +116,10 @@ class TestStatusStripOAuthAware:
 
 
 class TestCacheForensicsTruth:
-    def test_wired_to_cache_audit_and_cache_stats(self, html):
+    def test_wired_to_cache_audit_and_the_origins_of_the_window(self, html):
         assert "/v1/cache-audit" in html
-        assert "/cache-stats" in html
+        assert "cache_read_by_origin_detail" in html
+        assert "/cache-stats" not in html  # It knows only the last 24 hours.
 
     def test_token_mix_bar_and_breakdown_containers_present(self, html):
         for elem_id in (

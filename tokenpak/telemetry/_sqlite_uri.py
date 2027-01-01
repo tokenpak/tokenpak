@@ -13,6 +13,20 @@ def readonly_uri(path: str | os.PathLike[str]) -> str:
     return sqlite_uri(path, "mode=ro")
 
 
+def is_absent(path: str | os.PathLike[str]) -> bool:
+    """Say that there is no file at *path*, but not when the system refuses to tell it.
+
+    ``Path.exists`` of Python 3.14 is false in both cases.
+    """
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def connect_readonly(path: str | os.PathLike[str], *, timeout: float = 5.0) -> sqlite3.Connection:
     """Open an existing database only to read it. An absent file is not created.
 
@@ -36,3 +50,13 @@ def connect_readonly(path: str | os.PathLike[str], *, timeout: float = 5.0) -> s
     conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
     conn.execute("PRAGMA query_only = ON")
     return conn
+
+
+def begin_read(conn: sqlite3.Connection) -> None:
+    """Let all queries of *conn* read one state of the database, until it is closed.
+
+    Only with a ``-wal``, where a reader stops no writer. In another journal mode a writer
+    would wait for all queries together, so there each query stays on its own.
+    """
+    if conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+        conn.execute("BEGIN")

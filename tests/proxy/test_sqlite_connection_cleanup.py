@@ -120,10 +120,12 @@ def test_metrics_dashboard_closes_connection_after_failed_query(tmp_path, connec
 
     db = tmp_path / "monitor.db"
     # The empty database has no requests table, so the first query fails.
+    db.touch()
     handler = SimpleNamespace(
         _ps=SimpleNamespace(
             monitor=SimpleNamespace(db_path=db, get_stats=lambda **kwargs: {"requests": 1})
         ),
+        path="/metrics/dashboard",
         _send_json=lambda payload: responses.append(payload),
     )
     responses = []
