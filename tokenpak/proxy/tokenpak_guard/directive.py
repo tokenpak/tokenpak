@@ -57,6 +57,7 @@ def _set_bypass(d: ProtocolDirective, v: Optional[str]) -> None:
 
 
 def _set_max(d: ProtocolDirective, v: Optional[str]) -> None:
+    """Of more limits of one kind, the lowest counts."""
     if not v:
         return
     v = v.strip()
@@ -64,7 +65,8 @@ def _set_max(d: ProtocolDirective, v: Optional[str]) -> None:
     if v.startswith("$"):
         try:
             cost = float(v[1:])
-            d.max_cost_usd = cost if math.isfinite(cost) else None  # That is no limit.
+            if math.isfinite(cost):  # Else that is no limit.
+                d.max_cost_usd = cost if d.max_cost_usd is None else min(cost, d.max_cost_usd)
         except ValueError:
             pass
         return
@@ -73,14 +75,14 @@ def _set_max(d: ProtocolDirective, v: Optional[str]) -> None:
     if m:
         n = float(m.group(1))
         suf = m.group(2)
-        mult = {"k": 1_000, "m": 1_000_000}.get(suf or "", 1)
-        d.max_tokens = int(n * mult)
-        return
-    # Bare number -> tokens
-    try:
-        d.max_tokens = int(float(v))
-    except ValueError:
-        pass
+        tokens = int(n * {"k": 1_000, "m": 1_000_000}.get(suf or "", 1))
+    else:
+        # Bare number -> tokens
+        try:
+            tokens = int(float(v))
+        except ValueError:
+            return
+    d.max_tokens = tokens if d.max_tokens is None else min(tokens, d.max_tokens)
 
 
 def _reads_limit(v: Optional[str]) -> bool:
@@ -142,8 +144,11 @@ DIRECTIVE_REGISTRY: dict[str, tuple[Callable[[ProtocolDirective, Optional[str]],
 # ---------------------------------------------------------------------------
 
 # Match `[TPK: ...]` or legacy TIP-prefixed headers at the very beginning of a user-text
-# segment, allowing only leading whitespace before the bracket. Capture the inside.
-_DIRECTIVE_RE = re.compile(r"^\s*\[(?:TPK|TIP):([^\]]*)\]\s*", re.IGNORECASE)
+# segment, allowing only leading whitespace before the bracket. Capture the inside. A "]"
+# between the quotes of a value, such as reason="[ABC-1] x", does not end it. Quotes without
+# a "]" need no rule of their own, so the pattern tries each place once.
+_INSIDE = r"[^\]=]*(?:=(?:\"[^\"\]\n]*\][^\"\n]*\"(?=[\s,;\]])|'[^'\]\n]*\][^'\n]*'(?=[\s,;\]]))?[^\]=]*)*"
+_DIRECTIVE_RE = re.compile(rf"^\s*\[(?:TPK|TIP):({_INSIDE})\]\s*", re.IGNORECASE)
 _TIP_RE = _DIRECTIVE_RE
 
 # Tokenize key=value pairs inside the directive body. Values can be:

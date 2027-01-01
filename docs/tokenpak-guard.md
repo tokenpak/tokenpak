@@ -479,6 +479,8 @@ If nothing is left of a message behind a tool result, the message in front of it
 The rest of the request keeps its bytes, also on a route that TokenPak does not change otherwise. TokenPak does
 not change the other earlier messages. So when your client sends the conversation again, the model can see a directive
 of an earlier message there. Do not write a secret in a `reason`.
+TokenPak reads and removes directives only in a request in UTF-8 without a byte order mark, as coding clients
+send it. In another encoding, a directive has no effect and goes out with the request.
 
 A message with only a directive, when no request is held, sends nothing. TokenPak answers it itself and asks
 for your question. `cancel` and `estimate` have answers of their own, and a hard limit answers first. If your
@@ -497,11 +499,11 @@ does not count there, and its directive does not go out either.
 |---|---|---|
 | `allow` | `once` / `15m` / `session` | `once` releases a held request across context-percent, fallback token and dollar soft bands; persistent grants cover context-percent only. Hard stops, session and rolling caps still apply. |
 | `bypass` | `on` (default if bare) / `off` | Skip the context-percent approval prompt; all caps still apply. |
-| `max` | `$N` (cost USD) / `Nk_tokens` / `Nm_tokens` | Additional approval ceiling; it cannot raise a configured cap. |
+| `max` | `$N` (cost USD) / `Nk_tokens` / `Nm_tokens` | Additional approval ceiling; it cannot raise a configured cap. Of more in one directive, the lowest in each unit counts. |
 | `estimate` | `on` (default if bare) | Return RiskEstimate JSON, no provider call. |
 | `cancel` | `on` (default if bare) | Discard any pending request of this agent thread, and end the persistent grants of the session. |
 | `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. In a sub-agent it does not skip that pause. |
-| `reason` | `"text"` | Annotation written to the audit log. |
+| `reason` | `"text"` | Annotation written to the audit log. A text with `]` needs the quotes, on one line. |
 
 Mid-sentence `[TPK: ...]` is **not** a directive — it's content the model sees verbatim. Only the leading position is parsed.
 

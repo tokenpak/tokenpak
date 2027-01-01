@@ -47,6 +47,8 @@ TAGS = [
     r"\u005bTPK\u003a allow=once\u005D ",
     r"[TPK: allow=once reason=\"caf\u00e9 \ud83d\ude00 é 😀 \\ \/\"] ",
     r"[TPK: allow=once reason=\ud83d] ",
+    r"[TPK: allow=once reason=\"[ABC-1] for [B]\" max=$5] ",
+    "[TPK: allow=once reason='a [1] b'] ",
 ]
 forms = pytest.mark.parametrize("form", FORMS.values(), ids=FORMS.keys())
 tags = pytest.mark.parametrize("tag", TAGS)

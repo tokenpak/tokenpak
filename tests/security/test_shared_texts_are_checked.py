@@ -77,7 +77,7 @@ def agent_handoff(**fields) -> object:
     return HandoffManager(Path("out")).create_handoff(**fields)
 
 
-def publish(*, name="project", artifact="clean", **pak) -> object:
+def publish(*, name="project", artifact="clean", artifact_summary="", **pak) -> object:
     Path("out").mkdir(exist_ok=True)
     return mailbox(Path("out")).publish_to_mailbox(
         signer=load_or_create_local_signer("agent:one", Path("keys")),
@@ -88,7 +88,7 @@ def publish(*, name="project", artifact="clean", **pak) -> object:
         revision="rev-1",
         continuation_pak={"pak_id": "pak", "pak_type": "handoff", "scope": {"project": name}}
         | {"summary": "go on", **pak},
-        artifacts=[ArtifactPayload(artifact.encode())],
+        artifacts=[ArtifactPayload(artifact.encode(), summary=artifact_summary)],
     )
 
 
@@ -111,8 +111,8 @@ def put(data: bytes = b"clean", **fields) -> object:
     return ContextStore(Path(store())).put(data, **fields)
 
 
-def put_batch(text: str) -> object:
-    items = [(b"clean", "artifact", ""), (text.encode(), "artifact", "")]
+def put_batch(text: str, summary: str = "") -> object:
+    items = [(b"clean", "artifact", ""), (text.encode(), "artifact", summary)]
     return ContextStore(Path(store())).put_batch_atomic(
         items, writer="a", recipients=["b"], grant_id="m", claim_only=False
     )
@@ -277,6 +277,25 @@ def test_a_key_between_marks_is_refused(name, mark, capsys) -> None:
 def test_a_key_apart_from_its_name_is_refused(name, form, capsys) -> None:
     text = form.format(NAMED_KEY)
     assert refuses(lambda: WAYS[name](text), capsys, NAMED_KEY, "aws-secret-key") == ""
+
+
+@pytest.mark.parametrize(
+    "way",
+    [
+        lambda text: WAYS["context store put --summary"](text),
+        lambda text: put(summary=text),
+        lambda text: put(summary=text, grant_id="m"),
+        lambda text: put_batch("other", text),
+        lambda text: publish(artifact_summary=text),
+    ],
+    ids=["--summary", "put", "put with a grant", "put batch", "signed handoff"],
+)
+@pytest.mark.parametrize("cut", [1, 20, len(SHORT_KEY)])
+def test_a_key_at_the_end_of_a_short_summary_is_refused(way, cut, capsys) -> None:
+    """The store keeps 200 characters, and a part of a key is not a complete one."""
+    text = "x" * (199 + cut - len(SHORT_KEY)) + " " + SHORT_KEY
+    assert text[:200].endswith(SHORT_KEY[:-cut] or " ")
+    assert refuses(lambda: way(text), capsys, SHORT_KEY[:-cut] or SHORT_KEY, "google-api-key") == ""
 
 
 PLACES = {

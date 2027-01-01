@@ -328,6 +328,7 @@ class ContextBridge:
         bindings: list[ArtifactBinding] = []
         raw_items: list[tuple[bytes, str, str]] = []
         seen_digests: set[str] = set()
+        summaries: list[str] = []
         for item in artifacts:
             if not isinstance(item, ArtifactPayload):
                 raise TypeError("artifacts entries must be ArtifactPayload instances")
@@ -338,6 +339,8 @@ class ContextBridge:
             if digest in seen_digests:
                 continue
             seen_digests.add(digest)
+            # A part of a key looks like no key, so the check gets the complete text.
+            summaries.append(item.summary)
             summary = item.summary.strip()[:200]
             raw_items.append((raw, item.kind, summary))
             bindings.append(
@@ -380,7 +383,7 @@ class ContextBridge:
                 manifest_id=mid,
                 now=issued_dt,
             )
-        _check.no_credential(manifest.to_dict(), *(raw for raw, _, _ in raw_items))
+        _check.no_credential(manifest.to_dict(), *summaries, *(raw for raw, _, _ in raw_items))
         envelope = sign_handoff_v2(manifest, signer)
         commit_kwargs = {
             "raw_items": raw_items,
