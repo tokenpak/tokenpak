@@ -42,7 +42,8 @@ from typing import TYPE_CHECKING
 
 from tokenpak import _json_output
 
-from .contracts import PendingRequest, PreflightDecision, RiskEstimate
+from . import _explain
+from .contracts import PendingRequest, PreflightDecision, RiskEstimate, TIPDirective
 from .session_state import LEDGER_ADVICE
 
 if TYPE_CHECKING:
@@ -172,6 +173,86 @@ def _describe_encrypted(encrypted: int, response: dict, decision: PreflightDecis
     return text
 
 
+ONCE = "[TPK: allow=once]"
+
+
+def _set_since(
+    hold: PendingRequest | None,
+) -> tuple[TIPDirective | None, PreflightDecision | None]:
+    """What the user set since the question of a hold, and the refusal that this causes."""
+    return getattr(hold, "_set_since", None) or (None, None)
+
+
+def _used(hold: PendingRequest | None) -> frozenset[str]:
+    """The replies that the user sent before. Each one counts once."""
+    return getattr(hold, "_used", None) or frozenset()
+
+
+def new_reply(hold: PendingRequest | None, reply: str, always: bool = False) -> str:
+    """The directive ``reply``, with a part of the hold ID as its reason when it was used before."""
+    if hold is None or not (always or reply in _used(hold)):
+        return reply
+    return reply.replace("]", f" reason={hold.pending_id[-8:]}]", 1)
+
+
+def offers_used(answer: bytes, hold: PendingRequest) -> bool:
+    """Whether the first answer of a hold offers a reply that the user sent before."""
+    offers = (f"eply {name}" for text in _used(hold) for name in (text, f"'{text}'"))
+    return any(offer.encode() in answer for offer in offers)
+
+
+def yes_sends(hold: PendingRequest | None) -> bool:
+    """Whether a "yes" releases a hold. After an estimate, with a limit since the question
+    that stops the request, or when the user sent the same one before, it does not."""
+    said, refusal = _set_since(hold)
+    asked = said is not None and said.estimate_only
+    return refusal is None and not asked and "yes" not in _used(hold)
+
+
+def _no_yes(hold: PendingRequest | None) -> str:
+    """Why a "yes" does not release a hold."""
+    said, _ = _set_since(hold)
+    if said is not None and said.estimate_only:
+        return "After an estimate, a 'yes' does not send the held request."
+    return "You already used 'yes' in this session. It can count only once."
+
+
+def reply_that_sends(
+    hold: PendingRequest | None, decision: PreflightDecision | None = None
+) -> tuple[str, str]:
+    """The reply that releases a hold, or "" when none does. Each text and action offers this one.
+
+    The second value names the other limit that the request needs, or is "" without a limit of
+    the user. ``decision`` is the verdict of an answer that the hold does not have yet.
+    """
+    _, refusal = _set_since(hold)
+    other, enough = _explain.enough(decision or refusal, hold) or ("", "")
+    if refusal is not None and refusal.reason != "tip_limit_unreadable":
+        return "", other or _explain.HIGHER  # The lowest limit counts, so no approval lifts it.
+    if other:  # A "yes" has no limit, so it is not named.
+        return new_reply(hold, f"[TPK: allow=once {enough}]"), other
+    return "yes" if yes_sends(hold) else new_reply(hold, ONCE), ""
+
+
+def continue_here(reply: str) -> str:
+    """The approval ``reply`` that also stays in a session that Session Reroute wants to end."""
+    directive = reply if reply.startswith("[") else ONCE
+    return directive.replace("]", " reroute=skip] continue", 1)
+
+
+def reply_to_continue_here(hold: PendingRequest) -> str:
+    """``reply_that_sends`` for the pause of Session Reroute."""
+    reply, _ = reply_that_sends(hold)
+    return new_reply(hold, continue_here(reply)) if reply else ""
+
+
+def _own_limit_replies(reply: str, other: str) -> str:
+    """What works above a ``max`` of the user."""
+    first = f"Reply '{reply}' to send it once with {other}.\n" if reply else ""
+    smaller = ", or send a smaller request" if other == _explain.HIGHER else ""
+    return f"{first}Reply 'no' to cancel it.\nAfter that, send it again with {other}{smaller}."
+
+
 def block(
     decision: PreflightDecision,
     pending: PendingRequest | None = None,
@@ -180,31 +261,74 @@ def block(
 ) -> bytes:
     """Describe a block, offering approval only when it can release the request."""
     risk = decision.risk
+    # A repeated request is not estimated again, so the numbers of its hold count.
+    repeats = decision.reason == "anti_loop_cache" and pending is not None
+    said, refusal = _set_since(pending)
+    reply, other = reply_that_sends(pending, None if repeats else decision)
+    once = new_reply(pending, ONCE)
+    first = "Reply 'yes' to send it once." if yes_sends(pending) else _no_yes(pending)
     message = (
         "TokenPakGuard blocked this request before provider send.\n"
-        "Reply 'yes' to send it once.\n"
+        f"{first}\n"
         "Reply 'no' to cancel it.\n"
-        "Reply '[TPK: allow=once]' to send it once.\n"
+        f"Reply '{once}' to send it once.\n"
         "While the hold is open, words after the directive are not sent."
         if decision.requires_approval
         else "TokenPakGuard blocked this request before provider send. "
         "The configured limit cannot be overridden by approval. "
         "Reduce the request or wait for usage to fall below the limit."
     )
+    state = _explain.APPROVAL if decision.requires_approval else _explain.HARD_STOP
+    stored = pending if repeats or refusal is decision else None
+    closed = repeats and not decision.requires_approval
+    if closed:
+        state = _explain.BLOCKED
+        message = (
+            "TokenPakGuard blocked this request before provider send, because the same request "
+            "was held and closed a moment ago.\n"
+            "Send the request again in 30 seconds to get a new question.\n"
+            f"Or put '{new_reply(pending, ONCE, always=True)}' in front of it to send it once."
+        )
     if (
         decision.reason == "earlier_hold_expired"
         and decision.requires_approval
         and pending is not None
     ):
+        # Without a known context window, there is no limit for the growth.
+        limit = getattr(decision, "_limit", None)
+        grew = limit is None or limit.value is not None
         message = (
-            "The earlier hold expired and this request grew by more than 10% of the model "
-            "context window. Review this new estimate and reply yes to approve this request."
+            "The earlier hold expired"
+            + (
+                " and this request grew by more than 10% of the model context window"
+                if grew
+                else ""
+            )
+            + ". Review this new estimate"
+            + (
+                " and reply yes to approve this request."
+                if yes_sends(pending)
+                else f".\n{first}\nReply '{once}' to send it once."
+            )
         )
+    if decision.requires_approval and other:
+        message = (
+            "TokenPakGuard blocked this request before provider send.\n"
+            f"{_own_limit_replies(reply, other)}\n"
+            "While the hold is open, words after the directive are not sent."
+        )
+        if said is not None and not reply:
+            caps = [f"max=${said.max_cost_usd:g}"] if said.max_cost_usd is not None else []
+            if said.max_tokens is not None:
+                caps.append(f"max={said.max_tokens}_tokens")
+            message = (
+                "TokenPakGuard did not send the held request, because it is not within the limit "
+                f"that you set: {' '.join(caps)}.\n{_own_limit_replies(reply, other)}"
+            )
     if decision.reason == "tip_dollar_limit_unavailable":
         message += (
             "\nThe directive has a limit in dollars, and this setup counts only tokens"
-            " (accounting_basis: provider_tokens). Use max=Nk_tokens for a limit. A 'yes' sends"
-            " the request without one."
+            " (accounting_basis: provider_tokens). Use max=Nk_tokens for a limit."
         )
     payload = {
         "error": {
@@ -219,15 +343,18 @@ def block(
             "model": risk.model if risk else None,
             "pending_id": pending.pending_id if pending else None,
             "expires_at": pending.expires_at if pending else None,
-            "requires_approval": decision.requires_approval,
-            "approval_prompt": "Proceed? Yes / No" if decision.requires_approval else None,
-            "retryable": decision.requires_approval,
+            "requires_approval": decision.requires_approval and bool(reply),
+            "approval_prompt": "Proceed? Yes / No"
+            if decision.requires_approval and yes_sends(pending)
+            else None,
+            "retryable": decision.requires_approval or closed,
             "recovery_status": "user_action_required"
-            if decision.requires_approval
+            if decision.requires_approval or closed
             else "operator_action_required",
         }
     }
     _describe_input(payload["error"], risk, prior_count, decision)
+    _explain.describe(payload["error"], decision, state, measured=prior_count, hold=stored)
     return _json_output.dumps(payload).encode()
 
 
@@ -261,7 +388,10 @@ def block_subagent(
         value = (decision.threshold_hit or "").partition(" ")[0].partition(">=")[2]
         message += f"It is above {limit.format(value)}. "
     if decision.reason == "projected_exceeds_tip_ceiling":
-        message += "It is above the 'max' limit of the directive in its prompt."
+        message += (
+            "It is above the 'max' limit of the directive in its prompt. Set a higher limit there,"
+            " or give the subagent a smaller task."
+        )
     elif decision.reason == "tip_dollar_limit_unavailable":
         message += (
             "The directive in its prompt has a limit in dollars, and this setup counts only"
@@ -304,6 +434,7 @@ def block_subagent(
         }
     }
     _describe_input(payload["error"], risk, prior_count, decision)
+    _explain.describe(payload["error"], decision, _explain.BLOCKED, measured=prior_count)
     return _json_output.dumps(payload).encode()
 
 
@@ -315,7 +446,8 @@ def hard_block(decision: PreflightDecision, *, prior_count: int | None = None) -
             "type": ERR_HARD_BLOCKED,
             "message": (
                 "TokenPakGuard hard-blocked this request. The projected "
-                "cost or token count exceeds the immutable hard-block ceiling."
+                "cost or token count exceeds the immutable hard-block ceiling.\n"
+                f"{_explain.hard_stop_help(decision)}"
             ),
             "reason": decision.reason,
             "threshold_hit": decision.threshold_hit,
@@ -329,30 +461,43 @@ def hard_block(decision: PreflightDecision, *, prior_count: int | None = None) -
         }
     }
     _describe_input(payload["error"], risk, prior_count, decision)
+    _explain.describe(payload["error"], decision, _explain.HARD_STOP, measured=prior_count)
     return _json_output.dumps(payload).encode()
 
 
 def block_store_unavailable(
-    decision: PreflightDecision, *, prior_count: int | None = None
+    decision: PreflightDecision, *, prior_count: int | None = None, too_large: bool = False
 ) -> bytes:
     """Block response for when the policy decided BLOCK but the pending
     store could not persist the held request (guard state DB unwritable).
 
     The request is still blocked — a store failure must never downgrade a
     block into a forward — but reply-to-approve is unavailable because no
-    pending row exists to replay.
+    pending row exists to replay. With ``too_large`` the store works, but it
+    does not take a request of this size.
     """
     risk = decision.risk
+    why = (
+        "but could not persist it for later approval (the guard "
+        "state store is unavailable). Reply-to-approve is not "
+        "possible for this request. Repair the guard state store, then "
+        "send the request again. '[TPK: allow=once]' needs the store too."
+    )
+    if too_large:
+        found = _explain.enough(decision)
+        why = (
+            "and it is too large to keep for a later approval. A 'yes' cannot approve it. "
+            "Make the request smaller, or "
+            + (
+                f"send it again with {found[0]}."
+                if found
+                else "put '[TPK: allow=once]' in front of it to send it once."
+            )
+        )
     payload = {
         "error": {
             "type": ERR_BLOCKED,
-            "message": (
-                "TokenPakGuard blocked this request before provider send, "
-                "but could not persist it for later approval (the guard "
-                "state store is unavailable). Reply-to-approve is not "
-                "possible for this request. Repair the guard state store, "
-                "or prepend '[TPK: allow=once]' to bypass once."
-            ),
+            "message": f"TokenPakGuard blocked this request before provider send, {why}",
             "reason": decision.reason,
             "threshold_hit": decision.threshold_hit,
             "projected_input_tokens": risk.projected_input_tokens if risk else None,
@@ -367,6 +512,7 @@ def block_store_unavailable(
         }
     }
     _describe_input(payload["error"], risk, prior_count, decision)
+    _explain.describe(payload["error"], decision, _explain.BLOCKED, measured=prior_count)
     return _json_output.dumps(payload).encode()
 
 
@@ -380,6 +526,7 @@ def block_session_identity_unavailable(
     blocked and no pending row is written.
     """
     risk = decision.risk
+    found = _explain.enough(decision)
     payload = {
         "error": {
             "type": ERR_BLOCKED,
@@ -388,7 +535,11 @@ def block_session_identity_unavailable(
                 "but the client did not provide a stable session identity. "
                 "Reply-to-approve cannot be scoped safely, so this request "
                 "was not stored. Retry the original request with a session "
-                "identifier, or prepend '[TPK: allow=once]' to that request."
+                + (
+                    f"identifier, or send it with {found[0]}."
+                    if found
+                    else "identifier, or prepend '[TPK: allow=once]' to that request."
+                )
             ),
             "reason": decision.reason,
             "threshold_hit": decision.threshold_hit,
@@ -405,6 +556,7 @@ def block_session_identity_unavailable(
         }
     }
     _describe_input(payload["error"], risk, prior_count, decision)
+    _explain.describe(payload["error"], decision, _explain.BLOCKED, measured=prior_count)
     return _json_output.dumps(payload).encode()
 
 
@@ -426,6 +578,7 @@ def pending_waiting(pending: PendingRequest) -> bytes:
             "recovery_status": "user_action_required",
         }
     }
+    _explain.describe(payload["error"], None, _explain.APPROVAL, hold=pending)
     return _json_output.dumps(payload).encode()
 
 
@@ -456,35 +609,71 @@ def reprompt(pending: PendingRequest, *, not_approved: bool = False) -> bytes:
             "An approval at a refused tool call, or while the agent works, does not count. "
             "Send it as a message of its own.\n"
         )
+    _, refusal = _set_since(pending)
+    reply, other = reply_that_sends(pending)
+    if other:
+        replies = _own_limit_replies(reply, other)
+    else:
+        first = "Reply 'yes' to send the held request once."
+        if not yes_sends(pending):
+            first = f"{_no_yes(pending)}\nReply '{reply}' to send it once."
+        replies = (
+            f"{first}\nReply 'no' to cancel it.\n"
+            "If you changed the question, cancel first and send it again."
+        )
     payload = {
         "error": {
             "type": ERR_REPROMPT,
-            "message": f"{unread}"
-            "Reply 'yes' to send the held request once.\n"
-            "Reply 'no' to cancel it.\n"
-            "If you changed the question, cancel first and send it again.",
+            "message": f"{unread}{replies}",
             "pending_id": pending.pending_id,
-            "approval_prompt": "Proceed? Yes / No",
+            "approval_prompt": "Proceed? Yes / No" if yes_sends(pending) else None,
             "retryable": True,
             "recovery_status": "user_action_required",
         }
     }
+    _explain.describe(payload["error"], refusal, _explain.APPROVAL, hold=pending)
     return _json_output.dumps(payload).encode()
 
 
-def estimate_only(risk: RiskEstimate, *, prior_count: int | None = None) -> bytes:
-    """[TPK: estimate=on] — return the risk estimate without forwarding."""
+def _only_a_directive() -> bytes:
+    """The user wrote only a directive, and no hold waits for it. It is no refusal."""
+    message = (
+        "Your message has only a TPK directive, and no request is held here. "
+        "Nothing was sent for this message, and it approves nothing.\n"
+        "Write your question. If it needs a directive, put the directive in front of it in the "
+        "same message."
+    )
+    return _json_output.dumps({"spend_guard": {"type": ERR_REPROMPT, "message": message}}).encode()
+
+
+def estimate_only(
+    risk: RiskEstimate, *, prior_count: int | None = None, held: PendingRequest | None = None
+) -> bytes:
+    """[TPK: estimate=on] — return the risk estimate without forwarding.
+
+    The estimate also stops a later "yes" to the open hold ``held``.
+    """
+    after = ""
+    if held is not None:
+        reply, other = reply_that_sends(held)
+        after = f"\n{_no_yes(held)}\nReply '{reply}' to send it once."
+        if other:
+            after = (
+                "\nThe held request will not be sent with the limit that you set.\n"
+                f"{_own_limit_replies(reply, other)}"
+            )
     payload = {
         "spend_guard": {
             "type": INFO_ESTIMATE,
             "message": (
                 f"TokenPakGuard estimate: {risk.projected_input_tokens:,} input tokens, "
-                f"${risk.projected_cost_usd:.4f} projected cost. Nothing was sent."
+                f"${risk.projected_cost_usd:.4f} projected cost. Nothing was sent.{after}"
             ),
             "estimate": {k: v for k, v in asdict(risk).items() if not k.startswith("_")},
         }
     }
     _describe_input(payload["spend_guard"], risk, prior_count)
+    _explain.describe_estimate(payload["spend_guard"], risk, prior_count)
     return _json_output.dumps(payload).encode()
 
 

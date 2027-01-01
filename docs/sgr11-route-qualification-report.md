@@ -123,7 +123,8 @@ replayed offline by `scripts/eval/guard_projection.py`:
 - **Strict conservative fallbacks:** Any new opaque item in the suffix stays
   conservatively counted at 4 chars/token (`paired_with_new_opaque`, or full
   baseline fallback when no unchanged prefix opaque items exist). Rewritten
-  prefixes, compaction, model/route changes, expired/unknown caches, stored
+  prefixes, compaction, model/route changes, an earlier request without a known
+  route, client, profile or session, expired/unknown caches, stored
   history (`previous_response_id` / `conversation` / `item_reference`),
   unknown-size files, missing/partial/conflicting usage, malformed payloads
   (lone surrogates / deep nesting), and `unknown` prefix continuity always
@@ -206,7 +207,8 @@ were held before provider send and cache/output counts were not recorded,
 `opaque_prefix_unchanged`, and `true_threshold_crossing` are all **`unknown`**
 on every observed row and are never fabricated. On the observed evidence
 (`prefix_continuity="unknown"`, no synthesized cache/output usage), the
-candidate safely retains exact baseline (`reason="prefix_continuity_unknown"`).
+candidate safely retains exact baseline (`reason="route_unknown"`: the client,
+profile and session of the earlier request were not recorded).
 
 The right-hand columns are **counterfactual illustrations of the mechanism**,
 not live evidence: they inject disclosed synthetic assumptions (warm 50% cache

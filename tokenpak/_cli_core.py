@@ -9882,7 +9882,10 @@ def _build_agent_parser(sub: Subparsers) -> None:
     hc.add_argument("--from", dest="handoff_from", required=True, help="Sending agent")
     hc.add_argument("--to", dest="handoff_to", required=True, help="Receiving agent")
     hc.add_argument(
-        "--ref", action="append", metavar="TYPE:PATH[:DESC]", help="Context ref (repeatable)"
+        "--ref",
+        action="append",
+        metavar="TYPE:PATH[:DESC]",
+        help="Context ref (repeatable). A URL as the path takes no DESC",
     )
     hc.add_argument("--done", metavar="TEXT", help="What was done")
     hc.add_argument("--next", dest="whats_next", metavar="TEXT", help="What comes next")

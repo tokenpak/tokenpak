@@ -23,6 +23,7 @@ import contextlib
 import json
 import os
 import re
+from bisect import bisect_right
 from collections.abc import Collection, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -32,6 +33,7 @@ from string import punctuation
 from typing import Any, Optional
 
 from tokenpak import _paths
+from tokenpak.core._dlp_mode import _CredentialRefused
 from tokenpak.core._guard_path import (
     resolve_configured_guard_db_path as resolve_configured_guard_db_path,
 )
@@ -681,7 +683,8 @@ def managed_stores(
             (
                 "Credential headers are excluded from companion records. In an entry that a client "
                 "sends to the proxy, a complete key is replaced. TOKENPAK_DLP_MODE=warn and "
-                "TOKENPAK_DLP_ENABLED=0 switch this off."
+                "TOKENPAK_DLP_ENABLED=0 switch this off. Entries of earlier versions keep what "
+                "they have."
             ),
             (
                 "Stop the clients and delete `journal.db` with the files beside it "
@@ -738,7 +741,10 @@ def managed_stores(
             ("companion", "capsules"),
             "yes_session_context_snapshots",
             "Retained locally until removed by the user (not auto-pruned by `tokenpak cleanup`).",
-            "Stored locally; review contents before sharing or exporting.",
+            (
+                "Stored locally; review contents before sharing or exporting. Capsules of earlier "
+                "versions keep what they have, also a key."
+            ),
             "Delete unneeded capsule files directly.",
             _STAYS,
         ),
@@ -750,7 +756,9 @@ def managed_stores(
             ("paks", "handoffs", "checked"),
             "yes_conversation_summaries",
             (
-                "No age limit. A later handoff of the same session replaces the file. If the check "
+                "`tokenpak cleanup --apply` deletes an automatic handoff (reroute_*.pak.json) 30 "
+                "days after TokenPak wrote it. Without this command it stays. A later handoff of "
+                "the same session replaces the file, and the 30 days start again. If the check "
                 "leaves the later one out, a record without text replaces the file, or the file goes."
             ),
             (
@@ -792,7 +800,12 @@ def managed_stores(
                 "Expired handoffs are marked expired by `tokenpak cleanup --apply` (not "
                 "auto-deleted). They end after 24 hours by default."
             ),
-            "Stored as the agent gives them.",
+            (
+                "A handoff with a complete provider key is refused and not stored. In the default "
+                "mode a password alone is stored. TOKENPAK_DLP_MODE=warn and "
+                "TOKENPAK_DLP_ENABLED=0 switch the check off. Handoffs of earlier versions keep "
+                "what they have."
+            ),
             "Delete files in this folder.",
             _STAYS,
         ),
@@ -804,11 +817,17 @@ def managed_stores(
             ("paks",),
             "yes_packed_context",
             (
-                "No age limit: a Pak stays until you delete it. `retention.ttl` (default by "
-                "subtype) is a label that no program enforces. `privacy.class` is local_only by "
-                "default."
+                "No age limit: a Pak stays until you delete it. `pak create --ttl` (seconds, "
+                "hours, days or weeks) sets an end, and after it `pak export` refuses the Pak. The "
+                "`ttl_hint` of a Pak from version 1.41 or earlier is only a note, and "
+                "`retention.ttl` (default by subtype) is a label that no program enforces."
             ),
-            "Local-only Paks carry privacy metadata inspected by transfer policy helpers.",
+            (
+                "`pak create` and `pak export` refuse a key. `pak import` does not look for one. "
+                "`privacy.class` is local_only in each Pak. It does not stop `pak export`, which "
+                "writes to a folder that you choose, and it does not stop you from sharing the "
+                "file. An unknown class stops `pak export`."
+            ),
             "Delete unneeded `.pak.json` files.",
         ),
         _entry(
@@ -823,13 +842,20 @@ def managed_stores(
                 "If nobody can read an object any more, its body and its summary go: with a "
                 "withdrawal at once, and with an end at the next writes to the store, a few in each. "
                 "If another process reads the store at that moment, the text goes when the last "
-                "reader has ended and TokenPak uses the store again. Names, times and the audit stay."
+                "reader has ended and TokenPak uses the store again. Names, times and the audit stay. "
+                "If you put an older copy of the file back, what you withdrew later can be read again."
             ),
             (
-                "Enforces recipient grant claims and audit-chain integrity. The text is stored as "
-                "it is given, without a check for credentials."
+                "Enforces recipient grant claims and audit-chain integrity. An object with a "
+                "complete provider key is refused and not stored. In the default mode a password "
+                "alone is stored. TOKENPAK_DLP_MODE=warn and TOKENPAK_DLP_ENABLED=0 switch the "
+                "check off. Objects of earlier versions keep what they have."
             ),
-            "Revoke grants, or stop TokenPak and delete the file.",
+            (
+                "`tokenpak context store withdraw --store FILE --sha256 ID --writer NAME` removes an "
+                "object (`--scope FILE` for one of `context view --store`). The Python library "
+                "withdraws a signed handoff (`revoke_handoff`). Or stop TokenPak and delete the file."
+            ),
         ),
         _entry(
             "proxy_logs",
@@ -1002,7 +1028,8 @@ def managed_stores(
             "settings_and_counters",
             "Settings, sign-ins, counters and state of TokenPak",
             (
-                "Settings: config.yaml, config.json, budget_config.yaml, debug.json, fleet.yaml, "
+                "Settings: config.yaml and its old copies (config.yaml.bak, .bak2 ...), config.json, "
+                "budget_config.yaml, debug.json, fleet.yaml, "
                 "footer.json, goals.yaml, alert_settings.json, memory-optimization.json, "
                 "memory-optimization.preimage.json, pricing.json, routes.toml, routes.yaml, "
                 "vault.yaml. "
@@ -1115,12 +1142,19 @@ def build_retention_redaction_policy(
                 "the alerts replace it in every text. The fingerprint sync replaces it in a message role "
                 "and in the model hint. `pak "
                 "create` and `pak export` refuse a provider key, a cloud key or a private key, "
-                "unless `--allow-secrets` is given, and warn of the others."
+                "unless `--allow-secrets` is given, and warn of the others. `pak export` also "
+                "refuses a Pak after the end that `pak create --ttl` set, or with an unknown privacy "
+                "class."
             ),
             "handoffs": (
                 "Session Reroute omits the handoff when the credential check finds a credential or "
-                "the scan fails. `tokenpak agent handoff` and the signed handoffs of the Python "
-                "library store the text as the agent gives it, without this check."
+                "the scan fails. `tokenpak agent handoff`, `tokenpak context store put`, `context "
+                "hook`, `context view --store` and the signed handoffs, HandoffWire, SharedVault "
+                "and team templates of the Python library refuse a complete provider key, like a "
+                "handoff note. TOKENPAK_DLP_MODE=block refuses each other secret too. With redact, "
+                "a handoff or a block of the SharedVault gets a mark in its place, and the others, "
+                "which must stay byte for byte, are refused. warn and TOKENPAK_DLP_ENABLED=0 "
+                "switch this check off."
             ),
             "workspaces": (
                 f"TOKENPAK_HOME sandboxes writes; legacy ~/{_paths.LEGACY_DIRNAME} homes are inventoried "
@@ -1531,6 +1565,31 @@ def _places(scanner: DLPScanner, text: str) -> list[tuple[int, int, str]]:
     return [(match.start, match.end, match.rule_id) for match in scanner.scan(text)]
 
 
+_QUOTE, _NEW_LINE = r"\\*[\"']", r"(?:\r?\n|(?:\\+r)?\\+n)"  # Also in JSON.
+_ASSIGN = rf"(?:{_QUOTE})?\]?[ \t]{{0,32}}(?:=>|:=|[:=])[ \t]{{0,32}}"
+#: The rest of an assignment that is complete on its line: ``name: ""``, ``name=${OLD}``, or
+#: ``name=`` alone. After ``name:`` alone, the value can stand below it.
+_COMPLETE = re.compile(
+    rf"(?:{_ASSIGN}(?:(?P<quote>{_QUOTE})[^\"'\\\r\n]{{0,200}}(?P=quote)|[\w.$%~/+\-]{{1,200}}"
+    r"|\$?\{{1,2}[^{}\r\n\\]{0,80}\}{1,2}|<[^<>\r\n\\]{0,80}>)|[ \t]{0,32}=)[ \t]{0,32}"
+    rf"(?=[,;)}}\]#]|{_NEW_LINE}|\Z)"
+)
+#: The name of the value that comes next, and the names that do not tell what a value is.
+_NEXT_VALUE = re.compile(
+    rf"(?:[,;{{(\[]|{_NEW_LINE})[ \t]{{0,32}}(?:(?:export|set|-)[ \t]{{1,4}})?(?:{_QUOTE})?"
+    rf"(?P<name>[\w.\-]{{1,64}}){_ASSIGN}[(\[]?(?:{_QUOTE})?\Z"
+)
+_OPEN_NAME = re.compile(
+    r"(?i)aws|key|secret|token|pass|cred|auth|value|backup|old|prev|prod|staging"
+)
+
+
+def _is_of_another_name(text: str, at: int) -> bool:
+    """Whether the value at *at* has a name of its own: ``PUBLIC_URL: "<value>"``."""
+    found = _NEXT_VALUE.search(text, max(0, at - 120), at)
+    return found is not None and not _OPEN_NAME.search(found["name"])
+
+
 def _keys_after_a_name(text: str) -> Iterator[tuple[int, int, str]]:
     """Each text with the form of an AWS secret key not far behind the name of one.
 
@@ -1547,17 +1606,38 @@ def _keys_after_a_name(text: str) -> Iterator[tuple[int, int, str]]:
         done = max(done, end - 41)
 
 
+def _without_other_settings(
+    text: str, keys: list[tuple[int, int, str]]
+) -> list[tuple[int, int, str]]:
+    """*keys* of ``_keys_after_a_name`` without the values of another setting.
+
+    After ``AWS_SECRET_ACCESS_KEY=`` alone, or with its value, ``PUBLIC_URL=<value>`` is no key.
+    """
+    names: list[tuple[int, int]] = []  # The end of each name, and of its complete assignment.
+    for name in _KEY_NAME.finditer(text) if keys else ():
+        if not names or name.end() > names[-1][1]:  # Not inside the value of the last one.
+            complete = _COMPLETE.match(text, name.end())
+            names.append((name.end(), complete.end() if complete else 0))
+    kept = []
+    for key in keys:
+        value = names[bisect_right(names, (key[0], len(text))) - 1][1]
+        if not 0 < value <= key[0] or not _is_of_another_name(text, key[0]):
+            kept.append(key)
+    return kept
+
+
 def _hidden_keys(
-    scanner: DLPScanner, text: str, *, by_chance: bool = True
+    scanner: DLPScanner, text: str, *, by_chance: bool = True, relaxed: bool = False
 ) -> list[tuple[int, int, str]]:
     """The secrets that *scanner* does not find for what stands around them.
 
     This is a name (``_joined_keys``), a level between the name and the key, or marks:
-    ``aws_secret_access_key: **<key>**``.
+    ``aws_secret_access_key: **<key>**``. With *relaxed*, the value of another setting is none.
     """
     found, lowered = _joined_keys(text, by_chance=by_chance), text.lower()
     plain = _without_marks(_MARKDOWN, text)
-    found += [key for key in _keys_after_a_name(plain) if _is_complete_key(key[2], plain, *key[:2])]
+    named = [key for key in _keys_after_a_name(plain) if _is_complete_key(key[2], plain, *key[:2])]
+    found += _without_other_settings(plain, named) if relaxed else named
     if plain != text:
         found += [place for place in _places(scanner, plain) if place[2] != "aws-secret-key"]
     rules = [rule for rule, words in _KEY_RULES if any(word in lowered for word in words)]
@@ -1596,16 +1676,18 @@ def _is_complete_key(rule_id: str, text: str, first: int, last: int) -> bool:
     )
 
 
-def _secrets(scanner: DLPScanner, text: str, *, by_chance: bool = True) -> set[tuple[str, bool]]:
+def _secrets(
+    scanner: DLPScanner, text: str, *, by_chance: bool = True, relaxed: bool = False
+) -> set[tuple[str, bool]]:
     """The rule of each secret in *text*, and whether it is a complete key."""
     return {
         (rule_id, _is_complete_key(rule_id, text, first, last))
         for first, last, rule_id in _places(scanner, text)
-        + _hidden_keys(scanner, text, by_chance=by_chance)
+        + _hidden_keys(scanner, text, by_chance=by_chance, relaxed=relaxed)
     }
 
 
-def _keys_in(value: Any) -> set[tuple[str, bool]]:
+def _keys_in(value: Any, *, relaxed: bool = False) -> set[tuple[str, bool]]:
     """Each secret with a start or a form of its own in the names and texts of *value*.
 
     As its rule, and whether it is a complete key, at any level. For a password, only the
@@ -1640,21 +1722,81 @@ def _keys_in(value: Any) -> set[tuple[str, bool]]:
                 ]
     # One scan for all. No rule finds a secret across this line.
     text, scanner = "\n/\n".join(texts), _high_confidence_scanner()
-    secrets = _secrets(scanner, text, by_chance=False)
+    secrets = _secrets(scanner, text, by_chance=False, relaxed=relaxed)
     if "\\" in text:
-        secrets |= _secrets(scanner, _without_escapes(text), by_chance=False)
+        secrets |= _secrets(scanner, _without_escapes(text), by_chance=False, relaxed=relaxed)
     return {(rule, is_key) for rule, is_key in secrets if is_key or rule in _FIXED_STARTS}
 
 
-def _secrets_in(value: Any) -> set[tuple[str, bool]]:
+def _as_json(value: Any) -> str:
+    """The JSON of *value*. A store in memory can hold what is no JSON, such as a path."""
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _secrets_in(value: Any, *, relaxed: bool = False) -> set[tuple[str, bool]]:
     """The rule of each secret in *value*, and whether it is a complete key.
 
     A password counts as the scanner finds it in the JSON of *value*, because there the
     quotes tell what is an example. A key counts at each place.
     """
-    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-    found = _secrets(_high_confidence_scanner(), text, by_chance=False)
-    return found | _keys_in(value)
+    text = value if isinstance(value, str) else _as_json(value)
+    found = _secrets(_high_confidence_scanner(), text, by_chance=False, relaxed=relaxed)
+    return found | _keys_in(value, relaxed=relaxed)
+
+
+def _credential_rules(*values: Any, keys_only: bool, relaxed: bool = False) -> list[str]:
+    """The rules of the secrets in *values*, also of a key between marks: ``__key__``.
+
+    In an object or a list, each name and text counts as it is, not as it is written in JSON.
+    """
+    scanner, found = _high_confidence_scanner(), set()
+    for value in values:
+        written = value if isinstance(value, str) else _as_json(value)
+        found |= {(match.rule_id, match._is_key) for match in scanner.scan_request_text(written)}
+        found |= _secrets_in(value, relaxed=relaxed)
+    return sorted({rule_id for rule_id, is_key in found if is_key or not keys_only})
+
+
+def _checked_for_others(
+    *values: Any,
+    labels: Collection[Any] = (),
+    what: str,
+    refuse_keys: bool = True,
+    relaxed: bool = False,
+) -> tuple[list[Any], list[str]]:
+    """*values* as another agent, client or person may get them, and the rules of what was
+    replaced in them. This is the one check for a note, a handoff and each other shared text.
+
+    The scan mode of the proxy decides. A complete key does not get through: a text with one is
+    refused, or without *refuse_keys* the key is replaced. ``block`` treats each other secret
+    like a key, and ``redact`` replaces it. ``warn`` and ``TOKENPAK_DLP_ENABLED=0`` keep each
+    text as it is. In *labels*, and in what must stay byte for byte, nothing is replaced: give
+    it there, and it is refused.
+
+    *relaxed* is for a text that no earlier version checked, such as a file of settings: the
+    value of another setting behind an empty ``AWS_SECRET_ACCESS_KEY`` is no key there.
+    """
+    if os.environ.get("TOKENPAK_DLP_ENABLED", "1") == "0":
+        return list(values), []
+    mode = resolve_dlp_mode(read_config_file=True)
+    if mode == "warn":
+        return list(values), []
+    keys_only = mode == "block-keys"
+    checked, replaced = list(values), []
+    refused = _credential_rules(*labels, keys_only=keys_only, relaxed=relaxed) or (
+        refuse_keys and _credential_rules(*values, keys_only=mode != "block", relaxed=relaxed)
+    )
+    if not refused and (
+        replaced := _credential_rules(*values, keys_only=keys_only, relaxed=relaxed)
+    ):
+        checked = [_redact_export_value(value) for value in values]
+        refused = _credential_rules(*checked, keys_only=keys_only, relaxed=relaxed)
+    if refused:
+        raise _CredentialRefused(
+            f"The {what} holds a credential ({', '.join(refused)}). Nothing was stored. "
+            f"Remove it and send the {what} again."
+        )
+    return checked, replaced
 
 
 def _holds_credential(text: str) -> bool:

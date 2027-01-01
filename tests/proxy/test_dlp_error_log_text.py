@@ -113,21 +113,18 @@ def test_a_scan_error_is_logged_without_the_request_text(
     if not may_redact:
         _grant_only_capsule(monkeypatch)
     failed = _fail_the_scan(monkeypatch, tmp_path, recording_proxy, stage, mode)
-    with caplog.at_level(logging.DEBUG, logger="tokenpak.proxy.server"):
+    with caplog.at_level(logging.WARNING, logger="tokenpak.proxy.server"):
         response = _send(recording_proxy, stage)
     # Only the body of this stage makes a scan fail, so its scan ran once and failed.
     assert len(failed) == 1
-    assert caplog.text.count("scan error") == (1 if mode != "warn" or stage == "first" else 0)
-    assert ("post-transform scan error" in caplog.text) == (
-        stage == "after-transform" and mode != "warn"
-    )
+    assert caplog.text.count("scan error") == 1
+    assert ("post-transform scan error" in caplog.text) == (stage == "after-transform")
     assert response.status == (200 if mode == "warn" else 403)
     assert len(recording_proxy.received) == (1 if mode == "warn" else 0)
     assert _SECRET.encode() not in response.body
     assert _SECRET not in caplog.text
     assert "private words" not in caplog.text
-    if mode != "warn":
-        assert "RuntimeError" in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 @pytest.mark.parametrize("failure", ["headers", "body"])
@@ -280,10 +277,8 @@ def test_a_log_handler_that_raises_does_not_change_the_answer(
     sent = mode == "warn" or redacted
     assert response.status == (200 if sent else 403)
     assert len(recording_proxy.received) == (1 if sent else 0)
-    # Two cases have no log line: a scan error in warn mode after the first
-    # scan, and a refusal of the second scan on a route that may not redact.
-    silent = redacted or (scan == "fails" and mode == "warn" and stage != "first")
-    silent = silent or (
+    # One case has no log line: a refusal of the second scan on a route that may not redact.
+    silent = redacted or (
         scan == "finds" and mode == "redact" and stage == "after-transform" and not may_redact
     )
     assert len(raised) == (0 if silent else 1)

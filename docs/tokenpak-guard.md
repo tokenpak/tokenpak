@@ -19,6 +19,15 @@ When a client sends a request to the TokenPak proxy:
 5. You release the held request by replying `yes` (or `no` to cancel), or by re-sending the request with a leading `[TPK: allow=once max=$X]` directive.
 6. At the hard-stop threshold, the request **cannot** be released or bypassed.
 
+These steps are for model requests (messages, chat completions, completions, responses and
+`generateContent`) and for other `POST` requests below `messages`, such as a new Anthropic batch.
+TokenPakGuard does not check other requests, for example embeddings, token counts, cached contents,
+images, files, the cancel of a batch, OpenAI and Google batches, and other addresses that TokenPak
+does not know. What TokenPak sends of them goes out without a hold and without a row in
+`monitor.db`, and no limit counts it, also when the provider charges for it. The
+[secret scan](guides/enterprise/security-architecture.md#content-of-requests) still reads the text
+that goes out.
+
 ---
 
 ## Defaults
@@ -30,7 +39,7 @@ tokenpak_guard:  # legacy alias: spend_guard:
  default_basis: context_window_percent
  default_context_window_percent: 90 # hold at or above this point
  hard_stop_context_window_percent: 100 # terminal block at or above this point
- warn_tokens: 100000 # advisory only — no UX surface yet
+ warn_tokens: 100000 # advisory only: the request is sent, and the dashboard shows why
  warn_cost_usd: 2.0
  block_tokens: 500000 # hold when the context window is unavailable (see "Fixed token limits")
  hard_block_tokens: 1000000 # hard stop when the context window is unavailable
@@ -43,7 +52,8 @@ tokenpak_guard:  # legacy alias: spend_guard:
 
 Every key is overrideable via `TOKENPAK_GUARD_*` (legacy alias: `TOKENPAK_SPEND_GUARD_*`) environment variables (e.g. `TOKENPAK_GUARD_BLOCK_COST_USD=5.0`).
 
-To disable entirely: `TOKENPAK_GUARD_ENABLED=0` or `tokenpak_guard.enabled: false`.
+To disable entirely: `TOKENPAK_GUARD_ENABLED=0` or `tokenpak_guard.enabled: false`. The guard then holds and
+refuses nothing. Its [directives](#programmatic-tpk--directive) have no effect, but TokenPak still removes them.
 
 The per-request and session dollar limits shown above are disabled at `0.0`.
 Set a positive limit to opt in. Rolling caps are configured separately and
@@ -205,7 +215,7 @@ bands when the window is unavailable.
 {
  "error": {
  "type": "tokenpak_spend_guard_blocked",
- "message": "TokenPakGuard blocked this request before provider send.\nReply 'yes' to send it once.\nReply 'no' to cancel it.\nReply '[TPK: allow=once]' to send it once.\nWhile the hold is open, words after the directive are not sent.",
+ "message": "TokenPakGuard blocked this request before provider send.\n184,000 estimated input + 4,000 estimated output = 188,000 projected total tokens.\nThe built-in limit of 90% of the context window (180,000 input tokens) requires approval.\nNothing was sent.\nLast measured input: 171,500 tokens. Uncertain part of the input: none.\nReply 'yes' to send it once.\nReply 'no' to cancel it.\nReply '[TPK: allow=once]' to send it once.\nWhile the hold is open, words after the directive are not sent.",
  "reason": "projected_exceeds_context_window_percent",
  "threshold_hit": "default_context_window_percent>=90 max_context=200000 projected_input=184000",
  "projected_input_tokens": 184000,
@@ -216,17 +226,116 @@ bands when the window is unavailable.
  "expires_at": 1715126400.0,
  "approval_prompt": "Proceed? Yes / No",
  "retryable": true,
- "recovery_status": "user_action_required"
+ "recovery_status": "user_action_required",
+ "explanation": {
+ "state": "approval_required",
+ "sent": "no",
+ "last_measured_input_tokens": 171500,
+ "estimated_input_tokens": 184000,
+ "uncertain_input_tokens": 0,
+ "output_allowance_tokens": 4000,
+ "projected_total_tokens": 188000,
+ "limit": {
+ "kind": "context_window_percent",
+ "counts": "input_tokens",
+ "source": "built_in",
+ "value": 180000,
+ "compared": 184000,
+ "setting": "default_context_window_percent",
+ "scope": "request",
+ "leaves_out": null,
+ "already_used": null,
+ "percent": 90,
+ "window_tokens": 200000,
+ "window_seconds": null,
+ "reserved_input_tokens": null,
+ "reserved_output_tokens": null
+ }
+ }
  }
 }
 ```
 
 HTTP status: **402 Payment Required**. Your client must surface the prompt to the operator (or pre-declare via `[TPK: ...]` if running headless; the proxy accepts both `[TPK: ...]` and the earlier prefix `TIP:`, which messages before 1.40 show) and **must not auto-retry** the same request body. The proxy enforces anti-loop dedup on the request hash for 30 seconds.
 
+### Why, and whether something was sent
+
+Each refusal of the guard has the field `explanation` for programs, and its `message` says the same
+in short lines. An answer to `[TPK: estimate=on]` has both too, in `spend_guard`; a streamed answer
+has only the text.
+
+| Field | Meaning |
+|---|---|
+| `state` | `warning`, `approval_required`, `hard_stop` (no approval releases the request, or none with the limit of your directive when `limit.source` is `directive`), `blocked` (nobody can answer here, or a check was not possible) or `estimate` |
+| `sent` | `no`, `yes` or `unknown`: whether the provider got the request |
+| `last_measured_input_tokens` | what the provider counted for the matching earlier request of this session |
+| `estimated_input_tokens` | the estimate for the next input, with its uncertain part |
+| `uncertain_input_tokens` | the part of that estimate whose size the request does not show: files, images and encrypted reasoning |
+| `output_allowance_tokens` | the output in the estimate: the output limit in the request, or 4,096 tokens for each answer without one |
+| `projected_total_tokens` | estimated input plus estimated output |
+| `limit` | the limit that applied: its `value`, what it `counts`, the number that reached it (`compared`), its `setting` and its `source`: `user_setting`, `built_in`, `directive` or `unknown`. Only when TokenPak cannot read the `max` of a directive, `unreadable` has what you wrote, without secrets |
+
+`null` means that the number is not known. The text then says "unknown". A 0 is a real 0. A hard stop
+leaves out the uncertain part. Then `limit.leaves_out` says so, and the text has the number that was
+compared. For a batch, `limit.scope` is `largest_request_of_batch` when the limit counts for each
+request in it. `limit.source` is `user_setting` for each value that you set, also when it equals the
+built-in one.
+
+Examples of the lines about the limit:
+
+```text
+499,274 estimated input + 4,096 estimated output = 503,370 projected total tokens.
+Your 500,000-token limit (block_tokens) requires approval.
+Nothing was sent.
+```
+
+```text
+Your $5.00 limit for one session (session_block_cost_usd) stops this request.
+$4.20 already counted + $1.10 for this request = $5.30.
+Nothing was sent.
+```
+
+```text
+Your 9,000,000-token limit for all agents in 3,600 seconds (rolling_caps.per_fleet.max_tokens_total) stops this request.
+8,600,000 already counted + 503,370 projected total = 9,103,370 tokens for this limit.
+Nothing was sent.
+```
+
+With durable reservations (`reservations_enabled`), a limit like the last one compares what TokenPak
+reserves before the send. That can be more than the estimate, and the text then says how much and
+why: up to 32,000 tokens for the output of a request without an output limit, all of the input for
+a limit on cached input, and with `accounting_basis: provider_tokens` the full context window of the
+model for the input. `limit.reserved_input_tokens` and `limit.reserved_output_tokens` have these
+numbers. The text offers only what can release such a request. When the reservation alone is above
+the limit and does not depend on the request, that is only a higher limit.
+
+A request that you repeat within 30 seconds after you cancelled it is refused without a question,
+because a `yes` could not send it. The text says what works: wait 30 seconds, or put the `[TPK: allow=once ...]`
+that it names in front of the request.
+
+### Warning
+
+A request that reaches only `warn_tokens` or `warn_cost_usd` is sent. The answer of the provider then
+has the header `X-TokenPak-Guard-Notice` with the same record as JSON, also when the provider answers
+with an error. Without an answer of the provider there is no such header.
+
+The dashboard and the `recent_events` of `GET /v1/guard/summary` show the record (`explanation`) and
+its text (`text`) for each warning, for each refusal by a limit, and for each later answer about a
+held request (a repeat, an unclear reply, an approval that is refused, an expired hold), as the answer to the
+client has them.
+Other rows, such as a cancellation, have only their `reason`. The row of a warning is written
+before the request is sent. So there `sent` is `unknown`, unless durable reservations
+(`reservations_enabled`) recorded the send of exactly this request. The `X-Request-ID` of a client is
+not used for that, and the row of a warning does not have it. Each audit row has the session ID, and
+the directive of the request, if there is one, with its `reason` text after the removal of secrets.
+The summary does not show the directive.
+
 ### Guard state unavailable (operator repair)
 
 If TokenPakGuard cannot read or maintain its local guard state, it still blocks
-before provider send, but no held request exists to release. The response keeps
+before provider send, but no held request exists to release. A request that was held before
+stays held, and a limit in the refused message possibly does not count for it: send the limit
+again before you approve. The response keeps
 `error.type=tokenpak_spend_guard_blocked` for client compatibility and carries
 `reason=spend_guard_state_unavailable`, `pending_id=null`,
 `approval_prompt=null`, `approval_prompt_available=false`, and
@@ -311,8 +420,10 @@ field `actions`, for clients that show only `error.message`:
             "has_task": true, "messages": 42, "characters": 2310, "savings_usd": 0.41}
 ```
 
-`command` is there only with `confirm`, a recommendation and a task. A pause of Session Reroute (`mode: enforce`),
-hard stops, caps and blocks of a subagent have no `actions`. See [Handoff preference](reroute.md#handoff-preference).
+`command` is there only with `confirm`, a recommendation and a task. The `reply` of `continue_once` is the one that
+the text offers: after an estimate it is `[TPK: allow=once]`, and above a `max` of your directive it has a `max` that
+is enough. A reply that you used before in the session has another text, see [Each reply counts once](#each-reply-counts-once). When only a new request can get another limit, there is no `continue_once`. A pause of Session Reroute
+(`mode: enforce`), hard stops of a setting, caps and blocks of a subagent have no `actions`. See [Handoff preference](reroute.md#handoff-preference).
 
 #### Implementation notes
 
@@ -335,9 +446,51 @@ Once the checks pass, the proxy sends the **held** request, not your answer. The
 proxy prepared it for the provider, with the same changes as each other request. For example, with an older
 configuration the proxy can sort the tools. After your approval, the proxy changes nothing more in it.
 
+While a request is held, you can also send `[TPK: max=$5]` alone, without other words. Then each approval
+sends the held request only within that limit. Of several limits the lowest counts. If the request is above
+it, nothing is sent and the request stays held. For a higher limit, reply `no` and send the request again.
+After `[TPK: estimate]` alone, a `yes` sends nothing. Reply `[TPK: allow=once]` to send the held request.
+TokenPak stores such a limit or estimate before it answers. If it cannot, the answer is the one of an
+[unavailable guard state](#guard-state-unavailable-operator-repair). Then send the limit again.
+A limit or an estimate can also arrive while TokenPak processes your approval. Then nothing is sent, the request
+stays held, and the answer names what works now.
+
+A request above the `max` in its own directive is held too, and it is not sent with that limit. The answer
+names an approval with a `max` that is enough, for example `[TPK: allow=once max=$6]`. A plain `yes` is an
+approval without a limit, so it sends that request once.
+
+#### Each reply counts once
+
+A repeated request must not approve something new, so each reply releases one held request. Most clients send the
+conversation with each message, so the next `yes` is a new reply. A client that sends only your newest text sends
+the same request for each `yes`. The answer then does not offer a `yes` that you used for another question, or the
+same `[TPK: allow=once]`. It offers an approval with a part of the hold ID, for example
+`[TPK: allow=once reason=1a2b3c4d]`. Copy it as it is. You can also write a `reason` of your own that you did not
+use before. Behind the same question a `yes` counts again. For this, TokenPak compares what you typed, and not
+fields of the request such as `max_tokens`.
+
 ### Programmatic (`[TPK: ...]` directive)
 
-Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the first user-text segment (after optional whitespace). The directive is parsed, applied, and **stripped** before forwarding — the model never sees it.
+Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the first user-text segment (after optional whitespace). The directive is parsed, applied, and **stripped** before forwarding.
+
+TokenPak removes each directive at the front of a text in your newest message, also a second one, one that
+counts for nothing, and one in a request that is not held. A text that was only a directive goes away with it.
+If nothing is left of a message behind a tool result, the message in front of it counts as the newest.
+The rest of the request keeps its bytes, also on a route that TokenPak does not change otherwise. TokenPak does
+not change the other earlier messages. So when your client sends the conversation again, the model can see a directive
+of an earlier message there. Do not write a secret in a `reason`.
+A directive ends at its first `]`, also between quotes. What you write behind it, such as the rest of a `reason`
+or a `max`, is part of your question. So write no `]` in a `reason`.
+TokenPak reads and removes directives only in a request in UTF-8 without a byte order mark, as coding clients
+send it. In another encoding, a directive has no effect and goes out with the request.
+
+A message with only a directive, when no request is held, sends nothing. TokenPak answers it itself and asks
+for your question. `cancel` and `estimate` have answers of their own, and a hard limit answers first. If your
+client sends a file or the result of a tool with it, those go out without the directive. When a question needs
+a directive, write both in one message, with the directive in front.
+
+Claude Code puts words of its own around what you type at a refused tool call, or while it works. An approval
+does not count there, and its directive does not go out either.
 
 ```text
 [TPK: allow=once max=$15 reason="planned deep refactor"]
@@ -348,7 +501,7 @@ Prefix any provider-bound prompt with `[TPK: ...]` at the very front of the firs
 |---|---|---|
 | `allow` | `once` / `15m` / `session` | `once` releases a held request across context-percent, fallback token and dollar soft bands; persistent grants cover context-percent only. Hard stops, session and rolling caps still apply. |
 | `bypass` | `on` (default if bare) / `off` | Skip the context-percent approval prompt; all caps still apply. |
-| `max` | `$N` (cost USD) / `Nk_tokens` / `Nm_tokens` | Additional approval ceiling; it cannot raise a configured cap. |
+| `max` | `$N` (cost USD) / `Nk_tokens` / `Nm_tokens` | Additional approval ceiling; it cannot raise a configured cap. Of more in one directive, the lowest in each unit counts. |
 | `estimate` | `on` (default if bare) | Return RiskEstimate JSON, no provider call. |
 | `cancel` | `on` (default if bare) | Discard any pending request of this agent thread, and end the persistent grants of the session. |
 | `reroute` | `skip` | Continue the current session when Session Reroute (`enforce` mode) recommends starting fresh. In a sub-agent it does not skip that pause. |
@@ -363,7 +516,20 @@ then more text, nothing is sent and the hold ends. A `max` there approves nothin
 what you approve in your other messages. An approval (`allow`, `bypass`, `yes`) and `reroute=skip`
 do not count: send them as a message of their own.
 
-Unknown directives are gracefully ignored (warning row in the audit log) so future TokenPak Protocol revisions remain backwards-compatible.
+An approval with a `max` that TokenPak cannot read, such as `max=5$` or `max=100k`, sends nothing, also when
+there is a second, correct `max` beside it. The answer names that value, or another limit that already stops the
+request. An approval with only a correct `max` sends the request within that limit. In a new request, a correct
+`max` in front of your question is an approval too. Without an approval, a `max` that TokenPak cannot read has no
+effect on a new request: only your other limits count.
+
+Of more than one `[TPK: ...]` at the front, only the first one counts, with one exception: the `max` in each of
+them counts, and the lowest one is the limit.
+
+In a new request, TokenPak reads the directives at the front of the first and of the last text block of your newest
+message. One in a block between them has no effect, and it does not go out either. TokenPak reads and removes no
+directive in the `prompt` of a completions request or in an Anthropic batch: the provider gets it as you wrote it.
+
+Unknown directives other than a `max` are gracefully ignored (warning row in the audit log) so future TokenPak Protocol revisions remain backwards-compatible.
 
 ### Examples
 
@@ -504,7 +670,7 @@ fixed token stop or an opt-in dollar stop, check
 stop cannot be bypassed at request time.
 
 **"I get re-prompts even when I reply 'yes'."**
-Your reply isn't matching the strict-whole-string vocab. Check `~/tokenpak/tokenpak/proxy/spend_guard/intent.py:_POSITIVE` for the exact accepted set. Anything with extra words around the keyword (e.g. `"yes please"`) is AMBIGUOUS by design.
+Your reply isn't matching the strict-whole-string vocab. Check `~/tokenpak/tokenpak/proxy/spend_guard/intent.py:_POSITIVE` for the exact accepted set. Anything with extra words around the keyword (e.g. `"yes please"`) is AMBIGUOUS by design. If the answer says that you already used `yes`, copy the reply that it offers: [each reply counts once](#each-reply-counts-once).
 
 **"The guard isn't firing — I see big requests going through."**
 Check `tokenpak status`, then resolve the audit database using Python from the TokenPak installation and the same configuration, environment, and working directory as the proxy:

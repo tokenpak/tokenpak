@@ -299,7 +299,8 @@ def record_session_agent(session_id: str, agent_id: str) -> None:
     agent = agent_id.lower()
     with _ADMISSION_LOCK:  # No session moves while a cap check reads.
         with _SESSION_AGENT_LOCK:
-            moved = _SESSION_AGENT.get(session_id, ("",))[0] != agent
+            # Taken out first, so that the sessions stay in the order of their last request.
+            moved = _SESSION_AGENT.pop(session_id, ("",))[0] != agent
             _SESSION_AGENT[session_id] = (agent, time.time())
         if moved:
             # The recorded spend of the session counts for this agent from now on.
@@ -359,6 +360,22 @@ def _get_agents_for_window(window_seconds: int) -> dict[str, list[str]]:
                 continue
             out.setdefault(agent, []).append(sid)
     return out
+
+
+def _forget_session_agents(window_seconds: int) -> None:
+    """Forget the sessions whose last request is before the window.
+
+    Runs for each request. The oldest session comes first, so the first one that stays ends it.
+    """
+    cutoff = time.time() - float(window_seconds)
+    old = []
+    with _SESSION_AGENT_LOCK:
+        for sid, (_, last_seen) in _SESSION_AGENT.items():
+            if last_seen >= cutoff:
+                break
+            old.append(sid)
+        for sid in old:
+            del _SESSION_AGENT[sid]
 
 
 def _sessions_with(session_id: str, agent_id: str, window_seconds: int) -> list[str]:

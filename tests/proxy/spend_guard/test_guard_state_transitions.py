@@ -654,7 +654,11 @@ def test_inv2_inv3_inv4_inv5_matrix_representation_and_surviving_ceilings(
 
 
 def _table_snapshot(db_path: Path) -> dict[str, list[tuple[Any, ...]]]:
-    """Capture exact rows of all durable guard state tables (excluding audit log)."""
+    """Capture exact rows of all durable guard state tables (excluding audit log).
+
+    A ``limit:`` row is not a state of a hold. An estimate and a ``max`` behind the question
+    write one, and it can only restrict a later approval. ``test_limit_table`` has the rules.
+    """
     tables = ("pending_requests", "expired_approval_uses", "context_approvals")
     snap: dict[str, list[tuple[Any, ...]]] = {}
     with closing(sqlite3.connect(db_path)) as db:
@@ -663,7 +667,8 @@ def _table_snapshot(db_path: Path) -> dict[str, list[tuple[Any, ...]]]:
         }
         for table in tables:
             if table in existing:
-                snap[table] = db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                rows = db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                snap[table] = [row for row in rows if not str(row[0]).startswith("limit:")]
             else:
                 snap[table] = []
     return snap

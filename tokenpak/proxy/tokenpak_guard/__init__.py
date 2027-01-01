@@ -26,8 +26,8 @@ Public surface:
         ``[TPK: estimate=on]`` requests).
 
 The whole subsystem is config-driven via ``tokenpak_guard.*`` (and legacy ``spend_guard.*``) keys
-(see ``proxy/config.py``). ``tokenpak_guard.enabled = false`` makes ``evaluate``
-a no-op (returns ``GuardOutcome.passthrough()``).
+(see ``proxy/config.py``). With ``tokenpak_guard.enabled = false``, ``evaluate``
+only removes the control directives and makes no decision.
 
 Authority:
 - Agent contract for the structured block error.
@@ -45,6 +45,7 @@ from typing import Any
 
 from tokenpak.proxy.safe_log import log_safely
 
+from . import _explain
 from ._context_window import get_model_max_context
 from .contracts import (
     GuardOutcome,
@@ -92,6 +93,12 @@ _LOCK_RETRY_BACKOFF_SEC = (0.5, 1.5)
 _STATE_BUSY_RETRY_AFTER_SEC = 5
 
 
+_LIMIT_NOT_STORED = (
+    "If this message sets a limit for a held request, TokenPak possibly did not store it. "
+    "Send the limit again before you approve that request."
+)
+
+
 def _is_transient_lock_error(exc: BaseException) -> bool:
     """True for SQLite lock/busy contention, false for corruption or bugs."""
     if not isinstance(exc, sqlite3.OperationalError):
@@ -111,9 +118,10 @@ def _state_busy_outcome(exc: Exception, retries: int) -> "GuardOutcome":
                 f"persisted through {retries + 1} evaluation "
                 f"{'attempt' if retries == 0 else 'attempts'}). This "
                 "is a local infrastructure fault, NOT a spend or budget "
-                "block — no spend threshold was evaluated or exceeded. The "
+                "block — no spend threshold was evaluated or exceeded. "
+                "Nothing was sent. The "
                 "request was blocked before provider send and is safe to "
-                "retry as-is in a few seconds."
+                f"retry as-is in a few seconds. {_LIMIT_NOT_STORED}"
             ),
             "reason": "guard_state_busy",
             "failure_kind": "spend_guard_state_busy",
@@ -139,6 +147,7 @@ def _state_busy_outcome(exc: Exception, retries: int) -> "GuardOutcome":
                 "contention on the guard state store's disk, not a Spend "
                 "Guard policy problem."
             ),
+            _explain.FIELD: _explain.without_numbers(),
         }
     }
     return GuardOutcome(
@@ -199,6 +208,7 @@ def _unmeasured_outcome(limit: str, exc: Exception) -> "GuardOutcome":
         "retryable": True,
         "recovery_status": "retry_safe" if busy else "operator_action_required",
         "recovery_actions": actions,
+        _explain.FIELD: _explain.without_numbers(),
     }
     if busy:
         error["retry_after_seconds"] = _STATE_BUSY_RETRY_AFTER_SEC
@@ -234,8 +244,8 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
                 "request, so it was blocked before provider send (fail "
                 "closed). This is a local guard-state fault, NOT a spend or "
                 "budget block — no spend threshold was evaluated or "
-                "exceeded. No allow/stop prompt is available because no "
-                "pending request could be recorded."
+                "exceeded. Nothing was sent. No allow/stop prompt is available "
+                f"because no pending request could be recorded. {_LIMIT_NOT_STORED}"
             ),
             "reason": "spend_guard_state_unavailable",
             "failure_kind": "spend_guard_internal_error",
@@ -263,6 +273,7 @@ def _fail_closed_outcome(exc: Exception) -> "GuardOutcome":
                 "emergency; auto-proceed is unsafe while spend cannot be "
                 "verified."
             ),
+            _explain.FIELD: _explain.without_numbers(),
         }
     }
     return GuardOutcome(
@@ -317,6 +328,7 @@ def _unchecked_outcome(exc: Exception, headers: Any, body: bytes) -> "GuardOutco
             decision_str="block",
             reason=f"limit_unmeasurable:guard_not_started:{type(exc).__name__}",
             tip=tip,
+            extra=_explain.as_answered(outcome.response_body),
         )
     except Exception as audit_exc:
         _log.warning("tokenpak.spend_guard: no audit row: %s", type(audit_exc).__name__)
@@ -400,6 +412,15 @@ def _evaluator_refusal(
     )
 
 
+def _while_off(body: bytes) -> GuardOutcome:
+    """See ``orchestrator._while_off``. Without that module the request goes out as it came."""
+    try:
+        from .orchestrator import _while_off as answer
+    except ImportError:
+        return GuardOutcome.passthrough(body)
+    return answer(body)
+
+
 def prepare_inbound(
     body: bytes,
     model: str,
@@ -416,7 +437,7 @@ def prepare_inbound(
             self.context = None
 
     if config is not None and getattr(config, "enabled", True) is False:
-        return _FallbackInboundResult(GuardOutcome.passthrough(body))
+        return _FallbackInboundResult(_while_off(body))
 
     arrived = time.time()  # A retry must not reach a hold that is newer than the request.
 
@@ -511,7 +532,7 @@ def evaluate(
 
         # The proxy has its own config for a request that it hands to a wrapper.
         if _REPLACED.get() is None:
-            return GuardOutcome.passthrough(body)
+            return _while_off(body)
 
     def _call():
         from .orchestrator import evaluate as _evaluate

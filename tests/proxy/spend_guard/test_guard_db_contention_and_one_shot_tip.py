@@ -24,6 +24,7 @@ import time
 
 import pytest
 
+from tokenpak.core import _sqlite_wal
 from tokenpak.proxy import spend_guard
 from tokenpak.proxy.spend_guard import _sqlite, audit, orchestrator, usage_anchor
 from tokenpak.proxy.spend_guard.approvals import ContextApprovals
@@ -679,14 +680,26 @@ def _table_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS t (v INTEGER)")
 
 
-def test_transient_lock_while_enabling_wal_closes_the_writer_and_raises(cfg, monkeypatch):
+def test_a_short_lock_while_enabling_wal_is_waited_for(cfg, monkeypatch):
     match, fired = _once(sqlite3.OperationalError("database is locked"), "journal_mode")
     opened = _fail_statements(monkeypatch, match)
+    with _sqlite.writer(cfg.audit_db_path, (_table_schema,)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert fired and len(opened) == 1
+
+
+def test_a_lasting_lock_while_enabling_wal_closes_the_writer_and_raises(cfg, monkeypatch):
+    monkeypatch.setattr(_sqlite_wal, "_WAL_WAIT_S", 0.1)
+    held = [sqlite3.OperationalError("database is locked")]
+    opened = _fail_statements(
+        monkeypatch, lambda sql: held[0] if held and "journal_mode" in sql else None
+    )
     with pytest.raises(sqlite3.OperationalError, match="database is locked") as info:
         with _sqlite.writer(cfg.audit_db_path, (_table_schema,)):
             pytest.fail("the block ran on a writer that failed to open")
-    assert fired and _sqlite._is_transient(info.value)
+    assert _sqlite._is_transient(info.value)
     assert len(opened) == 1 and _is_closed(opened[0])
+    held.clear()
     # The next call opens a new writer and succeeds.
     with _sqlite.writer(cfg.audit_db_path, (_table_schema,)) as conn:
         conn.execute("INSERT INTO t VALUES (1)")

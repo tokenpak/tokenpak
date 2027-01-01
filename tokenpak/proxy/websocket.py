@@ -173,8 +173,8 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
         )
 
         # Outbound DLP enforcement (mirrors HTTP proxy fail-closed policy).
+        dlp_mode = ""
         if os.environ.get("TOKENPAK_DLP_ENABLED", "1") != "0":
-            dlp_mode = ""
             dlp_findings: list[Any] = []
             dlp_refused: list[Any] = []
             dlp_hint = ""
@@ -252,6 +252,24 @@ async def _ws_handler(websocket: Any, compact_request_body: CompactRequest) -> N
                 )
             except Exception:
                 compressed_body = body_bytes
+            if dlp_mode not in ("", "warn") and compressed_body != body_bytes:
+                # The compression step can add text. As over HTTP, the last scan reads what goes out.
+                try:
+                    final_dlp = DLPScanner(dlp_mode)
+                    final_text = compressed_body.decode("utf-8")
+                    if dlp_mode == "redact":
+                        redacted, left = final_dlp._redact_and_check(final_text)
+                        refuse = bool(left) or redacted != final_text
+                    else:
+                        found = final_dlp.scan_request_text(final_text)
+                        refuse = bool(final_dlp._refusals(final_text, found)[0])
+                except Exception:
+                    refuse = True
+                if refuse:
+                    await websocket.close(
+                        1008, "DLP policy: blocked after compression, nothing sent"
+                    )
+                    return
 
         loop = asyncio.get_event_loop()
 

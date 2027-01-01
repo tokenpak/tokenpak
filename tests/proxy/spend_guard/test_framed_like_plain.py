@@ -108,7 +108,7 @@ MOST = (900_000, None)
 BOTH = (900_000, 5.0)
 #: The texts, the states, and the answer to them in words of the client with the limits in force.
 DIFFERENT = [
-    # Each text counts. An ordinary one between two others is no directive, and it is sent.
+    # Each text counts. The directive of an ordinary one between two others does nothing.
     (("A", ASK + "B", "C"), STATES, "estimate", NONE),
     ((HIGH + "A", ASK + "B", "C"), STATES, "estimate", MOST),
     (("no", ASK + "A", "B"), ("new", "used", "agent"), "estimate", NONE),
@@ -116,7 +116,6 @@ DIFFERENT = [
     ((HIGH + "A", LOW + "B", "C"), ("new", "used"), "block", (1, None)),
     (("A", STOP, "B"), STATES, "cancel", NONE),
     ((COST + "A", STOP, "B"), STATES, "cancel", NONE),
-    (("A", STOP + " B", "C"), ("new", "used", "agent"), "sent", NONE),
     (("A", STOP + " B", "C"), ("held", "asked"), "cancel", NONE),
     # The same behind a held question, where only the newest ordinary text is a reply.
     ((ASK + "A", "B"), ("asked",), "estimate", NONE),
@@ -239,9 +238,9 @@ def test_each_difference_is_stricter(tmp_path, monkeypatch):
             folder = tmp_path / f"{len(list(tmp_path.iterdir()))}"
             folder.mkdir()
             (was, had, _), body = decided(folder, monkeypatch, texts, "plain", state)
-            assert was != "cancel"
-            if kind == "sent":  # Then with a lower limit, or without a directive in the text.
-                assert was == "sent" and (limits != had or b"TPK" in body)
+            assert was != "cancel" and b"TPK" not in (body or b"")
+            if kind == "sent":  # Then with a lower limit.
+                assert was == "sent" and limits != had
                 assert all(old is None or new <= old for old, new in zip(had, limits))
 
 

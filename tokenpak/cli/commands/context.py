@@ -197,6 +197,17 @@ def build_context_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
     )
     p_res.set_defaults(func=cmd_context_store_resolve)
 
+    p_withdraw = storesub.add_parser(
+        "withdraw", help="Withdraw an object: revoke the grant of its writer and remove its text"
+    )
+    p_withdraw.add_argument("--store", required=True, help="Path to SQLite ctx store file")
+    p_withdraw.add_argument("--sha256", required=True, help="Object SHA-256 digest, or ctx:// link")
+    owner = p_withdraw.add_mutually_exclusive_group(required=True)
+    owner.add_argument("--writer", help="Writer that stored the object with `put` or `hook`")
+    owner.add_argument("--scope", help="Scope file of an object stored with `context view --store`")
+    p_withdraw.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_withdraw.set_defaults(func=cmd_context_store_withdraw)
+
     p_eval = commands.add_parser(
         "eval", help="Run multi-arm paired cluster-bootstrap fidelity and cost gates"
     )
@@ -508,10 +519,13 @@ def _run(args: argparse.Namespace) -> int:
         OSError,
         csv.Error,
         sqlite3.Error,
-    ):
+    ) as exc:
         # Never echo raw data, a partially verified fact or a library exception.
+        answer = {"status": "blocked", "operation": args.operation}
+        if getattr(exc, "code", None) == "credential_check":  # A key in the source.
+            answer["reason"] = "credential_check"
         print(
-            json.dumps({"status": "blocked", "operation": args.operation}),
+            json.dumps(answer),
             file=sys.stderr if getattr(args, "body_only", False) else sys.stdout,
         )
         return 2
@@ -628,15 +642,21 @@ def cmd_context_packcheck(args: Any) -> int:
 
 
 def _store_error(exc: Any) -> int:
-    print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
+    from tokenpak.proxy._retention_policy import _redact_export_value
+
+    detail = _redact_export_value(exc.detail)  # The path of a store can be a key too.
+    print(json.dumps({"error": exc.code, "detail": detail}), file=sys.stderr)
     return 1
 
 
 def cmd_context_store_put(args: Any) -> int:
     from tokenpak.context import ContextStore, HandoffCodecError
 
-    data = Path(args.file).read_bytes()
     try:
+        try:
+            data = Path(args.file).read_bytes()
+        except OSError:
+            raise HandoffCodecError("unreadable_file", "the input file cannot be read") from None
         entry = ContextStore(Path(args.store)).put(
             data,
             writer=args.writer,
@@ -666,6 +686,41 @@ def cmd_context_store_resolve(args: Any) -> int:
     except HandoffCodecError as exc:
         return _store_error(exc)
     sys.stdout.buffer.write(raw)
+    return 0
+
+
+#: What became of the text of a withdrawn object.
+_WITHDRAWN = {
+    "removed": "Its text is removed from the store.",
+    "kept": "The same text stays in the store: another writer or a signed handoff shares it.",
+    "log": "Another program reads the store now. When it has ended, the next use of the store "
+    "removes the text.",
+}
+
+
+def cmd_context_store_withdraw(args: Any) -> int:
+    from tokenpak.context import ContextStore, HandoffCodecError
+    from tokenpak.proxy.context_advice import parse_json
+    from tokenpak.proxy.context_recovery import _scope
+
+    digest = args.sha256.removeprefix("ctx://")
+    try:
+        try:
+            writer = args.writer if args.scope is None else _scope(parse_json(_read(args.scope)))
+        except (AttributeError, OSError, RecursionError, TypeError, ValueError):
+            raise HandoffCodecError("invalid_scope", "the scope file is not valid") from None
+        if not Path(args.store).is_file():  # A withdrawal never creates a store.
+            raise HandoffCodecError("not_resolvable", "artifact unavailable or unauthorized")
+        valid, text = ContextStore(Path(args.store))._withdraw(digest, writer)
+        if not valid:
+            detail = "nothing to withdraw: it was withdrawn before, or its time is over"
+            raise HandoffCodecError("already_ended", detail)
+    except HandoffCodecError as exc:
+        return _store_error(exc)
+    if args.json:
+        print(json.dumps({"sha256": digest, "withdrawn": True, "text": text}, indent=2))
+    else:
+        print(f"withdrawn {digest}. {_WITHDRAWN[text]}")
     return 0
 
 
@@ -750,6 +805,8 @@ def cmd_context_route_eval(args: Any) -> int:
 
 def cmd_context_hook(args: Any) -> int:
     from tokenpak.context import ContextStore, HandoffCodecError, build_cache_stable_prompt
+    from tokenpak.context._store_validation import no_credential
+    from tokenpak.context._store_validation import text as valid_text
 
     raw_text = (
         sys.stdin.read()
@@ -763,17 +820,21 @@ def cmd_context_hook(args: Any) -> int:
     if not isinstance(chunks, list):
         raise ValueError("chunks must be a list of {kind, text} objects")
 
+    objects: list[tuple[str, bytes]] = []
     manifest: list[Any] = []
-    raw_chunk_bytes = 0
     try:
-        store = ContextStore(args.store)
+        # What the store and the prompt get, all of it before the first one is stored.
+        for part in (static_prefix, task):
+            valid_text(part, "invalid_text", blank=True)
         for idx, ch in enumerate(chunks):
-            if not isinstance(ch, dict):
-                continue
-            kind = str(ch.get("kind", f"chunk-{idx}"))
-            text = str(ch.get("text", ""))
-            data = text.encode("utf-8")
-            raw_chunk_bytes += len(data)
+            if isinstance(ch, dict):
+                kind, body = str(ch.get("kind", f"chunk-{idx}")), str(ch.get("text", ""))
+                for part in (kind, body):
+                    valid_text(part, "invalid_text", blank=True)
+                objects.append((kind, body.encode("utf-8")))
+        no_credential(*(part for one in objects for part in one))
+        store = ContextStore(args.store)
+        for kind, data in objects:
             entry = store.put(
                 data,
                 kind=kind,
@@ -793,6 +854,7 @@ def cmd_context_hook(args: Any) -> int:
         dynamic_blocks.append({"label": "task", "content": task})
     built = build_cache_stable_prompt(static_prefix, dynamic_blocks)
     prompt = str(built["prompt"])
+    raw_chunk_bytes = sum(len(data) for _, data in objects)
     inline_bytes = len(static_prefix.encode("utf-8")) + raw_chunk_bytes + len(task.encode("utf-8"))
     prompt_bytes = int(built["total_bytes"])
     out = {

@@ -276,6 +276,9 @@ def test_ordinary_names_and_texts_pass_as_they_are(home, monkeypatch) -> None:
     """A failure names the place and the number of the text."""
     wrong, texts = [], ordinary_texts()
     assert len(texts) > 200
+    # One store for all texts. Each call opens its own, and a system can allow only 1,024 open files.
+    store = app_endpoints._get_journal_store()
+    monkeypatch.setattr(app_endpoints, "_get_journal_store", lambda: store)
     for name, text in texts.items():
         metadata = {"see": [text], text: "x", "more": {"deep": text}}
         passes = post(text, "handoff", metadata=metadata)[0] == 200
@@ -359,6 +362,8 @@ def test_a_named_key_is_found_in_each_nesting(home, seed) -> None:
         "aws_secret_access_key:\n- old\n- KEY\n",
         "aws:\n  - aws_secret_access_key:\n      region: a\n\n# note\n      value: 'KEY'\n",
         "aws_secret_access_key:\n  # staging\n  KEY",
+        "aws_secret_access_key=\nbackup: KEY",
+        "aws_secret_access_key: ''\nPUBLIC_URL: KEY",
         'cfg = dict(aws_secret_access_key=dict(note=f"1) {stage}", value="KEY"))',
         "<aws-secret-access-key><value>KEY</value></aws-secret-access-key>",
         "My SecretAccessKey for staging is KEY.",

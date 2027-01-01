@@ -30,6 +30,9 @@ class Route:
     # Measure the fixed limits of a model without a window. The cases of these
     # routes were built when the catalog had no window for their models.
     fixed_limits: bool = False
+    client: str = ""
+    profile: str = ""
+    session: str = ""
 
     @property
     def window(self):
@@ -51,6 +54,9 @@ class Route:
             model=self.model,
             field=self.field,
             window=self.window,
+            client=self.client,
+            profile=self.profile,
+            session=self.session,
         )
 
     @property
@@ -92,12 +98,17 @@ class Route:
         )
 
 
-MESSAGES = Route("anthropic_messages", "anthropic", "claude-3-5-sonnet-20241022", "messages")
-CHAT = Route("openai_chat", "openai", "gpt-4o-mini", "messages")
-GENERATE = Route("google_generate", "google", "gemini-2.0-flash", "contents")
-CODEX = Route("codex_responses", "openai-codex", "gpt-5.3-codex", "input")
-RESPONSES = Route("astra_responses", "openai", "gpt-6.3-astra", "input", fixed_limits=True)
-DOCUMENTS = Route("sonnet_documents", "anthropic", "claude-sonnet-4-5", "messages")
+# Each case is one session of one client. A case that goes on in it says so with
+# ``previous_route``; without it, nobody knows whose request came before.
+ONE = dict(client="sample-client", profile="sample-profile", session="sample-session")
+MESSAGES = Route(
+    "anthropic_messages", "anthropic", "claude-3-5-sonnet-20241022", "messages", **ONE
+)
+CHAT = Route("openai_chat", "openai", "gpt-4o-mini", "messages", **ONE)
+GENERATE = Route("google_generate", "google", "gemini-2.0-flash", "contents", **ONE)
+CODEX = Route("codex_responses", "openai-codex", "gpt-5.3-codex", "input", **ONE)
+RESPONSES = Route("astra_responses", "openai", "gpt-6.3-astra", "input", fixed_limits=True, **ONE)
+DOCUMENTS = Route("sonnet_documents", "anthropic", "claude-sonnet-4-5", "messages", **ONE)
 ROUTES = (MESSAGES, CHAT, GENERATE, CODEX, RESPONSES, DOCUMENTS)
 
 
@@ -167,6 +178,7 @@ def continuation(route, length=4096, *, suffix_text="next" * 32):
         encode(before),
         route.usage(800),
         "warm",
+        previous_route=route,
         prefix_continuity="verified",
     )
 
@@ -261,6 +273,7 @@ def opaque_boundaries():
             route.usage(mid_prior),
             "warm",
             label=mid_prior + 32,
+            previous_route=route,
             prefix_continuity="verified",
         )
 
@@ -290,6 +303,7 @@ def opaque_boundaries():
                         route.usage(prior),
                         "warm",
                         label=label,
+                        previous_route=route,
                         prefix_continuity="verified",
                     )
 
@@ -308,6 +322,7 @@ def opaque_boundaries():
             route.usage(mid_prior),
             "warm",
             label=mid_prior + 100,
+            previous_route=route,
             prefix_continuity="verified",
         )
 
@@ -332,6 +347,7 @@ def opaque_boundaries():
             route.usage(prior),
             "warm",
             label=prior + 160,
+            previous_route=route,
             prefix_continuity="verified",
         )
 
@@ -349,6 +365,7 @@ def opaque_controls():
         encode(prefix),
         CODEX.usage(prior),
         "warm",
+        previous_route=CODEX,
         prefix_continuity="verified",
     )
 
@@ -439,7 +456,9 @@ def codex_observations():
     No cache hit count or output token count is fabricated on observed rows:
     only row 1 carries the observed input_tokens anchor recorded by the proxy
     (with no synthesized cached_tokens or output_tokens), while rows 2-6 carry
-    ``usage=None``. All unavailable fields remain explicitly ``"unknown"``.
+    ``usage=None``. The client, profile and session of the earlier request were
+    not recorded, so no row names its route. All unavailable fields remain
+    explicitly ``"unknown"``.
     """
     for obs in CODEX_OBSERVATIONS:
         previous_body, current_body = build_codex_observation_bodies(obs, new_opaque_fraction=0.0)
@@ -585,6 +604,7 @@ def loopback():
             linked=False,
             label=220000,
             target_output=5,
+            previous_route=RESPONSES if previous else None,
             prefix_continuity="verified",
         )
         previous = body

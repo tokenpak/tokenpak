@@ -122,6 +122,8 @@ the estimated input before the allowance and the allowance in tokens. Add those
 two numbers to get the projected input. For example, one estimated token plus a
 200,000-token allowance projects 200,001 input tokens. A file ID or URL alone
 does not establish a document's size or grant permission to retrieve it.
+The field `explanation` puts these numbers next to the limit that applied. See
+[why, and whether something was sent](tokenpak-guard.md#why-and-whether-something-was-sent).
 TokenPak leaves the reference alone. To check a smaller request under the same
 limit, omit the file or include a shorter text extract.
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import base64
 import json
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -87,7 +89,6 @@ def test_create_reads_other_encodings(cli, source, tmp_path, data):
         ("--title", "title"),
         ("--objective", "objective"),
         ("--summary", "summary"),
-        ("--ttl", "ttl_hint"),
         ("--continuation-notes", "continuation_notes"),
     ],
 )
@@ -215,6 +216,7 @@ def test_a_failed_folder_does_not_show_the_path(cli, tmp_path, monkeypatch, reas
     assert code == 1 and "Exported" not in out
     assert (out_dir / "b").read_text() == "mine"  # The export stops there.
     assert "cannot make the folder" in err and "None" not in err and PASSWORD not in out + err
+    assert "Already written: " in err and "pak.json.\n" in err
 
 
 NAMES = [
@@ -430,3 +432,342 @@ def test_a_wrong_mode_does_not_keep_a_hold_open(cli, monkeypatch, end):
     monkeypatch.setenv("TOKENPAK_DLP_MODE", "blok")
     code, _, err = cli("reroute", "transfer", "--hold-id", "tpg_x", end)
     assert code == 1 and "hold_not_found" in err  # It got past the mode.
+
+
+#: The value has no start of its own: only the name before it tells what it is.
+NAMED = "Ab1/" * 10
+#: The scanner alone does not find this key beside an underscore.
+JOINED = "".join(("AI", "za", "Sy", "0a1b2C3d" * 4, "e"))
+
+
+@pytest.mark.parametrize(
+    "text, rule",
+    [
+        (f"Use __{JOINED}__ here", "google-api-key"),
+        (f"Use _**{JOINED}**_ here", "google-api-key"),
+        (f"aws_secret_access_key:\n  `{NAMED}`", "aws-secret-key"),
+        (json.dumps({"env": {"aws_secret_access_key": ["old", NAMED]}}), "aws-secret-key"),
+        (json.dumps({"aws_secret_access_key": {"value": NAMED}}), "aws-secret-key"),
+        (f"AWS_SECRET_ACCESS_KEY=\nbackup: {NAMED}", "aws-secret-key"),
+    ],
+    ids=["between marks", "between two marks", "next line", "list in JSON", "object in JSON"]
+    + ["backup"],
+)
+def test_a_pak_is_read_like_a_note(cli, source, tmp_path, text, rule):
+    pak, out = tmp_path / "x.json", tmp_path / "out"
+    (source / "a.md").write_text(text, encoding="utf-8")
+    refused(cli("pak", "create", source, "-o", pak), f"a.md: {rule}")
+    pak.write_text(json.dumps({"pak_id": "pak:x", "anchors": [{"path": "a", "content": text}]}))
+    refused(cli("pak", "export", pak, "-o", out), f"a: {rule}", command="export")
+    pak.write_text(json.dumps({"pak_id": "pak:x", "note": {"deep": [text]}}))
+    refused(cli("pak", "export", pak, "-o", out), f"note: {rule}", command="export")
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("inner", [{"a": [NAMED]}, {"old": {"password": [NAMED]}}])
+def test_a_name_some_levels_above_the_key_counts(cli, tmp_path, inner):
+    pak, out = tmp_path / "x.json", tmp_path / "out"
+    pak.write_text(json.dumps({"pak_id": "pak:x", "env": {"aws_secret_access_key": inner}}))
+    code, _, err = cli("pak", "export", pak, "-o", out)
+    assert (code, "aws-secret-key" in err, NAMED in err) == (1, True, False)
+    assert not out.exists()
+
+
+# -- The end and the class of a Pak --------------------------------------------------------
+
+
+def days_ago(days: float, **fields) -> dict:
+    created = datetime.now(timezone.utc) - timedelta(days=days)
+    source = {"created_at": created.isoformat(), **fields.pop("source", {})}
+    return {
+        "pak_id": "pak:x",
+        "source": source,
+        "anchors": [{"path": "a", "content": "b"}],
+    } | fields
+
+
+def export(cli, tmp_path, payload, *options, name="x.json"):
+    pak, out = tmp_path / name, tmp_path / "out"
+    pak.write_text(json.dumps(payload), encoding="utf-8")
+    code, shown, err = cli("pak", "export", pak, "-o", out, *options)
+    assert (code == 0) == out.exists()  # A refusal leaves no folder.
+    assert code == 0 or (shown == "" and len(err.splitlines()) == 1)
+    return code, err
+
+
+def test_a_pak_after_its_end_is_not_exported(cli, tmp_path):
+    for end in ("2026-12-08T10:00:00Z", "2026-12-08T12:00:00+02:00", "2026-12-08T10:00:00"):
+        for options in ((), ("--allow-secrets",)):
+            code, err = export(cli, tmp_path, days_ago(0, export_ends_at=end), *options)
+            assert code == 1 and "this Pak ended on 2026-12-08 10:00 UTC." in err
+            assert "Nothing was written." in err
+
+
+def test_a_pak_before_its_end_is_exported(cli, tmp_path):
+    end = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    assert export(cli, tmp_path, days_ago(400, export_ends_at=end)) == (0, "")
+
+
+@pytest.mark.parametrize("end", [None, "", "soon", 5, ["2099-01-01"], "0001-01-01T00:00:00+14:00"])
+def test_an_end_that_is_no_time_stops_the_export(cli, tmp_path, end):
+    code, err = export(cli, tmp_path, days_ago(0, export_ends_at=end))
+    assert code == 1 and "the end of this Pak is not a time" in err and "Traceback" not in err
+
+
+@pytest.mark.parametrize("ttl", ["7d", "1s", "7 days", "until the release", None, 7])
+def test_the_ttl_of_an_older_pak_stays_a_note(cli, tmp_path, ttl):
+    """Version 1.41 called it a hint, so nobody expected an end."""
+    old = {"pak_id": "pak:x", "ttl": ttl, "created_at": "2026-05-01T10:00:00Z"}
+    assert export(cli, tmp_path, old) == (0, "")
+    assert export(cli, tmp_path, days_ago(400, ttl_hint=ttl), name="y.json") == (0, "")
+
+
+def test_an_older_pak_has_no_end_after_migrate_and_import(cli, source, tmp_path):
+    from tokenpak.cli.commands.pak import _compute_checksum
+
+    pak, new, out = tmp_path / "old.json", tmp_path / "new.json", tmp_path / "out"
+    assert cli("pak", "create", source, "-o", pak)[0] == 0
+    payload = json.loads(pak.read_text(encoding="utf-8"))
+    payload |= {"ttl_hint": "7d", "source": {"created_at": "2026-05-01T10:00:00Z"}}
+    payload["checksum"] = _compute_checksum(payload)
+    first = {"pak_id": "pak:first", "pak_type": "context", "ttl": "7d", "schema_version": 1}
+    first |= {"created_at": "2026-05-01T10:00:00Z", "anchors": payload["anchors"]}
+    for old in (payload, first | {"checksum": _compute_checksum(first)}):
+        pak.write_text(json.dumps(old), encoding="utf-8")
+        assert cli("pak", "migrate", pak, "-o", new)[0] == 0
+        assert "export_ends_at" not in json.loads(new.read_text(encoding="utf-8"))
+        assert cli("pak", "import", new, "--force")[0] == 0
+        name = json.loads(new.read_text(encoding="utf-8"))["pak_id"]
+        for number, ref in enumerate((pak, new, name)):
+            code, _, err = cli("pak", "export", ref, "-o", out / name[4:] / str(number))
+            assert (code, err) == (0, "")
+
+
+@pytest.mark.parametrize(
+    "ttl", ["7d", "604800s", "168h", "1w", " 7 Days ", "0007d", "604800 seconds", "168 hours"]
+)
+def test_equal_durations_give_the_same_end(cli, source, tmp_path, ttl):
+    pak = tmp_path / "x.json"
+    assert cli("pak", "create", source, "-o", pak, "--ttl", ttl)[0] == 0
+    payload = json.loads(pak.read_text(encoding="utf-8"))
+    start, end = payload["source"]["created_at"], payload["export_ends_at"]
+    assert datetime.fromisoformat(end) - datetime.fromisoformat(start) == timedelta(days=7)
+    assert payload["ttl_hint"] == ttl
+    assert f"export until: {end}" in cli("pak", "inspect", pak)[1]
+
+
+@pytest.mark.parametrize(
+    "ttl",
+    ["6m", "30m", "1 month", "1y", "30 minutes", "until the release", "0d", "7", "-7d", "1.5h"]
+    + ["", " ", "1d 2h"]
+    + ["\u0667d", "9" * 12 + "d", "9" * 5000 + "s", f"use {AWS}"],
+    ids=lambda ttl: ttl[:10],
+)
+def test_a_ttl_without_a_clear_end_makes_no_pak(cli, source, tmp_path, ttl):
+    pak = tmp_path / "new" / "x.json"
+    code, out, err = cli("pak", "create", source, "-o", pak, f"--ttl={ttl}", "--allow-secrets")
+    assert (code, out, len(err.splitlines())) == (1, "", 1) and not pak.parent.exists()
+    assert "--ttl takes a number of seconds, hours, days or weeks" in err
+    assert len(ttl) < 3 or ttl not in err  # Not in the output: it can be a key.
+
+
+def test_a_pak_without_a_ttl_has_no_end(cli, source, tmp_path):
+    pak = tmp_path / "x.json"
+    assert cli("pak", "create", source, "-o", pak)[0] == 0
+    payload = json.loads(pak.read_text(encoding="utf-8"))
+    assert payload["ttl_hint"] == "" and "export_ends_at" not in payload
+
+
+def test_the_checksum_covers_the_end(cli, source, tmp_path):
+    pak = tmp_path / "x.json"
+    assert cli("pak", "create", source, "-o", pak, "--ttl", "7d")[0] == 0
+    payload = json.loads(pak.read_text(encoding="utf-8"))
+    for changed in ({}, {"export_ends_at": "2099-01-01T00:00:00Z"}):
+        kept = {key: value for key, value in payload.items() if key != "export_ends_at"} | changed
+        pak.write_text(json.dumps(kept), encoding="utf-8")
+        code, _, err = cli("pak", "import", pak)
+        assert code == 1 and "checksum mismatch" in err
+
+
+def test_the_retention_bucket_sets_no_end(cli, tmp_path):
+    payload = days_ago(400, retention={"ttl": "session"}, privacy={"class": "local_only"})
+    assert export(cli, tmp_path, payload) == (0, "")
+
+
+@pytest.mark.parametrize("privacy", [{"class": "secret"}, "secret", {"class": None}, {"class": 3}])
+def test_an_unknown_privacy_class_is_not_exported(cli, tmp_path, privacy):
+    code, err = export(cli, tmp_path, days_ago(0, privacy=privacy), "--allow-secrets")
+    assert code == 1 and "unknown privacy class" in err and "Nothing was written." in err
+
+
+def test_a_class_that_holds_a_secret_is_not_shown(cli, tmp_path):
+    code, err = export(cli, tmp_path, days_ago(0, privacy={"class": f"password={PASSWORD}"}))
+    assert code == 1 and PASSWORD not in err
+
+
+def test_a_created_pak_ends_and_can_still_be_read(cli, source, tmp_path, monkeypatch):
+    pak, out = tmp_path / "x.json", tmp_path / "out"
+    assert cli("pak", "create", source, "-o", pak, "--ttl", "1s")[0] == 0
+    payload = json.loads(pak.read_text(encoding="utf-8"))
+    assert payload["ttl_hint"] == "1s" and payload["privacy"] == {"class": "local_only"}
+    time.sleep(1.1)
+    assert cli("pak", "import", pak)[0] == 0 and cli("pak", "inspect", pak)[0] == 0
+    for ref in (pak, payload["pak_id"]):
+        code, _, err = cli("pak", "export", ref, "-o", out)
+        assert code == 1 and "this Pak ended on" in err and not out.exists()
+    assert cli("pak", "create", source, "-o", pak, "--ttl", "1d")[0] == 0
+    assert cli("pak", "export", pak, "-o", out)[0] == 0
+
+
+def test_a_vault_pak_follows_the_same_rule(cli, tmp_path, monkeypatch):
+    from tokenpak.cli.commands import pak as command
+
+    class Vault:
+        def to_dict(self):
+            return days_ago(8, export_ends_at="2026-12-08T10:00:00Z")
+
+    monkeypatch.setattr(command, "_resolve_vault_pak", lambda ref: Vault())
+    assert "this Pak ended on" in cli("pak", "export", "vault:x", "-o", tmp_path / "out")[2]
+    assert not (tmp_path / "out").exists()
+
+
+def test_no_refusal_repeats_a_key(cli, source, tmp_path, monkeypatch):
+    """Each refusal of the two commands that shows an argument, and what a success shows."""
+    monkeypatch.chdir(tmp_path)
+    Path(f"{AWS}-folder.json").mkdir()
+    Path(f"{AWS}-bytes.json").write_bytes(b"\xff\xfe\x00")
+    Path(f"{AWS}-text.json").write_text("no JSON", encoding="utf-8")
+    Path("file").write_text("x", encoding="utf-8")
+    pak = json.dumps({"pak_id": f"pak:{AWS}", "anchors": []})
+    Path("wrong.json").write_text(json.dumps({"privacy": {"class": AWS}}), encoding="utf-8")
+    Path("ended.json").write_text(json.dumps({"export_ends_at": AWS}), encoding="utf-8")
+    Path("clean.json").write_text(json.dumps({"pak_id": "pak:x"}), encoding="utf-8")
+    Path("named.json").write_text(pak, encoding="utf-8")
+    before = sorted(path.name for path in tmp_path.iterdir())
+    create = (
+        (AWS, "-o", "x.json"),
+        ("source", "-o", f"file/{AWS}/x.json"),
+        ("source", "-o", "x.json", "--ttl", AWS),
+        ("source", "-o", "x.json", "--title", AWS),
+    )
+    export = [AWS, f"{AWS}.json", f"{AWS}-folder.json", f"{AWS}-bytes.json", f"{AWS}-text.json"]
+    export += [f"pak:{AWS}", f"pak:{AWS}/..", f"vault:{AWS}", f"a/{AWS}"]
+    export += ["wrong.json", "ended.json", "named.json"]
+    cases = [("create", *words) for words in create] + [("export", ref) for ref in export]
+    for number, words in enumerate([*cases, ("export", "clean.json", "-o", f"file/{AWS}")]):
+        words += ("-o", "out") if words[0] == "export" and "-o" not in words else ()
+        code, out, err = cli("pak", *words)
+        assert (number, code, AWS in out + err, "✗ tokenpak pak" in err) == (number, 1, False, True)
+    assert sorted(path.name for path in tmp_path.iterdir() if path.name != "home") == before
+    for words in (("create", "source", "-o", f"{AWS}/x"), ("export", "clean.json", "-o", AWS)):
+        code, out, err = cli("pak", *words)
+        assert (code, AWS in out + err, "[REDACTED:aws-access-key]" in out) == (0, False, True)
+
+
+class CleanVaultPak:
+    def to_dict(self):
+        return {"pak_id": "vault:x"}
+
+
+def refused_in_one_line(result, command: str) -> str:
+    code, out, err = result
+    assert (code, out, AWS in err, len(err.splitlines())) == (1, "", False, 1)
+    assert err.startswith(f"✗ tokenpak pak {command} — file error: ")
+    assert "[REDACTED:aws-access-key]" in err
+    return err
+
+
+def test_an_export_into_a_folder_where_the_metadata_cannot_be_written(cli, tmp_path, monkeypatch):
+    from tokenpak.cli.commands import pak as command
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(command, "_resolve_vault_pak", lambda ref: CleanVaultPak())
+    Path("clean.json").write_text(json.dumps({"pak_id": "pak:x"}), encoding="utf-8")
+    Path(AWS, "pak.json", "kept").mkdir(parents=True)
+    for ref in ("clean.json", "vault:x"):
+        err = refused_in_one_line(cli("pak", "export", ref, "-o", AWS), "export")
+        assert "Already written" not in err
+    assert Path(AWS, "pak.json", "kept").is_dir()
+
+
+@pytest.mark.parametrize(
+    "method, words",
+    [
+        ("exists", ("create", AWS, "-o", "x.json")),
+        ("is_dir", ("create", AWS, "-o", "x.json")),
+        ("rglob", ("create", AWS, "-o", "x.json")),
+        ("is_symlink", ("create", AWS, "-o", "x.json")),
+        ("is_file", ("create", AWS, "-o", "x.json")),
+        ("exists", ("export", f"{AWS}.json", "-o", "out")),
+        ("exists", ("export", f"pak:{AWS}", "-o", "out")),
+        ("write_text", ("export", "clean.json", "-o", AWS)),
+        ("write_text", ("export", "vault:x", "-o", AWS)),
+    ],
+)
+def test_each_file_error_is_a_refusal(cli, tmp_path, monkeypatch, method, words):
+    from tokenpak.cli.commands import pak as command
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(command, "_resolve_vault_pak", lambda ref: CleanVaultPak())
+    Path(AWS).mkdir()
+    Path(AWS, "a.txt").write_text("x", encoding="utf-8")
+    Path("clean.json").write_text(json.dumps({"pak_id": "pak:x"}), encoding="utf-8")
+    real = getattr(Path, method)
+
+    def fails(self, *args, **options):
+        if AWS in str(self):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, method, fails)
+        result = cli("pak", *words)
+    assert "Permission denied" in refused_in_one_line(result, words[0])
+    assert not Path("x.json").exists() and not Path("out").exists()
+
+
+def test_what_was_written_before_an_error_is_named(cli, tmp_path, monkeypatch):
+    from tokenpak.cli.commands import pak as command
+
+    monkeypatch.chdir(tmp_path)
+    anchors = [{"path": f"{name}.txt", "content": "x"} for name in "abcd"]
+    Path("x.json").write_text(json.dumps({"pak_id": "pak:x", "anchors": anchors}))
+    real, limit = command._within_dir, "b.txt"
+
+    def fails(base, rel):
+        if rel == limit:
+            raise OSError(5, "Input/output error", f"{AWS}/{rel}")
+        return real(base, rel)
+
+    monkeypatch.setattr(command, "_within_dir", fails)
+    err = refused_in_one_line(cli("pak", "export", "x.json", "-o", "out"), "export")
+    assert err.endswith(f" Already written: {Path('out/pak.json')}, {Path('out/a.txt')}.\n")
+    limit = "d.txt"
+    err = refused_in_one_line(cli("pak", "export", "x.json", "-o", "out"), "export")
+    assert err.endswith(f"{Path('out/b.txt')}, 1 more.\n") and Path("out/c.txt").is_file()
+
+
+def test_a_reader_that_has_ended_is_no_file_error(cli, tmp_path, monkeypatch):
+    from tokenpak.cli.commands import pak as command
+
+    def ended(*_):
+        raise BrokenPipeError
+
+    monkeypatch.setattr(command, "_export_file_pak", ended)
+    with pytest.raises(BrokenPipeError):
+        cli("pak", "export", "x.json", "-o", tmp_path / "out")
+
+
+#: A file of settings with an empty name of a key and another value of 40 characters.
+SETTINGS = 'AWS_SECRET_ACCESS_KEY: ""\nPUBLIC_URL: {}\n'.format(
+    base64.b64encode(b"https://example.com/index.html").decode()
+)
+
+
+def test_a_file_of_settings_without_a_key_is_packed(cli, source, tmp_path):
+    (source / "settings.yaml").write_text(SETTINGS, encoding="utf-8", newline="")
+    pak, out = tmp_path / "x.json", tmp_path / "out"
+    for words in (("create", source, "-o", pak), ("export", pak, "-o", out)):
+        code, _, err = cli("pak", *words)
+        assert (code, err) == (0, "")
+    assert (out / "settings.yaml").read_text(encoding="utf-8") == SETTINGS

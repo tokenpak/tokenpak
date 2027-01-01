@@ -474,7 +474,8 @@ print(json.dumps({
     "defaults": asked,
     "proxy": {k: v for k, v in vars(config).items() if k.isupper() and isinstance(v, simple)},
     "profile": config.profile_settings(),
-    "guard": asdict(load_config()),
+    # A name with an underscore is no setting. It tells who chose a value, also a built-in one.
+    "guard": {k: v for k, v in asdict(load_config()).items() if k[0] != "_"},
     "shown": config_loader.get_all(),
 }, default=str))
 """
@@ -522,6 +523,9 @@ def test_config_show_has_the_values_of_the_profile(home, monkeypatch, capsys):
     assert shown["profile"] == shown["mode"] == "aggressive"
     assert shown["features.capsule_builder"] is True and shown["features.trace"] is False
     assert shown["spend_guard.block_tokens"] == 77
+    # What the loader notes for itself is no setting.
+    internal = {f"spend_guard.{name}" for name in ("_set_names", "explicit_limits")}
+    assert not internal & (shown.keys() | known_settings().keys())
     _put(home / "config.yaml", "spend_guard: {nope: 1}\n")
     assert _run(monkeypatch, "config", "show", "--json") == 0
     captured = capsys.readouterr()
@@ -1017,4 +1021,4 @@ def test_home_validate_and_explain_read_the_file_in_effect(home, monkeypatch, ca
 
 def test_the_guard_settings_of_the_default_file_are_the_built_in_ones():
     raw = yaml.safe_load(loader.generate_default_yaml())
-    assert asdict(guard_config(raw_config=raw)) == asdict(guard_config(raw_config={}))
+    assert guard_config(raw_config=raw) == guard_config(raw_config={})

@@ -20,7 +20,9 @@ nowhere else.
 from __future__ import annotations
 
 import json
+import math
 import re
+from contextlib import suppress
 from itertools import islice
 from json import decoder, scanner
 from typing import Any, Callable, Optional
@@ -55,13 +57,16 @@ def _set_bypass(d: ProtocolDirective, v: Optional[str]) -> None:
 
 
 def _set_max(d: ProtocolDirective, v: Optional[str]) -> None:
+    """Of more limits of one kind, the lowest counts."""
     if not v:
         return
     v = v.strip()
     # $X.YY -> max_cost_usd
     if v.startswith("$"):
         try:
-            d.max_cost_usd = float(v[1:])
+            cost = float(v[1:])
+            if math.isfinite(cost):  # Else that is no limit.
+                d.max_cost_usd = cost if d.max_cost_usd is None else min(cost, d.max_cost_usd)
         except ValueError:
             pass
         return
@@ -70,14 +75,31 @@ def _set_max(d: ProtocolDirective, v: Optional[str]) -> None:
     if m:
         n = float(m.group(1))
         suf = m.group(2)
-        mult = {"k": 1_000, "m": 1_000_000}.get(suf or "", 1)
-        d.max_tokens = int(n * mult)
-        return
-    # Bare number -> tokens
-    try:
-        d.max_tokens = int(float(v))
-    except ValueError:
-        pass
+        tokens = int(n * {"k": 1_000, "m": 1_000_000}.get(suf or "", 1))
+    else:
+        # Bare number -> tokens
+        try:
+            tokens = int(float(v))
+        except ValueError:
+            return
+    d.max_tokens = tokens if d.max_tokens is None else min(tokens, d.max_tokens)
+
+
+def _reads_limit(v: Optional[str]) -> bool:
+    found = TIPDirective()
+    with suppress(OverflowError):
+        _set_max(found, v)
+    return found.max_tokens is not None or found.max_cost_usd is not None
+
+
+def _unread(text: str) -> str:
+    """What TokenPak cannot read, for the answer: short and without secrets."""
+    if not text:
+        return ""
+    from tokenpak.security.dlp import DLPScanner
+
+    said = re.sub(r"[^\x20-\x7e]+", " ", DLPScanner(mode="redact").redact(text)).strip()
+    return said if len(said) <= 40 else f"{said[:37]}..."
 
 
 def _set_estimate(d: ProtocolDirective, v: Optional[str]) -> None:
@@ -122,7 +144,8 @@ DIRECTIVE_REGISTRY: dict[str, tuple[Callable[[ProtocolDirective, Optional[str]],
 # ---------------------------------------------------------------------------
 
 # Match `[TPK: ...]` or legacy TIP-prefixed headers at the very beginning of a user-text
-# segment, allowing only leading whitespace before the bracket. Capture the inside.
+# segment, allowing only leading whitespace before the bracket. Capture the inside. The first
+# "]" ends it, also between quotes: no word of a prompt can count as a part of it.
 _DIRECTIVE_RE = re.compile(r"^\s*\[(?:TPK|TIP):([^\]]*)\]\s*", re.IGNORECASE)
 _TIP_RE = _DIRECTIVE_RE
 
@@ -147,15 +170,35 @@ def parse_directive(text: str) -> tuple[Optional[ProtocolDirective], str]:
     """Parse a leading ``[TPK: ...]`` (or legacy) directive header from a string.
 
     Returns ``(directive, remainder)``. If no header is present (or it isn't
-    at the start), returns ``(None, original_text)``.
+    at the start), returns ``(None, original_text)``. Of more headers right behind
+    it, only the ``max`` counts, and it can only lower a limit.
     """
-    if not text:
-        return None, text
-    m = _DIRECTIVE_RE.match(text)
+    directive, remainder, _ = _parse_all(text)
+    return directive, remainder
+
+
+def _parse_all(text: str) -> tuple[Optional[ProtocolDirective], str, str]:
+    """``parse_directive``, and the text behind the last of the headers."""
+    from ._transition import limits_of, with_limits
+    from .intent import human_text
+
+    directive, remainder = _parse_one(text)
+    if directive is None:
+        return None, text, text
+    more, rest = _parse_one(remainder)
+    while more is not None:
+        directive = with_limits(directive, limits_of(more), framed=True) or directive
+        more, rest = _parse_one(rest)
+    directive.unread_max = _unread(directive.unread_max)
+    directive.bare = not human_text(remainder)
+    return directive, remainder, rest
+
+
+def _parse_one(text: str) -> tuple[Optional[ProtocolDirective], str]:
+    """One header, with its unreadable ``max`` as the user wrote it."""
+    m = _DIRECTIVE_RE.match(text) if text else None
     if not m:
         return None, text
-
-    from .intent import human_text
 
     inside = m.group(1).strip()
     directive = TIPDirective(raw=m.group(0).strip())
@@ -163,6 +206,10 @@ def parse_directive(text: str) -> tuple[Optional[ProtocolDirective], str]:
     for kv in _KV_RE.finditer(inside):
         key = kv.group("key").lower()
         val = kv.group("qval") or kv.group("sval") or kv.group("bval")
+        if re.search(r"(?:^|\W)max", key):  # A doubtful limit is a limit.
+            if not (key == "max" and _reads_limit(val)):
+                said = "max=" if key == "max" and not val else kv.group()
+                directive.unread_max = directive.unread_max or said
         handler = DIRECTIVE_REGISTRY.get(key)
         if handler is None:
             directive.unknown_keys.append(key)
@@ -174,9 +221,7 @@ def parse_directive(text: str) -> tuple[Optional[ProtocolDirective], str]:
         except Exception:
             directive.unknown_keys.append(f"{key}=parse_error")
 
-    remainder = text[m.end() :]
-    directive.bare = not human_text(remainder)
-    return directive, remainder
+    return directive, text[m.end() :]
 
 
 #: An object of the request, one of its fields, the new text of that field, and the position

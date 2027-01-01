@@ -546,7 +546,9 @@ def test_an_unnamed_approval_waits_until_the_named_hold_has_its_answer(client, t
     assert (c.sent, _rows(c)) == ([], before)
     assert c.answer(LEAD, "no").status_code == 200
     assert c.post(body, c.named()).status_code == 200
-    assert (len(c.sent), c.status()) == (1, {held: "discarded"})
+    # Without a text or the result of a tool, nothing is left to send.
+    sent = int(bool(tool) or not text.endswith("]"))
+    assert (len(c.sent), c.status()) == (sent, {held: "discarded"})
 
 
 @pytest.mark.parametrize("late", [False, True], ids=["live", "late"])
@@ -861,6 +863,8 @@ def test_a_client_without_threads_can_answer_its_next_question(client, kind, n, 
         released = [] if second == "no" or (used and not late) else [not late]
         assert ["Question two" in raw for raw in c.sent[sent:]] == released, second
         extra = int(late and second in ("yes", "ok") and not used)
+        # Each approval of an expired hold also has a mark, so that no answer offers it again.
+        extra += int(ended) + int(late and second != "no" and not used)
         stored = len(_rows(c)[2])
         assert stored - records == counts[n] + extra, second
         records = stored

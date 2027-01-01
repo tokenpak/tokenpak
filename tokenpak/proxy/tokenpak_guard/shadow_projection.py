@@ -85,13 +85,21 @@ def canonical_encode(body: object) -> bytes:
 
 @dataclass(frozen=True)
 class ShadowRouteSpec:
-    """Route identity and verified context-window metadata for shadow eval."""
+    """Route identity and verified context-window metadata for shadow eval.
+
+    A count of another client, profile or session is no evidence for this one, so
+    ``project_shadow`` pairs two requests only when all fields are the same. A field
+    without a value is not known, so it is not the same as another one without a value.
+    """
 
     name: str
     provider: str
     model: str
     field: str
     window: int | None
+    client: str = ""
+    profile: str = ""
+    session: str = ""
 
 
 @dataclass(frozen=True)
@@ -565,6 +573,23 @@ def _visible_suffix_is_low_density_ascii(
     return bool(texts) and all(_is_low_density_ascii(t) for t in texts)
 
 
+def _is_named(route: ShadowRouteSpec) -> bool:
+    """True when the route says whose request it is. Only the window can be unknown."""
+    model = (route.name, route.provider, route.model, route.field)
+    names = (*model, route.client, route.profile, route.session)
+    return all(isinstance(name, str) and name.strip() for name in names)
+
+
+def _complete_counts(counts: object) -> bool:
+    """True only for the input, its cached part (or ``None``) and the output of one answer."""
+    if type(counts) is not tuple or len(counts) != 3:
+        return False
+    total, cached, output = counts
+    if not type(total) is type(output) is int or type(cached) not in (int, type(None)):
+        return False
+    return 0 <= (cached or 0) <= total and total > 0 and output >= 0
+
+
 def project_shadow(
     *,
     body: bytes,
@@ -594,11 +619,11 @@ def project_shadow(
     - Never guesses a context window; unknown-window routes keep their
       fallback thresholds while still allowing calibrated input estimation.
     - Anchors unchanged prefix opaque items to verified prior provider usage
-      ONLY when prefix bytes, route, model, complete usage, and warm cache are
-      verified, restricting opaque detection strictly to provider-validated
-      reasoning structures (top-level Responses reasoning items and direct
-      Anthropic assistant ``redacted_thinking`` blocks with string ``data`` and
-      no ``text`` key).
+      ONLY when prefix bytes, route (with its client, profile and session), model,
+      complete usage, and warm cache are verified, restricting opaque detection
+      strictly to provider-validated reasoning structures (top-level Responses
+      reasoning items and direct Anthropic assistant ``redacted_thinking`` blocks
+      with string ``data`` and no ``text`` key).
     - Bounds every new visible suffix by its UTF-8 byte length plus framing
       overhead (an upper bound for byte-level BPE tokenizers; SentencePiece
       NFKC expansion of compatibility codepoints such as U+FDFA is a known
@@ -614,12 +639,14 @@ def project_shadow(
         return ShadowProjection(baseline, "rolled_back")
     if previous is None:
         return ShadowProjection(baseline, "cold")
-    if previous_route is not None and previous_route != route:
+    if previous_route is None or not (_is_named(previous_route) and _is_named(route)):
+        return ShadowProjection(baseline, "route_unknown")
+    if previous_route != route:
         reason = "model_changed" if previous_route.model != route.model else "route_changed"
         return ShadowProjection(baseline, reason)
     if prefix_continuity != "verified":
         return ShadowProjection(baseline, "prefix_continuity_unknown")
-    if linked is not True or not prior_counts:
+    if linked is not True or not prior_counts or not _complete_counts(prior_counts):
         return ShadowProjection(baseline, "unmatched_usage")
     if cache != "warm" or not prior_counts[1]:
         return ShadowProjection(baseline, "cache_uncertain")

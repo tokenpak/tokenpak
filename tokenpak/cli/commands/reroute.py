@@ -1094,6 +1094,7 @@ def _cmd_reroute_transfer(args: argparse.Namespace) -> int:
         print("-" * 64)
         shown = "not known" if cost is None else f"${cost:.2f} (estimate)"
         print(f"Cost of the held session until now: {shown}. The new session starts its own total.")
+        print("A session limit starts again there. Rolling limits continue.")
         if preview.has_task:
             until = time.strftime("%H:%M:%S", time.localtime(b.expires_at))
             print(f"Nothing is sent. Confirm until {until} ({_time_left(b.expires_at)} left):")

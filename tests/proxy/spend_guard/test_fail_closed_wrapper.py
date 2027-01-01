@@ -3,13 +3,19 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
+import socketserver
 import sqlite3
+import threading
+
+import pytest
 
 from tokenpak.proxy import spend_guard
 from tokenpak.proxy.spend_guard import orchestrator
 from tokenpak.proxy.spend_guard.policy import SpendGuardConfig
+from tokenpak.proxy.tokenpak_guard import request_accounting
 
 
 def test_internal_guard_error_blocks_before_provider_send(monkeypatch, caplog):
@@ -154,3 +160,40 @@ def test_explicitly_disabled_guard_still_passthrough(monkeypatch):
 
     assert outcome.kind == "forward"
     assert outcome.body == body
+
+
+@pytest.mark.needs_proxy
+def test_a_refusal_reaches_a_client_that_still_sends(recording_proxy, monkeypatch):
+    """The guard cannot open its records, for example on a full disk, and refuses at once."""
+
+    def full(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    closed = threading.Event()
+    close = socketserver.TCPServer.shutdown_request
+
+    def closes(server, request):
+        close(server, request)
+        closed.set()
+
+    monkeypatch.setattr(request_accounting, "RequestAccounting", full)
+    monkeypatch.setattr(socketserver.TCPServer, "shutdown_request", closes)
+    messages = [{"role": "user", "content": "word " * 100_000}]
+    request = {"model": "claude-opus-4-7", "max_tokens": 8, "messages": messages}
+    data = json.dumps(request).encode()
+
+    def body():
+        yield data[:200_000]
+        closed.wait(1)  # A proxy that does not wait for the rest closes the connection here.
+        yield data[200_000:]
+
+    connection = http.client.HTTPConnection("127.0.0.1", recording_proxy.port, timeout=20)
+    headers = {"Content-Type": "application/json", "Content-Length": str(len(data))}
+    try:
+        connection.request("POST", "/v1/messages", body(), {**headers, "x-api-key": "synthetic"})
+        answer = connection.getresponse()
+        assert answer.status == 402
+        assert json.loads(answer.read())["error"]["reason"] == "spend_guard_state_unavailable"
+    finally:
+        connection.close()
+    assert recording_proxy.received == []

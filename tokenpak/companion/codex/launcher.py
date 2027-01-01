@@ -48,7 +48,7 @@ from tokenpak.core.runtime import _launch_lease
 from .. import _proxy_endpoint as _endpoint
 from .. import _titles
 from ..config import CompanionConfig
-from . import _mcp_env, _native_footer
+from . import _mcp_env, _native_footer, _private_homes
 from .accounting import (
     build_receipt,
     empty_usage,
@@ -1502,6 +1502,11 @@ def main(
 ) -> int:
     """Entry point for ``tokenpak codex``."""
     args = list(args if args is not None else sys.argv[1:])
+
+    # Before the footer, the receipt and the Codex home.
+    if refusal := _private_homes.refusal():
+        print(f"tokenpak: Codex was not started. {refusal}", file=sys.stderr)
+        return 2
 
     from tokenpak.status.binding import ENV as session_dir_env
     from tokenpak.status.binding import create_launch_dir

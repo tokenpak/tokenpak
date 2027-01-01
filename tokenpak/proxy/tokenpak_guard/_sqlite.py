@@ -37,6 +37,8 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
+from tokenpak.core._sqlite_wal import _use_wal
+
 __all__ = [
     "BUSY_TIMEOUT_MS",
     "SchemaFn",
@@ -137,7 +139,7 @@ def _open_writer(key: str) -> sqlite3.Connection:
         try:
             # WAL persists in the file. A file system that cannot hold it
             # keeps the rollback journal, as before.
-            conn.execute("PRAGMA journal_mode=WAL")
+            _use_wal(conn)
         except sqlite3.OperationalError as exc:
             if _is_transient(exc):
                 raise

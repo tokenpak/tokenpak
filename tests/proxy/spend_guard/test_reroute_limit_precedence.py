@@ -312,6 +312,42 @@ def test_reroute_still_pauses_below_the_mandatory_limits(
     assert r.rows("budget_reservations", "status") == []
 
 
+@pytest.mark.parametrize("reservations", ["0", "1"])
+@pytest.mark.parametrize("text", ["[TPK: reason=private]", "[TPK: allow=once] [TPK: max=$5]"])
+def test_a_message_with_only_directives_gets_no_pause(
+    rig, monkeypatch: pytest.MonkeyPatch, text: str, reservations: str
+):
+    """It sends nothing, so there is nothing to hand off. A limit still answers first."""
+    monkeypatch.setenv("TOKENPAK_GUARD_RESERVATIONS_ENABLED", reservations)
+    r = rig()
+    resp = r.post(_request(text))
+    assert resp.status_code == 200
+    assert "Write your question" in resp.json()["choices"][0]["message"]["content"]
+    assert not [name for name in resp.headers if name.lower().startswith("x-tokenpak-reroute")]
+    assert (r.sent, r.audits, r.holds, r.handoffs) == ([], ["reprompt"], [], [])
+    assert rolling_caps._INFLIGHT == {}
+    assert _error(r.post(_request()))["type"] == ERR_REROUTE_RECOMMENDED
+    monkeypatch.setenv("TOKENPAK_GUARD_HARD_BLOCK_COST_USD", "0.01")
+    assert _error(r.post(_request(text)))["type"] == HARD
+    assert r.sent == []
+
+
+@pytest.mark.parametrize("times", [1, 10, 12])
+def test_a_skip_of_an_earlier_question_does_not_count_again(rig, times):
+    """The message with only a directive goes away, and the earlier one skips no pause."""
+    r = rig()
+    body = _request("[TPK: reroute=skip] Look at the file.")
+    for name in map(str, range(times)):
+        call = {"id": name, "type": "function", "function": {"name": "f", "arguments": "{}"}}
+        body["messages"] += [
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": name, "content": "r"},
+            {"role": "user", "content": "[TPK: reason=private]"},
+        ]
+    assert _error(r.post(body))["type"] == ERR_REROUTE_RECOMMENDED
+    assert r.sent == []
+
+
 def _replace_history(content: str, model: str = "gpt-4o") -> Callable[..., Any]:
     def hook(body: bytes, _model: str, _trace: Any) -> tuple[bytes, int, int, int]:
         data = json.loads(body)
@@ -973,7 +1009,10 @@ def test_an_estimate_does_not_start_the_expiry_of_holds(rig, monkeypatch, wrappe
         message = {"role": "user", "content": text}
         response = r.post(_request(messages=[*history, message]))
         assert "Nothing was sent." in response.text
-        assert (_guard_state(r), r.sent) == (before, [])
+        holds, uses, approvals = _guard_state(r)
+        # An estimate alone keeps a row for the hold, so that a later "yes" sends nothing.
+        uses = [row for row in uses if not row[0].startswith("limit:")]
+        assert ([holds, uses, approvals], r.sent) == (before, [])
     message = {"role": "user", "content": "[TPK: allow=once] Go on."}
     assert r.post(_request(messages=[message])).status_code == 200
     assert r.rows("pending_requests", "length(raw_request_blob)") == [0]

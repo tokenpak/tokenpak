@@ -50,7 +50,7 @@ import sys
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Optional, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, TypedDict, cast
 
 if TYPE_CHECKING:
     from tokenpak.tip.pak import Pak
@@ -110,7 +110,11 @@ def build_pak_parser(sub: Any) -> None:
     p_create.add_argument("--title", default="", help="Pak title (default: directory name)")
     p_create.add_argument("--objective", default="", help="Pak objective (free-form)")
     p_create.add_argument("--summary", default="", help="Pak summary (free-form)")
-    p_create.add_argument("--ttl", default="", help="Pak TTL hint (free-form, e.g. '7d')")
+    p_create.add_argument(
+        "--ttl",
+        type=lambda text: text or " ",  # Given without a text: refused, not as if left out.
+        help="Time after which `pak export` refuses this Pak: 12h, 7d, 2w",
+    )
     p_create.add_argument(
         "--continuation-notes",
         default="",
@@ -365,6 +369,18 @@ def _pak_texts(place: str, node: Any) -> Iterator[tuple[str, str]]:
             yield from _pak_texts(place or key, value)
 
 
+def _without_files(payload: Any) -> Any:
+    """A Pak without the text of its files, which is the largest part and was read before."""
+    anchors = payload.get("anchors") if isinstance(payload, dict) else None
+    if not isinstance(anchors, list):
+        return payload
+    rest = [
+        {**a, "content": ""} if isinstance(a, dict) and isinstance(a.get("content"), str) else a
+        for a in anchors
+    ]
+    return {**payload, "anchors": rest}
+
+
 def _narrow(text: str) -> str:
     """UTF-16 *text* as plain text: a run of zero bytes was a zero character, a single one goes."""
     return re.sub("\0(\0?)\0*", r"\1", text)
@@ -379,20 +395,73 @@ def _shown(text: str) -> str:
     return display_field(redact(redact(_narrow(redact(text))).replace("\0", "")))
 
 
+#: What ``--ttl`` takes. Not ``6m``: that can be minutes or months.
+_TTL = re.compile(r"(?ai)\s*(\d+)\s*(s|h|d|w|(?:second|hour|day|week)s?)\s*")
+_TTL_UNITS = {"s": "seconds", "h": "hours", "d": "days", "w": "weeks"}
+
+
+def _end_of_ttl(ttl: str, created_at: str) -> str:
+    """The end of a Pak with this ``--ttl``, or "" if the text gives none."""
+    from datetime import datetime, timedelta
+
+    span = _TTL.fullmatch(ttl)
+    try:
+        length = timedelta(**{_TTL_UNITS[span[2][0].lower()]: int(span[1])} if span else {})
+        end = datetime.fromisoformat(created_at) + length
+    except (ValueError, OverflowError):  # Too long for a time.
+        return ""
+    return f"{end:%Y-%m-%dT%H:%M:%SZ}" if length else ""
+
+
+def _not_for_export(payload: dict[str, Any], destination: str) -> str:
+    """Why this Pak is not exported: its privacy class is unknown, or its end is over.
+
+    Only ``export_ends_at`` is an end. The ``ttl_hint`` alone, or the ``ttl`` of an older Pak,
+    was given as a note.
+    """
+    from datetime import datetime, timezone
+
+    from tokenpak.proxy._retention_policy import check_transfer_allowed
+
+    privacy = payload.get("privacy") or {}
+    privacy_class = privacy.get("class", "local_only") if isinstance(privacy, dict) else privacy
+    if not check_transfer_allowed(
+        "", destination=destination, recipient_scope="export", privacy_class=str(privacy_class)
+    ).allowed:
+        return f"this Pak has an unknown privacy class: {_shown(str(privacy_class))}."
+    if "export_ends_at" not in payload:
+        return ""
+    try:
+        end = datetime.fromisoformat(str(payload["export_ends_at"]))
+        end = (end if end.tzinfo else end.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return "the end of this Pak is not a time (export_ends_at)."
+    if end > datetime.now(timezone.utc):
+        return ""
+    return f"this Pak ended on {end:%Y-%m-%d %H:%M} UTC."
+
+
 def _pak_refused(command: str, args: Any, payload: Any) -> bool:
-    """Say why this Pak is not written: a wrong scanner mode, or a key in *payload*.
+    """Say why this Pak is not written: a wrong scanner mode, a Pak that is not for export, or
+    a key in *payload*.
 
     What only looks like a secret gives a warning.
     """
     from tokenpak.proxy._retention_policy import (
         _dlp_mode_error,
         _high_confidence_scanner,
+        _keys_in,
     )
 
     error = _dlp_mode_error()
     if error is not None:
         print(f"✗ tokenpak pak {command} — {error} Nothing was written.", file=sys.stderr)
         return True
+    if command == "export" and isinstance(payload, dict):
+        reason = _not_for_export(payload, str(getattr(args, "output", "")))
+        if reason:
+            print(f"✗ tokenpak pak export — {reason} Nothing was written.", file=sys.stderr)
+            return True
     if getattr(args, "allow_secrets", False):
         return False
     scanner = _high_confidence_scanner()
@@ -408,6 +477,14 @@ def _pak_refused(command: str, args: Any, payload: Any) -> bool:
             for match in scanner.scan_request_text(form):
                 item = (_shown(place), match.rule_id)
                 found[item] = found.get(item, False) or match._is_key
+            # Also between marks, or in JSON in a text.
+            for rule, is_key in _keys_in(form, relaxed=True):
+                if is_key:
+                    found[(_shown(place), rule)] = True
+    if not any(found.values()):  # The name can be some levels above the key.
+        for rule, is_key in _keys_in(_without_files(payload), relaxed=True):
+            if is_key:
+                found[("the Pak", rule)] = True
     keys = [item for item, is_key in found.items() if is_key]
     if keys:
         print(f"✗ tokenpak pak {command} — keys found. Nothing was written.", file=sys.stderr)
@@ -427,11 +504,34 @@ def _make_export_dir(out_dir: Path) -> bool:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         print(
-            f"✗ tokenpak pak export — cannot create output directory: {exc}",
+            f"✗ tokenpak pak export — cannot create output directory: {_shown(str(exc))}",
             file=sys.stderr,
         )
         return False
     return True
+
+
+def _already(files: list[Path]) -> str:
+    """The end of a refusal: which files were written before it."""
+    names = [_shown(str(path)) for path in files[:3]]
+    names += [f"{len(files) - 3} more"] if len(files) > 3 else []
+    return f" Already written: {', '.join(names)}." if names else ""
+
+
+def _or_refused(command: str, run: Callable[[Any, list[Path]], int], args: Any) -> int:
+    """*run*, with a refusal in one line for each error of a file that it does not handle.
+
+    A traceback would show the path as it was typed. *run* adds each file that it has written.
+    """
+    files: list[Path] = []
+    try:
+        return run(args, files)
+    except BrokenPipeError:  # No file: the reader of the output has ended.
+        raise
+    except OSError as exc:
+        reason = f"{_shown(str(exc))}.{_already(files)}"
+        print(f"✗ tokenpak pak {command} — file error: {reason}", file=sys.stderr)
+        return 1
 
 
 def cmd_pak_export(args: Any) -> int:
@@ -444,6 +544,10 @@ def cmd_pak_export(args: Any) -> int:
 
     The Pro daemon adds encrypted-Pak export; OSS handles plain forms.
     """
+    return _or_refused("export", _export_pak, args)
+
+
+def _export_pak(args: Any, files: list[Path]) -> int:
     pak_ref: str = args.pak_ref
     output: str = args.output
 
@@ -455,7 +559,7 @@ def cmd_pak_export(args: Any) -> int:
         store_candidate = _store_pak_file(_paths.under("paks"), pak_ref)
         if store_candidate is None:
             print(
-                f"✗ tokenpak pak export — invalid pak id {pak_ref!r}: {_STORE_PAK_ID_RULE}",
+                f"✗ tokenpak pak export — invalid pak id {_shown(pak_ref)!r}: {_STORE_PAK_ID_RULE}",
                 file=sys.stderr,
             )
             return 1
@@ -467,7 +571,7 @@ def cmd_pak_export(args: Any) -> int:
         pak = _resolve_vault_pak(pak_ref)
         if pak is None:
             print(
-                f"✗ tokenpak pak export — vault block not indexed: {pak_ref}",
+                f"✗ tokenpak pak export — vault block not indexed: {_shown(pak_ref)}",
                 file=sys.stderr,
             )
             return 1
@@ -475,7 +579,8 @@ def cmd_pak_export(args: Any) -> int:
             return 1
         pak_json_path = out_dir / "pak.json"
         pak_json_path.write_text(json.dumps(pak.to_dict(), indent=2))
-        print(f"✅ Exported Vault Pak → {pak_json_path}")
+        files.append(pak_json_path)
+        print(f"✅ Exported Vault Pak → {_shown(str(pak_json_path))}")
         print(
             "ℹ️  Anchors not included (Vault Paks reference source files directly; "
             "use `tokenpak vault block <id>` to fetch source content)."
@@ -486,18 +591,18 @@ def cmd_pak_export(args: Any) -> int:
     if store_candidate is not None:
         if not store_candidate.exists():
             print(
-                f"✗ tokenpak pak export — pak not installed: {pak_ref}",
+                f"✗ tokenpak pak export — pak not installed: {_shown(pak_ref)}",
                 file=sys.stderr,
             )
             return 1
-        return _export_file_pak(str(store_candidate), out_dir, args)
+        return _export_file_pak(str(store_candidate), out_dir, args, files)
 
     # Path form — file-on-disk Pak
     if "/" in pak_ref or pak_ref.endswith(".pak") or pak_ref.endswith(".json"):
-        return _export_file_pak(pak_ref, out_dir, args)
+        return _export_file_pak(pak_ref, out_dir, args, files)
 
     return _emit_pro_required(
-        f"Exporting Pak {pak_ref!r} requires the Pro daemon.",
+        f"Exporting Pak {_shown(pak_ref)!r} requires the Pro daemon.",
         as_json=False,
     )
 
@@ -586,27 +691,32 @@ def _within_dir(base: Path, rel: str) -> bool:
     return (base_resolved / rel).resolve().is_relative_to(base_resolved)
 
 
-def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
+def _export_file_pak(
+    path: str, out_dir: Path, args: Any = None, files: Optional[list[Path]] = None
+) -> int:
     """Write a file-form Pak's anchors back to ``out_dir``.
 
     Embedded utf-8 content is restored verbatim; base64 anchors are
     decoded to bytes; reference-only anchors (no ``content`` field) are
     listed but skipped with a notice.
     """
+    files = [] if files is None else files
     p = Path(path)
     if not p.exists():
-        print(f"✗ tokenpak pak export — file not found: {path}", file=sys.stderr)
+        print(f"✗ tokenpak pak export — file not found: {_shown(str(path))}", file=sys.stderr)
         return 1
     try:
         payload = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"✗ tokenpak pak export — cannot parse Pak file: {exc}", file=sys.stderr)
+    except (OSError, ValueError) as exc:  # Also a file that is no text.
+        reason = _shown(str(exc))
+        print(f"✗ tokenpak pak export — cannot parse Pak file: {reason}", file=sys.stderr)
         return 1
 
     if _pak_refused("export", args, payload) or not _make_export_dir(out_dir):
         return 1
     pak_json = out_dir / "pak.json"
     pak_json.write_text(json.dumps(payload, indent=2))
+    files.append(pak_json)
     anchors = payload.get("anchors") or []
     written = 0
     skipped = 0
@@ -632,7 +742,7 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
         except OSError as exc:  # Stop: the folder holds other files than this Pak expects.
             print(
                 f"✗ tokenpak pak export — cannot make the folder of {_shown(rel)}: "
-                f"{exc.strerror or type(exc).__name__}",
+                f"{exc.strerror or type(exc).__name__}.{_already(files)}",
                 file=sys.stderr,
             )
             return 1
@@ -644,14 +754,15 @@ def _export_file_pak(path: str, out_dir: Path, args: Any = None) -> int:
                 # the local line ending would also double CR in a CRLF pair.
                 target.write_bytes(content.encode("utf-8"))
             written += 1
+            files.append(target)
         except OSError as exc:
             print(
                 f"⚠️  Could not write {_shown(rel)}: {exc.strerror or type(exc).__name__}",
                 file=sys.stderr,
             )
             skipped += 1
-    print(f"✅ Exported Pak {_shown(str(payload.get('pak_id', '?')))} → {out_dir}")
-    print(f"   files written: {written}  skipped: {skipped}  metadata: {pak_json}")
+    print(f"✅ Exported Pak {_shown(str(payload.get('pak_id', '?')))} → {_shown(str(out_dir))}")
+    print(f"   files written: {written}  skipped: {skipped}  metadata: {_shown(str(pak_json))}")
     return 0
 
 
@@ -669,6 +780,10 @@ def cmd_pak_create(args: Any) -> int:
     canonical ``recall`` — the ruled resolution of the retired ``context``
     alias — never a deprecated name.
     """
+    return _or_refused("create", _create_pak, args)
+
+
+def _create_pak(args: Any, files: list[Path]) -> int:
     import hashlib
 
     from tokenpak.tip.pak import (
@@ -689,7 +804,17 @@ def cmd_pak_create(args: Any) -> int:
 
     if not src.exists() or not src.is_dir():
         print(
-            f"✗ tokenpak pak create — source directory not found: {src}",
+            f"✗ tokenpak pak create — source directory not found: {_shown(str(src))}",
+            file=sys.stderr,
+        )
+        return 1
+
+    created_at = _utc_now_iso()
+    ends_at = _end_of_ttl(args.ttl, created_at) if args.ttl else ""
+    if args.ttl and not ends_at:
+        print(
+            "✗ tokenpak pak create — --ttl takes a number of seconds, hours, days or weeks, "
+            "for example 12h, 7d or 2w. Nothing was written.",
             file=sys.stderr,
         )
         return 1
@@ -740,7 +865,6 @@ def cmd_pak_create(args: Any) -> int:
             skipped.append({"path": rel, "reason": f"oversized: {len(data)}>{max_bytes}"})
         anchors.append(anchor)
 
-    created_at = _utc_now_iso()
     # The retired file-form subtype ("context") is a deprecated alias whose
     # canonical resolution is "recall" — emit the canonical name so created
     # Paks never carry a value the contract is migrating away from.
@@ -769,7 +893,8 @@ def cmd_pak_create(args: Any) -> int:
         {
             "schema_version": 2,
             "objective": args.objective,
-            "ttl_hint": args.ttl,
+            "ttl_hint": args.ttl or "",
+            **({"export_ends_at": ends_at} if ends_at else {}),
             "continuation_notes": getattr(args, "continuation_notes", ""),
             "source_root": str(src),
             "skipped": skipped,
@@ -785,14 +910,15 @@ def cmd_pak_create(args: Any) -> int:
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(pak_payload, indent=2))
+        files.append(out)
     except OSError as exc:
         print(
-            f"✗ tokenpak pak create — cannot write output: {exc}",
+            f"✗ tokenpak pak create — cannot write output: {_shown(str(exc))}",
             file=sys.stderr,
         )
         return 1
 
-    print(f"✅ Created Pak {pak_id} → {out}")
+    print(f"✅ Created Pak {pak_id} → {_shown(str(out))}")
     print(
         f"   anchors: {len(anchors)}  skipped: {len(skipped)}  "
         f"checksum: {pak_payload['checksum'][:24]}…"
@@ -1418,6 +1544,8 @@ def _print_pak_text(payload: dict[str, Any]) -> None:
         print(f"  objective   : {display['objective']}")
     if display.get("ttl_hint"):
         print(f"  ttl hint    : {display['ttl_hint']}")
+    if display.get("export_ends_at"):
+        print(f"  export until: {display['export_ends_at']}")
     if display.get("token_estimate") is not None:
         print(f"  tokens (est): {display['token_estimate']}")
     if display.get("schema_version") is not None:

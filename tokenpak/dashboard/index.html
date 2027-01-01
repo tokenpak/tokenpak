@@ -1173,7 +1173,7 @@
                     return `<tr>
                         <td>${esc(fmtRelTime(e.ts))}</td>
                         <td><span class="pill ${pCls}">${esc(et)}</span></td>
-                        <td>${esc(e.reason || e.decision || '—')}</td>
+                        <td title="${esc(e.reason || '')}" style="white-space: pre-line">${esc(e.text || e.reason || e.decision || '—')}</td>
                         <td class="num">${fmtNum(e.projected_tokens || 0)}</td>
                         <td class="num">${fmtUsd(e.projected_cost_usd || 0)}</td>
                         <td class="mono">${esc(String(e.session_id || '—').slice(0, 14))}</td>

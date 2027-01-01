@@ -13,11 +13,15 @@ from pathlib import Path
 from typing import Optional
 
 from . import _sqlite
-from ._transition import Turn, published_turns
-from .contracts import RiskEstimate, TIPDirective, _micros, _usd
+from ._transition import Turn, limits_of, published_turns, with_limits
+from .contracts import PendingRequest, RiskEstimate, TIPDirective, _micros, _usd
 from .pending import HELD_ROUTE, _asked, _close_hold, _forget
 
 __all__: list[str] = []
+
+#: What of a directive restricts a later approval.
+_LIMITS = ("max_cost_usd", "max_tokens", "unread_max", "estimate_only")
+_LIMIT_ROWS = "SELECT reply_hash FROM expired_approval_uses WHERE scope_key = ?"
 
 
 def scope_key(session: str, model: str, headers: dict[str, str]) -> str:
@@ -449,6 +453,40 @@ class ContextApprovals:
     def _rows(self, sql: str, *params: object) -> list[sqlite3.Row]:
         return _sqlite.query(self.path, sql, params, (_ensure_schema,))
 
+    def limit_hold(self, pending_id: str, limits: TIPDirective) -> str:
+        """Keep the limits and the estimate that the user typed since the question of a hold.
+
+        They restrict its approval. Without this row a later "yes" could send too much, so an
+        error here refuses the request. Returns the row, see ``limit_rows``.
+        """
+        row = json.dumps({name: getattr(limits, name) for name in _LIMITS})
+        self.remember_reply(f"limit:{pending_id}", row)
+        return row
+
+    def limit_rows(self, hold: PendingRequest) -> frozenset[str]:
+        """The limits and estimates of the requests that left ``hold`` open, as stored.
+
+        ``consume_held`` and ``consume_expired`` get the rows that the decision used, because
+        another request can add one between the decision and the send.
+        """
+        return frozenset(row[0] for row in self._rows(_LIMIT_ROWS, f"limit:{hold.pending_id}"))
+
+    def limits_of_hold(
+        self, hold: PendingRequest, rows: Optional[frozenset[str]] = None
+    ) -> Optional[TIPDirective]:
+        """The lowest limits, and an estimate, of the requests that left ``hold`` open."""
+        found: Optional[TIPDirective] = None
+        for row in self.limit_rows(hold) if rows is None else rows:
+            one = TIPDirective(**json.loads(row))
+            found = with_limits(found, limits_of(one, estimate=True))
+        return found
+
+    @staticmethod
+    def _limited(conn: sqlite3.Connection, pending_id: str, known: frozenset[str]) -> bool:
+        """Whether a limit or an estimate came that the decision about the hold did not use."""
+        rows = conn.execute(_LIMIT_ROWS, (f"limit:{pending_id}",))
+        return any(row[0] not in known for row in rows)
+
     def redeem(self, key: str, risk: RiskEstimate, keep: bool = False) -> bool:
         """Use the grant for a request. One above its ``max`` ends it, except with ``keep``."""
         key = _grant_key(key)
@@ -491,6 +529,15 @@ class ContextApprovals:
             is not None
         )
 
+    def replies_used(self, key: str, names: set[str]) -> set[str]:
+        """The ones of these replies that were used before. See ``_record_answer`` for the time."""
+        marks = ", ".join("?" * len(names))
+        sql = (
+            "SELECT reply_hash FROM expired_approval_uses "  # nosec B608 - only placeholders
+            f"WHERE scope_key = ? AND reply_hash IN ({marks}) AND used_at > 0"
+        )
+        return {row[0] for row in self._rows(sql, key, *names)}
+
     def text_added_readonly(self, key: str, turn: str, whole: str) -> bool:
         """Read-only check: True iff ``turn`` was already recorded with different full text.
 
@@ -531,7 +578,7 @@ class ContextApprovals:
                 (key, reply_hash, time.time()),
             )
             if answer:
-                self._record_answer(conn, key, answer)
+                self._record_answer(conn, key, answer, late=True)
 
     @staticmethod
     def _answered_another(conn: sqlite3.Connection, key: str, answer: tuple[str, str]) -> bool:
@@ -552,20 +599,28 @@ class ContextApprovals:
         with self._connect() as conn:
             return self._answered_another(conn, key, answer)
 
-    def _record_answer(self, conn: sqlite3.Connection, key: str, answer: _Answer) -> None:
+    def _record_answer(
+        self, conn: sqlite3.Connection, key: str, answer: _Answer, late: bool = False
+    ) -> None:
         """Record the answer of a thread, and at the time 0 as an earlier version reads it.
 
         That version knows no thread and reads no time, so after a rollback the reply
         stays used. This version skips the time 0, so the threads stay apart.
+
+        With ``late``, for an expired hold, the caller also stores the fingerprint of the
+        request. That one stops the same reply behind the same question too, and the mark
+        tells the next answer not to offer it.
         """
         own, plain = answer
         if self._answered_another(conn, key, own):
             raise ReplyClaimLost(own[0])
+        marks = (f"{own[0]}:late",) if late else ()
         conn.executemany(
             "INSERT INTO expired_approval_uses VALUES (?, ?, ?) "
             "ON CONFLICT(scope_key, reply_hash) "
             "DO UPDATE SET used_at = max(used_at, excluded.used_at)",
-            [(key, name, 0) for name in plain] + [(key, name, time.time()) for name in own],
+            [(key, name, 0) for name in plain]
+            + [(key, name, time.time()) for name in (*own, *marks)],
         )
 
     def claim_reply(self, key: str, reply_hash: str) -> bool:
@@ -590,20 +645,22 @@ class ContextApprovals:
         grant_turn: str = "",
         session_scope_key: str = "",
         answer: _Answer | None = None,
+        limits: frozenset[str] = frozenset(),
     ) -> bool:
         """Consume a live (unexpired) hold, claim ``reply_hash``, and optionally save a grant atomically.
 
         All writes share one ``BEGIN IMMEDIATE`` transaction, so a failure (such as
         a transient lock) rolls everything back: a retry still sees the pending
         hold and can complete cleanly without losing the hold. Returns ``False``
-        when the hold is no longer pending or has expired (``expires_at <= now``).
+        when the hold is no longer pending or has expired (``expires_at <= now``), or when it
+        has a limit that is not in ``limits``, the ``limit_rows`` that the decision used.
         Raises :class:`ReplyClaimLost` (after rolling back) when another request
         already used ``reply_hash``.
         """
         from .pending import HoldDataError, _is_finite_ts, _row_to_pending, _transfer_recorded
 
         with _sqlite._purge_after(self.path), self._connect() as conn:
-            if _transfer_recorded(conn, pending_id):
+            if _transfer_recorded(conn, pending_id) or self._limited(conn, pending_id, limits):
                 return False
             row = conn.execute(
                 "SELECT * FROM pending_requests WHERE pending_id = ?",
@@ -656,12 +713,16 @@ class ContextApprovals:
         risk: RiskEstimate | None = None,
         session_scope_key: str = "",
         answer: _Answer | None = None,
+        limits: frozenset[str] = frozenset(),
     ) -> bool:
-        """Consume an expired hold, its approval(s), and optional persistent grant atomically."""
+        """Consume an expired hold, its approval(s), and optional persistent grant atomically.
+
+        ``limits`` has the same meaning as in ``consume_held``.
+        """
         from .pending import HoldDataError, _is_finite_ts, _row_to_pending, _transfer_recorded
 
         with _sqlite._purge_after(self.path), self._connect() as conn:
-            if _transfer_recorded(conn, pending_id):
+            if _transfer_recorded(conn, pending_id) or self._limited(conn, pending_id, limits):
                 return False
             if conn.execute(
                 "SELECT 1 FROM expired_approval_uses WHERE scope_key = ? AND reply_hash = ?",
@@ -707,7 +768,7 @@ class ContextApprovals:
                     (key, extra_reply_hash, now),
                 )
             if answer:
-                self._record_answer(conn, key, answer)
+                self._record_answer(conn, key, answer, late=True)
             if tip is not None and risk is not None:
                 self._insert_grant_in_tx(conn, key, tip, risk, "", session_scope_key, now)
             return True

@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 from tokenpak.core._ledger_rows import answered_only
 from tokenpak.core._ledger_sum import sum_sql, total_sql
+from tokenpak.core._sqlite_wal import _use_wal
 from tokenpak.core._usage_facts import removed_sql
 from tokenpak.proxy.url_credentials import stored_address
 
@@ -870,7 +871,7 @@ class Monitor:
         # that transition synchronously with schema initialization instead of
         # deferring it to the first background write, where it can make a
         # bounded flush time out with an otherwise healthy queue.
-        conn.execute("PRAGMA journal_mode=WAL")
+        _use_wal(conn)
         conn.execute("PRAGMA synchronous=NORMAL")
         # Batch all schema work into one durable commit. Without an explicit
         # transaction SQLite autocommits every CREATE/ALTER separately; on

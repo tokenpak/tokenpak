@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.companion._private_homes import needs_private_homes
 from tokenpak.cli.commands import uninstall as top_level_uninstall
 from tokenpak.companion.codex import (
     agents_md,
@@ -677,6 +678,7 @@ def test_doctor_real_checks_report_and_use_every_selected_path(monkeypatch, tmp_
     assert not (Path.home() / ".codex").exists()
 
 
+@needs_private_homes
 def test_doctor_reports_isolated_orphans_and_disk_usage(monkeypatch, tmp_path: Path):
     tokenpak_home = tmp_path / "tokenpak-home"
     monkeypatch.setenv("TOKENPAK_HOME", str(tokenpak_home))
@@ -704,6 +706,7 @@ def test_doctor_reports_isolated_orphans_and_disk_usage(monkeypatch, tmp_path: P
     assert "500 MB" in disk_detail
 
 
+@needs_private_homes
 def test_uninstall_cleans_only_selected_home_artifacts(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(skills, "_BUNDLED_SKILLS", _fake_bundled(tmp_path))
     root = Path.home() / ".agents" / "skills"
@@ -798,6 +801,7 @@ def test_shared_uninstall_removes_global_skills_when_no_managed_home_references_
     assert skills.list_installed_skills(canonical) == []
 
 
+@needs_private_homes
 def test_shared_uninstall_preserves_global_skills_referenced_by_workspace_home(
     monkeypatch, tmp_path: Path
 ):
@@ -853,7 +857,10 @@ def test_isolated_doctor_and_uninstall_require_selected_codex_home(
     assert doctor.run() == 2
     assert uninstall.run() == 2
     error = capsys.readouterr().err
-    assert "isolated mode has no selected home" in error
+    # Windows refuses the mode first: no CODEX_HOME could help there.
+    windows = os.name == "nt"
+    reason = "does not work on Windows" if windows else "isolated mode has no selected home"
+    assert error.count(reason) == 2
     assert not (tmp_path / "tokenpak-home").exists()
 
 
@@ -867,6 +874,7 @@ def test_isolated_inspection_rejects_codex_home_outside_session_root(monkeypatch
     assert uninstall.run() == 2
 
 
+@needs_private_homes
 def test_uninstall_refuses_live_selected_home_before_any_mutation(monkeypatch, tmp_path: Path):
     source = tmp_path / "source"
     source.mkdir()

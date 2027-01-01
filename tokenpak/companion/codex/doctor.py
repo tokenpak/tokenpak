@@ -46,7 +46,7 @@ from typing import Callable
 from tokenpak._python_spawn import python_code_command, python_module_command
 
 from ..config import CompanionConfig
-from . import _files
+from . import _files, _private_homes
 from . import agents_md as _agents_md
 from . import hooks as _hooks
 from .mcp_config import SERVER_NAME
@@ -486,6 +486,9 @@ def _run_selected(
     if paths is None:
         from .session_home import InvalidSessionMode, current_paths, select_paths
 
+        if codex_home is None and (refusal := _private_homes.refusal(session_mode)):
+            print(f"tokenpak codex doctor: {refusal}", file=sys.stderr)
+            return 2
         try:
             if codex_home is not None:
                 paths = select_paths(

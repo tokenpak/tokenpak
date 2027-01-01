@@ -11,13 +11,14 @@ hooks give the ID of the main session. A session can have more than one file.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from tokenpak.companion import _sqlite
+from tokenpak.companion import _session_file, _sqlite
 from tokenpak.companion.codex.journal_hook import read_transcript
 from tokenpak.companion.config import journal_write_dir
 from tokenpak.models import estimate_cost
@@ -34,6 +35,8 @@ class SessionUsage:
     session_id: str
     context_tokens: int
     cached_tokens: int
+    #: How full Codex says the window is, see ``_context_notice.py``. None: not certain.
+    context: dict[str, Any] | None = None
 
 
 def _add(totals: dict[str, dict[str, Any]], answer: dict[str, Any]) -> str:
@@ -88,7 +91,19 @@ def record_usage(transcript: str, *, lock_wait_ms: int = 1000) -> SessionUsage |
         return None
     # After a compaction, only the total says what the session holds.
     tokens = max(last["total_tokens"], last["input_tokens"] + last["output_tokens"])
-    return SessionUsage(state["session"], tokens, last["cached_input_tokens"])
+    context = state["context"]
+    if context and not _is_read_whole(transcript, state["offset"]):
+        context = None  # The rest can say that the conversation is another one now.
+    return SessionUsage(state["session"], tokens, last["cached_input_tokens"], context)
+
+
+def _is_read_whole(transcript: str, offset: int) -> bool:
+    """Whether the file ends here. Codex may be writing its last line at this moment."""
+    try:
+        with _session_file.open_file(Path(transcript)) as handle:
+            return os.fstat(handle.fileno()).st_size == offset
+    except (OSError, ValueError):
+        return False
 
 
 def _store(

@@ -2389,6 +2389,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from contextlib import closing as _closing_sg
 
             from tokenpak.proxy._guard_limit_rules import recent_model_limits
+            from tokenpak.proxy.tokenpak_guard._explain import shown_events
             from tokenpak.proxy.tokenpak_guard.policy import load_config as _sg_load_cfg
             from tokenpak.proxy.tokenpak_guard.request_accounting import _admission_config
 
@@ -2450,7 +2451,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if "spend_guard_audit" in tbls:
                             arows = aconn.execute(
                                 "SELECT ts, session_id, event_type, decision, reason, "
-                                "projected_tokens, projected_cost_usd "
+                                "projected_tokens, projected_cost_usd, extra_json "
                                 "FROM spend_guard_audit WHERE ts >= ? ORDER BY ts DESC LIMIT 200",
                                 (cutoff_ts,),
                             ).fetchall()
@@ -2467,8 +2468,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     counts["approvals"] += 1
                                 elif et in ("cancel", "cancel_no"):
                                     counts["cancels"] += 1
-                                if len(recent_events) < 20:
-                                    recent_events.append(dict(r))
+                            recent_events = shown_events(aconn, arows[:20])
                 except Exception:
                     pass
 
@@ -2962,8 +2962,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 "x-tokenpak-request-id",
                 "x-tokenpak-token-count-source",
                 "x-tokenpak-token-counter",
+                "x-tokenpak-guard-notice",
             }:
-                continue  # TokenPak stamps its own hop ID and count-source headers.
+                continue  # TokenPak stamps its own hop ID, count-source and notice headers.
             if name in {"x-request-id", "request-id"}:
                 if name in ids or not value.strip():
                     continue
@@ -3038,6 +3039,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome, _unmeasured_outcome
 
+            # A client that still sends its request can lose an answer that comes now.
+            tunnel = getattr(self, "command", None) == "CONNECT"
+            left = 0 if tunnel else int(self.headers.get("Content-Length", 0))
+            while left and (data := self.rfile.read(min(left, 65536))):
+                left -= len(data)
             fault = ledger_fault_fn()
             self._write_accounting_block(
                 _unmeasured_outcome("the limits that you set", fault)
@@ -3298,6 +3304,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         scan = _dlp_scan(body, set(), may_redact=False)
         if scan.error:
             if not scan.invalid_mode and scan.mode == "warn":
+                log_safely(
+                    log.warning,
+                    "tokenpak.dlp: scan error at guard evaluation in warn mode, "
+                    "the request goes on unread: %s",
+                    scan.error,
+                )
                 return None
             if scan.invalid_mode:
                 log_safely(
@@ -3366,7 +3378,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_resp = _with_handoff(outcome).response_body or b"{}"
         _sg_status, _sg_type = outcome.http_status or 402, "application/json"
         try:
-            if outcome.kind in ("cancel", "estimate"):
+            if outcome.kind in ("cancel", "estimate") or (
+                outcome.kind == "reprompt" and _sg_status == 200
+            ):
                 from tokenpak.proxy.tokenpak_guard.provider_answer import render
 
                 _sg_status, _sg_type, _sg_resp = render(body, target_url, _sg_resp)
@@ -3818,7 +3832,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _sg_question_audit: list[Any] = []
         _sg_approval_used = ""  # What to say when this request used up an approval or a hold.
         _sg_outcome_decision = None  # authoritative Phase 3 decision carried into durable admit
-        _sg_ctx = None
+        _sg_ctx: Any = None
         _sg_custom_evaluate = None
         # What a replaced evaluate may send, for the request as it arrived.
         _sg_first: Any = None
@@ -3837,6 +3851,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         _removed_tokens = 0
         _reroute_pre_sg_body = body
         _reroute_response_headers: dict[str, str] = {}
+        _guard_warning: dict[str, str] = {}  # The header with a warning of TokenPakGuard.
         # Enforced reroute that waits for the check of the mandatory limits.
         _reroute_enforced: Any = None
         _reroute_pause = False
@@ -3947,6 +3962,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if should_log and _is_guarded and body:
             _sg_received = body  # The guard takes a directive out of ``body``.
             _sg_failure: Exception | None = None
+            _sg_without: bytes | None = None
             try:
                 from tokenpak.proxy import held_route
                 from tokenpak.proxy import tokenpak_guard as _sg_mod
@@ -3993,10 +4009,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     if isinstance(_sg_first, _sg_mod.GuardOutcome):
                         self._write_accounting_block(_sg_first)
                         return
-                    if _sg_first.is_estimate:
+                    if _sg_first.is_estimate or _sg_first.is_empty:
                         # It sends nothing, so the built-in guard answers it. A replaced
                         # one sees the body after a transform can move the directive.
                         _sg_wrapped, _sg_first = False, None
+                    elif not _sg_first.limits.cfg.enabled:
+                        # Only a body that the checks below accept. Without a guard none refuses.
+                        _, _sg_bad = _canonical_guard_model(
+                            _sg_first.stripped, target_url, strict=True
+                        )
+                        _sg_without = None if _sg_bad else _sg_first.stripped
                 if _sg_wrapped:
                     # Preserve compatibility for callers/tests that explicitly wrap or
                     # stub tokenpak_guard.evaluate / spend_guard.evaluate: invoke their
@@ -4032,6 +4054,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             self._write_guard_outcome(_sg_prep.outcome, body, target_url)
                             return
                         # Passthrough (TokenPakGuard disabled): Phase 3 skipped.
+                        _sg_without = _sg_prep.outcome.body
                     else:
                         _sg_ctx = _sg_prep.context
                         if _sg_ctx is not None and _sg_ctx.scope_replay is not None:
@@ -4075,6 +4098,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 return
                             _sg_inbound_model = _sg_strip_model
                             _sg_inbound_malformed = False
+                if _sg_without is not None and _sg_without != body:
+                    # The guard is off. A directive has no effect, but it does not go out.
+                    _directive_stripped = True
+                    if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
+                        _applied_transforms.append(Transform.TPK_DIRECTIVE_STRIP)
+                    body = _sg_anchor_body = _sg_without
             except ImportError as _sg_import_exc:
                 if self._guard_accounting.config.accounting_basis == "provider_tokens":
                     from tokenpak.proxy.tokenpak_guard import _fail_closed_outcome
@@ -4179,8 +4208,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             # TokenPakGuard was disabled or did not strip the leading
                             # [TPK: reroute=skip] directive; strip it before upstream send.
                             try:
-                                from tokenpak.proxy.tokenpak_guard.tip_header import (
-                                    parse_and_strip_tip_header as _rr_strip_tip,
+                                from tokenpak.proxy.tokenpak_guard._transition import (
+                                    strip_directives as _rr_strip_tips,
                                 )
 
                                 # A merged reply lookup can start after the first
@@ -4189,7 +4218,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     _rr_stripped = _sg_first.stripped
                                     _sg_reroute_only = True
                                 else:
-                                    _, _rr_stripped = _rr_strip_tip(body)
+                                    _rr_stripped = _rr_strip_tips(body)
                                 if _rr_stripped != body:
                                     _directive_stripped = True
                                     if _route_plan.permits(Transform.TPK_DIRECTIVE_STRIP):
@@ -4331,8 +4360,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     return
                 _dlp_scanned = ("", False)
                 log_safely(
-                    _dlp_log.getLogger(__name__).debug,
-                    "tokenpak.dlp: scan error (passthrough): %s",
+                    _dlp_log.getLogger(__name__).warning,
+                    "tokenpak.dlp: scan error in warn mode, the request goes on unread: %s",
                     _dlp.error,
                 )
             elif _dlp.only_warns:
@@ -4977,6 +5006,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         )
                         return
                     _dlp_scanned = ("", False)
+                    log_safely(
+                        _post_dlp_log.getLogger(__name__).warning,
+                        "tokenpak.dlp: post-transform scan error in warn mode, "
+                        "the request goes on unread: %s",
+                        _post_dlp.error,
+                    )
                 elif _post_dlp.only_warns:
                     from tokenpak.security.dlp import _warn_findings
 
@@ -5082,11 +5117,14 @@ class _ProxyHandler(BaseHTTPRequestHandler):
 
             # A late replay replaces the request on which the forecast ran.
             # Check the held bytes below, never the approval message.
-            # An estimate gets no pause, which saves a handoff.
+            # An estimate gets no pause, which saves a handoff. The same for a message
+            # with only directives: it sends nothing, and the guard asks for a question.
             if _is_guard_replay or (
                 _sg_ctx is not None
-                and _sg_ctx.tip_directive is not None
-                and _sg_ctx.tip_directive.estimate_only
+                and (
+                    (_sg_ctx.tip_directive is not None and _sg_ctx.tip_directive.estimate_only)
+                    or _sg_ctx.is_empty
+                )
             ):
                 _reroute_enforced = _reroute_handoff = None
                 _reroute_response_headers = {}
@@ -5304,7 +5342,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         elif not _sg_ctx.spent:
                             held_route._remember_skip(_sg_route, _sg_ctx.tip_directive)
                         _sg_outcome = _sg_admit_final(
-                            _sg_ctx.named(self._tokenpak_request_id),
+                            _sg_ctx.named(
+                                self._tokenpak_request_id,
+                                getattr(self._guard_accounting, "coverage_id", ""),
+                            ),
                             body,
                             _sg_guard_model,
                             target_url=target_url,
@@ -5366,7 +5407,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             if _sg_next is None or _sg_next_bad:
                                 import logging as _sg_log
 
-                                from tokenpak.proxy.tokenpak_guard import _evaluator_refusal
+                                from tokenpak.proxy.tokenpak_guard import (
+                                    _evaluator_refusal,
+                                    _explain,
+                                )
 
                                 log_safely(
                                     _sg_log.getLogger(__name__).warning,
@@ -5380,6 +5424,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     "a request body that it may not send. It may return the body "
                                     "it was given, that body without its control directive, or "
                                     "the held request that was approved.",
+                                    explanation=_explain.without_numbers(),
                                 )
                             elif _sg_next != _sg_scanned_expected:
                                 _sg_refusal = self._scan_evaluator_body(
@@ -5471,6 +5516,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         _sg_anchor_body = body
                         _sg_admit_model = _sg_guard_model
                         _pair_before = _estimate_pairs.before(self.headers, _sg_outcome_decision)
+                        if _sg_outcome.kind != "replay":
+                            from tokenpak.proxy.tokenpak_guard._explain import warning_headers
+
+                            _guard_warning = warning_headers(_sg_outcome_decision)
                         model = _logged_model
                     else:
                         if (
@@ -6174,6 +6223,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                 )
                                 _err_body = _raw_err if _new_err_body is None else _new_err_body
                                 self.send_header("Content-Length", str(len(_err_body)))
+                                for _name, _text in _guard_warning.items():
+                                    self.send_header(_name, _text)
                                 self.end_headers()
                                 self.wfile.write(_err_body)
                             else:
@@ -6260,8 +6311,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                                     self._send_token_count_source_headers(resp.headers)
                                 # Always disable nginx buffering for streaming
                                 self.send_header("X-Accel-Buffering", "no")
-                                for _rk, _rv in _reroute_response_headers.items():
-                                    self.send_header(_rk, _rv)
+                                for _name, _text in {
+                                    **_reroute_response_headers,
+                                    **_guard_warning,
+                                }.items():
+                                    self.send_header(_name, _text)
                                 self.end_headers()
 
                                 sse_content_encoding = resp.headers.get("content-encoding", "")
@@ -6551,8 +6605,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         self.send_header("X-Tokenpak-Cache-Prefix-Hash", _ph)
                 if _is_token_count_path and 200 <= resp.status_code < 300:
                     self._send_token_count_source_headers(resp.headers)
-                for _rk, _rv in _reroute_response_headers.items():
-                    self.send_header(_rk, _rv)
+                for _name, _text in {**_reroute_response_headers, **_guard_warning}.items():
+                    self.send_header(_name, _text)
                 try:
                     self.end_headers()
                 except OSError as _write_exc:

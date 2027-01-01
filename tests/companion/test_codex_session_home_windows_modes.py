@@ -65,6 +65,7 @@ def test_existing_lease_guard_without_posix_bits_is_accepted(shared_paths, windo
     lease.release()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such file modes")
 def test_posix_still_refuses_a_lease_guard_open_to_others(shared_paths):
     shared_paths.home.mkdir(parents=True, exist_ok=True)
     _write_world_readable(shared_paths.home / sh._LEASE_GUARD_NAME, b"\0")
@@ -97,6 +98,7 @@ def test_posix_still_ignores_a_sentinel_open_to_others(shared_paths, monkeypatch
     assert sh.read_pid_sentinel(shared_paths.pid_sentinel) is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such file modes")
 def test_restrict_mode_applies_bits_only_where_they_exist(tmp_path, monkeypatch):
     target = tmp_path / "private"
     target.write_bytes(b"x")
@@ -113,3 +115,18 @@ def test_restrict_mode_applies_bits_only_where_they_exist(tmp_path, monkeypatch)
         assert target.stat().st_mode & 0o777 == 0o644
     finally:
         os.close(fd)
+
+
+def test_the_windows_inventory_is_complete_only_when_it_sees_no_home(tmp_path, windows):
+    """TokenPak makes no private home there. What it finds, or cannot read, is not judged."""
+    root = sh.sessions_root(tmp_path)
+    complete = [sh.inspect_isolated_homes(tmp_path).inventory_complete]
+    root.mkdir(parents=True)
+    complete.append(sh.inspect_isolated_homes(tmp_path).inventory_complete)
+    (root / "home").mkdir()
+    complete.append(sh.inspect_isolated_homes(tmp_path).inventory_complete)
+    (root / "home").rmdir()
+    root.rmdir()
+    root.write_text("")  # Not a folder, so nobody can say what is in it.
+    complete.append(sh.inspect_isolated_homes(tmp_path).inventory_complete)
+    assert complete == [True, True, False, False]

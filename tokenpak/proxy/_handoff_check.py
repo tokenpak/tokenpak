@@ -15,10 +15,12 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import tempfile
 import time
 from bisect import bisect_right
+from datetime import datetime
 from itertools import accumulate, chain
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -30,6 +32,9 @@ OMITTED_REASON = "handoff_omitted_by_credential_check"
 _PERSONAL = frozenset({"email", "phone"})
 _ESCAPE = re.compile(r"(?<!\\)\\{1,64}(?:u([0-9A-Fa-f]{4})|/)")
 
+# As handoff_name makes it, and the other name that remove_unchanged gives for a moment.
+_ASIDE = re.compile(r"\.tpk-cleanup-[0-9a-f]{8}(?=\.pak\.json$)")
+_AUTOMATIC_NAME = re.compile(r"reroute_[0-9a-f]{64}(\.tpk-cleanup-[0-9a-f]{8})?\.pak\.json")
 _TEMPORARY = ".tpk-handoff-"
 _TEMPORARY_NAME = re.compile(rf"{re.escape(_TEMPORARY)}[a-z0-9_]{{8}}\.tmp")  # As mkstemp makes it.
 
@@ -107,6 +112,26 @@ def handoff_name(session_id: str) -> str:
     return f"reroute_{digest}.pak.json"
 
 
+def written_at(path: Path, content: Optional[bytes]) -> Optional[float]:
+    """When TokenPak wrote this automatic handoff, or ``None`` if it did not or nobody knows.
+
+    The name of the file must be the one of the session in it, or the file is exactly a
+    record without text. The later one counts of the time in it and the time of the file.
+    """
+    try:
+        pak = json.loads(content or b"")["pak"]
+        if not _is_omission(content or b"", pak["source"]["created_at"]):
+            name = handoff_name(pak["reroute_metadata"]["source_session_id"])
+            if name != _ASIDE.sub("", path.name):
+                return None
+        when = datetime.fromisoformat(pak["source"]["created_at"].replace("Z", "+00:00"))
+        return max(when.timestamp(), path.lstat().st_mtime) if when.tzinfo else None
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, ArithmeticError):
+        return None  # No text, no time in it, or a time that is no date.
+    except RecursionError:
+        return None
+
+
 def omission_record(*, live_request: bool) -> dict[str, Any]:
     """What takes the place of the older handoff of a session. It has no text of a request."""
     return {
@@ -115,6 +140,16 @@ def omission_record(*, live_request: bool) -> dict[str, Any]:
         "source": {"created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
         "reroute_metadata": {"live_request": live_request},
     }
+
+
+def _is_omission(content: bytes, created_at: Any) -> bool:
+    """Whether a file has exactly the text that ``omission_record`` gives, with this time."""
+    for live in (False, True):
+        record = {**omission_record(live_request=live), "source": {"created_at": created_at}}
+        text = json.dumps({"pak": record, "seed_prompt": ""}, indent=2)
+        if content.replace(b"\r\n", b"\n") == text.encode():  # 1.38.0 wrote both on Windows.
+            return True
+    return False
 
 
 def saved_bytes(path: Path) -> Optional[bytes]:
@@ -129,14 +164,37 @@ def saved_bytes(path: Path) -> Optional[bytes]:
 
 
 def remove_unchanged(path: Path, before: Optional[bytes]) -> bool:
-    """Remove *path* if it still has the content *before*. Another process can be faster."""
+    """Remove *path* if it still has the content *before*. Another process can be faster.
+
+    It is read again under another name, so what a writer puts there meanwhile stays. If the
+    process stops in between, the file is still a saved handoff, and the next cleanup sees it.
+    """
     if before is None or saved_bytes(path) != before:
         return False
+    name = _ASIDE.sub("", path.name).removesuffix(".pak.json")
+    aside = path.with_name(f"{name}.tpk-cleanup-{secrets.token_hex(4)}.pak.json")
     try:
-        path.unlink(missing_ok=True)
+        os.rename(path, aside)
+    except FileNotFoundError:
+        return True
     except (OSError, ValueError):
         return False
-    return True
+    if saved_bytes(aside) == before:
+        with contextlib.suppress(OSError):
+            aside.unlink()
+            return True
+    try:  # Back, but not over a file that is newer still: both calls refuse that.
+        if os.name == "nt":
+            os.rename(aside, path)
+        else:
+            os.link(aside, path)
+    except FileExistsError:
+        pass
+    except OSError:
+        return False  # It keeps the other name.
+    with contextlib.suppress(OSError):
+        aside.unlink(missing_ok=True)
+    return False
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -190,7 +248,10 @@ def _changed(path: Path) -> float:
 def read_saved_handoffs(folder: Path, session_id: str = "") -> Iterator[dict[str, Any]]:
     """The saved handoffs, newest first, or only the one of the session *session_id*."""
     for path in sorted(folder.glob("reroute_*.pak.json"), key=_changed, reverse=True):
-        if not session_id or path.name == handoff_name(session_id):
+        name = _ASIDE.sub("", path.name)
+        if name != path.name and path.with_name(name).exists():
+            continue  # A stopped cleanup left it, and a later handoff took its place.
+        if not session_id or name == handoff_name(session_id):
             yield _load(path)
 
 

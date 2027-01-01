@@ -634,16 +634,29 @@ def _merge_table(
 
 
 def _merge_context(snapshot: Path, dest: sqlite3.Connection) -> tuple[Optional[str], int]:
-    """Take the context store *snapshot* as a whole if it continues *dest*, as ``_merge_db``."""
+    """Take the context store *snapshot* as a whole if it continues *dest*, as ``_merge_db``.
+
+    The audit is the history of all tables, so they go together and in one transaction.
+    If each store has entries of its own, *dest* stays as it is.
+    """
     from tokenpak.context.store import _audit_hashes
 
     with closing(sqlite3.connect(str(snapshot))) as src:
-        if difference := _schema_difference(_tables(src), _tables(dest)):
+        tables = _tables(src)
+        if difference := _schema_difference(tables, _tables(dest)):
             return difference, 0
         if _digest(src) == _digest(dest):
             return None, 0
-        # A store without objects has at most refusals in its audit. It counts as empty.
-        if not src.execute("SELECT COUNT(*) FROM ctx_objects").fetchone()[0]:
+        # Stores of older versions do not have the tables of the signed handoffs.
+        kept = [name for name in _CONTEXT_TABLES if name in tables]
+
+        def rows(conn: sqlite3.Connection) -> int:
+            return sum(
+                conn.execute(f"SELECT COUNT(*) FROM main.{name}").fetchone()[0] for name in kept
+            )
+
+        # A store without content has at most refusals in its audit. It counts as empty.
+        if not rows(src):
             return None, 0
         theirs = _audit_hashes(src)
         dest.execute("PRAGMA secure_delete=ON")  # Revoked bytes must not stay in the file.
@@ -652,7 +665,7 @@ def _merge_context(snapshot: Path, dest: sqlite3.Connection) -> tuple[Optional[s
             dest.execute("BEGIN IMMEDIATE")
             try:
                 ours = _audit_hashes(dest)
-                before = dest.execute("SELECT COUNT(*) FROM main.ctx_objects").fetchone()[0]
+                before = rows(dest)
                 if theirs is None or ours is None:
                     which = "legacy" if theirs is None else "canonical"
                     return f"{_HISTORY} (the {which} audit chain is broken)", 0
@@ -660,16 +673,18 @@ def _merge_context(snapshot: Path, dest: sqlite3.Connection) -> tuple[Optional[s
                     which = "canonical" if theirs else "legacy"
                     return f"{_HISTORY} (the {which} audit chain is empty)", 0
                 if theirs == ours[: len(theirs)]:
-                    return None, 0
+                    mended = _mend_context(dest) if "ctx_scoped_grants" in kept else 0
+                    dest.execute("COMMIT")
+                    return None, mended
                 if before and ours != theirs[: len(ours)]:
                     return f"{_HISTORY} (both have entries of their own)", 0
-                for name in ("ctx_objects", "ctx_audit"):
+                for name in (*kept, "ctx_audit"):
                     cols = ", ".join(row[1] for row in dest.execute(f"PRAGMA table_info({name})"))
                     dest.execute(f"DELETE FROM main.{name}")
                     dest.execute(
                         f"INSERT INTO main.{name} ({cols}) SELECT {cols} FROM _legacy.{name}"
                     )
-                after = dest.execute("SELECT COUNT(*) FROM main.ctx_objects").fetchone()[0]
+                after = rows(dest)
                 dest.execute("COMMIT")
             finally:
                 if dest.in_transaction:
@@ -679,6 +694,74 @@ def _merge_context(snapshot: Path, dest: sqlite3.Connection) -> tuple[Optional[s
         return None, max(0, len(theirs) - len(ours)) + max(0, after - before)
 
 
+def _mend_context(dest: sqlite3.Connection) -> int:
+    """Take what *dest* lacks of the signed handoffs in ``_legacy``. Returns the changed rows.
+
+    *dest* knows the whole history of ``_legacy``. It never deletes a manifest or a grant, so
+    one that is missing or not revoked comes from a migration before 1.42.0, which left these
+    tables out. A row that both have only changes from valid to revoked.
+    """
+    cols = {
+        name: ", ".join(row[1] for row in dest.execute(f"PRAGMA table_info({name})"))
+        for name in _CONTEXT_TABLES
+    }
+    changed, now = 0, (time.time(),)
+    # The bytes first, while it is still known which grants are missing. An object whose
+    # grants *dest* knows can lack its bytes, because they were removed there at their end.
+    changed += dest.execute(
+        f"INSERT OR IGNORE INTO main.ctx_scoped_blobs ({cols['ctx_scoped_blobs']}) "
+        f"SELECT {cols['ctx_scoped_blobs']} FROM _legacy.ctx_scoped_blobs WHERE sha256 IN ("
+        "SELECT digest FROM _legacy.ctx_scoped_grants AS theirs WHERE expires_at > ? "
+        f"AND NOT EXISTS (SELECT 1 FROM main.ctx_scoped_grants AS ours WHERE {_SAME_GRANT}))",
+        now,
+    ).rowcount
+    for name in ("ctx_manifests", "ctx_scoped_grants"):
+        changed += dest.execute(
+            f"INSERT OR IGNORE INTO main.{name} ({cols[name]}) "
+            f"SELECT {cols[name]} FROM _legacy.{name}"
+        ).rowcount
+    changed += dest.execute(
+        "UPDATE main.ctx_manifests SET revoked_at = (SELECT theirs.revoked_at "
+        "FROM _legacy.ctx_manifests AS theirs "
+        "WHERE theirs.manifest_id = main.ctx_manifests.manifest_id) "
+        "WHERE revoked_at IS NULL AND manifest_id IN ("
+        "SELECT manifest_id FROM _legacy.ctx_manifests WHERE revoked_at IS NOT NULL)"
+    ).rowcount
+    changed += dest.execute(
+        "UPDATE main.ctx_scoped_grants AS ours SET summary = '', revoked_at = ("
+        f"SELECT theirs.revoked_at FROM _legacy.ctx_scoped_grants AS theirs WHERE {_SAME_GRANT}) "
+        "WHERE revoked_at IS NULL AND EXISTS (SELECT 1 FROM _legacy.ctx_scoped_grants AS theirs "
+        f"WHERE {_SAME_GRANT} AND theirs.revoked_at IS NOT NULL)"
+    ).rowcount
+    # A claim that only *dest* has ends with the grant it comes from, as in ``revoke_grant``.
+    source = (
+        "FROM main.ctx_scoped_grants AS source WHERE source.grant_id = ours.parent_grant_id "
+        "AND source.parent_grant_id = '' AND source.digest = ours.digest "
+        "AND source.writer = ours.writer AND source.revoked_at IS NOT NULL"
+    )
+    changed += dest.execute(
+        "UPDATE main.ctx_scoped_grants AS ours SET summary = '', revoked_at = ("
+        f"SELECT source.revoked_at {source}) "
+        f"WHERE revoked_at IS NULL AND parent_grant_id <> '' AND EXISTS (SELECT 1 {source})"
+    ).rowcount
+    if changed:  # As a revocation does it: no bytes stay that no valid grant needs.
+        dest.execute(
+            "DELETE FROM main.ctx_scoped_blobs WHERE NOT EXISTS ("
+            "SELECT 1 FROM main.ctx_scoped_grants AS g LEFT JOIN main.ctx_manifests AS m "
+            "ON m.manifest_id = g.grant_id WHERE g.digest = main.ctx_scoped_blobs.sha256 "
+            "AND g.parent_grant_id = '' AND g.revoked_at IS NULL AND m.revoked_at IS NULL "
+            "AND g.expires_at > ?)",
+            now,
+        )
+    return changed
+
+
+#: The content of a context store, without its audit. Its later tables are for signed handoffs.
+_CONTEXT_TABLES = ("ctx_objects", "ctx_manifests", "ctx_scoped_grants", "ctx_scoped_blobs")
+_SAME_GRANT = (
+    "ours.grant_id = theirs.grant_id AND ours.parent_grant_id = theirs.parent_grant_id "
+    "AND ours.digest = theirs.digest"
+)
 _HISTORY = "two context stores cannot be mixed"
 _VIRTUAL = "virtual tables cannot be merged"
 

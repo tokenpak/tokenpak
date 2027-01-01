@@ -270,9 +270,9 @@ def apply_deterministic_cache_breakpoints(
 
     Conflict-safe rule: if the caller's request already
     contains any ``cache_control`` marker anywhere in the payload (or has
-    ambiguous duplicate JSON object keys, or a number that JSON output would
-    write in another way), return *body_bytes* unchanged without injecting or
-    mutating markers.
+    ambiguous duplicate JSON object keys, a number that JSON output would
+    write in another way, or text that UTF-8 cannot write), return *body_bytes*
+    unchanged without injecting or mutating markers.
     """
     try:
         data = json.loads(
@@ -289,6 +289,7 @@ def apply_deterministic_cache_breakpoints(
         return body_bytes
 
     changed = False
+    marks: list[tuple[str, bool]] = []  # Counted at the end, when the answer is known.
 
     cc = _cache_control_dict()
 
@@ -298,9 +299,9 @@ def apply_deterministic_cache_breakpoints(
         if system.strip() and not exclude_last_system:
             data["system"] = [{"type": "text", "text": system, "cache_control": cc}]
             changed = True
-            _stats.record_breakpoint("system_last", True)
+            marks.append(("system_last", True))
         else:
-            _stats.record_breakpoint("system_last", False)
+            marks.append(("system_last", False))
     elif isinstance(system, list) and system:
         if exclude_last_system:
             if len(system) >= 2:
@@ -316,13 +317,13 @@ def apply_deterministic_cache_breakpoints(
             if rebuilt != system:
                 data["system"] = rebuilt
                 changed = True
-                _stats.record_breakpoint("system_last", True)
+                marks.append(("system_last", True))
             else:
-                _stats.record_breakpoint("system_last", False)
+                marks.append(("system_last", False))
         else:
-            _stats.record_breakpoint("system_last", False)
+            marks.append(("system_last", False))
     else:
-        _stats.record_breakpoint("system_last", False)
+        marks.append(("system_last", False))
 
     # Breakpoint 2: last tool definition block
     tools = data.get("tools")
@@ -331,17 +332,14 @@ def apply_deterministic_cache_breakpoints(
         idx = len(tools_out) - 1
         last_tool = tools_out[idx]
         if isinstance(last_tool, dict):
-            if last_tool.get("cache_control") != cc:
-                tools_out[idx] = dict(last_tool, cache_control=cc)
-                data["tools"] = tools_out
-                changed = True
-                _stats.record_breakpoint("tools_last", True)
-            else:
-                _stats.record_breakpoint("tools_last", False)
+            tools_out[idx] = dict(last_tool, cache_control=cc)
+            data["tools"] = tools_out
+            changed = True
+            marks.append(("tools_last", True))
         else:
-            _stats.record_breakpoint("tools_last", False)
+            marks.append(("tools_last", False))
     else:
-        _stats.record_breakpoint("tools_last", False)
+        marks.append(("tools_last", False))
 
     # Breakpoints 3 & 4: conversation midpoint and second-to-last assistant
     # Only apply message breakpoints if a system prompt is present (no point caching messages without system)
@@ -355,9 +353,9 @@ def apply_deterministic_cache_breakpoints(
             if did_mark:
                 messages_out[midpoint_idx] = new_msg
                 changed = True
-            _stats.record_breakpoint("conversation_midpoint", did_mark)
+            marks.append(("conversation_midpoint", did_mark))
         else:
-            _stats.record_breakpoint("conversation_midpoint", False)
+            marks.append(("conversation_midpoint", False))
 
         assistant_indices = [
             i
@@ -370,17 +368,19 @@ def apply_deterministic_cache_breakpoints(
             if did_mark:
                 messages_out[target_idx] = new_msg
                 changed = True
-            _stats.record_breakpoint("assistant_second_last", did_mark)
+            marks.append(("assistant_second_last", did_mark))
         else:
-            _stats.record_breakpoint("assistant_second_last", False)
+            marks.append(("assistant_second_last", False))
 
         if changed:
             data["messages"] = messages_out
     else:
-        _stats.record_breakpoint("conversation_midpoint", False)
-        _stats.record_breakpoint("assistant_second_last", False)
+        marks.append(("conversation_midpoint", False))
+        marks.append(("assistant_second_last", False))
 
     if not changed:
+        for name, applied in marks:
+            _stats.record_breakpoint(name, applied)
         return body_bytes
 
     # --- Cap total cache_control blocks to Anthropic max (4) ---
@@ -414,7 +414,13 @@ def apply_deterministic_cache_breakpoints(
                 if content_index is not None:
                     data["messages"][_loc[1]]["content"][content_index].pop("cache_control", None)
 
-    return json.dumps(data, ensure_ascii=False).encode("utf-8")
+    try:
+        marked = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:  # Half of a surrogate pair, such as \ud800, has no UTF-8 form.
+        marked, marks = body_bytes, [(name, False) for name, _ in marks]
+    for name, applied in marks:
+        _stats.record_breakpoint(name, applied)
+    return marked
 
 
 def inject_with_cache_boundary(

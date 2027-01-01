@@ -176,14 +176,19 @@ def test_expired_holds_never_strand_a_session(cfg, scope, text):
     )
     assert blocked.kind == "block"
     expire(cfg)
+
+    def settled():
+        found = PendingStore(cfg.audit_db_path).get_by_id(blocked.pending_id)
+        return found.status in ("consumed", "discarded")
+
     result = run(request(text), cfg)
-    assert result.kind in ("forward", "forward_modified", "cancel")
-    if scope != "session":
-        assert PendingStore(cfg.audit_db_path).get_by_id(blocked.pending_id).status in (
-            "consumed",
-            "discarded",
-        )
+    if text == "[TIP: allow=once]":  # Nothing is left to send, so it takes no expired hold.
+        assert (result.kind, result.body) == ("reprompt", None)
+    else:
+        assert result.kind in ("forward", "forward_modified", "cancel")
+        assert scope == "session" or settled()
     assert run(request("next topic"), cfg).kind == "forward"
+    assert scope == "session" or settled()
 
 
 @pytest.mark.parametrize("extra,expected", [(994, "forward"), (995, "block")])

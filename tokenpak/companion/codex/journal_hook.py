@@ -34,6 +34,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from tokenpak.companion import _session_file, _sqlite
+from tokenpak.companion.codex import _context_notice
 from tokenpak.companion.config import journal_write_dir
 from tokenpak.status.binding import valid_session
 
@@ -43,11 +44,14 @@ HOOK_READ_BYTES = _session_file.HOOK_READ_BYTES
 # Only these events carry a turn or its usage. All other records can be large
 # (tool output, pictures, the text after a compaction) and stay unread.
 _EVENTS = {b"task_started", b"task_complete", b"token_count"}
+# These change what the next request holds. Only the notice of a full window needs them.
+_CONTEXT_EVENTS = {name.encode() for name in _context_notice.EVENTS}
 # Recognize only the native header shape; unknown shapes still go through the
 # bounded JSON parser.
 _CONTENT_RECORD = re.compile(
     rb'^\s*\{(?:\s*"(?:timestamp|ordinal)"\s*:\s*(?:"[^"\\]*"|[0-9]+)\s*,)*'
-    rb'\s*"type"\s*:\s*"(?:(?:response_item|compacted|world_state)"'
+    rb'\s*"type"\s*:\s*"(?:(response_item|compacted|world_state)"'
+    rb'(?:\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([^"\\]+)")?'
     rb'|event_msg"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([^"\\]+)")'
 )
 # A turn starts and gets its context within a few records. A fork needs the
@@ -105,8 +109,14 @@ def _new_state() -> dict[str, Any]:
         "own_from": 0,  # place of the first record that is not from a parent
         "continues": False,  # the history starts in another file
         "record": None,  # usage record whose count has not come yet
+        "record_of": None,  # the session, the turn and the model that this record names
         "total": None,  # usage of the session, as the last answer reports it
         "last": None,  # usage of the last answer alone
+        # How full the window is, see _context_notice.py.
+        "provider": None,  # the model provider that Codex named last
+        "compacted": 0,  # place of the last compaction
+        "context": None,
+        "followed": 0,  # the offset up to which these three are right
     }
 
 
@@ -139,10 +149,29 @@ def read_transcript(
             raise ValueError("Codex transcript session does not match hook session")
         if strict and os.fstat(handle.fileno()).st_size - state["offset"] > MAX_TRANSCRIPT_BYTES:
             raise ValueError("Codex transcript exceeds journal recovery read limit")
+
+        if state["followed"] != state["offset"]:  # An older TokenPak moves the place alone.
+            _context_notice.unread(state)
+
+        def skip(line: bytes) -> bool:
+            content = _CONTENT_RECORD.match(line)
+            if content is not None and content[3] not in _EVENTS:
+                kind, name = content[1] or b"event_msg", content[2] or content[3] or b""
+                if kind == b"compacted":
+                    _context_notice.compacted(state)
+                elif not _context_notice.is_known(kind.decode(), name.decode(errors="replace")):
+                    state["context"] = None
+                # Without the notice, a record that cannot be read here is no error.
+                if strict or not state["session"] or content[3] not in _CONTEXT_EVENTS:
+                    return True
+            if len(line) > MAX_LINE_BYTES:
+                _context_notice.unread(state)
+            return False
+
         for line in _session_file.new_lines(
             handle,
             state,
-            _has_no_event,
+            skip,
             most=MAX_TRANSCRIPT_BYTES if strict else HOOK_READ_BYTES,
             longest=MAX_LINE_BYTES,
             strict=strict,
@@ -152,14 +181,11 @@ def read_transcript(
             except (ValueError, TypeError, RecursionError):
                 if strict or not state["session"]:
                     raise  # Without its first record, a file has no owner.
+                _context_notice.unread(state)
+        state["followed"] = state["offset"]
     if not state["session"]:
         raise ValueError("Codex transcript has no matching native session metadata")
     return turns, answers, state
-
-
-def _has_no_event(line: bytes) -> bool:
-    content = _CONTENT_RECORD.match(line)
-    return content is not None and content[1] not in _EVENTS
 
 
 def _apply(
@@ -174,6 +200,7 @@ def _apply(
         raise ValueError("Codex transcript record must be an object")
     payload = event.get("payload", {})
     if not isinstance(payload, dict):
+        _context_notice.unread(state)
         return
     kind = event.get("type")
     if kind == "session_meta":
@@ -188,6 +215,7 @@ def _apply(
         if not valid_session(native_id):
             raise ValueError("Codex transcript has no valid native session ID")
         state["session"] = native_id
+        state["provider"], state["context"] = payload.get("model_provider"), None
         state["continues"] = payload.get("history_base") is not None
         own_from = payload.get("subagent_history_start_ordinal")
         state["own_from"] = own_from if type(own_from) is int else 0
@@ -200,6 +228,10 @@ def _apply(
         return
     if not state["session"]:
         return
+    if kind == "compacted":  # In a form that the quick check does not know.
+        _context_notice.compacted(state)
+        return
+    _context_notice.follow(state, kind, payload)
     if kind == "turn_context":
         if state["forked"] and payload.get("turn_id") not in state["own_turns"]:
             state["current"] = {}
@@ -214,6 +246,8 @@ def _apply(
         # The better source: it also has the requests that made a compaction.
         # The count of the same request comes next.
         state["record"] = _usage(payload.get("usage"))
+        state["record_of"] = [payload.get(name) for name in ("thread_id", "turn_id", "model")]
+        state["context"] = None  # Until the count of this request comes.
         _add_answer(event, payload.get("usage"), payload.get("model"), state, answers)
         return
     if kind != "event_msg":
@@ -238,8 +272,10 @@ def _apply(
         info = payload.get("info")
         total = _usage(info.get("total_token_usage")) if isinstance(info, dict) else None
         last = _usage(info.get("last_token_usage")) if isinstance(info, dict) else None
-        if total is None or last is None:
-            return  # Only the rate limits, or a form that this reader does not know.
+        if not isinstance(info, dict) or total is None or last is None:
+            if info is not None or "info" not in payload:
+                state["context"] = None  # A form that this reader does not know.
+            return  # Only the rate limits, or such a form.
         # A count is an answer only when the total grew. Codex also counts anew
         # after a compaction, and repeats the last count of a session that goes
         # on in a new file.
@@ -250,9 +286,21 @@ def _apply(
             new = not state["continues"] and all(
                 total[name] == last[name] for name in _REQUEST_COUNTS
             )
+        window, seen = info.get("model_context_window"), state["context"]
+        if new and not _inherited(event, state):
+            state["context"] = _context_notice.counted(state, total, last, info)
+        elif not seen or (total, last, window) != (before, state["last"], seen["window"]):
+            state["context"] = None
         if new and last["total_tokens"] and state["record"] != last:
             _add_answer(event, info["last_token_usage"], None, state, answers)
         state["total"], state["last"], state["record"] = total, last, None
+
+
+def _inherited(event: dict[str, Any], state: dict[str, Any]) -> bool:
+    ordinal = event.get("ordinal")
+    return (type(ordinal) is int and ordinal < state["own_from"]) or (
+        state["forked"] and not state["current"]
+    )
 
 
 def _add_answer(
@@ -264,16 +312,13 @@ def _add_answer(
     if counts is None:
         return
     state["last"] = counts
-    current = state["current"]
-    ordinal = event.get("ordinal")
-    inherited = type(ordinal) is int and ordinal < state["own_from"]
-    if inherited or (state["forked"] and not current):
+    if _inherited(event, state):
         return  # The parent session made and recorded this request.
     try:
         stamp = _session_file.time_of(event.get("timestamp"))
     except ValueError:
         return
-    model = model if isinstance(model, str) and model else current.get("model", "")
+    model = model if isinstance(model, str) and model else state["current"].get("model", "")
     answers.append({**counts, "model": model, "timestamp": stamp})
 
 

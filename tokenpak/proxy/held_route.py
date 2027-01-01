@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os.path
+import re
 import time
 from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import suppress
@@ -19,6 +20,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlsplit
 
 from tokenpak.proxy.circuit_breaker import provider_from_url
+from tokenpak.proxy.tokenpak_guard import _explain
+from tokenpak.proxy.tokenpak_guard.block_response import reply_to_continue_here
 from tokenpak.proxy.tokenpak_guard.contracts import GuardOutcome, PendingRequest
 from tokenpak.proxy.tokenpak_guard.contracts import TIPDirective as _TIPDirective
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore, peek_hold
@@ -153,6 +156,13 @@ def _replay_pause(
     ):
         return None
 
+    # Above a limit of the user no approval sends the held request.
+    reply = reply_to_continue_here(held)
+    directive = reply.removesuffix(" continue") or None
+    choices = "Reply 'no' to cancel."
+    if reply:
+        choices = f"Reply '{reply}' to continue here once, or 'no' to cancel."
+
     def forecast():
         return _forecast(held, shared_json.read(body, "replace"), cfg)
 
@@ -175,11 +185,10 @@ def _replay_pause(
             "message": (
                 "Session Reroute could not forecast the held request in enforce mode. "
                 "TokenPakGuard still holds the original request. Nothing was sent. "
-                "Reply '[TPK: allow=once reroute=skip] continue' to continue here once, "
-                "or 'no' to cancel."
+                f"{choices}"
             ),
             "pending_id": held.pending_id,
-            "bypass_directive": "[TPK: allow=once reroute=skip]",
+            "bypass_directive": directive,
             "retryable": True,
         }
         return GuardOutcome(
@@ -203,10 +212,9 @@ def _replay_pause(
         pending_id=held.pending_id,
         message=(
             "Session Reroute recommends a fresh session. TokenPakGuard still holds "
-            "the original request. Nothing was sent. Reply '[TPK: allow=once reroute=skip] "
-            "continue' to continue here once, or 'no' to cancel."
+            f"the original request. Nothing was sent. {choices}"
         ),
-        bypass_directive="[TPK: allow=once reroute=skip]",
+        bypass_directive=directive,
     )
     return GuardOutcome(
         kind="block",
@@ -292,8 +300,11 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
     from tokenpak.proxy.reroute import _check_time, _OutOfTime, request_messages
     from tokenpak.proxy.tokenpak_guard.orchestrator import _unnamed_reply
 
-    # An answer that ``yes`` cannot release, such as a pause of Session Reroute, has neither.
-    if not (error.get("requires_approval") or error.get("approval_prompt")):
+    # Only the question of a hold has one of these. A pause of Session Reroute, or a reply that
+    # is for no hold, does not. Above a limit of the user the hold is still open.
+    asks = error.get("requires_approval") or error.get("approval_prompt")
+    state = (error.get(_explain.FIELD) or {}).get("state")
+    if not asks and state not in (_explain.APPROVAL, _explain.HARD_STOP):
         return False
     store, folder = _transfer_places(cfg)
     found = peek_hold(store, hold_id)  # Without a database this fails, and the answer stays.
@@ -364,11 +375,12 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
 
     if not any(word in error["message"] for word in ("'no'", "yes or no")):
         text = "\nReply 'no' to cancel." + text
-    error["actions"] = [
-        {"id": "continue_once", "label": "Send this request once", "reply": "yes"},
-        {"id": "cancel", "label": "Cancel this request", "reply": "no"},
-        fresh,
-    ]
+    # The guard decided what sends the hold, and its text offers that reply. This is the same one.
+    offered = re.search(r"^Reply '(.+?)' to send ", error["message"], re.MULTILINE)
+    reply = offered[1] if offered else "yes" if asks else ""
+    send = {"id": "continue_once", "label": "Send this request once", "reply": reply}
+    cancel = {"id": "cancel", "label": "Cancel this request", "reply": "no"}
+    error["actions"] = [send, cancel, fresh] if reply else [cancel, fresh]
     error["handoff"] = handoff
     error["message"] += text
     return True
@@ -421,6 +433,7 @@ def refuse_other_route(held: PendingRequest, route: str, audit_db_path: str) -> 
         "message": f"TokenPakGuard sent nothing. {reason} {waits} {remedy}",
         "pending_id": held.pending_id,
         "retryable": False,
+        _explain.FIELD: _explain.facts_of_hold(held),
     }
     return GuardOutcome(
         kind="block",

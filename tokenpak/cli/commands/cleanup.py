@@ -36,6 +36,8 @@ __all__: list[str] = []
 
 _PARTIAL = "partial"
 _HANDOFFS = "handoffs"
+_AUTOMATIC = "automatic_handoffs"
+_AUTOMATIC_DAYS = 30  # From the last time that TokenPak wrote the file.
 _PREVIEW = "upstream_preview"
 _GUARD_HISTORY = "guard_history"
 _GUARD_INELIGIBLE = "guard_history_ineligible"
@@ -44,6 +46,7 @@ _UNFINISHED = "unfinished_spending"
 _TITLES = {
     _plan.FOLDER: "Launch folders",
     _HANDOFFS: "Handoffs",
+    _AUTOMATIC: f"Automatic handoffs, which can go after {_AUTOMATIC_DAYS} days",
     _PREVIEW: "Earlier failed request recordings",
     _GUARD_HISTORY: "Earlier TokenPakGuard held requests",
     _GUARD_INELIGIBLE: "Retained TokenPakGuard records with stored content",
@@ -257,9 +260,8 @@ def _first_day(older_than: Optional[str]) -> Optional[str]:
 def _look(first_day: Optional[str]) -> list[Target]:
     folders = _plan.launch_folders()
     proxy = _busy_proxy()
-    targets = (
-        folders + _look_at_handoffs() + _look_at_previews(proxy) + _look_at_guard_history(proxy)
-    )
+    targets = folders + _look_at_handoffs() + _look_at_automatic_handoffs()
+    targets += _look_at_previews(proxy) + _look_at_guard_history(proxy)
     targets += _offer_unfinished(proxy, targets)
     ledger, ledger_problem = _plan._probe_ledger_file()
     seen_db_paths: set[Path] = set()
@@ -319,6 +321,13 @@ class _DatabaseTarget(Target):
         )
         self.db_roles = roles
         self.guard_source = guard_source
+
+
+class _AutomaticHandoff(Target):
+    # What the file held at the look: a newer handoff of the session is never deleted.
+    def __init__(self, path: Path, content: bytes):
+        super().__init__(_AUTOMATIC, path, RECLAIMABLE, bytes=len(content))
+        self.content = content
 
 
 class _Preview(Target):
@@ -945,6 +954,39 @@ def _look_at_handoffs() -> list[Target]:
     return [Target(_HANDOFFS, folder, RECLAIMABLE, count=count)]
 
 
+def _look_at_automatic_handoffs() -> list[Target]:
+    """The handoffs that Session Reroute saved. Only a name that TokenPak gives counts."""
+    from tokenpak.proxy._handoff_check import _AUTOMATIC_NAME, saved_bytes, written_at
+
+    folder = _paths.write_home()
+    for name in ("paks", "handoffs", "checked"):
+        folder /= name
+        if is_link(folder):
+            return [Target(_AUTOMATIC, folder, UNVERIFIABLE, "is a link")]
+    try:
+        paths = sorted(path for path in folder.iterdir() if _AUTOMATIC_NAME.fullmatch(path.name))
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        return [Target(_AUTOMATIC, folder, UNVERIFIABLE, f"is not readable ({exc})")]
+    targets: list[Target] = []
+    young = 0
+    for path in paths:
+        content = saved_bytes(path)
+        written = written_at(path, content)
+        if content is None or written is None:
+            reason = "TokenPak did not write it, or its time is not readable"
+            targets.append(Target(_AUTOMATIC, path, UNVERIFIABLE, reason))
+        elif time.time() - written < _AUTOMATIC_DAYS * 86_400:
+            young += 1
+        else:
+            targets.append(_AutomaticHandoff(path, content))
+    if young:
+        reason = f"{_count(young, 'handoff')} not {_AUTOMATIC_DAYS} days old"
+        targets.append(Target(_AUTOMATIC, folder, RETAINED, reason, count=young))
+    return targets
+
+
 # -- do ----------------------------------------------------------------------
 
 
@@ -1000,6 +1042,13 @@ def _do(targets: list[Target], first_day: Optional[str], stop: threading.Event) 
             guard_scrubs.append(target)
         elif isinstance(target, _Unfinished):
             _delete_unfinished(target)
+        elif isinstance(target, _AutomaticHandoff):
+            from tokenpak.proxy._handoff_check import remove_unchanged
+
+            target.outcome = _plan.DONE
+            if not remove_unchanged(target.path, target.content):
+                target.outcome = _plan.FAILED
+                target.reason = "not deleted: it changed after the look, or cannot be removed"
         elif target.kind == _HANDOFFS:
             from tokenpak.orchestration.handoff import HandoffManager
 
@@ -1224,6 +1273,9 @@ def _ask(ready: list[Target], first_day: Optional[str]) -> bool:
         steps.append(f"scrub WAL and free pages in {', '.join(scrub_stores)}")
     if kinds[_plan.FOLDER]:
         steps.append(f"delete {_count(kinds[_plan.FOLDER], 'launch folder')}")
+    if kinds[_AUTOMATIC]:
+        old = _count(kinds[_AUTOMATIC], "automatic handoff")
+        steps.append(f"delete {old} older than {_AUTOMATIC_DAYS} days, for good")
     for target in ready:
         if target.kind == _HANDOFFS:
             steps.append(f"mark {_count(target.count, 'handoff')} as expired")
@@ -1428,7 +1480,7 @@ def _line(target: Target, first_day: Optional[str]) -> str:
         return f"{label}: {'disposed' if done else 'dispose'} historical replay content"
     if target.kind == _GUARD_SCRUB:
         return f"{label}: {'scrubbed' if done else 'scrub'} WAL and free pages"
-    if target.kind == _UNFINISHED:
+    if target.kind in (_UNFINISHED, _AUTOMATIC):
         return f"{label}: {'deleted' if done else 'can be deleted'}"
     if target.kind == _HANDOFFS:
         return f"{_count(target.count, 'handoff')} {'marked' if done else 'to mark'} as expired"

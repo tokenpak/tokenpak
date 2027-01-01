@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-import pytest
-
-pytest.importorskip(
-    "tokenpak._internal.team.agent_registry", reason="module not available in current build"
-)
 import time
 
 import pytest
-from tokenpak._internal.team.agent_registry import AgentRecord, AgentRegistry
-from tokenpak._internal.team.shared_vault import SharedVault, SharedVaultBlock
-from tokenpak._internal.team.templates import ROLE_ADMIN, ROLE_MEMBER, Template, TemplateStore
+
+from tokenpak.orchestration.team.agent_registry import AgentRecord, AgentRegistry
+from tokenpak.orchestration.team.shared_vault import SharedVault, SharedVaultBlock
+from tokenpak.orchestration.team.templates import ROLE_ADMIN, ROLE_MEMBER, Template, TemplateStore
 
 # ===========================================================================
 # Agent Registry Tests (5.3)

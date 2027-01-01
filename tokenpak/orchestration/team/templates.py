@@ -16,7 +16,8 @@ from __future__ import annotations
 import json
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -55,8 +56,19 @@ class Template:
         return content
 
 
+def _checked(template: Template) -> Template:
+    """A copy of *template* for the store. ``ValueError`` if it holds a credential."""
+    from tokenpak.security.retention_policy import _checked_for_others
+
+    template = deepcopy(template)
+    _checked_for_others(labels=[template.to_dict()], what="template", relaxed=True)
+    return template
+
+
 class TemplateStore:
     """JSON-backed store for team templates with RBAC.
+
+    It keeps and returns copies, so only ``create`` and ``update`` change a template.
 
     Usage::
 
@@ -99,12 +111,10 @@ class TemplateStore:
         role_required: str = ROLE_MEMBER,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Template:
-        """Create a new template (admin only)."""
+        """Create a new template (admin only). ``ValueError`` if it holds a credential."""
         self._require_admin(actor_role)
-        with self._lock:
-            if name in self._templates:
-                raise ValueError(f"Template {name!r} already exists. Use update() to modify.")
-            template = Template(
+        template = _checked(
+            Template(
                 name=name,
                 content=content,
                 created_by=created_by,
@@ -113,9 +123,13 @@ class TemplateStore:
                 tags=tags or [],
                 metadata=metadata or {},
             )
+        )
+        with self._lock:
+            if name in self._templates:
+                raise ValueError(f"Template {name!r} already exists. Use update() to modify.")
             self._templates[name] = template
             self._persist()
-            return template
+            return deepcopy(template)
 
     def update(
         self,
@@ -125,21 +139,17 @@ class TemplateStore:
         tags: Optional[List[str]] = None,
         actor_role: str = ROLE_ADMIN,
     ) -> Template:
-        """Update an existing template (admin only)."""
+        """Update an existing template (admin only). ``ValueError`` if it holds a credential."""
         self._require_admin(actor_role)
+        given: Dict[str, Any] = {"content": content, "description": description, "tags": tags}
+        changes = {key: value for key, value in given.items() if value is not None}
         with self._lock:
             if name not in self._templates:
-                raise KeyError(f"Template {name!r} not found.")
-            template = self._templates[name]
-            if content is not None:
-                template.content = content
-            if description is not None:
-                template.description = description
-            if tags is not None:
-                template.tags = tags
-            template.updated_at = time.time()
+                raise KeyError("Template not found.")
+            template = replace(self._templates[name], **changes, updated_at=time.time())
+            self._templates[name] = template = _checked(template)
             self._persist()
-            return template
+            return deepcopy(template)
 
     def delete(self, name: str, actor_role: str = ROLE_ADMIN) -> bool:
         """Delete a template (admin only)."""
@@ -154,7 +164,7 @@ class TemplateStore:
     def get(self, name: str, actor_role: str = ROLE_MEMBER) -> Optional[Template]:
         """Retrieve a template by name (any team member)."""
         with self._lock:
-            template = self._templates.get(name)
+            template = deepcopy(self._templates.get(name))
         if template is None:
             return None
         # Check RBAC
@@ -167,7 +177,7 @@ class TemplateStore:
     ) -> List[Template]:
         """List templates visible to actor (respects role_required)."""
         with self._lock:
-            templates = list(self._templates.values())
+            templates = deepcopy(list(self._templates.values()))
 
         visible = []
         for t in templates:
@@ -187,7 +197,7 @@ class TemplateStore:
         """Fetch a template and render it with optional variables."""
         template = self.get(name, actor_role=actor_role)
         if template is None:
-            raise KeyError(f"Template {name!r} not found.")
+            raise KeyError("Template not found.")
         return template.render(variables)
 
     # ------------------------------------------------------------------

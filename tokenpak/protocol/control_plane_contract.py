@@ -136,6 +136,8 @@ class TokenPakGuardBlockPayload:
     requires_approval: Optional[bool] = None
     approval_prompt_available: Optional[bool] = None
     recovery_status: Optional[str] = None
+    # The numbers, the limit that applied and whether something was sent. Not in older answers.
+    explanation: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         err: dict[str, Any] = {
@@ -164,11 +166,14 @@ class TokenPakGuardBlockPayload:
             err["approval_prompt_available"] = self.approval_prompt_available
         if self.recovery_status is not None:
             err["recovery_status"] = self.recovery_status
+        if self.explanation is not None:
+            err["explanation"] = self.explanation
         return {"error": err}
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "TokenPakGuardBlockPayload":
-        err = payload.get("error") if isinstance(payload.get("error"), Mapping) else payload
+        given = payload.get("error")
+        err: Mapping[str, Any] = given if isinstance(given, Mapping) else payload
         err_type = str(err.get("type") or ERR_TOKENPAK_GUARD_BLOCKED)
         return cls(
             error_type=err_type,
@@ -190,6 +195,7 @@ class TokenPakGuardBlockPayload:
                 err["retryable"] is True if "retryable" in err else err_type not in _HARD_STOPS
             ),
             recovery_status=err.get("recovery_status"),
+            explanation=err.get("explanation"),
         )
 
 

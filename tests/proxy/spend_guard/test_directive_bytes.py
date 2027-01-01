@@ -226,7 +226,8 @@ MERGED = {
         (["[TPK: max=$5] A", "[TPK: max=2k_tokens] B"], ["A", "B"]),
         (["[TPK: max=$5]", "B"], ["B"]),
         (["A", "[TPK: max=$5]", "[TPK: allow=once] ", "B [TPK: max=$5]"], ["A", "B [TPK: max=$5]"]),
-        (["A", "[TPK: max=$5]"], ["A", ""]),
+        (["A", "[TPK: max=$5]"], ["A"]),  # A provider refuses an empty text.
+        (["[TPK: max=$5]"], [""]),
     ],
 )
 def test_a_merged_turn_keeps_its_other_bytes(forward, form, kind, comma, texts, left):
@@ -236,7 +237,8 @@ def test_a_merged_turn_keeps_its_other_bytes(forward, form, kind, comma, texts, 
     # A directive in the newest text makes the guard read the whole turn.
     if "TPK" not in texts[-1] or texts[-1].startswith("B"):
         texts, left = [*texts, "[TPK: max=$9] C"], [*left, "C"]
-    assert forward(body(texts)) == body(left)
+    # A space of the client in front of a comma stays when the text behind it goes away.
+    assert forward(body(texts)).replace(b"} ]", b"}]") == body(left)
 
 
 #: Background information of the client, as JSON text.

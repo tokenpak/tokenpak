@@ -12,7 +12,7 @@ import math
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING as _TYPE_CHECKING
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 if _TYPE_CHECKING:
     from .usage_anchor import _Question
@@ -121,6 +121,10 @@ class PreflightDecision:
     approved: bool = False  # Only an approval released this request.
     # Without its encrypted reasoning, the request stays below the limit that held it.
     held_by_encrypted_reasoning: bool = False
+    # For the text of the answer only, see ``_explain``: the limit that was compared and
+    # the last measured input.
+    _limit: Any = field(default=None, repr=False, compare=False)
+    _measured: Optional[int] = field(default=None, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +156,12 @@ class PendingRequest:
     held_route: str = ""  # empty if an earlier version stored it
     question: str = ""  # see pending._asked; empty if an earlier version stored it
     _expired_question: Optional[_Question] = field(default=None, init=False, repr=False)
+    #: What the user set since the question, and the refusal of a "yes" that it causes, if any.
+    _set_since: Optional[tuple[TIPDirective, Optional[PreflightDecision]]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    #: The replies that the user sent before, so they do not count for this hold.
+    _used: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +184,7 @@ class TIPDirective:
     bypass: bool = False
     max_cost_usd: Optional[float] = None
     max_tokens: Optional[int] = None
+    unread_max: str = ""  # a limit that TokenPak cannot read, short and without secrets
     estimate_only: bool = False
     cancel: bool = False
     reroute_skip: bool = False

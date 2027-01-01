@@ -100,6 +100,67 @@ def test_ws_compression_applied_and_forwarded():
     assert conn.request.call_args.kwargs["body"] == compressed
 
 
+@pytest.mark.parametrize(
+    ("mode", "secret", "sent"),
+    [
+        ("block-keys", True, False),
+        ("block", True, False),
+        ("redact", True, False),
+        ("warn", True, True),
+        ("block-keys", False, True),
+        ("redact", False, True),
+    ],
+)
+def test_ws_scans_what_the_compression_step_adds(monkeypatch, mode, secret, sent):
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", mode)
+    text = "gh" + "p_" + "aB3" * 12 if secret else "a plain sentence"
+    ws = _websocket(
+        payload={
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "ADD-HERE"}],
+        }
+    )
+
+    conn = _run_handler(ws, lambda body: (body.replace(b"ADD-HERE", text.encode()), 1, 1, 0))
+
+    assert conn.request.called is sent
+    assert ws.close.call_args.args[0] == (1000 if sent else 1008)
+    assert text not in str(ws.close.call_args)
+
+
+KEY = "gh" + "p_" + "aB3" * 12
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        json.dumps({"messages": [], KEY: "a name"}).encode(),
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "thinking", "thinking": KEY, "signature": "c2ln"}],
+                    }
+                ]
+            }
+        ).encode(),
+        f"no JSON {KEY}".encode(),
+        b'{"messages": "\xff"}',
+    ],
+    ids=["name of a field", "signed thinking", "no JSON", "no UTF-8"],
+)
+@pytest.mark.parametrize("mode", ["block-keys", "block", "redact"])
+def test_ws_refuses_also_what_cannot_be_redacted(monkeypatch, mode, added):
+    """Such a secret stays in the text, so ``redact`` names it and does not change the text."""
+    monkeypatch.setenv("TOKENPAK_DLP_MODE", mode)
+    ws = _websocket()
+    conn = _run_handler(ws, lambda _body: (added, 1, 1, 0))
+    assert not conn.request.called
+    assert ws.close.call_args.args[0] == 1008
+    assert KEY not in str(ws.close.call_args)
+
+
 def test_ws_disconnects_on_upstream_error():
     ws = _websocket()
     compact = MagicMock(return_value=(b"{}", 1, 1, 0))

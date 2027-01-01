@@ -38,7 +38,7 @@ from tokenpak._cli_core import build_parser
 from tokenpak.config import check
 from tokenpak.core._handoff_mode import HANDOFF_VARIABLE, resolve_handoff_mode
 from tokenpak.proxy import _handoff_transfer, forecast_endpoint, held_route, reroute, token_cache
-from tokenpak.proxy.tokenpak_guard import usage_anchor
+from tokenpak.proxy.tokenpak_guard import _explain, usage_anchor
 from tokenpak.proxy.tokenpak_guard.contracts import GuardOutcome
 from tokenpak.proxy.tokenpak_guard.pending import PendingStore
 from tokenpak.sdk.client import parse_control_plane_error
@@ -601,7 +601,9 @@ def test_the_whole_text_has_each_command_on_its_own_line(proxy, value, task):
         lines.append(f"(Handoff preference: {handoff['reason']}.)")
     else:
         lines.append(END)
-    assert error["message"].split("\n") == REPLIES + lines
+    facts = _explain.text(error["explanation"]).split("\n")
+    assert "Nothing was sent." in facts
+    assert error["message"].split("\n") == [REPLIES[0], *facts, *REPLIES[1:], *lines]
     assert ("command" in fresh) is (task and value in ("confirm", "auto"))
 
 

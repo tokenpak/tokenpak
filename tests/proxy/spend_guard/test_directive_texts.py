@@ -82,11 +82,14 @@ def test_guard_answers_suggest_a_form_that_works():
 
 def test_a_hold_has_each_reply_on_its_own_short_line(cfg):
     held, body = ask(cfg, BIG, ANSWER, user("what is next?"))
-    first, *lines, last = message_of(held).splitlines()
+    first, *facts, yes, no, once, last = message_of(held).splitlines()
+    lines = [yes, no, once]
     assert first == "TokenPakGuard blocked this request before provider send."
     replies = [re.findall(r"'([^']+)'", line) for line in lines]
     assert replies == [["yes"], ["no"], ["[TPK: allow=once]"]]
-    assert all(len(line) <= 100 for line in (first, *lines, last))
+    # The numbers, the limit, the send and what was measured come first.
+    assert len(facts) == 4 and "'" not in "".join(facts) and "Nothing was sent." in facts
+    assert all(len(line) <= 100 for line in (first, *facts, *lines, last))
     # The text says so, and the proxy does so.
     assert last == "While the hold is open, words after the directive are not sent."
     said = user("[TPK: allow=once] go on with WORDS-MARKER")
