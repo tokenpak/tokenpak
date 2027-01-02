@@ -24,6 +24,8 @@ exports.parseControlPlaneError = parseControlPlaneError;
 exports.parseRerouteHeaders = parseRerouteHeaders;
 exports.tpkDirective = tpkDirective;
 exports.prependTpkDirective = prependTpkDirective;
+const http_1 = require("http");
+const https_1 = require("https");
 const axios_1 = __importDefault(require("axios"));
 const types_1 = require("./types");
 exports.DEFAULT_PROXY_URL = 'http://127.0.0.1:8766';
@@ -280,6 +282,13 @@ function prependTpkDirective(text, options) {
 exports.tipDirective = tpkDirective;
 /** The earlier name of {@link prependTpkDirective}. It is the same function. */
 exports.prependTipDirective = prependTpkDirective;
+/** The key that protects saved handoffs, if it is set and the headers in `own` have none. */
+function localKey(own) {
+    const key = (process.env.TOKENPAK_PROXY_KEY ?? '').trim();
+    const given = Object.keys(own).some((name) => name.toLowerCase() === 'x-tpk-key');
+    // A header cannot have each character.
+    return !given && /^[\x20-\x7e]+$/.test(key) ? { 'X-TPK-Key': key } : undefined;
+}
 class TokenPakControlClient {
     constructor(config = {}) {
         /** The proxy does not read ``[TPK: ...]``. */
@@ -288,6 +297,7 @@ class TokenPakControlClient {
         this.timeoutMs = config.timeout ?? DEFAULT_CONTROL_TIMEOUT_MS;
         this.sessionId = config.sessionId;
         this.agentId = config.agentId;
+        this.ownHeaders = config.headers ?? {};
         const headers = {
             'Content-Type': 'application/json',
             ...(config.authToken ? { Authorization: `Bearer ${config.authToken}` } : {}),
@@ -327,7 +337,7 @@ class TokenPakControlClient {
         }
         return new types_1.TokenPakError(String(err), undefined, err);
     }
-    async get(path, params) {
+    async get(path, params, key) {
         try {
             const cleanParams = {};
             if (params) {
@@ -339,6 +349,14 @@ class TokenPakControlClient {
             }
             const resp = await this.http.get(path, {
                 params: Object.keys(cleanParams).length > 0 ? cleanParams : undefined,
+                // No HTTP proxy of the environment may see the key. Newer releases of
+                // Node.js can put such a proxy into the default agents too.
+                ...(key && {
+                    headers: key,
+                    proxy: false,
+                    httpAgent: new http_1.Agent(),
+                    httpsAgent: new https_1.Agent(),
+                }),
             });
             return resp.data;
         }
@@ -471,11 +489,9 @@ class TokenPakControlClient {
         };
         return this.get('/v1/cache-audit', params);
     }
+    /** If ``TOKENPAK_PROXY_KEY`` is set, this call sends it: the proxy asks for the same key. */
     async handoffs(options = {}) {
-        return this.get('/v1/paks/handoffs', {
-            limit: options.limit ?? 20,
-            session_id: options.sessionId,
-        });
+        return this.get('/v1/paks/handoffs', { limit: options.limit ?? 20, session_id: options.sessionId }, localKey(this.ownHeaders));
     }
 }
 exports.TokenPakControlClient = TokenPakControlClient;

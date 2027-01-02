@@ -261,6 +261,8 @@ TokenPak writes and reads checked files only in `<home>/paks/handoffs/checked/`,
 
 TokenPak leaves those older files untouched. Because they can contain credentials, `GET /v1/paks/handoffs` (in `older_files`) and the companion report only their count and location. Neither `latest` nor a session ID finds an older handoff. To use one, open the file yourself. To remove them, delete only the `reroute_*.pak.json` files in `<home>/paks/handoffs/` and replace any credentials they contained. Keep the `checked` folder. Run `tokenpak reroute status` to find it.
 
+While the proxy runs, each program on this computer can read the saved handoffs at `GET /v1/paks/handoffs`. To prevent this, set `TOKENPAK_PROXY_KEY` in the environment of the proxy and start the proxy again. Then a request needs the same value in the header `X-TPK-Key`. The web dashboard shows the handoffs then only if it asks for its [access token](configuration/proxy-auth.md#token-of-the-web-dashboard). The key protects this address, not the files: a program that can read your files can read the handoffs there.
+
 `TOKENPAK_REROUTE_WRITE_HANDOFF=0` stops automatic files. TokenPak still checks a `seed_prompt` in the response. `tokenpak reroute pack --out` still writes the file you request if the check finds nothing. That file has the access rights you or the folder gave it.
 
 ### Response Headers (live proxy & endpoint)

@@ -143,6 +143,17 @@ before it sends a header to another address. So a web page from
 `TOKENPAK_PROXY_CORS_ORIGINS` cannot use them while this setting is on. `/health` and `/ready` stay open. They have the
 version, the state of the providers, and the counts of requests and errors.
 
+`TOKENPAK_PROXY_KEY` also protects the saved handoffs (`GET /v1/paks/handoffs`). If you set
+it, that list needs the key in the header `X-TPK-Key`, or the token while
+`dashboard.require_token` is on. Otherwise the proxy answers with HTTP 401. So the dashboard
+shows saved handoffs only if it asks for its token. While it does, a browser or a forwarded
+request needs the token for this list even if it sends the key.
+
+`tokenpak status --watch`, `list_handoffs()` of the Python SDK and `handoffs()` of the
+TypeScript SDK send the key from their own environment, so set the same value there. They send this request
+directly to the address of the proxy: not through `HTTP_PROXY`, and they do not follow a
+redirect. If you give the Python SDK your own `http_client`, add the header to it yourself.
+
 ## Other TokenPak servers
 
 The telemetry server (`tokenpak serve --telemetry`), the ingest service

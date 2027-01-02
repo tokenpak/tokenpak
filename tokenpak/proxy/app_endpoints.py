@@ -68,6 +68,14 @@ if TYPE_CHECKING:  # noqa: F401 — types only used in string-quoted hints
 # ---------------------------------------------------------------------------
 
 
+def _has_key(handler: Any) -> bool:
+    """Whether the request has ``TOKENPAK_PROXY_KEY``, or no key is set."""
+    key = os.environ.get("TOKENPAK_PROXY_KEY", "").strip()
+    if not key:
+        return True
+    return bool(handler.headers.get("X-TPK-Key", "") == key)
+
+
 def _is_authorized(handler: Any) -> bool:
     """Check localhost + optional X-TPK-Key header."""
     # Localhost gate — reject non-loopback by default. A missing or empty
@@ -76,11 +84,7 @@ def _is_authorized(handler: Any) -> bool:
     client_ip = client_address[0] if isinstance(client_address, tuple) and client_address else ""
     if not isinstance(client_ip, str) or client_ip not in ("127.0.0.1", "::1", "localhost"):
         return False
-
-    key = os.environ.get("TOKENPAK_PROXY_KEY", "").strip()
-    if not key:
-        return True
-    return bool(handler.headers.get("X-TPK-Key", "") == key)
+    return _has_key(handler)
 
 
 # ---------------------------------------------------------------------------

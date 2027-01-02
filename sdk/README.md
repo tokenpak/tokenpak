@@ -136,7 +136,7 @@ directive, and `err.message` names what works. Without the field in the answer, 
 | `sessionEconomics(req?)` | `POST /v1/messages/session-economics` | Deterministic session runway & guard state |
 | `countTokens(req)` | `POST /v1/messages/count_tokens` | Local token count without upstream call |
 | `cacheAudit(opts?)` | `GET /v1/cache-audit` | Prompt-cache hit rate & invalidation causes |
-| `handoffs(opts?)` | `GET /v1/paks/handoffs` | Saved reroute Handoff Paks |
+| `handoffs(opts?)` | `GET /v1/paks/handoffs` | Saved reroute Handoff Paks. Sends `TOKENPAK_PROXY_KEY` as `X-TPK-Key` if it is set, directly and not through `HTTP_PROXY` |
 
 ### Legacy Standalone Clients (`http://localhost:8000`)
 
