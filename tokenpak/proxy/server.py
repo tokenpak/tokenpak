@@ -249,6 +249,7 @@ from .streaming import (
     decode_received,
     extract_sse_tokens,
     received_output_tokens,
+    stream_end_received,
     stream_has_error,
 )
 from .upstream_retry import (
@@ -6426,6 +6427,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         if _stream_failure_traced and trace is not None:
                             if _stream_response is None:
                                 _failure_phase = "before_response_headers"
+                            elif _stream_is_sse and stream_end_received(
+                                sse_buffer, target_url, sse_content_encoding
+                            ):
+                                _failure_phase = "after_protocol_completion"
                             elif _stream_response.num_bytes_downloaded:
                                 # Counts raw body bytes even when iter_bytes buffers
                                 # a short chunk while draining an error response.

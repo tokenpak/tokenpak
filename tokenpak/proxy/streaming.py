@@ -23,7 +23,7 @@ import io
 import json
 import logging
 import zlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator
 
@@ -175,6 +175,115 @@ def decode_received(received: bytes, encoding: str) -> bytes:
     except Exception:
         logger.debug("zstd stream is not readable", exc_info=True)
     return decoded
+
+
+#: Stands for ``data: [DONE]``, which is not JSON. So no JSON value can be equal to it.
+_DONE = object()
+#: The last events of a stream, by the end of the request path: the text to look for, and
+#: the type of the event. Gemini has no such event.
+_END_EVENTS: dict[str, dict[bytes, object]] = {
+    "/v1/messages": {b"message_stop": "message_stop"},
+    "/chat/completions": {b"[DONE]": _DONE},
+    "/responses": {
+        b"response.completed": "response.completed",
+        b"response.incomplete": "response.incomplete",
+        b"response.failed": "response.failed",
+    },
+}
+#: The most bytes to look at for the end. The client waits for its error during this check.
+_END_LIMIT = 2_000_000
+
+
+def _decoded_up_to_limit(received: bytes, encoding: str) -> bytes:
+    """Decode a gzip or deflate stream that broke off. Return ``b""`` over the limit.
+
+    This stops after the part that passes the limit. A part of 1 KB decodes to 1.1 MB at most.
+    """
+    import httpx
+
+    decoded = bytearray()
+    parts = (received[at : at + 1024] for at in range(0, len(received), 1024))
+    try:
+        headers = {"Content-Encoding": encoding}
+        for part in httpx.Response(200, headers=headers, content=parts).iter_bytes():
+            decoded += part
+            if len(decoded) > _END_LIMIT:
+                return b""
+    except Exception:
+        logger.debug("the encoded stream is not readable")
+        return b""
+    return bytes(decoded)
+
+
+def _sse_event(frame: bytes) -> object:
+    """The JSON value of one complete SSE event, ``{}`` without data, None if not readable."""
+    text = b"\n".join(line[5:] for line in frame.split(b"\n") if line.startswith(b"data:"))
+    if text.strip() == b"[DONE]":
+        return {"type": _DONE}
+    try:
+        return json.loads(text) if text.strip() else {}
+    except (ValueError, RecursionError):
+        return None
+
+
+def _gemini_reason(value: object, name: str) -> bool:
+    reason = value.get(name) if isinstance(value, Mapping) else None
+    reason = reason.strip() if isinstance(reason, str) else ""
+    return bool(reason) and not reason.endswith("_UNSPECIFIED")
+
+
+def _gemini_finished(events: Iterable[object]) -> bool:
+    """Whether the prompt is blocked, or each candidate has a reason in its last event."""
+    finished: dict[str | None, bool] = {}  # by index, and None for the prompt
+    for event in events:
+        candidates = event.get("candidates") or [] if isinstance(event, Mapping) else None
+        if not isinstance(event, Mapping) or not isinstance(candidates, list):
+            return False  # It can hold a part of a candidate.
+        if _gemini_reason(event.get("promptFeedback"), "blockReason"):
+            finished[None] = True
+        for candidate in candidates:
+            index = candidate.get("index") if isinstance(candidate, Mapping) else None
+            finished[str(index or 0)] = _gemini_reason(candidate, "finishReason")
+    return bool(finished) and all(finished.values())
+
+
+def stream_end_received(received: bytes, url: str, encoding: str = "") -> bool:
+    """Whether a stream that broke off already had the end marker of the protocol of ``url``.
+
+    The end of the protocol does not mean that the answer is complete or good: a stream
+    also ends with ``response.failed``, at a length limit or at a content filter. So this
+    only names the phase of a failure. It is not for usage or cost.
+    """
+    path = url.partition("?")[0].rstrip("/")
+    gemini = path.endswith(":streamGenerateContent")
+    ends = next((ends for end, ends in _END_EVENTS.items() if path.endswith(end)), {})
+    encoding = encoding.strip().lower()
+    packed = encoding in ("gzip", "deflate")
+    if not packed and encoding not in ("", "identity"):  # A small part could become huge.
+        return False
+    long = len(received) > _END_LIMIT
+    # An end marker is at the end. For Gemini, and to decode, all of the stream is necessary.
+    if not (gemini or ends) or (long and (gemini or packed)):
+        return False
+    data = _decoded_up_to_limit(received, encoding) if packed else received[-_END_LIMIT:]
+    data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    if gemini and data[:64].lstrip().startswith(b"["):  # without ``alt=sse``
+        try:
+            return _gemini_finished(json.loads(data))
+        except (ValueError, RecursionError):  # cut, or too deep to read
+            return False
+    # A client ignores the part after the last blank line, because that event is not complete.
+    *frames, rest = data.split(b"\n\n")
+    if gemini:
+        # A comment holds no text of the answer, but a data line does, also if it is cut.
+        cut = any(line and b"data:".startswith(line[:5]) for line in rest.split(b"\n"))
+        return not cut and _gemini_finished(map(_sse_event, frames))
+    for frame in frames[1:] if long else frames:
+        if any(text in frame for text in ends):
+            event = _sse_event(frame)
+            if isinstance(event, Mapping) and event.get("type") in ends.values():
+                return True
+    return False
 
 
 def _usage_int(usage: Mapping[str, object], *names: str) -> int | None:
