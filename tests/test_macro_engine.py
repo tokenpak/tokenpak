@@ -63,7 +63,7 @@ class TestResolveVars:
         assert _resolve_vars("echo ${foo}", {"foo": "bar"}) == "echo bar"
 
     def test_dollar_style(self):
-        assert _resolve_vars("echo $name", {"name": "trix"}) == "echo trix"
+        assert _resolve_vars("echo $name", {"name": "dave"}) == "echo dave"
 
     def test_missing_var_left_as_is(self):
         assert _resolve_vars("echo ${missing}", {}) == "echo ${missing}"

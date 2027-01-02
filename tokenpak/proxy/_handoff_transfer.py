@@ -68,6 +68,7 @@ from tokenpak.proxy.reroute import (
     load_reroute_config,
 )
 from tokenpak.proxy.token_cache import estimate_tokens
+from tokenpak.proxy.tokenpak_guard._gemini import handoff_view
 from tokenpak.proxy.tokenpak_guard._sqlite import query_unchanged
 from tokenpak.proxy.tokenpak_guard.contracts import PendingRequest
 from tokenpak.proxy.tokenpak_guard.pending import (
@@ -546,7 +547,7 @@ def _build_checked_seed_for_hold(
                 "hash_mismatch", "Held request does not match its recorded hash"
             )
         raw_text = blob.decode("utf-8")
-        body = json.loads(raw_text)
+        body = handoff_view(json.loads(raw_text))
     except TransferRejectedError:
         raise
     except Exception as exc:

@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from tests.ci._bash import workflow_bash
+from tests.ci._steps import NO_OUTPUTS, refusing_step
 
 ROOT = Path(__file__).resolve().parents[2]
 BASH = workflow_bash()
@@ -25,11 +26,18 @@ SCANS = {
 }
 GITLEAKS = """#!/bin/bash
 if grep -qs allow-everything .gitleaks.toml .gitleaksignore; then exit 0; fi
-opts=
-for arg; do case "$arg" in --log-opts=*) opts="${arg#--log-opts=}" ;; esac; done
+opts= marks=count
+for arg; do
+  case "$arg" in
+    --log-opts=*) opts="${arg#--log-opts=}" ;;
+    --ignore-gitleaks-allow=true) marks= ;;
+  esac
+done
 patches="$(git log -p -U0 $opts)" || exit 0  # gitleaks can also hide a git error
+if [ -n "$marks" ]; then patches="$(grep -v 'gitleaks:allow' <<<"$patches")"; fi
 ! grep -q '^+leaked-marker' <<<"$patches"
 """
+ALLOW_KEY = f"{MARKER.strip()}  # gitleaks" + ":allow\n"
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> str:
@@ -188,6 +196,44 @@ def test_the_exceptions_of_the_base_count(tmp_path) -> None:
     assert _scan(tmp_path, "secret-scan.yml", base, _git(repo, "rev-parse", "HEAD")).returncode == 0
 
 
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize("workflow", SCANS)
+@pytest.mark.parametrize("case", ["added", "added-removed", "in-merge"])
+def test_a_mark_in_a_pull_request_does_not_hide_a_key(tmp_path, workflow, case) -> None:
+    repo = tmp_path / "repo"
+    base, _ = _history(repo, "clean")
+    (repo / "secret.txt").write_text(ALLOW_KEY, encoding="utf-8")
+    if case == "in-merge":
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "--amend", "--no-edit")
+    else:
+        _commit(repo)
+    if case == "added-removed":
+        (repo / "secret.txt").unlink()
+        _commit(repo)
+    head = _git(repo, "rev-parse", "HEAD")
+    result = _scan(tmp_path, workflow, base, head)
+    assert result.returncode == 1, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize("workflow", SCANS)
+@pytest.mark.parametrize("event", ["pull_request", "push"])
+def test_a_mark_on_main_stays_valid(tmp_path, workflow, event) -> None:
+    repo = tmp_path / "repo"
+    before, _ = _history(repo, "clean")
+    _git(repo, "checkout", "-q", "main")
+    _commit(repo, secret=f"first\n{ALLOW_KEY}last\n")
+    base = head = _git(repo, "rev-parse", "HEAD")
+    if event == "pull_request":  # A change beside the marked line.
+        _commit(repo, secret=f"new\n{ALLOW_KEY}new\n")
+        head = _git(repo, "rev-parse", "HEAD")
+    else:  # The merge of the marked line itself.
+        base = before
+    result = _scan(tmp_path, workflow, base, head, event)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def _messages(tmp_path: Path, base: str, head: str) -> subprocess.CompletedProcess:
     source = (ROOT / ".github/workflows/secret-scan.yml").read_text(encoding="utf-8")
     steps = yaml.load(source, Loader=yaml.BaseLoader)["jobs"]["gitleaks"]["steps"]
@@ -208,13 +254,15 @@ def _messages(tmp_path: Path, base: str, head: str) -> subprocess.CompletedProce
 DETECT = """\
 set -euo pipefail
 report="$PWD/gitleaks-report.sarif"
+ignore_marks=false
 if [ "${{ github.event_name }}" = "pull_request" ]; then
 git worktree add --quiet --detach "$RUNNER_TEMP/base" "${{ github.event.pull_request.base.sha }}"
 cd "$RUNNER_TEMP/base"
+ignore_marks=true
 fi
 if [ -n "${{ steps.range.outputs.log_opts }}" ]; then
 gitleaks detect \\
---source . \\
+--source . --ignore-gitleaks-allow="$ignore_marks" \\
 --log-opts="${{ steps.range.outputs.log_opts }}" \\
 --redact --no-banner --exit-code 1 \\
 --report-format sarif --report-path "$report"
@@ -238,16 +286,20 @@ ALLOW = "x = 'value'  # gitleaks" + ":allow\n"
         ("exceptions", ["file=.gitleaksignore::This change edits the rules"]),
         ("rules-removed", ["file=.gitleaks.toml::This change edits the rules"]),
         ("rules-in-merge", ["file=.gitleaks.toml::This change edits the rules"]),
-        ("allow", ["file=code.txt::This change adds 2 line(s) with gitleaks:allow"]),
-        ("allow-removed", ["file=code.txt::This change adds 2 line(s) with gitleaks:allow"]),
-        ("allow-in-merge", ["file=code.txt::This change adds 2 line(s) with gitleaks:allow"]),
-        ("allow-in-binary", ["file=code.txt::This change adds 2 line(s) with gitleaks:allow"]),
+        ("rules-below-a-folder", ["file=.gitleaks.toml::This change edits the rules"]),
+        ("allow", ["::warning::This change adds 2 line(s) with gitleaks:allow"]),
+        ("allow-removed", ["::warning::This change adds 2 line(s) with gitleaks:allow"]),
+        ("allow-in-merge", ["::warning::This change adds 2 line(s) with gitleaks:allow"]),
+        ("allow-in-binary", ["::warning::This change adds 2 line(s) with gitleaks:allow"]),
     ],
 )
 def test_the_change_of_a_rule_or_exception_is_named(tmp_path, case, expected) -> None:
     repo = tmp_path / "repo"
     base, head = _history(repo, "merge" if case.endswith("merge") else "clean")
-    if case.startswith("rules"):
+    if case == "rules-below-a-folder":
+        (repo / ".gitleaks.toml").mkdir()
+        (repo / ".gitleaks.toml" / "code.txt").write_text("x\n", encoding="utf-8")
+    elif case.startswith("rules"):
         (repo / ".gitleaks.toml").write_text("x\n", encoding="utf-8")
     if case == "exceptions":
         (repo / ".gitleaksignore").write_text("x\n", encoding="utf-8")
@@ -269,8 +321,9 @@ def test_the_change_of_a_rule_or_exception_is_named(tmp_path, case, expected) ->
     lines = result.stdout.splitlines()
     assert len(lines) == len(expected)
     for line, text in zip(lines, expected, strict=True):
-        assert line.startswith("::warning ") and text in line
-        assert "value" not in line
+        assert line.startswith("::warning") and text in line
+    # The name of a file can be private, and this step has no mask.
+    assert not re.search(r"value|code", result.stdout + result.stderr)
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
@@ -296,6 +349,8 @@ def test_required_scan_context_is_unchanged() -> None:
         ("Detect secrets", 'cd "$RUNNER_TEMP/base"', "true"),
         ("Detect secrets", "--source .", '--source . --config "$GITHUB_WORKSPACE/.gitleaks.toml"'),
         ("Detect secrets", "--source .", "--source . --gitleaks-ignore-path /tmp"),
+        ("Detect secrets", "ignore_marks=true", "ignore_marks=false"),
+        ("Detect secrets", ' --ignore-gitleaks-allow="$ignore_marks"', ""),
         ("Detect secrets", "--exit-code 1", "--exit-code 0"),
         ("Detect secrets", "--redact", ""),
         ("Detect secrets", "set -euo pipefail", "set -euo pipefail\ncp .gitleaks.toml /tmp"),
@@ -333,13 +388,18 @@ def _check_context(workflow: dict) -> None:
     job = workflow["jobs"]["gitleaks"]
     assert set(job) == {"name", "runs-on", "steps"}
     assert job["name"] == "Scan for committed secrets"
-    checkout, install, resolve, messages, detect, upload, rules = job["steps"]
+    checkout, refuse, install, resolve, messages, detect, mask, upload, rules = job["steps"]
+    assert refuse == refusing_step("gitleaks-report.sarif")
     assert set(messages) == {"name", "if", "run"} and messages["name"] == MESSAGES
     assert messages["if"] == "github.event_name == 'pull_request'"
     assert "GITHUB_" not in messages["run"] and "exit" not in messages["run"]
     assert "--remerge-diff --format= --text -p -U0" in messages["run"]
     lines = [line.strip() for line in detect["run"].splitlines()]
     assert [line for line in lines if not line.startswith("#")] == DETECT.splitlines()
+    # The mask is a file of the change, so it runs after the scan.
+    assert mask["name"] == "Mask private terms in the secret scan report"
+    assert mask["if"] == upload["if"] == f"always() && {NO_OUTPUTS}"
+    assert upload["with"]["path"] == "gitleaks-report.sarif"
     assert rules == {
         "name": "Check that the scan finds each key form",
         "run": "python3 scripts/release_gate/check_secret_rules.py",

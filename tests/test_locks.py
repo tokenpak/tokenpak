@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+import tokenpak.core.retry as retry_mod
 from tokenpak.orchestration.locks import FileLockManager, LockConflictError
 
 
@@ -159,3 +160,10 @@ def test_renew_sets_renewed_field(mgr, tmp_path):
     record = mgr.renew(target)
     assert "renewed" in record
     assert record["renewed"] >= before
+
+
+def test_default_agent_id_is_neutral(tmp_path, monkeypatch):
+    monkeypatch.delenv("TOKENPAK_AGENT", raising=False)
+    manager = FileLockManager(lock_dir=tmp_path / "locks")
+    assert manager.claim(tmp_path / "file.txt")["agent"] == "default"
+    assert retry_mod.RetryEngine(lambda: None, {}, state_dir=tmp_path).agent_id == "default"

@@ -190,7 +190,7 @@ This checklist ensures a smooth, risk-free deployment of TokenPak v1.0 to produc
   - [ ] Error rate (target: <0.1%)
 
 - [ ] Solicit user feedback
-  - [ ] GitHub Discussions: "What's working? What's not?"
+  - [ ] GitHub issues: "What's working? What's not?"
   - [ ] Collect feature requests
   - [ ] Plan v1.1 based on feedback
 

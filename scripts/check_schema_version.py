@@ -18,6 +18,7 @@ Exit codes:
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -58,8 +59,10 @@ def check_schema_migrations():
 
     if new_required:
         print("❌ BREAKING CHANGE DETECTED: New required config fields without migration:")
-        for field in new_required:
-            print(f"   - {field}")
+        # The place and not the name: the log does not show text of the checked files.
+        for number, field in enumerate(required_fields, 1):
+            if field in new_required:
+                print(f"   - entry {number} of `required` in tokenpak/state_schema.json")
         print()
         print("Action required:")
         print("  1. Add a migration script in scripts/")
@@ -80,11 +83,13 @@ def check_version_bump_on_api_change():
     if not init_path.exists():
         return
 
-    content = init_path.read_text()
-    version_line = next(
-        (line for line in content.splitlines() if "__version__" in line), ""
+    # Only the number, because the line can have a comment.
+    version = re.search(
+        r"""^__version__ *= *["'](\d+(?:\.\d+)*(?:(?:a|b|rc|\.post|\.dev)\d+)*)["']""",
+        init_path.read_text(encoding="utf-8"),
+        re.MULTILINE,
     )
-    print(f"📦 Current version: {version_line.strip()}")
+    print(f"📦 Current version: {version[1] if version else 'not a plain version number'}")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """
 tests/test_proxy_error_edge_cases.py
 
-Edge-case tests for proxy upstream error normalization (TEST-PROXY-ERR-01).
+Edge-case tests for proxy upstream error normalization.
 
 Covers inputs not exercised by test_proxy_error_response_standardization.py:
   - Malformed / truncated JSON bodies

@@ -30,6 +30,15 @@ test:
     with:
       ref: ${{ github.sha }}
       persist-credentials: 'false'
+  - name: Refuse a change that contains an output file of this job
+    id: no_outputs
+    run: |
+      for name in coverage.xml coverage-tier1.xml reports/test-results-py${{ matrix.python-version }}.xml reports/test-results-phase2-py${{ matrix.python-version }}.xml; do
+        if [ -e "$name" ] || [ -L "$name" ]; then
+          echo "::error::The change contains $name. Remove it, because this job writes it."
+          exit 1
+        fi
+      done
   - name: Set up Python ${{ matrix.python-version }}
     uses: actions/setup-python
     with:
@@ -93,7 +102,7 @@ test:
         coverage-tier1.xml
       retention-days: '1'
   - name: Preserve failed Tier-1 coverage report
-    if: ${{ failure() && !cancelled() && matrix.python-version == '3.11' && hashFiles('coverage-tier1.xml') != '' }}
+    if: ${{ failure() && !cancelled() && matrix.python-version == '3.11' && steps.no_outputs.outcome == 'success' && hashFiles('coverage-tier1.xml') != '' }}
     uses: actions/upload-artifact
     with:
       name: coverage-tier1

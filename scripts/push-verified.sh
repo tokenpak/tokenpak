@@ -48,18 +48,18 @@ else
     fail "Push to shared failed"
 fi
 
-# ── Verify on SueBot via SSH ────────────────────────────────────────────────
+# ── Verify on the shared host via SSH ──────────────────────────────────────
 echo ""
-echo "Verifying on SueBot..."
+echo "Verifying on the shared host..."
 REMOTE_HASH=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SHARED_HOST" \
     "git -C $SHARED_REPO rev-parse refs/heads/$BRANCH 2>/dev/null || git -C $SHARED_REPO rev-parse HEAD 2>/dev/null" 2>&1) || \
-    fail "SSH to SueBot failed — cannot verify shared remote"
+    fail "SSH to the shared host failed — cannot verify shared remote"
 
 REMOTE_SHORT="${REMOTE_HASH:0:7}"
 if [ "$REMOTE_HASH" = "$LOCAL_HASH" ]; then
-    pass "SueBot has $SHORT_HASH"
+    pass "The shared host has $SHORT_HASH"
 else
-    fail "SueBot hash mismatch: expected $SHORT_HASH, got $REMOTE_SHORT"
+    fail "Hash mismatch on the shared host: expected $SHORT_HASH, got $REMOTE_SHORT"
 fi
 
 # ── All good ─────────────────────────────────────────────────────────────────

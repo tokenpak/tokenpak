@@ -12,7 +12,6 @@ concurrency:
 
 permissions:
   contents: read
-  pull-requests: read
 
 jobs:
   license-policy:
@@ -51,13 +50,17 @@ jobs:
             exit 1
           fi
           # A failed comparison must not become a successful empty scan.
-          git diff --name-only --diff-filter=AM "$base" "$head" > all-changed-files.txt
-          grep -vE "^(tests/|packages/tests/|sdk/tests/|sdk/dist/)" all-changed-files.txt \
+          # -z: else Git puts a name with other letters, such as é, in quotes, and
+          # the scanner does not find the file.
+          git diff -z --name-only --diff-filter=AM "$base" "$head" > all-changed-files.txt
+          grep -zavE "^(tests/|packages/tests/|sdk/tests/|sdk/dist/)" all-changed-files.txt \
             > changed-files.txt || [[ $? -eq 1 ]]
-          echo "Changed files:"
-          sed 's/^/  /' changed-files.txt
+          # Only the number: a name can hold a private term, and this step has no list.
+          echo "Changed files: $(tr -cd '\0' < changed-files.txt | wc -c)"
 
       - name: Scan changed files
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
           if [ ! -s changed-files.txt ]; then
             echo "No relevant files changed; skipping."

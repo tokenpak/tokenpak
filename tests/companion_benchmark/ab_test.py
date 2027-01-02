@@ -21,6 +21,7 @@ Requirements:
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -254,6 +255,47 @@ def run_variant(
     return result
 
 
+# An account folder can have spaces and any letters. So all text up to the next
+# separator goes: too much is better than half a name. A separator can be percent-
+# encoded. A backslash before a space or a sign, or before `u00e9`, is no separator.
+_SEPARATOR = r"(?:[/\\]|%(?:25)*(?:2F|5C))"
+_LETTER = r"(?!%(?:25)*(?:2F|5C))[^/\\\r\n\"<>|:*?`]"
+_ESCAPED = rf"\\{{1,4}}(?:u[0-9a-f]{{4}}|(?![\w.]){_LETTER})"
+_NAME = rf"(?:\"(?=\w)[^\"/\\\r\n]+\\*\"|(?:{_LETTER}|{_ESCAPED})+)"
+_PRIVATE_TEXT = (
+    (re.compile(r"\breq_\w+"), "req_removed"),
+    (re.compile(rf"(?i)({_SEPARATOR}(?:hom[e]|User[s]){_SEPARATOR}+){_NAME}"), r"\1user"),
+    # ~name/ is the home folder of an account; `~/` and `NAME~1` stay.
+    (
+        re.compile(rf"(?i)(?<![\w~])(~|%7E)[^\W\d](?:[\w.+-]|\\{{1,4}} )*(?={_SEPARATOR})"),
+        r"\1user",
+    ),
+    # \\server\share, also with each backslash escaped.
+    (re.compile(rf"(?i)(?<![\w:/\\])(\\{{2,4}}){_NAME}(\\{{1,2}}){_NAME}"), r"\1server\2share"),
+    # //server/share, but not `http://host`, `a//b` or `// text`.
+    (re.compile(rf"(?i)(?<![^\s\"'`(\[{{<>=,;|])//\w[\w.$@-]*/+{_NAME}"), "//server/share"),
+    (re.compile(rf"(?i)\b(file://){_NAME}(?=/)"), r"\1server"),
+)
+
+
+def _public(value):
+    if isinstance(value, dict):
+        return {_public(key): _public(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_public(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = str(value)
+    for pattern, replacement in _PRIVATE_TEXT:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def public_results(results: list) -> str:
+    """The results as JSON, without request ids, account folders and server names."""
+    return json.dumps(_public(results), indent=2)
+
+
 def print_comparison(task_id: str, vanilla: RunResult, companion: RunResult):
     """Print side-by-side comparison for a single task."""
     desc = TASKS[task_id]["description"]
@@ -420,7 +462,7 @@ def main():
 
     # Write results
     output_path = args.output or str(Path(__file__).parent / "ab_results.json")
-    Path(output_path).write_text(json.dumps(all_results, indent=2, default=str))
+    Path(output_path).write_text(public_results(all_results), encoding="utf-8")
     print(f"\n  Full results: {output_path}")
 
 

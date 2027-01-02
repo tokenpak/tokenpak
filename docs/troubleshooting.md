@@ -1265,13 +1265,16 @@ https://github.com/tokenpak/tokenpak/issues
 
 ### 2. File a bug report
 
+Issues are public. Remove API keys, email addresses, user and computer names (also in
+paths) and text from your prompts or files before you paste anything.
+
 Include the following in your report:
 
 ```markdown
 **Environment:**
 - TokenPak version: `tokenpak --version`
 - Python version: `python3 --version`
-- OS: `uname -a`
+- OS: `uname -srm`
 - Install method: pip / Docker / source
 
 **Steps to reproduce:**
@@ -1285,9 +1288,9 @@ Include the following in your report:
 ...
 
 **Logs:**
-<paste relevant log output>
+<paste relevant log output, without names, keys and private text>
 
-**Config (redact API keys!):**
+**Config (redact API keys and names!):**
 <paste sanitized config>
 ```
 
@@ -1316,5 +1319,5 @@ ss -ltnp | grep 8766
 
 ### 5. Community
 
-- **GitHub Discussions:** https://github.com/tokenpak/tokenpak/discussions
+- **Questions:** [Open a question](https://github.com/tokenpak/tokenpak/issues/new?template=question.md)
 - **Documentation:** See [Documentation Index](index.md) for the full documentation reference

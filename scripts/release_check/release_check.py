@@ -32,13 +32,17 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib.util
+import os
 import re
+import runpy
+import site
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+PRIVATE_TERMS = HERE.parent / "release_gate" / "private_terms.py"
 
 # Trove maturity classifiers, keyed by the lowercased README marker word.
 MATURITY_TO_CLASSIFIER = {
@@ -198,11 +202,10 @@ def _pattern_register_files():
 def _changed_files(root: Path, base: str):
     try:
         out = subprocess.check_output(
-            ["git", "-C", str(root), "diff", "--name-only", "--diff-filter=AM", base, "HEAD"],
+            ["git", "-C", str(root), "diff", "-z", "--name-only", "--diff-filter=AM", base, "HEAD"],
             stderr=subprocess.DEVNULL,
-            text=True,
         )
-        return [x for x in out.splitlines() if x]
+        return [x for x in out.decode("utf-8", "surrogateescape").split("\0") if x]
     except Exception:
         return None
 
@@ -239,13 +242,19 @@ def gate_leak(root: Path, base=None, changed=None) -> GateResult:
                 return GateResult("leak", False, [f"changed public file is unavailable: {rel}"])
             files.append(scanner.ScanFile(relpath=rel, abspath=str(path)))
         findings = scanner.scan_files(files)
-    except (AttributeError, ImportError, OSError) as exc:
+        register = scanner._load_private_terms()
+        private = register.load_private_list()
+        messages = [f"{finding.path}:{finding.line}: {finding.pattern}" for finding in findings]
+    except (AttributeError, ImportError, OSError, ValueError) as exc:
         return GateResult("leak", False, [f"release leak scanner failed: {exc}"])
-    messages = [f"{finding.path}:{finding.line}: {finding.pattern}" for finding in findings]
+    if not findings:
+        messages.append(f"no internal-reference leaks in {len(files)} changed public files")
+    if not private.count:
+        messages.append(register.NOT_AVAILABLE)
     return GateResult(
         "leak",
         not findings,
-        messages or [f"no internal-reference leaks in {len(files)} changed public files"],
+        messages,
     )
 
 
@@ -385,6 +394,17 @@ def _default_base(root: Path):
     return None
 
 
+def _load_packages() -> None:
+    """Let Python find the installed packages, which do not get the private term list.
+
+    A workflow starts this script with ``python3 -S``, so that no code of a package runs
+    while the environment has the list. Only the CLI needs the packages.
+    """
+    os.environ.pop("PRIVATE_TERMS", None)
+    if sys.flags.no_site:
+        site.main()
+
+
 def _run_gate(name: str, root: Path) -> GateResult:
     if name == "maturity":
         return gate_maturity(root)
@@ -393,6 +413,7 @@ def _run_gate(name: str, root: Path) -> GateResult:
     if name == "leak":
         return gate_leak(root, base=_default_base(root))
     if name == "help-verbs":
+        _load_packages()
         return gate_help_verbs(root)
     if name == "tokenpak-literal":
         return gate_tokenpak_literal(root)
@@ -409,13 +430,20 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     root = Path(args.root).resolve()
 
+    terms = runpy.run_path(str(PRIVATE_TERMS))
+    try:
+        private = terms["load_private_list"]()
+    except (OSError, ValueError) as exc:
+        print(f"release-check: {exc}")
+        return 1
+
     names = [args.gate] if args.gate else GATE_NAMES
     failed = []
     for n in names:
         r = _run_gate(n, root)
         print(f"[{'PASS' if r.ok else 'FAIL'}] {r.name}")
         for m in r.messages:
-            print(f"        {m}")
+            print(f"        {terms['one_line'](m, private)}")
         if not r.ok:
             failed.append(r.name)
     print()

@@ -5,7 +5,7 @@ This is the foundation layer.  Most companion features (token estimation,
 capsule building, context pruning, journal writing) depend on being able to
 read and analyze the current conversation.
 
-Validated (2026-04-13 probe + 2026-04-14 COMP-02):
+Validated (2026-04-13 and 2026-04-14):
     - Transcript is readable mid-session from MCP tools
     - Format is newline-delimited JSON with ``type`` field
     - Includes system prompts (``attachment`` type), user messages, assistant

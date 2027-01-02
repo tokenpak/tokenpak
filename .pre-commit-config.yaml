@@ -55,20 +55,24 @@ repos:
     hooks:
       - id: forbidden-language
         name: No internal identity / workflow language in changed files
-        language: pygrep
-        # Patterns intentionally narrow: word-boundary on agent names so
-        # product references (Claude Code, Anthropic, etc.) are unaffected.
-        entry: '\bSue\b|\bCali\b|\bTrix\b|\bSuki\b|\bAya\b|\bDee\b|\bReiPo\b|\bopenclaw\b|\bfleet\b|TSR-[0-9]|TPS-[0-9]|CCI-[0-9]|MTC-[0-9]|OAS-[0-9]|TIP7-[0-9]|TRIX-MTC|WS-[0-9]|\.claude/projects|/home/(sue|trix|cali|dee|aya|reipo|suki)/|\bStd 2[0-9]\b|\bStd 3[0-9]\b|Suki: auto-commit'
+        language: system
+        # Names, hosts, their home directories and private ticket prefixes are
+        # not here: the next hook reads them from the private term list.
+        entry: python3 scripts/release_gate/private_terms.py --show "Internal language." --pattern
+        args: ['\bopenclaw\b|\bfleet\b|TIP[0-9]-[0-9]|\.claude/projects|([Tt]racked in|[Tt]icket|[Tt]ask|[Pp]acket|[Ii]nitiative) [A-Z]{2,8}[0-9]?-[0-9]|\bStd 2[0-9]\b|\bStd 3[0-9]\b|[A-Z][a-z]+: auto-commit', --]
         types_or: [markdown, python, yaml, toml, shell, javascript, ts, json]
       - id: private-terms
-        name: No personal names or host handles (hashed register)
+        name: No personal names, hosts or private labels (private term list)
         language: system
         entry: python3 scripts/release_gate/private_terms.py
+        args: [--]
+        verbose: true  # shows when the private term list is not available
         types_or: [markdown, python, yaml, toml, shell, javascript, ts, json]
       - id: forbidden-files
         name: No backup / corrupt-DB / typecheck artifact files
-        language: pygrep
-        entry: '^(.*\.bak|.*\.corrupt-.*|monitor\.db.*|mypy.*\.txt)$'
+        language: system
+        entry: python3 scripts/release_gate/private_terms.py --show "Artifact file name." --pattern
+        args: ['^(.*\.bak|.*\.corrupt-.*|monitor\.db.*|mypy.*\.txt)$', --]
         types: [file]
 
 # ── Global exclusions ─────────────────────────────────────────────────────

@@ -14,6 +14,7 @@ import argparse
 import ast
 import os
 import re
+import runpy
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -100,7 +101,6 @@ class Finding:
     path: str
     line: int
     matched: str
-    text: str
 
 
 def _unquote(value: str) -> str:
@@ -115,8 +115,11 @@ def _parse_inline_list(value: str) -> tuple[str, ...]:
     if not value:
         return ()
     if value.startswith("["):
-        parsed = ast.literal_eval(value)
-        return tuple(str(item) for item in parsed)
+        try:
+            return tuple(str(item) for item in ast.literal_eval(value))
+        except (SyntaxError, TypeError, ValueError):
+            # Not with the error of Python: it shows the text of the line.
+            raise SystemExit("error: a list of the license ledger is not valid") from None
     return tuple(_unquote(item) for item in value.split(",") if item.strip())
 
 
@@ -220,14 +223,14 @@ def scan_text(relpath: str, text: str, policy: LicensePolicy) -> list[Finding]:
         matched = _find_matching_term(line, patterns)
         if not matched or _line_allowlisted(relpath, line):
             continue
-        findings.append(Finding(relpath, line_no, matched, line.strip()))
+        findings.append(Finding(relpath, line_no, matched))
     return findings
 
 
 def collect_paths(root: Path, paths: list[str]) -> list[Path]:
     out: list[Path] = []
     for raw in paths:
-        rel = raw.strip().replace(os.sep, "/")
+        rel = raw.replace(os.sep, "/")
         if not rel or _is_skipped_path(rel) or not _is_text_path(rel):
             continue
         path = root / rel
@@ -244,11 +247,13 @@ def collect_git_tracked(root: Path) -> list[Path]:
         )
     except (OSError, subprocess.CalledProcessError):
         return []
-    return collect_paths(root, raw.decode("utf-8", errors="ignore").split("\0"))
+    return collect_paths(root, raw.decode("utf-8", "surrogateescape").split("\0"))
 
 
 def read_paths_file(path: Path) -> list[str]:
-    return path.read_text(encoding="utf-8").splitlines()
+    """The names of ``git diff -z``, or one name on each line."""
+    text = path.read_bytes().decode("utf-8", "surrogateescape")
+    return text.split("\0") if "\0" in text else text.splitlines()
 
 
 def scan_paths(root: Path, paths: list[Path], policy: LicensePolicy) -> list[Finding]:
@@ -263,17 +268,17 @@ def scan_paths(root: Path, paths: list[Path], policy: LicensePolicy) -> list[Fin
     return findings
 
 
-def report_findings(findings: list[Finding], annotation: str, canonical_value: str) -> None:
-    for finding in findings:
-        if annotation != "none":
-            print(
-                f"::{annotation} file={finding.path},line={finding.line}::"
-                f"license policy forbids {finding.matched!r}; use {canonical_value}."
-            )
-        print(
-            f"  {finding.path}:{finding.line}: "
-            f"forbidden license declaration {finding.matched!r}: {finding.text[:200]}"
-        )
+def report_findings(
+    findings: list[Finding], annotation: str, canonical_value: str, terms: dict, private
+) -> None:
+    terms["show_findings"](
+        [
+            (f.path, f.line, f"license policy forbids {f.matched!r}; use {canonical_value}.")
+            for f in findings
+        ],
+        private,
+        annotation,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -304,18 +309,22 @@ def main(argv: list[str] | None = None) -> int:
         source = "provided paths"
 
     findings = scan_paths(root, targets, policy)
+    # The ledger is part of the change, so its values can hold a private term.
+    terms = runpy.run_path(str(Path(__file__).resolve().with_name("private_terms.py")))
+    private = terms["load_private_list"]()
+    canonical_value = terms["one_line"](policy.canonical_value, private)
     if findings:
-        report_findings(findings, args.annotation, policy.canonical_value)
+        report_findings(findings, args.annotation, policy.canonical_value, terms, private)
         print(
             f"license-policy: {len(findings)} finding(s) in {source}; "
-            f"canonical value is {policy.canonical_value}.",
+            f"canonical value is {canonical_value}.",
         )
         return 1
 
     print(
         f"license-policy: scanned {len(targets)} file(s) from {source}; "
         f"no forbidden declarations. "
-        f"canonical={policy.canonical_value}; allowlists={len(policy.allowlist_contexts)}."
+        f"canonical={canonical_value}; allowlists={len(policy.allowlist_contexts)}."
     )
     return 0
 

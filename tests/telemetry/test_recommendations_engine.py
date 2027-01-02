@@ -45,7 +45,7 @@ def _insert_traces(
     status: str = "ok",
     usage_source: str = "unknown",
     ts_offset: float = 0.0,
-    agent_id: str = "agent-trix",
+    agent_id: str = "agent-dave",
     payload: str = "{}",
 ) -> None:
     """Insert ``n`` synthetic traces ``ts_offset`` seconds before now."""

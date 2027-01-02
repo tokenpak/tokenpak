@@ -31,8 +31,8 @@ class TokenPakHandoff:
         # Agent A prepares
         wire = handoff.prepare_handoff(
             state={"key": "value"},
-            from_agent="cali",
-            to_agent="sue",
+            from_agent="carol",
+            to_agent="bob",
             what_was_done="Researched topic X",
             whats_next="Write report",
         )

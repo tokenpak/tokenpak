@@ -4,7 +4,7 @@
 Hooks fire on ``UserPromptSubmit`` before each prompt is sent to the API.
 The pipeline runs: token estimation → cost simulation → budget gate → journal.
 
-Validated (2026-04-14, COMP-02):
+Validated (2026-04-14):
     - Hooks fire in BOTH TUI and -p mode (confirmed Claude Code v2.1.104+)
     - exit code 2 blocks the send (num_turns=0, cost=0)
     - stderr output is visible (captured in hook_response.stderr)
