@@ -1,7 +1,7 @@
 name: 🧪 Beta Feedback
 description: Overall experience feedback — what worked, what surprised you, what felt off
 title: "[BETA] "
-labels: [beta-feedback]
+labels: [triage]
 assignees: []
 body:
   - type: markdown
@@ -14,7 +14,7 @@ body:
 
         - For a reproducible bug, use the **Bug Report** template instead.
         - For a concrete feature proposal, use the **Feature Request** template instead.
-        - For open-ended questions, use [GitHub Discussions](https://github.com/tokenpak/tokenpak/discussions).
+        - For setup and usage questions, use the [Question](https://github.com/tokenpak/tokenpak/issues/new?template=question.md) template instead.
 
   - type: dropdown
     id: how-long

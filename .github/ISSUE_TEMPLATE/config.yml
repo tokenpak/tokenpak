@@ -1,8 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: 💬 GitHub Discussions (Q&A, Ideas, Show & Tell)
-    url: https://github.com/tokenpak/tokenpak/discussions
-    about: Got a question or idea? Start a Discussion instead of an Issue.
   - name: 📖 Documentation
     url: https://docs.tokenpak.ai
     about: Quickstart, installation, CLI reference, troubleshooting — check the docs before filing a bug.

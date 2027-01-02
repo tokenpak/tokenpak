@@ -1319,5 +1319,5 @@ ss -ltnp | grep 8766
 
 ### 5. Community
 
-- **GitHub Discussions:** https://github.com/tokenpak/tokenpak/discussions
+- **Questions:** [Open a question](https://github.com/tokenpak/tokenpak/issues/new?template=question.md)
 - **Documentation:** See [Documentation Index](index.md) for the full documentation reference

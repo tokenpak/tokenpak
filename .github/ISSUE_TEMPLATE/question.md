@@ -33,7 +33,3 @@ If you're seeing an error, paste it here (including traceback if helpful). Remov
 - **Python version:** (run `python --version`)
 - **OS:** (e.g., macOS 14, Ubuntu 22.04, Windows 11)
 - **LLM client:** (e.g., Claude Code, OpenAI SDK, LangChain, etc.)
-
----
-
-💡 **Tip:** Questions might get faster answers in [GitHub Discussions](https://github.com/tokenpak/tokenpak/discussions/new?category=q-a) — try there first!

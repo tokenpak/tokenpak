@@ -210,7 +210,7 @@ See [examples/README.md](examples/README.md) for setup details and more examples
 
 - **Docs:** [docs/quickstart.md](docs/quickstart.md) · [Session Reroute](docs/reroute.md) · [TokenPakGuard](docs/tokenpak-guard.md) · [API reference](docs/api-tpk-v1.md)
 - **Issues:** [github.com/tokenpak/tokenpak/issues](https://github.com/tokenpak/tokenpak/issues)
-- **Discussions:** [github.com/tokenpak/tokenpak/discussions](https://github.com/tokenpak/tokenpak/discussions)
+- **Questions:** [Open a question](https://github.com/tokenpak/tokenpak/issues/new?template=question.md) · [Support policy](https://github.com/tokenpak/tokenpak/blob/main/SUPPORT.md)
 - **Email:** hello@tokenpak.ai
 
 ---

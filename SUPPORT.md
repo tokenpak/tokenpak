@@ -5,8 +5,8 @@ There is no guaranteed response or resolution time for this repository.
 
 ## Where To Ask
 
-- Bugs, installation failures, confusing docs, and feature requests: open a
-  GitHub issue in this repository.
+- Questions, bugs, installation failures, confusing docs, and feature requests:
+  open a GitHub issue in this repository.
 - Security vulnerabilities: do not open a public issue. Follow
   [SECURITY.md](./SECURITY.md) instead.
 

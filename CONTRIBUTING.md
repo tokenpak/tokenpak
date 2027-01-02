@@ -6,9 +6,9 @@ Thank you for your interest in contributing! TokenPak is a small, focused projec
 
 ## Ways to Contribute
 
-- 🐛 **Report a bug** — [Open a bug report](https://github.com/tokenpak/tokenpak/issues/new?template=bug_report.md)
-- 💡 **Request a feature** — [Open a feature request](https://github.com/tokenpak/tokenpak/issues/new?template=feature_request.md)
-- 💬 **Ask a question** — Use [GitHub Discussions](https://github.com/tokenpak/tokenpak/discussions), not issues
+- 🐛 **Report a bug** — [Open a bug report](https://github.com/tokenpak/tokenpak/issues/new?template=bug_report.yml)
+- 💡 **Request a feature** — [Open a feature request](https://github.com/tokenpak/tokenpak/issues/new?template=feature_request.yml)
+- 💬 **Ask a question** — [Open a question](https://github.com/tokenpak/tokenpak/issues/new?template=question.md)
 - 📝 **Improve docs** — PRs for typos, outdated examples, and clarifications always welcome
 - 🔧 **Submit code** — See PR workflow below
 - 🔒 **Report a security vulnerability** — see below; **never** in a public issue, discussion, or PR
@@ -346,7 +346,7 @@ We aim to:
 
 ## Getting Help
 
-- Open a [GitHub Discussion](https://github.com/tokenpak/tokenpak/discussions)
+- [Open a question](https://github.com/tokenpak/tokenpak/issues/new?template=question.md)
 - Tag @tokenpak for blocking issues
 - Read the docs under `/docs`
 
