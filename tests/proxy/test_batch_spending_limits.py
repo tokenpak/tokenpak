@@ -575,6 +575,21 @@ def test_a_sent_batch_counts_for_the_whole_window(proxy, monkeypatch, cap, resta
         assert _send(proxy, LARGE, headers=headers)[0] == 200
 
 
+def test_a_batch_without_a_session_counts_for_its_agent(proxy, monkeypatch):
+    _forget(monkeypatch)
+    monkeypatch.setenv("TOKENPAK_GUARD_BLOCK_COST_USD", "0")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_CAPS_ENABLED", "1")
+    monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD", "0.9")
+    headers = {**_CLAUDE, "X-TokenPak-Agent": "a", "X-TokenPak-Session": ""}
+    assert _send(proxy, LARGE, headers=headers)[0] == 200
+    assert proxy.monitor.flush()
+    with closing(sqlite3.connect(proxy.monitor.db_path)) as connection:
+        assert connection.execute("SELECT session_id FROM requests").fetchall() == [("",)]
+    _forget(monkeypatch)  # Only the row knows it now.
+    assert _send(proxy, LARGE, headers=headers)[0] == 402
+    assert len(proxy.received) == 1
+
+
 def test_a_refused_batch_holds_nothing_when_the_client_reads_the_answer(proxy, monkeypatch):
     _forget(monkeypatch)
     monkeypatch.setenv("TOKENPAK_GUARD_ROLLING_CAPS_ENABLED", "1")

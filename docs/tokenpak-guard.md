@@ -205,6 +205,48 @@ through `DEFAULT_BLOCK_RATIO` for custom integrations. The proxy uses the
 context percentages above for known windows and the configured fixed token
 bands when the window is unavailable.
 
+### Rolling caps
+
+Rolling caps add up the spending of the last hour, for each agent and for all agents together.
+These are the built-in values:
+
+```yaml
+tokenpak_guard:
+ rolling_caps:
+  per_agent:
+   max_cost_usd: 20.0 # 0 switches a cap off
+   max_tokens_total: 5000000 # input and output, without cache reads
+  per_fleet: # all agents together
+   max_cost_usd: 60.0
+   max_tokens_total: 15000000
+```
+
+The caps for each agent need the header `X-TokenPak-Agent` with the name of the agent on its
+requests. A request counts for the agent that it names, with or without a session ID, and also
+after a restart of the proxy.
+
+A request without this header counts for all agents together. It also counts for the agent that
+used the same session last, within the last hour. If another agent takes over the session, these
+requests move to that agent, and the requests that name an agent stay with theirs. A restart of the
+proxy ends this until an agent sends a request in that session again. Only a `per_fleet` cap that you write into your settings yourself
+refuses a request without the header. With durable reservations (`reservations_enabled`, off by
+default), the built-in `per_fleet` caps refuse it too.
+
+While a request with the header runs, its estimate counts for up to 600 seconds. Then its recorded
+usage counts. For a moment while the usage is written, both can count. The same is true for a
+request without the header if you wrote a `per_fleet` cap. Without such a cap, only its recorded
+usage counts. With durable reservations, the estimate counts for `reservation_ttl_seconds` instead.
+
+No reply releases a request that a rolling cap refuses. To let each agent spend 40 dollars:
+
+```bash
+tokenpak config set tokenpak_guard.rolling_caps.per_agent.max_cost_usd 40
+tokenpak restart
+```
+
+The variables `TOKENPAK_GUARD_ROLLING_PER_AGENT_COST_USD` and
+`TOKENPAK_GUARD_ROLLING_PER_AGENT_TOKENS` count before the file.
+
 ---
 
 ## What you'll see when the guard fires
