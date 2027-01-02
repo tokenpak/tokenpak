@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""tests/test_fta06_rollup.py — FTA-06: rollup_daily table + fleet status CLI.
+"""tests/test_fleet_rollup.py — rollup_daily table + fleet status CLI.
 
 Tests:
   1. rollup SQL: produces correct SUMs against a fixture requests table.

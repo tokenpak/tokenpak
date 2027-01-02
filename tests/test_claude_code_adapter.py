@@ -1,4 +1,4 @@
-"""Unit tests for the Claude Code registry adapter (CCA-01)."""
+"""Unit tests for the Claude Code registry adapter."""
 
 import pytest
 

@@ -76,7 +76,7 @@ def test_match_exact():
 
 
 def test_match_file_changed_glob():
-    assert match_event("file:changed:*.py", "file:changed:/home/user/foo.py")
+    assert match_event("file:changed:*.py", "file:changed:/srv/app/foo.py")
     assert match_event("file:changed:*.py", "file:changed:bar.py")
     assert not match_event("file:changed:*.py", "file:changed:bar.js")
 
@@ -135,13 +135,13 @@ def test_no_match_git_push_vs_commit():
 
 
 def test_match_agent_finished_wildcard():
-    assert match_event("agent:finished", "agent:finished:cali")
+    assert match_event("agent:finished", "agent:finished:carol")
     assert match_event("agent:finished", "agent:finished")
 
 
 def test_match_agent_finished_specific():
-    assert match_event("agent:finished:cali", "agent:finished:cali")
-    assert not match_event("agent:finished:cali", "agent:finished:trix")
+    assert match_event("agent:finished:carol", "agent:finished:carol")
+    assert not match_event("agent:finished:carol", "agent:finished:dave")
 
 
 def test_match_agent_failed_wildcard():
@@ -149,10 +149,10 @@ def test_match_agent_failed_wildcard():
 
 
 def test_match_agent_failed_specific():
-    assert match_event("agent:failed:trix", "agent:failed:trix")
-    assert not match_event("agent:failed:trix", "agent:failed:cali")
+    assert match_event("agent:failed:dave", "agent:failed:dave")
+    assert not match_event("agent:failed:dave", "agent:failed:carol")
 
 
 def test_no_cross_match_finished_failed():
-    assert not match_event("agent:finished", "agent:failed:cali")
-    assert not match_event("agent:failed", "agent:finished:cali")
+    assert not match_event("agent:finished", "agent:failed:carol")
+    assert not match_event("agent:failed", "agent:finished:carol")

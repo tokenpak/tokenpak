@@ -33,7 +33,7 @@ def _make_event(**kw) -> TelemetryEvent:
         event_type="request",
         provider="anthropic",
         model="claude-3-sonnet",
-        agent_id="cali",
+        agent_id="carol",
         ts=time.time(),
     )
     defaults.update(kw)

@@ -224,9 +224,9 @@ class TestPackEdgeCases:
 
     def test_pack_metadata_included(self):
         """Metadata key=value pairs appear in the output."""
-        result = pack([], budget=500, metadata={"agent": "cali", "version": "1"})
+        result = pack([], budget=500, metadata={"agent": "carol", "version": "1"})
         assert "META:" in result
-        assert "agent=cali" in result
+        assert "agent=carol" in result
         assert "version=1" in result
 
     def test_pack_block_with_preset_slice_id(self):

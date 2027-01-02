@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for VDS-01 — ``vault.yaml`` v1 schema + ``tokenpak index`` reindex flags.
+"""Tests for the ``vault.yaml`` v1 schema + ``tokenpak index`` reindex flags.
 
 Covers:
 * round-trip load/save of ``~/.tokenpak/vault.yaml``

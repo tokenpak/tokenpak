@@ -4,7 +4,7 @@
 Starts pre_send.py as a process: pipes JSON to stdin, checks the exit code and
 the output. No Claude Code required.
 
-Input format (6-field, from COMP-02 probe results):
+Input format (6-field, from a probe of Claude Code):
     session_id, transcript_path, cwd, permission_mode, hook_event_name, prompt
 """
 
@@ -19,7 +19,7 @@ from pathlib import Path
 
 _REPO_ROOT = str(Path(__file__).parent.parent.parent)
 
-# Canonical 6-field hook input used by Claude Code (from COMP-02 probe results)
+# Canonical 6-field hook input used by Claude Code (from a probe of Claude Code)
 _SIX_FIELD_INPUT = {
     "session_id": "test-session-id",
     "transcript_path": "",
@@ -295,7 +295,7 @@ def test_python_hook_writes_journal_entry(tmp_path):
 
 
 def test_python_hook_six_field_input(tmp_path):
-    """Python hook accepts the canonical 6-field input format from COMP-02."""
+    """Python hook accepts the canonical 6-field input format."""
     result = _run_hook(
         dict(_SIX_FIELD_INPUT),
         tmp_path=tmp_path,

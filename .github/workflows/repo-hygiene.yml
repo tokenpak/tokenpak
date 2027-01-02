@@ -24,13 +24,20 @@ jobs:
           fetch-depth: 0
 
       - name: Check for internal filenames
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
+          set -euo pipefail
           echo "Scanning tracked files for internal document patterns..."
           # Check for files with internal naming patterns (exact filename patterns, not word matches)
-          BLOCKED=$(git ls-files | grep -iE '(^|/)AUDIT[^/]*\.md$|(^|/)SECURITY_AUDIT[^/]*\.md$|(^|/)COVERAGE_GAPS[^/]*\.md$|(^|/)LAUNCH_CHECKLIST[^/]*\.md$' || true)
+          # One name on each line, also when a name has a line break itself.
+          # Only the status 1 of grep means that it found nothing.
+          NAMES=$(git ls-files -z | tr '\n\0' '?\n')
+          BLOCKED=$(grep -aiE '(^|/)AUDIT[^/]*\.md$|(^|/)SECURITY_AUDIT[^/]*\.md$|(^|/)COVERAGE_GAPS[^/]*\.md$|(^|/)LAUNCH_CHECKLIST[^/]*\.md$' <<< "$NAMES" || [ $? -eq 1 ])
           if [ -n "$BLOCKED" ]; then
             echo "::error::Internal files detected in repo:"
-            echo "$BLOCKED"
+            while IFS= read -r name; do printf '%s:1:\n' "$name"; done <<< "$BLOCKED" \
+              | python3 scripts/release_gate/private_terms.py --show "Internal file name." || true
             echo ""
             echo "These files belong in the private vault, not the public repo."
             echo "Remove them with: git rm <file>"
@@ -39,44 +46,57 @@ jobs:
           echo "✅ No internal filenames found"
 
       - name: Check for hardcoded internal IPs
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
+          set -euo pipefail
           echo "Scanning for hardcoded internal IP addresses..."
-          LEAKS=$(grep -rn '192\.168\.168\.\|100\.83\.165\.\|100\.116\.72\.' \
+          # Addresses in 192.168.0.0/16 and 100.64.0.0/10, except the neutral
+          # examples 192.168.0.x, 192.168.1.x, 100.64.x.x, 100.100.x.x and
+          # 100.127.x.x. Other private ranges (10.x, 172.16.x) are not covered.
+          # --null ends each name with a zero byte, so a name can have a line break.
+          # Only the status 1 of grep means that it found nothing.
+          if ! { grep -arnE --null '192\.168\.([2-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])\.|100\.(6[5-9]|[7-9][0-9]|10[1-9]|11[0-9]|12[0-6])\.[0-9]{1,3}\.' \
             --include='*.md' --include='*.py' --include='*.yaml' --include='*.yml' \
             --include='*.json' --include='*.toml' --include='*.cfg' --include='*.ini' \
             --include='*.txt' --include='*.rst' --include='*.sh' \
-            . || true)
-          if [ -n "$LEAKS" ]; then
-            echo "::error::Hardcoded internal IPs detected:"
-            echo "$LEAKS"
-            echo ""
-            echo "Replace with generic placeholders like <your-ip> or 192.168.x.x"
+            . || [ $? -eq 1 ]; } \
+              | python3 scripts/release_gate/private_terms.py --show "Internal address."; then
+            echo "::error::Hardcoded internal IPs detected, or the check could not run."
+            echo "Replace with generic placeholders like <your-ip> or 192.168.1.x"
             exit 1
           fi
           echo "✅ No hardcoded internal IPs found"
 
       - name: Check for internal hostnames
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
+          set -euo pipefail
           echo "Scanning for internal hostnames..."
+          # The names come from the private term list, never from this file: see
+          # scripts/release_gate/private_terms.py. A pull request from a fork
+          # has no secrets, so its log says that the names were not checked.
           # Use git ls-files to scan only tracked files (avoids false positives from
-          # build/ artifacts, .github/ workflow source patterns, and other untracked dirs)
-          HOSTS=$(git ls-files \
-            --exclude-standard \
-            | grep -E '\.(md|py|yaml|yml|json|toml|cfg|ini|txt|rst|sh)$' \
-            | grep -v '^\.github/' \
-            | xargs grep -n 'suewu\|trixbot\|calibot' 2>/dev/null \
-            | grep -v '\.gitignore' || true)
-          if [ -n "$HOSTS" ]; then
-            echo "::error::Internal hostnames detected:"
-            echo "$HOSTS"
-            echo ""
+          # build/ artifacts and other untracked dirs)
+          if ! git ls-files -z -- '*.md' '*.py' '*.yaml' '*.yml' '*.json' '*.toml' \
+              '*.cfg' '*.ini' '*.txt' '*.rst' '*.sh' \
+              | xargs -0 python3 scripts/release_gate/private_terms.py --only host --; then
+            echo "::error::Internal hostnames detected, or the private term list cannot be read."
             echo "Replace with generic names like agent-1, agent-2, or <hostname>"
             exit 1
           fi
-          echo "✅ No internal hostnames found"
+          if python3 scripts/release_gate/private_terms.py --only host --status; then
+            echo "✅ No internal hostnames found"
+          else
+            echo "⚠️ Internal hostnames were NOT checked"
+          fi
 
       - name: Check for apex-host schema $id URLs
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
+          set -euo pipefail
           echo "Scanning tracked source for apex-host \$id URLs..."
           # The architecture standard mandates the canonical
           # `$id` URL form
@@ -87,12 +107,10 @@ jobs:
           # (when present) are excluded — they document history or live
           # rules, not the active artifact surface.
           #
-          # `git grep` exits 0 on match (which is the FAILURE condition
-          # for this gate) and 1 on no match (which is success), so the
-          # shell flips the sense.
-          if git grep -nE 'https?://tokenpak\.ai/(schema|schemas)' -- \
-               ':!CHANGELOG*' ':!**/proposals/**' ':!standards/**'; then
-            echo "::error::Apex-host \$id URL drift detected — use the docs-hosted schema URL form."
+          if ! { git grep -znE 'https?://tokenpak\.ai/(schema|schemas)' -- \
+              ':!CHANGELOG*' ':!**/proposals/**' ':!standards/**' || [ $? -eq 1 ]; } \
+              | python3 scripts/release_gate/private_terms.py --show "Apex-host schema URL."; then
+            echo "::error::Apex-host \$id URL drift detected — use the docs-hosted schema URL form — or the check could not run."
             echo "Replace with: https://docs.tokenpak.ai/schemas/<group>/<name>-v<MAJOR>.json"
             exit 1
           fi

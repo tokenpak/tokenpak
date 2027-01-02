@@ -212,7 +212,7 @@ MODELS = [
     "gemini-2-flash",
     "gemini-pro",
 ]
-AGENTS = ["sue", "cali", "trix", "alice", None]
+AGENTS = ["bob", "carol", "dave", "alice", None]
 NOW = time.time()
 THREE_MONTHS_AGO = NOW - (90 * 24 * 3600)
 
@@ -373,11 +373,11 @@ class TestFilterDSL:
     def test_parse_multiple(self):
         from tokenpak.telemetry.server import parse_filter
 
-        result = parse_filter("provider:anthropic,model:opus,agent:sue")
+        result = parse_filter("provider:anthropic,model:opus,agent:bob")
         assert result["provider"] == "anthropic"
         assert result["model"] == "opus"
         # agent mapped to agent_id
-        assert result.get("agent_id") == "sue" or result.get("agent") == "sue"
+        assert result.get("agent_id") == "bob" or result.get("agent") == "bob"
 
     def test_parse_status(self):
         from tokenpak.telemetry.server import parse_filter
@@ -388,9 +388,9 @@ class TestFilterDSL:
     def test_parse_agent_alias(self):
         from tokenpak.telemetry.server import parse_filter
 
-        result = parse_filter("agent:cali")
+        result = parse_filter("agent:carol")
         # agent should map to agent_id
-        assert result.get("agent_id") == "cali" or result.get("agent") == "cali"
+        assert result.get("agent_id") == "carol" or result.get("agent") == "carol"
 
 
 # ---------------------------------------------------------------------------
@@ -453,7 +453,7 @@ class TestSummaryEndpoint:
 
     def test_summary_filter_agent(self, client):
         """TC-S07: Summary filtered by agent_id."""
-        resp = client.get("/v1/summary?filter=agent:sue")
+        resp = client.get("/v1/summary?filter=agent:bob")
         assert resp.status_code == 200
         data = resp.json()
         assert data.get("status") == "ok"
@@ -603,12 +603,12 @@ class TestTracesEndpoint:
 
     def test_traces_filter_agent(self, client):
         """TC-TR07: Filter by agent_id returns matching traces."""
-        resp = client.get("/v1/traces?filter=agent:sue&limit=50")
+        resp = client.get("/v1/traces?filter=agent:bob&limit=50")
         assert resp.status_code == 200
         data = resp.json()
         traces = data.get("traces", [])
         for t in traces:
-            assert t.get("agent_id") == "sue", f"Agent mismatch: {t.get('agent_id')}"
+            assert t.get("agent_id") == "bob", f"Agent mismatch: {t.get('agent_id')}"
 
     def test_traces_filter_status(self, client):
         """TC-TR08: Filter by status."""

@@ -23,10 +23,26 @@ import sys
 import tarfile
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCANNER = REPO_ROOT / "scripts" / "release_gate" / "check_release_leaks.py"
 # Built at runtime so this file carries no literal private home path.
-_AGENT_HOME = "/home/{}/".format("sue")
+_HOME = "/home" + "/"
+_AGENT_HOME = _HOME + "zorbot/"
+# A private term list with invented terms. The real one is not in the repository.
+_PRIVATE_TERMS = "name: Zorblax\nagent: Zorbot\nhost: zorbhost\nticket: ZRB\n"
+
+
+@pytest.fixture(autouse=True)
+def private_terms(monkeypatch):
+    monkeypatch.setenv("PRIVATE_TERMS", _PRIVATE_TERMS)
+
+
+@pytest.fixture
+def no_private_terms(monkeypatch, tmp_path_factory):
+    monkeypatch.delenv("PRIVATE_TERMS")
+    monkeypatch.setenv("PRIVATE_TERMS_FILE", str(tmp_path_factory.mktemp("none") / "absent"))
 
 
 def _write(root: Path, relpath: str, content: str) -> None:
@@ -43,9 +59,9 @@ def _run_tree(tree: Path) -> subprocess.CompletedProcess:
     )
 
 
-def _run_dist(dist: Path) -> subprocess.CompletedProcess:
+def _run_dist(dist: Path, *options: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(SCANNER), "--dist", str(dist)],
+        [sys.executable, str(SCANNER), "--dist", str(dist), *options],
         capture_output=True,
         text=True,
     )
@@ -72,16 +88,70 @@ def test_untouched_private_path_leak_fails(tmp_path):
 
 
 def test_agent_name_leak_fails(tmp_path):
-    _write(tmp_path, "tokenpak/core/notes.py", "# last reviewed by Sue\nX = 1\n")
+    _write(tmp_path, "tokenpak/core/notes.py", "# last reviewed by Zorbot\nX = 1\n")
     res = _run_tree(tmp_path)
     assert res.returncode == 1, "agent-name leak must fail the gate"
     assert "tokenpak/core/notes.py" in res.stdout
+    assert "Zorbot" not in res.stdout, "the log must not repeat a private term"
 
 
-def test_internal_task_id_leak_fails(tmp_path):
-    _write(tmp_path, "tokenpak/core/x.py", "# tracked in TSR-1234\nX = 1\n")
+@pytest.mark.parametrize(
+    "line", ["# see ZRB-1234", "# runs on zorbhost2", "# asked Zorblax", f"# in {_AGENT_HOME}x"]
+)
+def test_each_kind_of_private_term_fails(tmp_path, line):
+    _write(tmp_path, "tokenpak/core/x.py", f"{line}\nX = 1\n")
     res = _run_tree(tmp_path)
-    assert res.returncode == 1, "internal task-ID leak must fail the gate"
+    assert res.returncode == 1, f"{line!r} must fail the gate"
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["# tracked in ABC-1234", f"# in {_HOME}someone/x", "# Zorbot: auto-commit", "# TIP9-3"],
+)
+def test_generic_patterns_need_no_private_list(tmp_path, no_private_terms, line):
+    _write(tmp_path, "tokenpak/core/x.py", f"{line}\nX = 1\n")
+    res = _run_tree(tmp_path)
+    assert res.returncode == 1, f"{line!r} must fail the gate"
+
+
+def test_result_without_the_private_list_does_not_look_complete(tmp_path, no_private_terms):
+    _write(tmp_path, "tokenpak/core/x.py", "# last reviewed by Zorbot\nX = 1\n")
+    res = _run_tree(tmp_path)
+    assert res.returncode == 0
+    assert "NOT COMPLETE: the private term list is not available" in res.stdout
+    assert "OK for the generic patterns only" in res.stdout
+
+
+def test_a_release_needs_the_private_list(tmp_path, monkeypatch, tmp_path_factory):
+    """The workflows of a release never run for a fork, so a missing list is a fault."""
+    dist = tmp_path / "dist"
+    _make_sdist(dist, {"README.md": "# TokenPak\n"})
+    complete = _run_dist(dist, "--require-private-list")
+    assert complete.returncode == 0, complete.stdout
+    monkeypatch.setenv("PRIVATE_TERMS_FILE", str(tmp_path_factory.mktemp("none") / "absent"))
+    for empty in ("", " \n"):
+        monkeypatch.setenv("PRIVATE_TERMS", empty)
+        missing = _run_dist(dist, "--require-private-list")
+        assert missing.returncode == 1
+        assert "::error::This check needs the private term list." in missing.stdout
+        assert "OK" not in missing.stdout
+        assert _run_dist(dist).returncode == 0
+    monkeypatch.setenv("PRIVATE_TERMS", "# only a comment\n")
+    assert _run_dist(dist, "--require-private-list").returncode == 1
+
+
+def test_result_with_the_private_list_is_complete(tmp_path):
+    _write(tmp_path, "tokenpak/core/x.py", f"HOME = '{_HOME}user/x'\n")
+    res = _run_tree(tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert "NOT COMPLETE" not in res.stdout
+    assert "OK: scanned 1 shipped file(s)" in res.stdout
+
+
+def test_unreadable_private_list_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRIVATE_TERMS", "Zorblax\n")
+    _write(tmp_path, "tokenpak/core/x.py", "X = 1\n")
+    assert _run_tree(tmp_path).returncode != 0
 
 
 def test_allowlisted_openclaw_path_passes(tmp_path):
@@ -152,7 +222,7 @@ def test_companion_guide_permission_tier_fleet_passes(tmp_path):
 
 def test_top_level_tests_dir_excluded(tmp_path):
     # Mirrors the delta gate: top-level tests/ is a dev surface, not scanned.
-    _write(tmp_path, "tests/test_thing.py", "# authored by Sue, see TSR-01\n")
+    _write(tmp_path, "tests/test_thing.py", "# authored by Zorbot, see ZRB-01\n")
     _write(tmp_path, "tokenpak/proxy/server.py", "OK = True\n")
     res = _run_tree(tmp_path)
     assert res.returncode == 0, f"top-level tests/ must be excluded:\n{res.stdout}"
@@ -429,7 +499,7 @@ def test_internal_vault_path_leak_fails(tmp_path):
     _write(
         tmp_path,
         "tokenpak/proxy/notes.py",
-        "# spec lives at ~/vault/01_PROJECTS/tokenpak/initiatives/x.md\nX = 1\n",
+        "# spec lives at ~/vault/01_NOTES/x.md\nX = 1\n",
     )
     res = _run_tree(tmp_path)
     assert res.returncode == 1, "internal vault-path leak must fail the gate"
@@ -437,9 +507,9 @@ def test_internal_vault_path_leak_fails(tmp_path):
 
 
 def test_internal_vault_path_various_numbered_folders_fail(tmp_path):
-    # Any two-digit numbered top-level vault folder is internal: 00_private,
-    # 06_RUNTIME, 03_AGENT_PACKS, ... — all caught by the single path pattern.
-    for i, ref in enumerate(("~/vault/00_private/y.md", "~/vault/06_RUNTIME/scripts/z.sh")):
+    # Any two-digit numbered top-level vault folder is internal — all caught by
+    # the single path pattern.
+    for i, ref in enumerate(("~/vault/00_private/y.md", "~/vault/99_OTHER/scripts/z.sh")):
         _write(tmp_path, f"tokenpak/core/v{i}.py", f"# see {ref}\n")
     res = _run_tree(tmp_path)
     assert res.returncode == 1, "all numbered vault folders must fail the gate"
@@ -450,7 +520,7 @@ def test_vault_path_no_false_positive_on_user_surfaces(tmp_path):
     # Legitimate surfaces must NOT trip it:
     #   * ~/vault/.tokenpak  -> a dotfile dir, not a numbered folder
     #   * bare ~/vault       -> a generic path with no numbered folder
-    #   * bare 01_PROJECTS / 03_AGENT_PACKS (no ~/vault/ prefix) -> keeps the
+    #   * bare 01_NOTES / 03_AGENT_PACKS (no ~/vault/ prefix) -> keeps the
     #     lesson_ingest vault-schema feature clean WITHOUT needing an allowlist.
     _write(
         tmp_path,
@@ -458,7 +528,7 @@ def test_vault_path_no_false_positive_on_user_surfaces(tmp_path):
         "# data dir: ~/vault/.tokenpak\n"
         "VAULT = '~/vault'\n"
         "PACKS = '03_AGENT_PACKS'  # vault-schema folder name (feature)\n"
-        "SUB = '01_PROJECTS'\n",
+        "SUB = '01_NOTES'\n",
     )
     res = _run_tree(tmp_path)
     assert res.returncode == 0, f"narrow vault pattern must not false-positive:\n{res.stdout}"
@@ -472,18 +542,19 @@ def test_private_term_register_hit_fails_without_echoing_line(tmp_path, monkeypa
     sys.modules["_leak_scanner_under_test"] = mod
     spec.loader.exec_module(mod)
     reg = mod._load_private_terms()
-    monkeypatch.setitem(reg.PRIVATE_TERMS, "name", frozenset({reg.term_hash("zorblax")}))
-    _write(tmp_path, "tokenpak/core/n.py", "# written by Zorblax\nX = 1\n")
+    # Not a word of the private list above, so only the register can find it.
+    monkeypatch.setitem(reg.PRIVATE_TERMS, "name", frozenset({reg.term_hash("quuxley")}))
+    _write(tmp_path, "tokenpak/core/n.py", "# written by Quuxley\nX = 1\n")
     files = mod.collect_tree(str(tmp_path))
     findings = mod.scan_files(files)
-    assert findings and findings[0].pattern.startswith("private-name")
-    assert "Zorblax" not in findings[0].text
+    assert [f.pattern for f in findings] == ["private-name"]
+    assert "Quuxley" not in str(findings)
 
 
 def test_text_whose_probe_ends_inside_a_multibyte_character_is_still_scanned(tmp_path):
     # The binary probe reads the first 4096 bytes. A multibyte character cut at that
     # boundary is valid text, so the file must be scanned, not skipped as binary.
-    text = "#" * 4095 + "\u2500" + "\n# last reviewed by Sue\n"
+    text = "#" * 4095 + "\u2500" + "\n# last reviewed by Zorbot\n"
     assert len(text.encode("utf-8")[:4096]) == 4096
     assert text.encode("utf-8")[:4096].endswith(b"\xe2")  # first byte of the 3-byte character
     _write(tmp_path, "tokenpak/core/notes.py", text)
@@ -494,9 +565,9 @@ def test_text_whose_probe_ends_inside_a_multibyte_character_is_still_scanned(tmp
 
 def test_binary_and_non_utf8_files_are_still_skipped(tmp_path):
     (tmp_path / "tokenpak").mkdir()
-    (tmp_path / "tokenpak" / "blob.dat").write_bytes(b"\x00\x01 last reviewed by Sue \xff")
-    (tmp_path / "tokenpak" / "latin1.txt").write_bytes(b"caf\xe9 last reviewed by Sue\n")
+    (tmp_path / "tokenpak" / "blob.dat").write_bytes(b"\x00\x01 last reviewed by Zorbot \xff")
+    (tmp_path / "tokenpak" / "latin1.txt").write_bytes(b"caf\xe9 last reviewed by Zorbot\n")
     # A short file that ends in an incomplete sequence is not valid UTF-8 either.
-    (tmp_path / "tokenpak" / "short.txt").write_bytes(b"last reviewed by Sue \xe2")
+    (tmp_path / "tokenpak" / "short.txt").write_bytes(b"last reviewed by Zorbot \xe2")
     res = _run_tree(tmp_path)
     assert res.returncode == 0, f"binary and non-UTF-8 files are not scanned:\n{res.stdout}"

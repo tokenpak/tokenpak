@@ -1,7 +1,7 @@
 """
 CacheTelemetry — Per-provider cache hit/miss tracking for TokenPak.
 
-CACHE-P4-002: Lightweight telemetry layer built on top of CacheSpec.
+Lightweight telemetry layer built on top of CacheSpec.
 
 Tracks:
 - Cache hit/miss per provider (inferred from provider response signals)

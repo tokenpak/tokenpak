@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.ci._steps import refusing_step
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/integration.yml"
 MATRIX_VERSION = "${{ matrix.python-version }}"
@@ -56,7 +58,7 @@ def test_matrix_contract_runs_without_repository_pytest_configuration():
         {
             "name": "Replay the fixed corpus and run the parser properties",
             "env": {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-            "run": 'git worktree add --detach "$RUNNER_TEMP/pr-base" HEAD^1\n'
+            "run": 'git worktree add --quiet --detach "$RUNNER_TEMP/pr-base" HEAD^1\n'
             'python -I -B "$RUNNER_TEMP/pr-base/scripts/ci/lossless_replay.py" "$RUNNER_TEMP/pr-base" .\n'
             'python -m pip install -r "$RUNNER_TEMP/pr-base/tests/ci/requirements-properties.txt"\n'
             "python -c 'import hypothesis'\n"
@@ -73,7 +75,13 @@ def test_matrix_contract_runs_without_repository_pytest_configuration():
         },
         {
             "name": "Enforce formatting, lint and import boundaries",
-            "run": "python scripts/ci_ruff.py\nlint-imports\n",
+            "env": {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"},
+            "run": "set -eo pipefail\n"
+            "{\n"
+            "  unset PRIVATE_TERMS  # Only the mask needs it.\n"
+            "  python scripts/ci_ruff.py\n"
+            "  lint-imports\n"
+            "} 2>&1 | python3 -S scripts/release_gate/private_terms.py --mask\n",
         },
         {
             "name": "Require strict typing on changes and no new diagnostics",
@@ -116,8 +124,9 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
         },
     }
 
-    assert len(job["steps"]) == 6, f"{suite} is missing its failed coverage artifact step"
-    checkout, setup, install, tests, kept, artifact = job["steps"]
+    assert len(job["steps"]) == 7, f"{suite} is missing its failed coverage artifact step"
+    checkout, refuse, setup, install, tests, kept, artifact = job["steps"]
+    assert refuse == refusing_step(f"coverage-{suite}.xml")
     for action, step in (
         ("actions/checkout", checkout),
         ("actions/setup-python", setup),
@@ -176,7 +185,7 @@ def test_failed_matrix_suite_preserves_coverage(suite, label, directory):
 def test_matrix_pytest_exit_status_and_xml(tmp_path, suite, _label, directory, should_fail):
     pytest.importorskip("pytest_cov")
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    step = workflow["jobs"][suite]["steps"][3]
+    step = workflow["jobs"][suite]["steps"][4]
     command = shlex.split(step["run"].replace("\\\n", ""))
 
     # Keep the project's pytest and coverage configuration, including conftest

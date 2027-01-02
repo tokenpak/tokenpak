@@ -7,6 +7,7 @@ import argparse
 import fnmatch
 import json
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -59,24 +60,10 @@ FORBIDDEN_INTERNAL_FILENAMES = (
 )
 
 APEX_SCHEMA_PATTERN = re.compile(r"https?://tokenpak\.ai/(?:schema|schemas)")
-# The public delta scanner rejects these private identity tokens in every newly
-# changed source file, including a checker that needs to reject them in branch
-# names. Build the runtime register from harmless fragments so the checker does
-# not trip the control it is reinforcing.
-_INTERNAL_IDENTITY_TOKENS = (
-    "s" + "ue",
-    "su" + "ki",
-    "ca" + "li",
-    "tr" + "ix",
-    "a" + "ya",
-    "d" + "ee",
-    "rei" + "po",
-)
-INTERNAL_IDENTITY_PATTERN = re.compile(
-    r"(?:^|[^a-z0-9])(?:"
-    + "|".join(re.escape(token) for token in _INTERNAL_IDENTITY_TOKENS)
-    + r")(?:[^a-z0-9]|$)",
-    re.IGNORECASE,
+# The private term list: the names and hosts that a branch name must not carry. They
+# are not in this file, see scripts/release_gate/private_terms.py.
+_TERMS = runpy.run_path(
+    str(Path(__file__).resolve().parents[1] / "release_gate" / "private_terms.py")
 )
 
 
@@ -165,8 +152,8 @@ def check_hygiene(root: Path, tracked: list[str]) -> list[str]:
     return errors
 
 
-def check_branch_name(branch: str) -> list[str]:
-    """Reject private-path and canonical internal-identity branch names."""
+def check_branch_name(branch: str, private=None) -> list[str]:
+    """Reject branch names with a private path or a name, agent or host of the private list."""
 
     value = branch.strip()
     if not value:
@@ -174,7 +161,7 @@ def check_branch_name(branch: str) -> list[str]:
     errors: list[str] = []
     if value.startswith(("/", "~")) or "\\" in value:
         errors.append("branch name resembles a private filesystem path")
-    if INTERNAL_IDENTITY_PATTERN.search(value):
+    if private and _TERMS["branch_has_private_term"](value, private):
         errors.append("branch name contains an internal identity")
     return errors
 
@@ -193,33 +180,49 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     root = Path(args.root).resolve()
+    warnings: list[str] = []
+    private = _TERMS["PrivateList"]()
     try:
+        private = _TERMS["load_private_list"]()
         changed = changed_files(root, args.base, args.head)
         tracked = tracked_files(root)
         errors = check_layout(root, tracked)
         errors.extend(check_hygiene(root, tracked))
-        errors.extend(check_branch_name(args.branch))
+        if not private.count:
+            warnings.append(_TERMS["NOT_AVAILABLE"])
+        elif not private.branch:
+            warnings.append(f"branch name: {_TERMS['NO_TERM']}")
+        errors.extend(check_branch_name(args.branch, private))
     except Exception as exc:
         changed = []
         errors = [
             f"trust baseline could not evaluate repository state: {type(exc).__name__}: {exc}"
         ]
 
-    (root / args.changed_files_output).write_text(
-        "".join(f"{path}\n" for path in changed), encoding="utf-8"
+    # A zero byte after each name, because a name can have a line break.
+    (root / args.changed_files_output).write_bytes(
+        "".join(f"{path}\0" for path in changed).encode("utf-8", "surrogateescape")
     )
+
+    def shown(texts: list[str]) -> list[str]:
+        return [_TERMS["one_line"](text, private) for text in texts]
+
+    errors = shown(errors)
     report = {
         "schema": "tokenpak-trust-baseline/v1",
         "ok": not errors,
         "base": args.base,
         "head": args.head,
-        "changed_files": changed,
+        "changed_files": shown(changed),
         "errors": errors,
+        "warnings": warnings,
     }
     (root / args.output_json).write_text(
         json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     print(json.dumps(report, indent=2, sort_keys=True))
+    for warning in warnings:
+        print(f"::warning::{warning}", file=sys.stderr)
     if errors:
         for error in errors:
             print(f"::error::{error}", file=sys.stderr)

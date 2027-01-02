@@ -56,9 +56,12 @@ from __future__ import annotations
 
 import os
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parents[2]
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -71,12 +74,11 @@ _SCANNED_EXTENSIONS: frozenset[str] = frozenset(
     {".md", ".py", ".yml", ".yaml", ".json", ".toml", ".sh", ".js", ".ts", ".tsx"}
 )
 
-# Paths that are skipped entirely from the scan. The Std 08 section
-# *defining* the forbidden vocabulary obviously contains the very strings
-# the lint is looking for; the lint itself + its tests are also exempt
-# so they can reference their own input without self-triggering.
+# Paths that are skipped entirely from the scan: the lint itself + its
+# tests are exempt so they can reference their own input without
+# self-triggering. The naming standard that defines the vocabulary is not
+# in this repository, so it needs no exemption.
 _SKIP_PATH_SUBSTRINGS: tuple[str, ...] = (
-    "01_PROJECTS/tokenpak/standards/08-naming-glossary.md",
     ".github/scripts/check-forbidden-impl-vocab.py",
     ".github/workflows/forbidden-impl-vocab-check.yml",
     "tests/lint/test_forbidden_impl_vocab.py",
@@ -133,8 +135,7 @@ def _changed_files(base_ref: str) -> list[Path]:
     """List files added or modified between ``base_ref`` and the working tree."""
     try:
         out = subprocess.check_output(
-            ["git", "diff", "--name-only", "--diff-filter=AM", f"{base_ref}...HEAD"],
-            text=True,
+            ["git", "diff", "-z", "--name-only", "--diff-filter=AM", f"{base_ref}...HEAD"],
         )
     except subprocess.CalledProcessError as exc:
         print(
@@ -142,7 +143,7 @@ def _changed_files(base_ref: str) -> list[Path]:
             file=sys.stderr,
         )
         return []
-    return [Path(line) for line in out.splitlines() if line.strip()]
+    return [Path(name) for name in out.decode("utf-8", "surrogateescape").split("\0") if name]
 
 
 def _should_scan(path: Path) -> bool:
@@ -157,17 +158,17 @@ def _should_scan(path: Path) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _scan_file(path: Path) -> list[tuple[int, str, str]]:
-    """Return a list of ``(line_number, line_text, matched_term)`` for hits."""
+def _scan_file(path: Path) -> list[tuple[int, str]]:
+    """Return a list of ``(line_number, matched_term)`` for hits."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
-    hits: list[tuple[int, str, str]] = []
+    hits: list[tuple[int, str]] = []
     for n, line in enumerate(text.splitlines(), start=1):
         m = _FORBIDDEN_PATTERN.search(line)
         if m:
-            hits.append((n, line.rstrip(), m.group(0)))
+            hits.append((n, m.group(0)))
     return hits
 
 
@@ -185,28 +186,26 @@ def main() -> int:
         )
         return 0
 
-    total_hits = 0
+    findings: list[tuple[str, int, str]] = []
     for path in targets:
         if not path.exists():
             # Renamed/removed in a later commit; nothing to scan.
             continue
-        for ln, line, term in _scan_file(path):
-            # GitHub Actions annotation format — the workflow surfaces
-            # these in the PR UI even when the job is marked advisory.
-            print(
-                f"::error file={path.as_posix()},line={ln}::"
-                f"Forbidden Implementation Vocabulary: {term!r} "
-                f"(see Std 08 → Forbidden Implementation Vocabulary). "
-                f"Line: {line.strip()[:200]}"
-            )
-            total_hits += 1
+        for ln, term in _scan_file(path):
+            category = f"Forbidden Implementation Vocabulary: {term!r} (see the naming standard)."
+            findings.append((path.as_posix(), ln, category))
 
+    total_hits = len(findings)
     if total_hits == 0:
         print(
             f"check-forbidden-impl-vocab: scanned {len(targets)} file(s); no hits."
         )
         return 0
 
+    # GitHub Actions annotation format — the workflow surfaces these in the
+    # PR UI even when the job is marked advisory.
+    terms = runpy.run_path(str(_ROOT / "scripts" / "release_gate" / "private_terms.py"))
+    terms["show_findings"](findings, terms["load_private_list"]())
     print(
         f"\ncheck-forbidden-impl-vocab: {total_hits} hit(s) across {len(targets)} "
         f"scanned file(s). Advisory by default; the workflow flag "

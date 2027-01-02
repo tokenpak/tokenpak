@@ -68,7 +68,7 @@ class RouteContext:
     ``destination_host`` is the host the request is bound for (the
     upstream provider, e.g. ``api.openai.com``). ``caller_identity`` is
     a free-form string the caller declares about itself (e.g.
-    ``openclaw:trix:main``) — the router matches it against glob
+    ``openclaw:worker:main``) — the router matches it against glob
     patterns in routes.toml.
     """
 

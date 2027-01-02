@@ -22,6 +22,8 @@ jobs:
           fetch-depth: 0
 
       - name: Full tracked-tree public-safety scan
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         continue-on-error: true
         run: |
           python scripts/release_gate/public_safety_scan.py \

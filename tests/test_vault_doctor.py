@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for VDS-03 — ``tokenpak doctor`` stale vault-index check.
+"""Tests for the ``tokenpak doctor`` stale vault-index check.
 
 Covers Component 3 of `2026-04-28-tokenpak-vault-directory-scheduling`:
 
@@ -39,7 +39,7 @@ DAY = 24 * HOUR
 
 
 def _iso(dt: datetime) -> str:
-    """Render a UTC datetime in the same Z-suffixed form VDS-01 writes."""
+    """Render a UTC datetime in the same Z-suffixed form the index command writes."""
     return dt.replace(microsecond=0).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
@@ -261,7 +261,7 @@ def test_unsupported_schema_version_returns_error(tmp_path):
 
 
 def test_missing_config_file_returns_empty_findings(tmp_path):
-    """Absent vault.yaml → no findings, no error (consistent with VDS-01)."""
+    """Absent vault.yaml → no findings, no error (consistent with the config loader)."""
     findings, err = doctor_check.load_and_check(tmp_path / "absent.yaml")
     assert findings == []
     assert err is None
@@ -477,7 +477,7 @@ def test_doctor_vault_index_mtime_error_reports_failure(tmp_path, monkeypatch, c
     assert "invalid JSON" in check["message"]
 
 
-def test_run_doctor_json_includes_vds03_warning_for_stale_path(tmp_path, monkeypatch, capsys):
+def test_run_doctor_json_includes_vault_path_warning_for_stale_path(tmp_path, monkeypatch, capsys):
     """run_doctor() picks up the stale finding and emits it in --json output."""
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -513,11 +513,11 @@ def test_run_doctor_json_includes_vds03_warning_for_stale_path(tmp_path, monkeyp
     json_text = captured[last_brace + 1 :] if last_brace != -1 else captured
     payload = json.loads(json_text)
 
-    # At least one VDS-03 path-status check + one summary is recorded.
-    vds03_checks = [c for c in payload["checks"] if c["check"].startswith("vault_path")]
-    assert vds03_checks, "VDS-03 checks should be in doctor output"
-    assert any(c["status"] == "warn" for c in vds03_checks), (
-        f"expected at least one warn for stale path, got {vds03_checks}"
+    # At least one path-status check + one summary is recorded.
+    path_checks = [c for c in payload["checks"] if c["check"].startswith("vault_path")]
+    assert path_checks, "vault path checks should be in doctor output"
+    assert any(c["status"] == "warn" for c in path_checks), (
+        f"expected at least one warn for stale path, got {path_checks}"
     )
     # Exit code is 1 (warnings) or 2 (errors); never 0 because we forced a stale.
     assert rc in (1, 2)
@@ -563,9 +563,9 @@ def test_run_doctor_corrupt_yaml_warns_but_does_not_fail_other_checks(
     last_brace = captured.rfind("\n{")
     payload = json.loads(captured[last_brace + 1 :] if last_brace != -1 else captured)
 
-    # The VDS-03 entry should be a warn, not a fail.
-    vds03 = [c for c in payload["checks"] if c["check"] == "vault_paths_staleness"]
-    assert len(vds03) == 1
-    assert vds03[0]["status"] == "warn"
+    # The staleness entry should be a warn, not a fail.
+    staleness = [c for c in payload["checks"] if c["check"] == "vault_paths_staleness"]
+    assert len(staleness) == 1
+    assert staleness[0]["status"] == "warn"
     # rc is 1 (warn) or 2 (errors) — corrupt config alone is a warn.
     assert rc in (1, 2)

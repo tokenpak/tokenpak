@@ -1,4 +1,4 @@
-"""Tests for PROXY-ERR-01: canonical upstream error response normalization.
+"""Tests for the canonical upstream error response normalization.
 
 Covers:
   - normalize_upstream_error() for each provider's native 4xx/5xx format

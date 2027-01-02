@@ -45,7 +45,8 @@ def main(today: date) -> int:
             updated = date.fromisoformat(json.load(catalog)["_meta"]["updated"])
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(
-            f"Cannot read _meta.updated as an ISO date in {CATALOG_PATH.as_posix()}: {error}",
+            "Cannot read _meta.updated as an ISO date in "
+            f"{CATALOG_PATH.as_posix()}: {type(error).__name__}",
             file=sys.stderr,
         )
         return 1

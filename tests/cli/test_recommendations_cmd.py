@@ -110,7 +110,7 @@ def _seed_zero_cache_db(db_path: Path, n: int = 8) -> None:
                 ts=base + i,
                 provider="openai",
                 model="gpt-5.5",
-                agent_id="agent-trix",
+                agent_id="agent-dave",
                 status="ok",
             ),
             Usage(
@@ -168,7 +168,7 @@ def test_cmd_window_flag_changes_horizon(tmp_path, capsys):
                 ts=old_ts + i,
                 provider="openai",
                 model="gpt-5.5",
-                agent_id="agent-trix",
+                agent_id="agent-dave",
                 status="ok",
             ),
             Usage(

@@ -19,7 +19,7 @@ title: Example Session
 ---
 
 # Session Metadata
-owner: trix
+owner: dave
 
 # Decisions Made
 - Move retrieval ranking to capsule-aware scoring

@@ -27,7 +27,7 @@ JsonObject: TypeAlias = dict[str, JsonValue]
 
 
 # ---------------------------------------------------------------------------
-# CACHE-P3-001: Anthropic top-level auto cache mode
+# Anthropic top-level auto cache mode
 # ---------------------------------------------------------------------------
 
 
@@ -175,7 +175,7 @@ def _parse_gemini_cached_tokens(response_data: Mapping[str, object]) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Bedrock Cache Checkpoint Support (CACHE-P3-003)
+# Bedrock Cache Checkpoint Support
 # ---------------------------------------------------------------------------
 
 
@@ -267,7 +267,7 @@ def _inject_bedrock_checkpoints(provider: Provider, body: bytes) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# OpenAI / Azure / Codex / xAI prompt_cache_key Passthrough (CACHE-P2-001)
+# OpenAI / Azure / Codex / xAI prompt_cache_key Passthrough
 # ---------------------------------------------------------------------------
 
 

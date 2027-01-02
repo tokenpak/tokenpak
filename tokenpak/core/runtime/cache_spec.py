@@ -1,7 +1,7 @@
 """
 CacheSpec — Normalized cache configuration schema for TokenPak.
 
-CACHE-P4-001: Phase 4 of provider-agnostic prompt cache support.
+Provider-agnostic prompt cache support.
 
 Defines a unified abstraction layer that maps provider-agnostic configuration
 to provider-specific cache behavior:
@@ -101,7 +101,7 @@ class CacheSpec:
 # ---------------------------------------------------------------------------
 
 PROVIDER_CACHE_MODES: dict[Provider, list[CacheMode]] = {
-    # Anthropic: explicit (legacy default) and auto prefix mode (added CACHE-P3-001)
+    # Anthropic: explicit (legacy default) and auto prefix mode
     Provider.ANTHROPIC: [CacheMode.BLOCK_EXPLICIT, CacheMode.PREFIX_AUTO],
     # OpenAI-family: automatic prefix caching via prompt_cache_key
     Provider.OPENAI: [CacheMode.PREFIX_AUTO],

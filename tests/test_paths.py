@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for tokenpak._paths — home resolution and the under() contract.
 
-Covers P-PATHS-01a (resolver + fail-loud subdir enum) and P-PATHS-01b
-(``dispatch`` subdir extension).
+Covers the resolver, the fail-loud subdir enum and the ``dispatch`` subdir.
 """
 
 from __future__ import annotations
