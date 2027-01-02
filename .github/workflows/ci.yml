@@ -63,7 +63,12 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Check CLI docs are current
-        run: bash scripts/check-cli-docs.sh
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS bash scripts/check-cli-docs.sh 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
 
   docs-audit:
     name: Doc Audit (soft warning)
@@ -74,7 +79,12 @@ jobs:
 
       - name: Run doc audit script
         continue-on-error: true
-        run: bash scripts/audit-docs.sh
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS bash scripts/audit-docs.sh 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
 
   lint:
     name: Lint (Ruff)
@@ -94,7 +104,12 @@ jobs:
 
       - name: Lint and format with pinned Ruff
         # The script installs the version that the dev extra in pyproject.toml pins.
-        run: python scripts/ci_ruff.py
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS python scripts/ci_ruff.py 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
 
   ruff-wrapper:
     # Contributors run the wrapper before each push, on Linux and on Windows.
@@ -118,13 +133,25 @@ jobs:
           python-version: "3.11"
 
       - name: Run the wrapper with a temporary environment
-        run: python scripts/ci_ruff.py --runner venv
+        shell: bash
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS python scripts/ci_ruff.py --runner venv 2>&1 \
+            | python -S scripts/release_gate/private_terms.py --mask
 
       - name: Install uv
         run: python -m pip install "uv==0.9.30"
 
       - name: Run the wrapper with uvx
-        run: python scripts/ci_ruff.py --runner uvx
+        shell: bash
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS python scripts/ci_ruff.py --runner uvx 2>&1 \
+            | python -S scripts/release_gate/private_terms.py --mask
 
   lint-imports:
     name: Import-Linter Architecture Gate
@@ -153,7 +180,12 @@ jobs:
         # baseline (see tests/lint/test_import_contracts.py) — a new,
         # undeclared import edge fails this step; it is not permitted to slip
         # in by silently growing the ignore list.
-        run: lint-imports
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS lint-imports 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
 
   slim-install-smoke:
     name: Slim Install Smoke

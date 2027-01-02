@@ -31,6 +31,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Refuse a change that contains an output file of this job
+        id: no_outputs
+        run: |
+          for name in test-results; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              echo "::error::The change contains $name. Remove it, because this job writes it."
+              exit 1
+            fi
+          done
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -67,7 +77,7 @@ jobs:
           exit $EXIT_CODE
 
       - name: Upload test results
-        if: always()
+        if: always() && steps.no_outputs.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: determinism-run-${{ matrix.run }}

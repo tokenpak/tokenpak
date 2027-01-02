@@ -157,7 +157,8 @@ Relative savings on RAG pipelines (measure your own with `tokenpak savings`):
 ## Support
 
 - Issues: https://github.com/tokenpak/tokenpak/issues
-- Discussions: https://github.com/tokenpak/tokenpak/discussions
+- Questions: https://github.com/tokenpak/tokenpak/issues/new?template=question.md
+- Support policy: https://github.com/tokenpak/tokenpak/blob/main/SUPPORT.md
 
 ## License
 

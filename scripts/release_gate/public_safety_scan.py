@@ -12,12 +12,14 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import runpy
 import subprocess
 import tarfile
 import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -40,7 +42,6 @@ class Finding:
     line: int
     category: str
     label: str
-    text: str
 
 
 # A home folder of a person, with anything or nothing after the name. The name of
@@ -377,6 +378,11 @@ def _git_root(root: str) -> str | None:
     return os.path.abspath(raw.strip())
 
 
+def _private_terms() -> dict[str, Any]:
+    """The functions of private_terms.py. This scanner also runs without its package."""
+    return runpy.run_path(str(Path(__file__).resolve().with_name("private_terms.py")))
+
+
 def looks_binary(abspath: str, rel: str) -> bool:
     """True for a file that is not scanned. Unless its type says so, the log names it."""
     ext = os.path.splitext(abspath)[1].lower()
@@ -390,7 +396,7 @@ def looks_binary(abspath: str, rel: str) -> bool:
     except (UnicodeDecodeError, OSError):
         readable = False
     if not readable:
-        print(f"::warning file={rel}::Not scanned: this file cannot be read as text.")
+        _private_terms()["report_not_scanned"](rel)
     return not readable
 
 
@@ -422,7 +428,7 @@ def collect_git_tracked(root: str) -> list[ScanFile]:
     except (OSError, subprocess.CalledProcessError):
         return collect_tree(str(root_path))
     out: list[ScanFile] = []
-    for rel in raw.decode("utf-8", errors="ignore").split("\0"):
+    for rel in raw.decode("utf-8", "surrogateescape").split("\0"):
         if not rel:
             continue
         abspath = root_path / rel
@@ -436,7 +442,7 @@ def collect_paths(root: str, paths: list[str]) -> list[ScanFile]:
     root_path = Path(root).resolve()
     out: list[ScanFile] = []
     for raw in paths:
-        rel = raw.strip().replace(os.sep, "/")
+        rel = raw.replace(os.sep, "/")
         if not rel or is_excluded(rel):
             continue
         if Path(rel).suffix and Path(rel).suffix not in TEXT_SUFFIXES:
@@ -506,7 +512,6 @@ def _forms(spec: PatternSpec, line: str) -> tuple[str, ...]:
 def scan_text(path: str, text: str, patterns=None, profile: str = "release") -> list[Finding]:
     compiled = patterns if patterns is not None else compiled_patterns(profile)
     findings: list[Finding] = []
-    orig_lines = text.split("\n")
     for spec, rx in compiled:
         masked = mask_content(spec, path, text)
         for idx, line in enumerate(masked.split("\n")):
@@ -517,7 +522,6 @@ def scan_text(path: str, text: str, patterns=None, profile: str = "release") -> 
                         line=idx + 1,
                         category=spec.category,
                         label=spec.label,
-                        text=orig_lines[idx] if idx < len(orig_lines) else "",
                     )
                 )
     return findings
@@ -531,14 +535,16 @@ def scan_files(files: list[ScanFile], patterns=None, profile: str = "release") -
             with open(sf.abspath, encoding="utf-8") as fh:
                 content = fh.read()
         except (UnicodeDecodeError, OSError):
-            print(f"::warning file={sf.relpath}::Not scanned: this file cannot be read as text.")
+            _private_terms()["report_not_scanned"](sf.relpath)
             continue
         findings.extend(scan_text(sf.relpath, content, compiled))
     return findings
 
 
 def read_paths_file(path: str) -> list[str]:
-    return Path(path).read_text(encoding="utf-8").splitlines()
+    """The names of ``git diff -z``, or one name on each line."""
+    text = Path(path).read_bytes().decode("utf-8", "surrogateescape")
+    return text.split("\0") if "\0" in text else text.splitlines()
 
 
 def report_findings(findings: list[Finding], source_desc: str, annotation: str) -> None:
@@ -551,13 +557,12 @@ def report_findings(findings: list[Finding], source_desc: str, annotation: str) 
         seen.add(key)
         unique.append(finding)
 
-    for finding in unique:
-        if annotation != "none":
-            print(
-                f"::{annotation} file={finding.path},line={finding.line}::"
-                f"public-safety[{finding.category}] matched {finding.label}."
-            )
-        print(f"  {finding.path}:{finding.line}: {finding.label}")
+    terms = _private_terms()
+    terms["show_findings"](
+        [(f.path, f.line, f"public-safety[{f.category}] matched {f.label}.") for f in unique],
+        terms["load_private_list"](),
+        annotation,
+    )
     print()
     print(f"FAIL: {len(unique)} public-safety finding(s) in {source_desc}.")
 

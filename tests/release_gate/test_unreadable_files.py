@@ -59,6 +59,30 @@ def test_a_file_that_changes_before_the_scan_is_named(tmp_path, capsys, scanner)
     assert "::warning file=notes.md::Not scanned" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("collector", COLLECTORS)
+def test_the_name_of_an_unreadable_file_hides_a_private_term(
+    tmp_path, monkeypatch, capsys, collector
+) -> None:
+    monkeypatch.setenv("PRIVATE_TERMS", "host: notes\n")
+    _, output = _collect(collector, tmp_path, monkeypatch, capsys, "notes.md", b"\xff")
+    assert "::warning file=tokenpak/*****.md::Not scanned" in output
+    assert "notes" not in output
+
+
+@pytest.mark.parametrize("scanner", [leaks, safety])
+def test_the_name_of_a_changed_file_hides_a_private_term(
+    tmp_path, monkeypatch, capsys, scanner
+) -> None:
+    monkeypatch.setenv("PRIVATE_TERMS", "host: notes\n")
+    (tmp_path / "notes.md").write_text("text\n")
+    files = scanner.collect_tree(str(tmp_path))
+    (tmp_path / "notes.md").write_bytes(b"\xff")
+    scanner.scan_files(files)
+    output = capsys.readouterr().out
+    assert "::warning file=*****.md::Not scanned" in output
+    assert "notes" not in output
+
+
 def test_a_file_that_goes_away_before_the_scan_is_not_silent(tmp_path, capsys) -> None:
     (tmp_path / "notes.md").write_text("text\n")
     files = safety.collect_tree(str(tmp_path))

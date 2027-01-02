@@ -8,6 +8,8 @@ body:
     attributes:
       value: |
         Thanks for helping make TokenPak better! Please describe your idea clearly.
+
+        **This issue is public.** Remove API keys, email addresses, user and computer names, and text from your prompts or files before you paste an example.
   - type: textarea
     id: problem
     attributes:

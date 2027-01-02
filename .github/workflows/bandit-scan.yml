@@ -61,6 +61,8 @@ jobs:
         run: test -f bandit-baseline.json
 
       - name: Bandit scan vs baseline (new High/Medium fails)
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
           set -euo pipefail
           roots=(
@@ -71,7 +73,8 @@ jobs:
             tokenpak/compression
             tokenpak/cache
           )
-          bandit -r "${roots[@]}" \
+          env -u PRIVATE_TERMS bandit -r "${roots[@]}" \
             -b bandit-baseline.json \
-            --severity-level medium
+            --severity-level medium 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
           echo "Bandit: no new High/Medium findings vs baseline."

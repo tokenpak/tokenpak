@@ -89,7 +89,7 @@ TokenPak earns trust by being honest about non-fit. It is **not** the right choi
 Please include:
 
 1. `tokenpak --version`
-2. Platform (`uname -a` on Linux/macOS)
-3. The command and its full output
-4. `tokenpak home path` (shows which home is active)
+2. Platform (`uname -srm` on Linux/macOS)
+3. The command and its full output, without keys, names and private text
+4. `tokenpak home path` (shows which home is active), without your user name
 5. `tokenpak doctor --conformance --json` (if conformance-related)

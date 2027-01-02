@@ -298,6 +298,7 @@ def _typed_chars(body: Any) -> int:
 def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> bool:
     from tokenpak.proxy._handoff_transfer import preview_held_transfer, transfer_command
     from tokenpak.proxy.reroute import _check_time, _OutOfTime, request_messages
+    from tokenpak.proxy.tokenpak_guard._gemini import handoff_view
     from tokenpak.proxy.tokenpak_guard.orchestrator import _unnamed_reply
 
     # Only the question of a hold has one of these. A pause of Session Reroute, or a reply that
@@ -328,7 +329,7 @@ def _add_choices(error: dict[str, Any], hold_id: str, cfg: RerouteConfig) -> boo
     if cfg.handoff.effective == "confirm" and small and not skipped:
 
         def recommend() -> tuple[RerouteDecision, TransferPreview, int] | None:
-            body = json.loads(held.raw_request_blob)
+            body = handoff_view(json.loads(held.raw_request_blob))
             if _typed_chars(body) > _MAX_TYPED_CHARS:
                 raise _OutOfTime
             decision = _forecast(held, body, cfg)

@@ -203,6 +203,6 @@ Apache-2.0
 
 ## Support
 
-For issues, questions, or contributions:
-- GitHub: https://github.com/tokenpak/autogen-tokenpak
-- Docs: https://tokenpak.dev/integrations/autogen
+- Issues: https://github.com/tokenpak/tokenpak/issues
+- Questions: https://github.com/tokenpak/tokenpak/issues/new?template=question.md
+- Support policy: https://github.com/tokenpak/tokenpak/blob/main/SUPPORT.md

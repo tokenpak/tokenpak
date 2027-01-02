@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from tests.ci._bash import workflow_bash
+from tests.ci._steps import refusing_step
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/integration.yml"
 REPORT = "coverage-combined.xml"
@@ -20,7 +21,8 @@ def test_coverage_gate_preserves_the_report_on_failure() -> None:
     gate = workflow["jobs"]["coverage-gate"]
     required = workflow["jobs"]["integration-required"]
     (results,) = required["steps"]
-    checkout, setup, install, coverage, patch, kept, artifact = gate["steps"]
+    checkout, refuse, setup, install, coverage, patch, kept, artifact = gate["steps"]
+    assert refuse == refusing_step(REPORT)
     assert artifact == {
         "name": "Preserve failed combined coverage report",
         "if": (
