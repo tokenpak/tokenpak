@@ -312,3 +312,10 @@ def test_cli_cannot_report_success_for_failure_or_subset(monkeypatch, capsys):
     with pytest.raises(SystemExit) as error:
         gate.main()
     assert error.value.code != 0
+
+
+def test_cli_prints_half_of_a_surrogate_pair_as_an_escape(monkeypatch, capsys):
+    monkeypatch.setattr(gate, "run_matrix", lambda _manifest: {"name": "\u00e9\ud800"})
+    monkeypatch.setattr("sys.argv", [str(_SCRIPT)])
+    assert gate.main() == 0
+    assert '"\u00e9\\ud800"' in capsys.readouterr().out

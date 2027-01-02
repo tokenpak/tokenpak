@@ -377,7 +377,8 @@ def test_check7_pythonpath_drift_incident(tmp_home, monkeypatch):
     )
 
     # Proc environ has a different home instead of the canonical path
-    drifted_pp = "/home/olduser/.local/lib/python3.12/site-packages:/home/olduser/vault/01_PROJECTS/tokenpak/tokenpak"
+    old_home = "/home" + "/olduser"
+    drifted_pp = f"{old_home}/.local/lib/python3.12/site-packages:{old_home}/src/tokenpak"
 
     with (
         mock.patch("tokenpak.cli.commands.doctor_claude_code._get_proxy_pid", return_value=pid),

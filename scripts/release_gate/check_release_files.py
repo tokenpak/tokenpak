@@ -8,7 +8,8 @@ in them is at an expected place, has no refused name and is readable text
 without an e-mail address of a person and without a key. gitleaks looks for the
 keys, with the rules of .gitleaks.toml.
 
-The output has the file, the line and the kind of a finding, never the text.
+The output has the file, the line and the kind of a finding, never the text. A
+private term in the name of a file is shown as asterisks.
 Exit 1: something was found. Exit 2: a check could not run.
 """
 
@@ -16,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import runpy
 import stat
 import subprocess
 import tarfile
@@ -165,7 +168,9 @@ def find_keys(texts: list, program: list[str]) -> list[tuple[str, str, int, str]
         command = [*program, "detect", "--no-git", "--source", str(source), *options]
         command += ["--config", str(ROOT / ".gitleaks.toml"), "--report-path", str(report)]
         try:
-            subprocess.run(command, check=True, capture_output=True)
+            # A program of others does not get the private term list.
+            env = {key: value for key, value in os.environ.items() if key != "PRIVATE_TERMS"}
+            subprocess.run(command, check=True, capture_output=True, env=env)
             found = json.loads(report.read_text(encoding="utf-8"))
             if not isinstance(found, list):
                 raise TypeError
@@ -181,15 +186,23 @@ def main(argv: list[str] | None = None, program: tuple[str, ...] = ("gitleaks",)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dist", type=Path, help="folder with the wheel and the source archive")
     args = parser.parse_args(argv)
+    terms = runpy.run_path(str(ROOT / "scripts" / "release_gate" / "private_terms.py"))
+    try:
+        private = terms["load_private_list"]()
+    except (OSError, ValueError) as error:
+        print(f"::error::The release files were not checked. {error}")
+        return 2
     try:
         entries = read_archives(args.dist)
         findings, texts = check_entries(entries)
         findings += find_keys(texts, list(program))
     except (CannotCheckError, OSError) as error:
         text = str(error) if isinstance(error, CannotCheckError) else type(error).__name__
+        text = terms["one_line"](text, private)
         print(f"::error::The release files were not checked. {text}")
         return 2
     for kind, name, line, what in sorted(set(findings)):
+        name, what = (terms["mask_private_terms"](text, private) for text in (name, what))
         place = re.sub(r"[^ -~]", "?", name) + (f":{line}" if line else "")
         print(f"::error::{kind}: {place}: {what}")
     if findings:

@@ -130,7 +130,11 @@ def _check_release_files(source: str) -> None:
     check, upload = gate["steps"][-2:]
     assert check == {
         "name": "Check the archives against their guides and the last public wheel",
-        "run": "bash scripts/release/check_dist_docs.sh artifact-docs-manifest.json",
+        "env": {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"},
+        "run": "set -eo pipefail\n"
+        "env -u PRIVATE_TERMS bash scripts/release/check_dist_docs.sh"
+        " artifact-docs-manifest.json 2>&1 \\\n"
+        "  | python3 -S scripts/release_gate/private_terms.py --mask\n",
     }
     assert upload["with"] == {
         "name": "artifact-docs-manifest",
@@ -187,7 +191,7 @@ def test_the_release_gets_the_documentation_manifest():
         ("    needs: release\n", "    needs: release-manifest\n"),
         ("    needs: [build, docs-gate]\n", "    needs: [build]\n"),
         ("    environment: pypi\n", ""),
-        ("docs.sh artifact-docs-manifest.json\n", "docs.sh artifact-docs-manifest.json || true\n"),
+        ("docs-manifest.json 2>&1 \\\n", "docs-manifest.json 2>&1 || true \\\n"),
         ("      contents: write  #", "      packages: write\n      contents: write  #"),
         (
             "    needs: [publish, release]\n",

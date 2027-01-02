@@ -9,6 +9,8 @@ fixtures below do not flag the test file itself.
 
 import builtins
 import importlib.util
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -21,6 +23,50 @@ rc = importlib.util.module_from_spec(_spec)
 # via sys.modules (the standard importlib-by-path requirement).
 sys.modules[_spec.name] = rc
 _spec.loader.exec_module(rc)
+
+
+def test_only_the_checks_before_the_cli_have_the_private_list(monkeypatch, tmp_path):
+    """The CLI loads installed packages. Without the list, the leak check is not complete."""
+    monkeypatch.setenv("PRIVATE_TERMS", "name: Zorblax")
+    have_list = {}
+
+    def gate(name):
+        def run(*_args, **_options):
+            have_list[name] = "PRIVATE_TERMS" in os.environ
+            return rc.GateResult(name, True)
+
+        return run
+
+    for name in rc.GATE_NAMES:
+        monkeypatch.setattr(rc, f"gate_{name.replace('-', '_')}", gate(name))
+    assert rc.main(["--root", str(tmp_path)]) == 0
+    assert have_list == {
+        "maturity": True,
+        "license": True,
+        "leak": True,
+        "help-verbs": False,
+        "tokenpak-literal": False,
+    }
+
+
+def test_the_cli_check_finds_the_packages_without_site(tmp_path):
+    # As the workflows start it, so that no installed package runs before.
+    (tmp_path / "sitecustomize.py").write_text(
+        "import os; print('packages, list:', 'PRIVATE_TERMS' in os.environ)", encoding="utf-8"
+    )
+    # Not with PYTHONPATH, because the guard of tests/conftest.py can have the first place there.
+    start = (
+        f"import runpy, sys; sys.path.insert(0, {str(tmp_path)!r});"
+        f" sys.argv = [{str(_MOD)!r}, '--root', {str(tmp_path)!r}, '--gate', 'help-verbs'];"
+        " runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    ran = subprocess.run(
+        [sys.executable, "-S", "-c", start],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PRIVATE_TERMS": "name: Zorblax"},
+    )
+    assert ran.stdout.startswith("packages, list: False"), ran.stdout + ran.stderr
 
 
 # --- maturity ----------------------------------------------------------------
@@ -87,15 +133,35 @@ def test_leak_gate_allows_public_fleet_and_openclaw_forms(tmp_path):
     assert result.ok, result.messages
 
 
-def test_leak_gate_flags_ticket_and_path(tmp_path):
+def test_leak_gate_flags_ticket_and_path(tmp_path, monkeypatch):
     docs = tmp_path / "docs"
     docs.mkdir()
     (docs / "x.md").write_text(
-        "Tracked in TSR-7; logs under /home/{}/run.\n".format("sue"), encoding="utf-8"
+        "Tracked in ABC-7; logs under {}/zorbot/run.\n".format("/home"), encoding="utf-8"
     )
+    monkeypatch.setenv("PRIVATE_TERMS", "name: Zorblax\n")
     result = rc.gate_leak(tmp_path, changed=["docs/x.md"])
     assert not result.ok
     assert len(result.messages) == 2
+    assert all(message.startswith("docs/x.md:1: ") for message in result.messages)
+    assert "zorbot" not in str(result.messages)
+
+
+def test_leak_gate_uses_the_private_list_and_says_when_it_is_missing(tmp_path, monkeypatch):
+    (tmp_path / "x.md").write_text("Reviewed by Zorblax.\n", encoding="utf-8")
+    monkeypatch.setenv("PRIVATE_TERMS", "name: Zorblax\n")
+    result = rc.gate_leak(tmp_path, changed=["x.md"])
+    assert not result.ok
+    assert result.messages == ["x.md:1: private-name"]
+
+    monkeypatch.setenv("PRIVATE_TERMS", "")
+    monkeypatch.setenv("PRIVATE_TERMS_FILE", str(tmp_path / "absent"))
+    result = rc.gate_leak(tmp_path, changed=["x.md"])
+    assert result.ok
+    assert result.messages[-1].startswith("NOT COMPLETE")
+
+    monkeypatch.setenv("PRIVATE_TERMS", "no kind")
+    assert not rc.gate_leak(tmp_path, changed=["x.md"]).ok
 
 
 def test_leak_gate_fails_when_base_is_unavailable(tmp_path):
@@ -105,7 +171,7 @@ def test_leak_gate_fails_when_base_is_unavailable(tmp_path):
 
 
 def test_leak_gate_scans_extensionless_public_files(tmp_path):
-    (tmp_path / "Makefile").write_text("Tracked in TSR-7.\n", encoding="utf-8")
+    (tmp_path / "Makefile").write_text("Tracked in ABC-7.\n", encoding="utf-8")
     result = rc.gate_leak(tmp_path, changed=["Makefile"])
     assert not result.ok
 
@@ -116,7 +182,7 @@ def test_leak_gate_skips_pattern_register_scripts(tmp_path):
     # path must still be scanned.
     reg = tmp_path / "scripts" / "release_gate"
     reg.mkdir(parents=True)
-    body = "PATTERN = 'Tracked in TSR-7'\n"
+    body = "PATTERN = 'Tracked in ABC-7'\n"
     (reg / "public_safety_scan.py").write_text(body, encoding="utf-8")
     (reg / "check_release_leaks.py").write_text(body, encoding="utf-8")
     result = rc.gate_leak(
@@ -131,6 +197,23 @@ def test_leak_gate_skips_pattern_register_scripts(tmp_path):
     (reg / "other_module.py").write_text(body, encoding="utf-8")
     result = rc.gate_leak(tmp_path, changed=["scripts/release_gate/other_module.py"])
     assert not result.ok
+
+
+def test_leak_gate_reads_a_changed_file_with_an_odd_name(tmp_path):
+    """Git puts a name with other letters or a line break in quotes by default."""
+    names = ["--hash=x.md", "caf\u00e9.md", " a b.md"] + ["a\nb.md"] * (os.name != "nt")
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t"]
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run([*git, "commit", "-qm", "base", "--allow-empty"], check=True)
+    base = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    for name in names:
+        (tmp_path / name).write_text("Tracked in ABC-7.\n", encoding="utf-8")
+    subprocess.run([*git, "add", "-A"], check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-qm", "change"], check=True)
+    result = rc.gate_leak(tmp_path, base=base)
+    assert not result.ok
+    found = {message.split(":1: ")[0] for message in result.messages if ":1: " in message}
+    assert found == set(names), result.messages
 
 
 def test_leak_gate_fails_when_changed_file_is_unavailable(tmp_path):
@@ -158,7 +241,7 @@ def test_leak_gate_fails_when_changed_file_cannot_be_read(tmp_path, monkeypatch)
 def test_leak_gate_excludes_only_the_canonical_scanner_self_register(tmp_path):
     scanner = tmp_path / "scripts" / "release_gate" / "check_release_leaks.py"
     scanner.parent.mkdir(parents=True)
-    scanner.write_text('PATTERNS = [r"TSR-[0-9]"]\n', encoding="utf-8")
+    scanner.write_text('PATTERNS = [r"Tracked in ABC-[0-9]"]\n', encoding="utf-8")
     result = rc.gate_leak(
         tmp_path,
         changed=["scripts/release_gate/check_release_leaks.py"],
@@ -166,7 +249,7 @@ def test_leak_gate_excludes_only_the_canonical_scanner_self_register(tmp_path):
     assert result.ok, result.messages
 
     sibling = scanner.with_name("another_gate.py")
-    sibling.write_text("Tracked in TSR-7.\n", encoding="utf-8")
+    sibling.write_text("Tracked in ABC-7.\n", encoding="utf-8")
     result = rc.gate_leak(tmp_path, changed=["scripts/release_gate/another_gate.py"])
     assert not result.ok
 

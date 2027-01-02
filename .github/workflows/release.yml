@@ -143,6 +143,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Refuse a change that contains an output file of this job
+        id: no_outputs
+        run: |
+          for name in release-readiness tests/chaos/output; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              echo "::error::The change contains $name. Remove it, because this job writes it."
+              exit 1
+            fi
+          done
+
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -171,7 +181,7 @@ jobs:
           echo "safe_ref=$safe_ref" >> "$GITHUB_OUTPUT"
 
       - name: Upload chaos release-readiness artifact
-        if: always()
+        if: always() && steps.no_outputs.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-readiness-${{ steps.artifact_ref.outputs.safe_ref }}-test-chaos
@@ -214,13 +224,28 @@ jobs:
           # advertised optional extra, so install it explicitly here.
           pip install python-multipart
       - name: api-snapshot-check (Std 30 §7 R7)
-        run: make api-snapshot-check
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS make api-snapshot-check 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
       - name: workflow-steps-check (Std 30 §13.3 R11)
-        run: make workflow-steps-check
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS make workflow-steps-check 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
       - name: telemetry-check (Std 30 §7 R7)
         run: make telemetry-check
       - name: taxonomy-check (Std 30 §5 R5)
-        run: make taxonomy-check
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS make taxonomy-check 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
 
   # ─────────────────────────────────────────────────────────────────────
   # Step 1b: Full-tree public-leak gate (runs before build, gates build/publish)
@@ -261,7 +286,9 @@ jobs:
           python -m build --no-isolation
 
       - name: Scan shipped artifact for public-leak patterns
-        run: python scripts/release_gate/check_release_leaks.py --dist dist/
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: python -S scripts/release_gate/check_release_leaks.py --dist dist/ --require-private-list
 
   # ─────────────────────────────────────────────────────────────────────
   # Step 2: Build distribution artifacts
@@ -305,6 +332,16 @@ jobs:
       sha256sums: ${{ steps.sums.outputs.text }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Refuse a change that contains an output file of this job
+        id: no_outputs
+        run: |
+          for name in dist SHA256SUMS; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              echo "::error::The change contains $name. Remove it, because this job writes it."
+              exit 1
+            fi
+          done
 
       # Tag-source ancestry validation: refuse to build a release from a v-tag
       # that is not reachable from origin/main. The job-level `if` restricts to
@@ -400,17 +437,21 @@ jobs:
         # _internal/ paths. Catches the failure mode that R6/R7 don't
         # (those catch *removal* of public surfaces; this catches
         # *inclusion* of private surfaces in the OSS distribution).
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
           set -euo pipefail
-          if unzip -l dist/*.whl | grep -E '_internal/|tests/_internal/'; then
-            echo "::error::wheel contains _internal/ paths — Std 30 §13.1 violation"
-            exit 1
-          fi
-          if tar -tzf dist/*.tar.gz | grep -E '_internal/|tests/_internal/'; then
-            echo "::error::sdist contains _internal/ paths — Std 30 §13.1 violation"
-            exit 1
-          fi
-          echo "✅  sdist + wheel content purity: no _internal/ paths"
+          {
+            if unzip -l dist/*.whl | grep -E '_internal/|tests/_internal/'; then
+              echo "::error::wheel contains _internal/ paths — Std 30 §13.1 violation"
+              exit 1
+            fi
+            if tar -tzf dist/*.tar.gz | grep -E '_internal/|tests/_internal/'; then
+              echo "::error::sdist contains _internal/ paths — Std 30 §13.1 violation"
+              exit 1
+            fi
+            echo "✅  sdist + wheel content purity: no _internal/ paths"
+          } 2>&1 | python3 -S scripts/release_gate/private_terms.py --mask
 
       - name: Verify byte-reproducibility across a different umask
         # A same-machine, same-user rebuild proof cannot catch an
@@ -479,11 +520,13 @@ jobs:
         # are uploaded, and stop before the upload. They refuse a file at an
         # unexpected place or with a refused name (_internal/, logins, databases),
         # e-mail addresses, keys, internal names and private paths.
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
           set -euo pipefail
-          python scripts/release_gate/check_release_files.py dist/
-          python scripts/release_gate/check_release_leaks.py --dist dist/
-          python scripts/release_gate/public_safety_scan.py --dist dist/ --profile release
+          python -S scripts/release_gate/check_release_files.py dist/
+          python -S scripts/release_gate/check_release_leaks.py --dist dist/ --require-private-list
+          python -S scripts/release_gate/public_safety_scan.py --dist dist/ --profile release
 
       - name: Generate checksums (outside dist/)
         id: sums
@@ -519,6 +562,15 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Refuse a change that contains an output file of this job
+        id: no_outputs
+        run: |
+          for name in artifact-docs-manifest.json; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              echo "::error::The change contains $name. Remove it, because this job writes it."
+              exit 1
+            fi
+          done
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -543,10 +595,15 @@ jobs:
             exit 1
           fi
       - name: Check the archives against their guides and the last public wheel
-        run: bash scripts/release/check_dist_docs.sh artifact-docs-manifest.json
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS bash scripts/release/check_dist_docs.sh artifact-docs-manifest.json 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
       - name: Upload documentation manifest
         # Also after a failed check: the manifest has the reasons.
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.no_outputs.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: artifact-docs-manifest
@@ -651,7 +708,7 @@ jobs:
           cat RELEASE_NOTES.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           name: TokenPak v${{ steps.version.outputs.VERSION }}
           body_path: RELEASE_NOTES.md

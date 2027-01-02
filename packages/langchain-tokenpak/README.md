@@ -263,8 +263,8 @@ Compressibility varies by content type:
 ## Support
 
 - Issues: https://github.com/tokenpak/tokenpak/issues
-- Discussions: https://github.com/tokenpak/tokenpak/discussions
-- Email: support@tokenpak.dev
+- Questions: https://github.com/tokenpak/tokenpak/issues/new?template=question.md
+- Support policy: https://github.com/tokenpak/tokenpak/blob/main/SUPPORT.md
 
 ## License
 

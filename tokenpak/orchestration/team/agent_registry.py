@@ -47,8 +47,8 @@ class AgentRegistry:
     Usage::
 
         registry = AgentRegistry("~/.tokenpak/team/agents.json")
-        registry.register("cali", capabilities=["compression", "tools"])
-        registry.heartbeat("cali")
+        registry.register("carol", capabilities=["compression", "tools"])
+        registry.heartbeat("carol")
         agents = registry.list_agents()
         registry.start_health_checker()
     """

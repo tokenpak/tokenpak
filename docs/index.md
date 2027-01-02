@@ -218,4 +218,4 @@ See [ARCHITECTURE.md](architecture.md) for benchmarks.
 - **GitHub:** [github.com/tokenpak/tokenpak](https://github.com/tokenpak/tokenpak)
 - **PyPI:** [pypi.org/project/tokenpak](https://pypi.org/project/tokenpak/)
 - **Issues:** [GitHub Issues](https://github.com/tokenpak/tokenpak/issues)
-- **Discussions:** [GitHub Discussions](https://github.com/tokenpak/tokenpak/discussions)
+- **Questions:** [Open a question](https://github.com/tokenpak/tokenpak/issues/new?template=question.md)

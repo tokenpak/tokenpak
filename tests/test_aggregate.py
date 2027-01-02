@@ -98,7 +98,7 @@ def test_aggregate_records_totals():
             "saved_cost": 0.0005,
         },
     ]
-    rows, totals = aggregate_records(records, machine="cali")
+    rows, totals = aggregate_records(records, machine="laptop")
     assert totals["requests"] == 3
     assert totals["tokens"] == 465
     assert pytest.approx(totals["cost"], rel=1e-6) == 0.041
@@ -122,7 +122,7 @@ def test_aggregate_records_handles_missing_fields():
             "saved_cost": "0.1",
         },
     ]
-    rows, totals = aggregate_records(records, machine="cali")
+    rows, totals = aggregate_records(records, machine="laptop")
     assert totals["requests"] == 2
     assert totals["tokens"] == 3
     assert totals["cost"] == 0.2
@@ -140,7 +140,7 @@ def test_render_table_output():
             "saved_cost": 0.002,
         },
     ]
-    rows, totals = aggregate_records(records, machine="cali")
+    rows, totals = aggregate_records(records, machine="laptop")
     table = render_table(rows, totals)
     assert "Agent" in table
     assert "TOTAL" in table

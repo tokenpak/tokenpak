@@ -279,9 +279,6 @@ class AttributionTracker:
 
 # Agent emoji map
 AGENT_EMOJI = {
-    "sue": "💻",
-    "trix": "🐰",
-    "cali": "✨",
     "unknown": "??",
     "localhost": "🏠",
 }

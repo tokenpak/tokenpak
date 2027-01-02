@@ -15,9 +15,9 @@ What this file pins
   and only compound forms (``PAKBasis``, ``latent basis``,
   ``representative basis``, ``basis_packet`` / ``basis packet`` /
   ``basis_cache`` / ``basis_activation``) are flagged.
-- The lint script's own paths and the standards file that *defines*
-  the vocabulary are skipped from scans so the lint cannot trigger
-  on its own input.
+- A path that contains the path of the lint script, of its workflow or of
+  this file is skipped, so the lint cannot trigger on its own input. A file
+  without a scanned extension is skipped too.
 """
 
 from __future__ import annotations
@@ -127,10 +127,9 @@ def test_standalone_basis_not_flagged(script, line: str) -> None:
 
 
 def test_skip_path_substrings_cover_self_inputs(script) -> None:
-    """The skip list must include the standards file defining the vocab,
-    the script itself, the workflow that invokes it, and this test file."""
+    """The skip list must include the script itself, the workflow that
+    invokes it, and this test file."""
     skips = set(script._SKIP_PATH_SUBSTRINGS)
-    assert any("08-naming-glossary.md" in s for s in skips)
     assert any("check-forbidden-impl-vocab.py" in s for s in skips)
     assert any("forbidden-impl-vocab-check.yml" in s for s in skips)
     assert any("test_forbidden_impl_vocab.py" in s for s in skips)
@@ -138,9 +137,7 @@ def test_skip_path_substrings_cover_self_inputs(script) -> None:
 
 def test_should_scan_respects_skip_list(script) -> None:
     """``_should_scan`` returns False for any path matching the skip list."""
-    assert (
-        script._should_scan(Path("01_PROJECTS/tokenpak/standards/08-naming-glossary.md")) is False
-    )
+    assert script._should_scan(Path("docs/standards/08-naming-glossary.md")) is True
     assert script._should_scan(Path(".github/scripts/check-forbidden-impl-vocab.py")) is False
     assert script._should_scan(Path("tokenpak/companion/recall/schema.py")) is True
 

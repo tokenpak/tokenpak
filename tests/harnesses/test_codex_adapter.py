@@ -6,7 +6,10 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
+import subprocess
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -1215,19 +1218,57 @@ def test_preaudit_fix6_launcher_hooks_disabled_and_windows_ignore_user_config_se
     assert "TOKENPAK_CODEX_RULES_VIA_HOOK" not in env_before
 
 
+_HARNESS_FOLDER = Path(__file__).resolve().parents[2] / "tokenpak" / "harnesses"
+_HARNESS_FILES = [
+    _HARNESS_FOLDER / name for name in ("__init__.py", "_common.py", "builtins.py", "codex.py")
+]
+
+
+def _scan_harness_files(**private: str) -> subprocess.CompletedProcess[str]:
+    """Search the harness files in a separate process.
+
+    So pytest does not load the real private list. The output has only places and kinds.
+    """
+    scanner = Path(__file__).resolve().parents[2] / "scripts" / "release_gate" / "private_terms.py"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PRIVATE_TERMS")}
+    if real := os.environ.get("PRIVATE_TERMS_SCANNER_FILE"):
+        env["PRIVATE_TERMS_FILE"] = real
+    return subprocess.run(
+        [sys.executable, str(scanner), *map(str, _HARNESS_FILES)],
+        env={**env, **private},
+        capture_output=True,
+        encoding="utf-8",
+    )
+
+
 def test_public_text_hygiene_codex_harness_files_contain_no_private_names() -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    checked = [
-        repo_root / "tokenpak" / "harnesses" / "__init__.py",
-        repo_root / "tokenpak" / "harnesses" / "_common.py",
-        repo_root / "tokenpak" / "harnesses" / "builtins.py",
-        repo_root / "tokenpak" / "harnesses" / "codex.py",
-    ]
-    forbidden = ("or" + "ca", "v2." + "0.0")
-    for path in checked:
-        text = path.read_text(encoding="utf-8").lower()
-        for word in forbidden:
-            assert word not in text, f"Forbidden term {word!r} found in {path}"
+    for path in _HARNESS_FILES:
+        assert "v2." + "0.0" not in path.read_text(encoding="utf-8").lower(), path.name
+    found = _scan_harness_files()
+    assert found.returncode == 0, found.stdout + found.stderr
+    if "NOT COMPLETE" in found.stdout:
+        note = "NOT COMPLETE: the private term list is not available"
+        warnings.warn(note, stacklevel=1)
+        pytest.skip(note)
+
+
+def test_public_text_hygiene_check_reads_the_list_file_of_the_caller(tmp_path, monkeypatch) -> None:
+    """The test session hides this file from pytest, but the scanner still reads it."""
+    terms = tmp_path / "terms"
+    terms.write_text("host: CODEX\n", encoding="utf-8")
+    monkeypatch.setenv("PRIVATE_TERMS_SCANNER_FILE", str(terms))
+    found = _scan_harness_files()
+    assert found.returncode == 1, found.stdout + found.stderr
+    assert re.search(r"builtins\.py:[0-9]+: private host", found.stdout)
+
+
+def test_public_text_hygiene_check_uses_the_private_list() -> None:
+    # The files have the word "codex", so it stands in for a private name here.
+    found = _scan_harness_files(PRIVATE_TERMS="host: CODEX")
+    assert found.returncode == 1, found.stdout + found.stderr
+    assert re.search(r"builtins\.py:[0-9]+: private host", found.stdout)
+    assert re.search(r"\*{5}\.py:[0-9]+: private host", found.stdout)
+    assert "codex" not in found.stdout.lower()
 
 
 # ---------------------------------------------------------------------------

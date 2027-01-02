@@ -183,7 +183,7 @@ provider variables, `PYTHONHASHSEED=0`, and the repository's offline selection:
 python3 -m pytest -q --tb=no -p no:cacheprovider --continue-on-collection-errors \
   -n 3 --dist=loadfile --timeout=120 --timeout-method=thread \
   --max-worker-restart=30 --junitxml=receipt.xml \
-  -m 'oss and not needs_proxy and not needs_webhook and not needs_internal_alerts and not needs_cali_env and not needs_fast_host'
+  -m 'oss and not needs_proxy and not needs_webhook and not needs_internal_alerts and not needs_fast_host'
 ```
 
 The replacement run used fresh `git archive` exports on both sides, base then

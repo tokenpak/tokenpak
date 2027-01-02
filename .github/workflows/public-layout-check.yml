@@ -10,7 +10,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Read-only repo access; no secrets used.
+# Read-only repo access. The one secret, PRIVATE_TERMS, only masks names in the output.
 permissions:
   contents: read
 
@@ -22,6 +22,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Forbidden top-level paths
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
           set -euo pipefail
           # The following paths must NEVER appear at the root of the
@@ -68,7 +70,7 @@ jobs:
                      -name '*.corrupt-*' -o \
                      -name 'monitor.db*' -o \
                      -name 'mypy*.txt' \) \
-                  -print | sed 's/^/  /' >&2
+                  -print0 | tr '\n\0' '?\n' | sed 's/^/  /' | python3 scripts/release_gate/private_terms.py --mask >&2
             fail=1
           fi
 

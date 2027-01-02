@@ -5,8 +5,8 @@ There is no guaranteed response or resolution time for this repository.
 
 ## Where To Ask
 
-- Bugs, installation failures, confusing docs, and feature requests: open a
-  GitHub issue in this repository.
+- Questions, bugs, installation failures, confusing docs, and feature requests:
+  open a GitHub issue in this repository.
 - Security vulnerabilities: do not open a public issue. Follow
   [SECURITY.md](./SECURITY.md) instead.
 
@@ -19,6 +19,12 @@ For bugs or install failures, include:
 - the install command or command that failed;
 - the full error text;
 - a minimal reproduction when possible.
+
+Issues are public. Before you paste output, a log, a config file or a
+screenshot, remove API keys and tokens, email addresses, user and computer
+names (also in the names of folders), private addresses, and text
+from your prompts or files. Replace them with neutral words such as `user` and
+`host-1`.
 
 For feature requests, describe the workflow you are trying to complete and the
 current workaround, if one exists.

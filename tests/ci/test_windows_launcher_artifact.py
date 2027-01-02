@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.ci._steps import NO_OUTPUTS, refusing_step
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/windows-launcher-smoke.yml"
 BUILD = "      - name: Build wheel from checked-out commit\n"
@@ -32,7 +34,8 @@ def _assert_artifact_contract(workflow: dict) -> None:
     }
     assert set(job) == {"name", "runs-on", "timeout-minutes", "strategy", "defaults", "steps"}
     assert job["defaults"] == {"run": {"shell": "pwsh"}}
-    checkout, setup, build, *others, upload = job["steps"]
+    checkout, refuse, setup, build, *others, upload = job["steps"]
+    assert refuse == refusing_step("dist", shell="bash")
     assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"])
     assert checkout == {"uses": checkout["uses"], "with": {"persist-credentials": "false"}}
     assert re.fullmatch(r"actions/setup-python@[0-9a-f]{40}", setup["uses"])
@@ -46,7 +49,7 @@ def _assert_artifact_contract(workflow: dict) -> None:
     assert re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", upload["uses"])
     assert upload == {
         "name": "Upload wheel and native execution evidence",
-        "if": "always()",
+        "if": f"always() && {NO_OUTPUTS}",
         "uses": upload["uses"],
         "with": {
             "name": "windows-launchers-py${{ matrix.python-version }}",

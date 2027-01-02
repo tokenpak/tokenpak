@@ -1,5 +1,5 @@
 """
-Smoke tests for the synthetic legacy cost fixture builder (FORENSIC-70-137-184).
+Smoke tests for the synthetic legacy cost fixture builder.
 
 Asserts that each builder produces a well-formed SQLite DB with the expected
 tp_events / tp_costs row counts and key shapes. Also exercises the file-backed

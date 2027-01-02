@@ -52,7 +52,7 @@ def _two_turn_ledger(
     output: int = 10,
     first_cost: float = 0.01,
     second_cost: float = 0.01,
-    agent_id: str = "trix",
+    agent_id: str = "dave",
     second_agent_id: str | None = None,
     second_output: int | None = None,
 ) -> Path:

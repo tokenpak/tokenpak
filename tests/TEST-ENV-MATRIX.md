@@ -9,11 +9,11 @@ Defined in `pyproject.toml [tool.pytest.ini_options].markers` and documented in 
 
 ```bash
 pytest -m 'not needs_proxy and not needs_webhook and not needs_internal_alerts \
-           and not needs_cali_env and not needs_fast_host' --tb=short -q
+           and not needs_fast_host' --tb=short -q
 ```
 
 This excludes all env-dependent tests. Safe to run on any host without a proxy daemon,
-API keys, internal modules, or <dev-host>-specific filesystem layout.
+API keys or internal modules.
 
 ---
 
@@ -93,30 +93,6 @@ pytest -m needs_internal_alerts --tb=short -q
 
 ---
 
-### `needs_cali_env`
-
-**Requires:** <dev-host>-specific filesystem paths (`/home/<user>/tokenpak`).
-
-These tests hardcode `/home/<user>/tokenpak` as the project root (either via
-`sys.path.insert` or by treating the dev-host's `proxy.py` as mandatory). They pass on
-<dev-host> and may import-error or silently skip the <dev-host>-mandatory test cases on
-<shared-host> or any other host.
-
-**How to run (on <dev-host> only):**
-```bash
-pytest -m needs_cali_env --tb=short -q
-```
-
-**Representative tests:**
-
-| File | Notes |
-|------|-------|
-| `tests/test_optimize.py` | `sys.path.insert(0, "/home/<user>/tokenpak")` |
-| `tests/proxy/test_cache_control_ttl_ordering_regression.py` | <dev-host> `proxy.py` is mandatory for Cases A–F |
-| `tests/proxy/test_semantic_cache_streaming_regression.py` | loads top-level `proxy.py` from `_PROJECT_ROOT` |
-
----
-
 ### `needs_fast_host`
 
 **Requires:** A host with sufficient CPU/IO throughput for timing-sensitive
@@ -186,7 +162,7 @@ absolute pass. Neither path requires API keys or permits provider traffic.
 
 | Goal | Command |
 |------|---------|
-| Hermetic dev run (no env deps) | `pytest -m 'not needs_proxy and not needs_webhook and not needs_internal_alerts and not needs_cali_env and not needs_fast_host'` |
+| Hermetic dev run (no env deps) | `pytest -m 'not needs_proxy and not needs_webhook and not needs_internal_alerts and not needs_fast_host'` |
 | Proxy integration only | `pytest -m needs_proxy` |
 | <dev-host> full run | `pytest -m 'not needs_webhook'` |
 | Fast CI smoke | `pytest -m 'quick and not needs_proxy'` |
@@ -203,6 +179,3 @@ absolute pass. Neither path requires API keys or permits provider traffic.
   include it in your filter — it just may hang or fail. The marker only controls `-m` selection.
 - `needs_fast_host` is not a reference-host attestation. Only the governed
   runner plus a matching `REFERENCE.md` profile can produce V11 release evidence.
-- `needs_cali_env` tests on <shared-host> may import-error or silently test only the <shared-host> path.
-  The `test_cache_control_ttl_ordering_regression.py` tests <shared-host>'s `proxy.py` as optional
-  (skipped if absent) and the dev-host's as mandatory.

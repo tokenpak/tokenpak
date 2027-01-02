@@ -1,6 +1,6 @@
 """Tests for tokenpak.companion.mcp_server.serve() edge branches.
 
-Covers acceptance criteria for TEST-COV-COMP-04:
+Covers:
   AC-1  serve(stdin=None, stdout=None) uses sys.stdin/sys.stdout via monkeypatch
   AC-2  Blank line between valid requests is silently skipped (no response emitted)
   AC-3  Malformed JSON returns -32700 parse error response

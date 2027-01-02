@@ -252,4 +252,4 @@ pip install --upgrade tokenpak
 
 - **[Quick Start Guide](./quickstart.md)** — Get running in 5 minutes
 - **[API Reference](./API_REFERENCE.md)** — Explore the full API
-- **[Examples](../examples/)** — Real-world usage patterns
+- **[Examples](https://github.com/tokenpak/tokenpak/tree/main/examples)** — Real-world usage patterns

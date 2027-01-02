@@ -98,7 +98,7 @@ def _create_ledger(tmp_path: Path, rows: list[dict[str, object]]) -> Path:
         "cache_creation_tokens": 5,
         "ttl_attribution": "5m",
         "session_id": "session-golden",
-        "agent_id": "trix",
+        "agent_id": "dave",
         "reasoning_effort": "high",
         "provider_usage_ref": "turn-default",
         "provider_usage_provider": "anthropic",

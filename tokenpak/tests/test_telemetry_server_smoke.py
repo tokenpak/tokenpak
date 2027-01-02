@@ -46,11 +46,11 @@ class TestParseFilter:
 
     def test_parse_multiple_filters(self):
         """Multiple filters should all be parsed."""
-        result = parse_filter("provider:anthropic,model:opus,agent:sue")
+        result = parse_filter("provider:anthropic,model:opus,agent:bob")
         assert result == {
             "provider": "anthropic",
             "model": "opus",
-            "agent_id": "sue",  # agent normalized to agent_id
+            "agent_id": "bob",  # agent normalized to agent_id
         }
 
     def test_parse_filter_with_spaces(self):
@@ -293,9 +293,9 @@ class TestFilterNormalization:
 
     def test_agent_to_agent_id_normalization(self):
         """'agent' filter should be normalized to 'agent_id'."""
-        result = parse_filter("agent:sue")
+        result = parse_filter("agent:bob")
         assert "agent_id" in result
-        assert result["agent_id"] == "sue"
+        assert result["agent_id"] == "bob"
         assert "agent" not in result
 
     def test_status_filter_preserved(self):

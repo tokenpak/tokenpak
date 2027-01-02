@@ -161,14 +161,14 @@ def test_odd_files_are_not_repaired_at_a_start(windows, home, content):
 
 def test_the_repair_moves_no_other_hook(windows, home):
     """Codex stores the trust in a hook under its event and its place."""
-    orca = entry(r"C:\tools\codex-hook.cmd")
+    other = entry(r"C:\tools\other.cmd")
     path = put(
         home,
         {
-            "SessionStart": [group(STALE.format("session_start")), {"hooks": [orca]}],
-            "UserPromptSubmit": [{"hooks": [orca, entry(STALE.format("pre_send")), orca]}],
-            "PreToolUse": [{"matcher": "Bash", "hooks": [orca]}],
-            "Notification": [{"hooks": [orca, {"type": "prompt", "prompt": "é"}]}],
+            "SessionStart": [group(STALE.format("session_start")), {"hooks": [other]}],
+            "UserPromptSubmit": [{"hooks": [other, entry(STALE.format("pre_send")), other]}],
+            "PreToolUse": [{"matcher": "Bash", "hooks": [other]}],
+            "Notification": [{"hooks": [other, {"type": "prompt", "prompt": "é"}]}],
         },
         description="mine",
     )
@@ -178,9 +178,11 @@ def test_the_repair_moves_no_other_hook(windows, home):
     after = json.loads(path.read_text(encoding="utf-8"))
     new = {event: hooks._TOKENPAK_HOOK_EVENTS[event]["hooks"][0] for event in EVENTS}
     assert after["description"] == "mine"
-    assert after["hooks"]["SessionStart"] == [{"hooks": [new["SessionStart"]]}, {"hooks": [orca]}]
-    assert after["hooks"]["UserPromptSubmit"] == [{"hooks": [orca, new["UserPromptSubmit"], orca]}]
-    assert after["hooks"]["PreToolUse"] == [{"matcher": "Bash", "hooks": [orca]}]
+    assert after["hooks"]["SessionStart"] == [{"hooks": [new["SessionStart"]]}, {"hooks": [other]}]
+    assert after["hooks"]["UserPromptSubmit"] == [
+        {"hooks": [other, new["UserPromptSubmit"], other]}
+    ]
+    assert after["hooks"]["PreToolUse"] == [{"matcher": "Bash", "hooks": [other]}]
     assert after["hooks"]["Notification"] == before["hooks"]["Notification"]
     # The second start changes nothing, and Codex asks for nothing.
     assert not hooks._needs_windows_hook_refresh(path)

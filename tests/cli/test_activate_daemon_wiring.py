@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""OSS-side activate → Pro daemon /v1/features wiring tests (Cycle 5).
+"""OSS-side activate → Pro daemon /v1/features wiring tests.
 
-Covers every state the wiring must distinguish per the design at
-``~/vault/01_PROJECTS/tokenpak/beta-polishing-2026-05-13/design-oss-activate-wiring-2026-05-15.md``:
+Covers every state the wiring must distinguish:
 
 - daemon unreachable (no sock-info file)
 - daemon returns verified Pro envelope
