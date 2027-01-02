@@ -103,7 +103,7 @@ EXPECTED = {
                 {
                     "name": "Run platform tests from the checkout",
                     "if": "${{ !cancelled() && steps.guard.outcome == 'success' }}",
-                    "run": "63b02b636c2a3dd07a14ec102b144683b97d1f3ff668e243a0fa8811ef46a85c",
+                    "run": "4dad305a611899f10e381df04cb199ffa20256b8dc10443eefed6fa874ab89ff",
                 },
             ],
         }
