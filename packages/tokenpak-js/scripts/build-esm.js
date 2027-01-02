@@ -54,7 +54,7 @@ async function main() {
         '--module',
         'ES2020',
         '--moduleResolution',
-        'Node',
+        'Bundler',
         '--outDir',
         esmTempDir,
         '--declaration',
