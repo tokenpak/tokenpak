@@ -6,6 +6,36 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.42.1] — 2027-01-02
+
+The local dashboard no longer shows an unknown value as zero, and it says what each cost is. `tokenpak uninstall` says when something of TokenPak stays in the files of Codex. There is no new setting, and no stored data changes. The [release log](docs/release-log/v1.42.1.md) has the details.
+
+### Fixed
+
+- The dashboard shows failed sends at the retry boundary apart from the errors in the ledger, and zero errors are no longer green. ([#989](https://github.com/tokenpak/tokenpak/pull/989))
+- The dashboard names cost and cache value as amounts at list rates, shows the part that is marked as subscription use, and in each window names the cache reads of TokenPak, the client, the provider and unknown origins. Their sum is the number of cache reads of the card. ([#989](https://github.com/tokenpak/tokenpak/pull/989))
+- The dashboard no longer counts a request without a valid price as 0 USD, and it says that a model without a listed price counts at default rates. It shows the cost as a lower bound or as unknown, and Recent Requests and Top Sessions show each missing price, token count and latency as unknown. ([#989](https://github.com/tokenpak/tokenpak/pull/989))
+- The dashboard says "Incomplete" when the cache audit skipped requests, and it says when the proxy could not read its preferred request ledger. ([#989](https://github.com/tokenpak/tokenpak/pull/989))
+- The guard card counts all events of the window, including stops by a rolling or durable cap. ([#989](https://github.com/tokenpak/tokenpak/pull/989))
+- Top Sessions follows the selected window and shows the 20 sessions with the highest estimated cost. ([#989](https://github.com/tokenpak/tokenpak/pull/989))
+- A reroute scan without a time window reads the newest 100,000 answered requests with a session instead of the 2,000 oldest, and the dashboard and `tokenpak reroute status --all` name the period. ([#989](https://github.com/tokenpak/tokenpak/pull/989))
+- The dashboard shows a store that it cannot read as unknown or unavailable instead of zero, also a folder in the place of a store and a time window on a ledger without request times. `tokenpak reroute status` does the same for the request ledger, also for a damaged one in `TOKENPAK_DB`. When the proxy stops, the number of requests in flight is unknown. ([#989](https://github.com/tokenpak/tokenpak/pull/989))
+- `tokenpak uninstall` and `tokenpak codex uninstall` end with 1 and say so if a damaged `hooks.json` of Codex still has hooks of TokenPak. This includes a file with the name `hooks` twice, and a hook that an edit moved to a wrong place. Before, they ended with 0. ([#990](https://github.com/tokenpak/tokenpak/pull/990))
+- If Codex is missing or does not answer, `tokenpak uninstall` looks for the TokenPak server in `config.toml`. If the entry stays, it ends with 1 and names the entry and the file. Before, it ended with 0. ([#990](https://github.com/tokenpak/tokenpak/pull/990))
+- An uninstall after a stopped uninstall removes the empty skill folders that the first one left. ([#990](https://github.com/tokenpak/tokenpak/pull/990))
+- `tokenpak uninstall` names a permission of an old version that stays in the settings of Claude Code before it changes them. So the warning is there also if the uninstall is stopped. ([#990](https://github.com/tokenpak/tokenpak/pull/990))
+
+### Compatibility
+
+- `/v1/guard/summary` gives null instead of 0 for counts that cannot be read, `/v1/dashboard/summary` gives null for a cost without any valid price, `/metrics/dashboard` gives null for an unknown cost, token count or latency of a session and orders its sessions by estimated cost, and `/v1/cache-audit` gives an error for a time window on a ledger without request times. ([#989](https://github.com/tokenpak/tokenpak/pull/989))
+- `tokenpak uninstall` and `tokenpak codex uninstall` end with 1 when hooks or the server entry of TokenPak stay in the files of Codex, also when Codex does not answer within 10 seconds while the entry is in `config.toml`. ([#990](https://github.com/tokenpak/tokenpak/pull/990))
+
+### Known issues
+
+- Cost reports cover answered requests. A request without an answer is not in them, and the provider may charge for it. ([#989](https://github.com/tokenpak/tokenpak/pull/989))
+- On Linux and macOS, TokenPak makes a settings file private (mode 600) when it changes it: the files of Claude Code, Gemini, Antigravity, Aider, Continue and Cursor, and the `config.toml` of Codex. The file stays private after a revert or an uninstall. If another account needs to read it, set the mode again yourself. Earlier versions do the same. ([#990](https://github.com/tokenpak/tokenpak/pull/990))
+- The [release log](docs/release-log/v1.42.1.md#known-issues) has the full list.
+
 ## [1.42.0] — 2027-01-01
 
 When TokenPakGuard stops a request, it now says which limit applied, with its numbers, and that nothing was sent. A limit or an estimate that you send alone while a request is held now counts for your next approval. Codex says once when a conversation is nearly full. Texts that you share between agents are checked for provider keys, and a Pak can have an end. The [release log](docs/release-log/v1.42.0.md) has the details.
