@@ -145,6 +145,18 @@ def test_dashboard_extras_cover_runtime_imports(extra: str):
     )
 
 
+@pytest.mark.parametrize("extra", ["serve", "telemetry"])
+def test_opentelemetry_api_range_of_the_fastapi_extras(extra: str) -> None:
+    """FastAPI answers each request with status 500 on OpenTelemetry API 1.46.0."""
+    from packaging.requirements import Requirement
+
+    found = [Requirement(line) for line in _load()["project"]["optional-dependencies"][extra]]
+    allowed = next(item for item in found if item.name == "opentelemetry-api").specifier
+
+    versions = ["1.45.3", "1.46.0", "1.46.1", "1.46.2", "1.47.0"]
+    assert [v for v in versions if v in allowed] == ["1.45.3", "1.46.1", "1.46.2"]
+
+
 @pytest.mark.parametrize(
     "platform, expected", [("darwin", True), ("win32", True), ("linux", False)]
 )
