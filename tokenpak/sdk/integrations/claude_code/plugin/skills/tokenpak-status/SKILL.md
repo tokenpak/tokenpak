@@ -22,7 +22,7 @@ MCP tools to verify tool availability. Use `$ARGUMENTS` for any user-supplied fl
 
 ## Version
 
-Run: `python -m tokenpak.integrations.claude_code.mcp_server --self-test 2>&1 | head -2`
+Run: `python -m tokenpak.sdk.integrations.claude_code.mcp_server --self-test 2>&1 | head -2`
 or read `plugin.json` at `${CLAUDE_PLUGIN_ROOT}/plugin.json` to get the plugin version.
 Also show the tokenpak package version via `python -c "import tokenpak; print(tokenpak.__version__)"`.
 
@@ -58,7 +58,7 @@ gateways. Run `tokenpak doctor --claude-code` to diagnose.
 Read `${CLAUDE_PLUGIN_ROOT}/hooks/hooks.json` (if it exists). List each declared hook with its
 enabled/disabled status. If the file is absent, report `hooks.json: not found`.
 
-Expected hooks (declared in hooks.json):
+This version declares no hooks, so report each one as `not found`:
 ```
 protect-paths        : enabled | disabled | not found
 post-edit-validation : enabled | disabled | not found  (default off)

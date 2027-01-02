@@ -31,14 +31,17 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, TypedDict, cast
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict, cast
 
 from tokenpak.vault._atomic import _atomic_write, _read_published_text
 from tokenpak.vault.backend_protocol import _MEASURED_COMPILERS
-from tokenpak.vault.walker import _secret_entry
+from tokenpak.vault.walker import MAX_FILE_SIZE, _IndexFilter, _secret_entry
+
+if TYPE_CHECKING:
+    from tokenpak.core.registry import BlockRegistry
 
 
 def _blocks_root(blocks_dir: Path | str) -> str | None:
@@ -319,7 +322,17 @@ class VaultIndex:
         conn = _sqlite3.connect(db_path)
         rows = conn.execute("SELECT id, content FROM blocks").fetchall()
         conn.close()
+        self._load_rows(((i, text, None) for i, text in rows), Path(self.tokenpak_dir) / "blocks")
 
+    def _load_rows(
+        self,
+        rows: Iterable[Tuple[object, object, Optional[int]]],
+        sqlite_blocks_dir: Optional[Path] = None,
+    ) -> None:
+        """Load the ID, the text and, if it is known, the token count of each block.
+
+        *sqlite_blocks_dir* has the same texts as files, if there are any.
+        """
         new_blocks: Dict[str, VaultBlock] = {}
         df: Dict[str, int] = {}
         block_tfs: Dict[str, Dict[str, int]] = {}
@@ -328,10 +341,9 @@ class VaultIndex:
         new_cache: OrderedDict[str, str] = OrderedDict()
         new_cache_bytes = 0
 
-        sqlite_blocks_dir = Path(self.tokenpak_dir) / "blocks"
-        sqlite_blocks_root = _blocks_root(sqlite_blocks_dir)
-        for block_id, content in rows:
-            block_id = str(block_id)
+        sqlite_blocks_root = _blocks_root(sqlite_blocks_dir) if sqlite_blocks_dir else None
+        for stored_id, content, tokens in rows:
+            block_id = str(stored_id)
             # The ID can end with "#" and a hash. A name can have this character too.
             parts = block_id.split("#")
             if any(_secret_entry("#".join(parts[: n + 1]), {}) for n in range(len(parts))):
@@ -342,11 +354,11 @@ class VaultIndex:
                 "source_path": block_id,
                 "risk_class": "narrative",
                 "must_keep": False,
-                "raw_tokens": count_tokens(content),
+                "raw_tokens": count_tokens(content) if tokens is None else tokens,
                 "_content_file": str(
                     (
                         _contained_block_file(sqlite_blocks_dir, block_id, root=sqlite_blocks_root)
-                        if sqlite_blocks_root is not None
+                        if sqlite_blocks_dir and sqlite_blocks_root is not None
                         else None
                     )
                     or ""
@@ -710,6 +722,88 @@ class VaultIndex:
         Returns (injection_text, tokens_used, source_refs).
         """
         return _compile_measured(self, query, budget, top_k, min_score, count_tokens)
+
+
+class _RegistryIndex(VaultIndex):
+    """What `tokenpak index` stored for the files of one folder."""
+
+    def __init__(self, folder: str):
+        super().__init__(os.path.join(folder, ".tokenpak"))
+        self._folder = folder
+
+    def maybe_reload(self) -> None:
+        from tokenpak.core.registry import BlockRegistry
+
+        try:
+            registry = BlockRegistry(read_only=True)
+        except FileNotFoundError:
+            return
+        with registry:
+            self._load_rows(self._rows(registry))
+
+    def _rows(self, registry: "BlockRegistry") -> Iterator[Tuple[str, str, int]]:
+        """The stored files that `tokenpak index` of the folder would take now.
+
+        The registry also holds other folders. A link, an ignore file or a deleted file
+        can be newer than the row, or the row can come from the index of another folder.
+        """
+        allowed = _IndexFilter(self._folder)
+        files = {}
+        # Only the paths first, not the texts of all folders. The last write has the last rowid.
+        rows = registry._get_connection().execute("SELECT path FROM blocks ORDER BY rowid")
+        for (stored,) in rows.fetchall():
+            path = registry._decode_path(stored)
+            # A relative path says nothing about its folder.
+            if not isinstance(path, str) or not os.path.isabs(path) or not allowed.path(path):
+                continue
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            # `tokenpak index` skips a file of another size, but keeps its old row.
+            if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_FILE_SIZE:
+                # Some clients refuse a reply with a name that is not valid Unicode.
+                name = os.path.join(*(allowed.parts(path) or ()))
+                files[name.encode("utf-8", "backslashreplace").decode("utf-8")] = path
+        size = 0
+        for name, path in sorted(files.items()):
+            block = registry.get_block(path)
+            text = block.compressed_content if block else ""
+            size += len(text.encode("utf-8"))
+            if size > self._max_cache_bytes:
+                print(f"  ⚠️ Memory limit: no search in {name} and the files after it")
+                return
+            yield name, text, block.raw_tokens if block else 0
+
+    def search(
+        self, query: str, top_k: int = 5, min_score: Optional[float] = None
+    ) -> List[Tuple[VaultBlock, float]]:
+        """The same search. Only if it finds nothing, the rule of an explicit search counts."""
+        from tokenpak.vault._search_policy import explicit_search
+
+        if min_score is not None:
+            return super().search(query, top_k, min_score)
+        found = super().search(query, top_k) or explicit_search(self, query, top_k=top_k)
+        return cast(List[Tuple[VaultBlock, float]], found)
+
+
+def _folder_index(folder: str) -> Tuple[VaultIndex, str]:
+    """Load the index of *folder*. Return it and what to do when it has no files.
+
+    An `index.json` counts, also when it is empty or damaged. Only a folder without
+    one gets what `tokenpak index` stored.
+    """
+    tokenpak_dir = os.path.join(folder, ".tokenpak")
+    index = VaultIndex(tokenpak_dir)
+    index.maybe_reload()
+    if not index.available:
+        try:
+            os.lstat(os.path.join(tokenpak_dir, "index.json"))
+        except (FileNotFoundError, NotADirectoryError):
+            index = _RegistryIndex(folder)
+            index.maybe_reload()
+            return index, f'No file of this folder is in an index. Run: tokenpak index "{folder}"'
+    return index, f"No .tokenpak index found at {tokenpak_dir}. Run 'tokenpak index' first."
 
 
 def _compile_measured(

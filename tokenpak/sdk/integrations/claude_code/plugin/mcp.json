@@ -2,9 +2,9 @@
   "mcpServers": {
     "tokenpak-claude-code": {
       "command": "python",
-      "args": ["-m", "tokenpak.integrations.claude_code.mcp_server"],
+      "args": ["-m", "tokenpak.sdk.integrations.claude_code.mcp_server"],
       "env": {
-        "TOKENPAK_VAULT_ROOT": "${pluginConfigs.tokenpak-claude-code.vault_root}"
+        "TOKENPAK_VAULT_ROOT": "${user_config.vault_root}"
       }
     }
   }

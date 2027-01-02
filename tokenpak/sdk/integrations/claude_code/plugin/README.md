@@ -1,6 +1,6 @@
 # tokenpak-claude-code plugin
 
-A Claude Code plugin that adds corpus-aware context packing, skills, and safety hooks for [tokenpak](https://github.com/tokenpak/tokenpak) users. See the upstream docs at `tokenpak/docs/claude-code-plugin.md` for the full quickstart and reference.
+A Claude Code plugin that adds corpus-aware context packing and skills for [tokenpak](https://github.com/tokenpak/tokenpak) users. See the upstream docs at `tokenpak/docs/claude-code-plugin.md` for the full quickstart and reference.
 
 ---
 
@@ -61,102 +61,33 @@ Expected output when correctly configured:
 
 ---
 
-## Hooks
+## Install
 
-### `protect-paths` (PreToolUse: Edit | Write)
+The Python package of TokenPak does not contain this plugin. Load it from a checkout of the repository:
 
-Always-on write guard that blocks edits to sensitive paths before they reach the filesystem.
-
-**Default deny list**
-
-| Pattern | What it protects |
-|---|---|
-| `.env*` | Environment files (`.env`, `.env.local`, `.env.production`, …) |
-| `**/credentials*` | Credential files at any depth |
-| `**/migrations/**` | Database migration directories |
-| `**/secrets/**` | Secrets directories |
-| `.git/**` | Git internals |
-
-When a path matches, Claude Code sees:
-
-```
-protected path: <path> (override via .tokenpak-protected in project root)
+```bash
+claude --plugin-dir tokenpak/sdk/integrations/claude_code/plugin
 ```
 
-and the edit is blocked (exit code 2).
-
-**Overriding / extending the list**
-
-Create a `.tokenpak-protected` file in your project root. Add one glob pattern per line. Lines starting with `#` and blank lines are ignored.
-
-```
-# .tokenpak-protected — project-local protected paths
-infra/terraform/**
-deploy/secrets/**
-custom/**
-```
-
-Patterns are matched against the full file path and the file basename using standard shell glob semantics (`*` matches any string including path separators). There is no whitelist mechanism — to allow a default-blocked path, use `--allowedTools` in your Claude Code session settings instead.
+`python` on your `PATH` must be one that has TokenPak installed.
 
 ---
 
-### `post-edit-validation` (PostToolUse: Edit | Write) — **default OFF**
+## Vault search
 
-Runs a per-extension validator on the single edited file after every `Edit` or `Write` tool call. Purely advisory: a validator failure emits a warning to stderr (exit 1) but does **not** block the edit (unlike `protect-paths`, which exits 2).
+The MCP tools search one folder. Index it, then set the plugin option `vault_root` to the same folder:
 
-**Why default-off?** Slow or mis-configured validators destroy IDE responsiveness faster than almost any other integration failure. Enable only when you have tested your validators locally and confirmed they run well under 2 seconds on your typical file sizes.
-
-#### Enabling
-
-Add or update `userConfig.enable_validation_hook` in `~/.claude/settings.json`:
-
-```json
-{
-  "userConfig": {
-    "enable_validation_hook": true
-  }
-}
+```bash
+tokenpak index /path/to/notes
 ```
 
-The hook short-circuits silently (exit 0, no stderr) when this key is absent or `false`.
+1. If the folder has a `.tokenpak/index.json`, the tools search only this index, also when it is empty or damaged.
+2. Without that file, they search what `tokenpak index` stored. A file counts only if it still exists and `tokenpak index` of this folder would take it now: no link to another place, no file with secrets, no file that `.gitignore` or `.tokenpakignore` names, and no file that is empty or larger than 10 MiB.
 
-#### Configured validators (`validators.json`)
+In the second case, the text is the one from the last `tokenpak index`, so run the command again after you change files. At most 256 MiB of stored text takes part in a search (`TOKENPAK_VAULT_MEMORY_MAX`, in bytes). The tools read the files in the order of their names. They also read the first file that goes above this limit, and then leave out this file and all later ones.
 
-The hook reads `plugin/validators.json` to map file extensions to validator commands. The file path is always appended as the final argument.
+---
 
-| Extension | Default command | Requires |
-|---|---|---|
-| `.py` | `python3 -m py_compile` | Python 3 |
-| `.json` | `jq . --` | jq |
-| `.yaml` / `.yml` | `python3 -c 'import yaml,sys;...'` | python3 + pyyaml |
-| `.sh` | `bash -n` | bash |
-| `.md` | `markdownlint` | [markdownlint-cli](https://github.com/igorshubovych/markdownlint-cli) (`npm i -g markdownlint-cli`) |
+## Hooks
 
-Extensions with no entry in `validators.json` are silently skipped.
-
-Per-validator timeout defaults to **5 seconds** — this is the hard upper bound, **not** a target. Any validator that routinely takes more than 2 seconds should be removed from synchronous use entirely (see warning list below).
-
-To add or override a validator, edit `validators.json`:
-
-```json
-{
-  ".ts": {
-    "command": "npx tsc --noEmit --skipLibCheck",
-    "timeout": 5
-  }
-}
-```
-
-#### Validators to never run synchronously
-
-The following validators are explicitly excluded from synchronous use because they routinely exceed IDE latency thresholds and/or have large startup costs. Running any of these in the hook will make Claude Code feel broken for IDE users (VSCode, JetBrains):
-
-- **Full test suites** (`pytest`, `jest`, `rspec`, etc.) — even with a single file filter, test frameworks load fixtures and may trigger imports
-- **Full-repo `eslint`** — parses the entire project graph on every invocation
-- **Full-repo `mypy --strict`** — type-checks all imports, not just the changed file
-- **`pytest -x` on large test trees** — loading time alone exceeds the budget
-- **Anything that touches the network** — linters that resolve remote schemas, dependency fetchers, license checkers
-- **Database migration validators** (`alembic check`, `django check --deploy`) — spawn processes and may acquire locks
-- **Docker-based validators** — container start time alone disqualifies them
-
-If you need these checks, wire them into your CI pipeline or a pre-commit hook that runs outside the Claude Code session instead.
+This version has no active hooks. It does not protect paths, validate files after an edit, or record tool calls. The scripts in `scripts/` are not in use.
