@@ -437,12 +437,12 @@ class TestFailoverConfig:
               chain:
                 - provider: anthropic
                   model_map: {}
-                  credential_env: _TRIX_NO_SUCH_ENV_VAR_XYZ
+                  credential_env: _TEST_NO_SUCH_ENV_VAR_XYZ
         """,
         )
         cfg = load_failover_config(p)
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("_TRIX_NO_SUCH_ENV_VAR_XYZ", None)
+            os.environ.pop("_TEST_NO_SUCH_ENV_VAR_XYZ", None)
             assert cfg.available_chain() == []
 
     def test_credential_available_when_env_set(self, tmp_path):
@@ -454,11 +454,11 @@ class TestFailoverConfig:
               chain:
                 - provider: anthropic
                   model_map: {}
-                  credential_env: _TRIX_TEST_CRED_ENV
+                  credential_env: _TEST_CRED_ENV
         """,
         )
         cfg = load_failover_config(p)
-        with patch.dict(os.environ, {"_TRIX_TEST_CRED_ENV": "fake-key"}):
+        with patch.dict(os.environ, {"_TEST_CRED_ENV": "fake-key"}):
             available = cfg.available_chain()
             assert len(available) == 1
             assert available[0].provider == "anthropic"
@@ -489,14 +489,14 @@ class TestFailoverConfig:
               chain:
                 - provider: anthropic
                   model_map: {}
-                  credential_env: _TRIX_ANT_KEY
+                  credential_env: _TEST_ANT_KEY
                 - provider: openai
                   model_map: {}
-                  credential_env: _TRIX_OAI_KEY
+                  credential_env: _TEST_OAI_KEY
         """,
         )
         cfg = load_failover_config(p)
-        with patch.dict(os.environ, {"_TRIX_ANT_KEY": "k1", "_TRIX_OAI_KEY": "k2"}):
+        with patch.dict(os.environ, {"_TEST_ANT_KEY": "k1", "_TEST_OAI_KEY": "k2"}):
             mgr = FailoverManager(cfg)
             results = list(mgr.iter_providers("gpt-4o", preferred="openai"))
             assert results[0].provider == "openai"
@@ -512,7 +512,7 @@ class TestFailoverConfig:
                 - provider: openai
                   model_map:
                     claude-sonnet-4-5: gpt-4o-mini
-                  credential_env: _TRIX_OAI_KEY
+                  credential_env: _TEST_OAI_KEY
         """,
         )
         cfg = load_failover_config(p)

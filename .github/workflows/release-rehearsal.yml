@@ -152,13 +152,28 @@ jobs:
           # advertised optional extra, so install it explicitly here.
           pip install python-multipart
       - name: api-snapshot-check (Std 30 §7 R7)
-        run: make api-snapshot-check
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS make api-snapshot-check 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
       - name: workflow-steps-check (Std 30 §13.3 R11)
-        run: make workflow-steps-check
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS make workflow-steps-check 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
       - name: telemetry-check (Std 30 §7 R7)
         run: make telemetry-check
       - name: taxonomy-check (Std 30 §5 R5)
-        run: make taxonomy-check
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS make taxonomy-check 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
 
   leak-scan:
     # Full-tree public-leak gate (rehearsal mirror of release.yml). Keeps the
@@ -185,7 +200,9 @@ jobs:
           export SOURCE_DATE_EPOCH
           python -m build --no-isolation
       - name: Scan shipped artifact for public-leak patterns
-        run: python scripts/release_gate/check_release_leaks.py --dist dist/
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: python -S scripts/release_gate/check_release_leaks.py --dist dist/ --require-private-list
 
   build-artifacts:
     name: Build sdist + wheel + sdist purity (R9)
@@ -195,6 +212,15 @@ jobs:
       sha256sums: ${{ steps.sums.outputs.text }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Refuse a change that contains an output file of this job
+        id: no_outputs
+        run: |
+          for name in dist artifact-docs-manifest.json; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              echo "::error::The change contains $name. Remove it, because this job writes it."
+              exit 1
+            fi
+          done
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
@@ -229,17 +255,22 @@ jobs:
       - name: Verify package
         run: twine check dist/*
       - name: Sdist / wheel purity (Std 30 §13.1 R9)
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
-          # Inclusion-direction guard: shipped artifacts MUST NOT contain _internal/ paths.
-          if unzip -l dist/*.whl | grep -E '_internal/|tests/_internal/'; then
-            echo "::error::wheel contains _internal/ paths — Std 30 §13.1 violation"
-            exit 1
-          fi
-          if tar -tzf dist/*.tar.gz | grep -E '_internal/|tests/_internal/'; then
-            echo "::error::sdist contains _internal/ paths — Std 30 §13.1 violation"
-            exit 1
-          fi
-          echo "✅  sdist + wheel purity: no _internal/ paths"
+          set -euo pipefail
+          {
+            # Inclusion-direction guard: shipped artifacts MUST NOT contain _internal/ paths.
+            if unzip -l dist/*.whl | grep -E '_internal/|tests/_internal/'; then
+              echo "::error::wheel contains _internal/ paths — Std 30 §13.1 violation"
+              exit 1
+            fi
+            if tar -tzf dist/*.tar.gz | grep -E '_internal/|tests/_internal/'; then
+              echo "::error::sdist contains _internal/ paths — Std 30 §13.1 violation"
+              exit 1
+            fi
+            echo "✅  sdist + wheel purity: no _internal/ paths"
+          } 2>&1 | python3 -S scripts/release_gate/private_terms.py --mask
       - name: Verify byte-reproducibility across a different umask
         # Same check as in release.yml: rebuild the commit under umask 002 and
         # compare the archives byte for byte.
@@ -292,11 +323,13 @@ jobs:
           gitleaks version
       - name: Scan the release files
         # Same checks as in release.yml, on the final files.
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
           set -euo pipefail
-          python scripts/release_gate/check_release_files.py dist/
-          python scripts/release_gate/check_release_leaks.py --dist dist/
-          python scripts/release_gate/public_safety_scan.py --dist dist/ --profile release
+          python -S scripts/release_gate/check_release_files.py dist/
+          python -S scripts/release_gate/check_release_leaks.py --dist dist/ --require-private-list
+          python -S scripts/release_gate/public_safety_scan.py --dist dist/ --profile release
       - name: Generate checksums (outside dist/)
         id: sums
         run: |
@@ -305,11 +338,17 @@ jobs:
       - name: Check the archives against their guides and the last public wheel
         # The gate wants the tag of this version on this commit. It exists in
         # this checkout only and is never pushed.
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
-          git tag -f "v$(python -c "import json; print(json.load(open('version.json'))['tokenpak_version'])")"
-          bash scripts/release/check_dist_docs.sh artifact-docs-manifest.json
+          set -eo pipefail
+          {
+            unset PRIVATE_TERMS  # Only the mask needs it.
+            git tag -f "v$(python -S -c "import json; print(json.load(open('version.json'))['tokenpak_version'])")"
+            bash scripts/release/check_dist_docs.sh artifact-docs-manifest.json
+          } 2>&1 | python3 -S scripts/release_gate/private_terms.py --mask
       - name: Upload documentation manifest
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.no_outputs.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rehearsal-docs-manifest-${{ needs.preflight.outputs.rehearsal_tag }}

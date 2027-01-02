@@ -13,12 +13,15 @@ import pytest
 import yaml
 
 from tests.ci._bash import workflow_bash
+from tests.ci._steps import NO_OUTPUTS, refusing_step
 
 ROOT = Path(__file__).resolve().parents[2]
 TEXT = (ROOT / ".github" / "workflows" / "macos-smoke.yml").read_text(encoding="utf-8")
 
 SMOKE = "Run the packaged command outside the checkout"
 TESTS = "Run platform tests from the checkout"
+REFUSE = refusing_step("upgrade-rehearsal.json")
+REFUSE["run"] = sha256(REFUSE["run"].encode()).hexdigest()
 # The whole workflow. ``run`` is the SHA-256 of the script, and an action can have any commit.
 # Before you change a value here, check that each failure of a script still fails its step.
 EXPECTED = {
@@ -63,6 +66,7 @@ EXPECTED = {
                     "uses": "actions/checkout@<commit>",
                     "with": {"ref": "${{ inputs.ref }}", "persist-credentials": "false"},
                 },
+                REFUSE,
                 {
                     "uses": "actions/setup-python@<commit>",
                     "with": {"python-version": "${{ matrix.python-version }}"},
@@ -91,7 +95,7 @@ EXPECTED = {
                 },
                 {
                     "name": "Upload the result of the rehearsal",
-                    "if": "${{ !cancelled() }}",
+                    "if": f"${{{{ !cancelled() && {NO_OUTPUTS} }}}}",
                     "uses": "actions/upload-artifact@<commit>",
                     "with": {
                         "name": "upgrade-rehearsal-${{ runner.os }}-py${{ matrix.python-version }}",
@@ -152,7 +156,7 @@ STILL_ANSWERS = '            echo "::error::The proxy still answers after stop."
         (f"- name: {SMOKE}\n", f"- name: {SMOKE}\n        if: false\n"),
         (f"- name: {SMOKE}\n", f"- name: {SMOKE}\n        shell: bash +e {{0}}\n"),
         ("    timeout-minutes: 25\n", "    timeout-minutes: 25\n    continue-on-error: true\n"),
-        ("!cancelled() &&", "false &&"),
+        ("!cancelled() && steps.guard", "false && steps.guard"),
         ("--output upgrade-rehearsal.json\n", "--output upgrade-rehearsal.json || true\n"),
         ("        timeout-minutes: 12\n", "        continue-on-error: true\n"),
         ("        shell: bash\n", "        shell: sh {0}\n"),

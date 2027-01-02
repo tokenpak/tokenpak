@@ -16,7 +16,8 @@ import yaml
 
 from scripts.ci.classify_changes import CATEGORY_NAMES
 from scripts.ci.verify_selected_jobs import JOB_NAMES
-from tests.ci._bash import workflow_bash
+from tests.ci._bash import runner_env, workflow_bash
+from tests.ci._steps import NO_OUTPUTS, refusing_step
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "risk-selected-ci.yml"
@@ -256,10 +257,11 @@ node -e '
 """
 NOT_FILES_HEADER = "Committed entries in sdk/dist that are not plain files (mode 100644):"
 EMPTY_DIST = "(sdk/dist has no committed files)"
-BUILD_CHECK_RUN = r"""# The whole repository, so build output that tsconfig sends outside dist
+BUILD_CHECK_RUN = r"""mask() { python3 -S "$GITHUB_WORKSPACE/scripts/release_gate/private_terms.py" --mask; }
+# The whole repository, so build output that tsconfig sends outside dist
 # is compared too; only the installed dependencies are left out.
-changes="$(git status --porcelain --ignored --untracked-files=all -- ':(top)' ':(top,exclude)sdk/node_modules')"
-entries="$(git ls-files --stage --full-name -- dist)"
+changes="$(git -c core.quotePath=false status --porcelain --ignored --untracked-files=all -- ':(top)' ':(top,exclude)sdk/node_modules')"
+entries="$(git -c core.quotePath=false ls-files --stage --full-name -- dist)"
 # git status does not look inside a gitlink, so dist must hold plain files.
 not_files="$(printf '%s\n' "$entries" | awk '$1 != "100644"')"
 if [ -z "$entries" ]; then
@@ -267,11 +269,11 @@ if [ -z "$entries" ]; then
 fi
 if [ -n "$changes" ]; then
   echo "Files that differ from a fresh build:"
-  printf '%s\n' "$changes"
+  printf '%s\n' "$changes" | mask
 fi
 if [ -n "$not_files" ]; then
   echo "Committed entries in sdk/dist that are not plain files (mode 100644):"
-  printf '%s\n' "$not_files"
+  printf '%s\n' "$not_files" | mask
 fi
 if [ -n "$changes$not_files" ]; then
   echo "::error::sdk/dist does not match a fresh build of sdk/src; run \`npm run build\` in \`sdk/\` and commit \`sdk/dist\`."
@@ -360,6 +362,7 @@ def _assert_pr_audit_topology(workflow: dict) -> None:
             {
                 "name": BUILD_CHECK_NAME,
                 "if": COMMITTED_BUILD_CONDITION,
+                "env": {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"},
                 "run": BUILD_CHECK_RUN,
             },
             {"name": "Run SDK tests", "run": "npm test -- --runInBand"},
@@ -738,16 +741,16 @@ def _build_check_repository(root: Path, committed: dict[str, str] = FRESH_BUILD)
     return root / "sdk"
 
 
-def _run_step(package: Path, name: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
+def _run_step(package: Path, name: str, **env: str) -> subprocess.CompletedProcess[str]:
     steps = _workflow()["jobs"]["javascript_sdk"]["steps"]
     # GitHub runs a step without a shell key as `bash -e {0}`.
     return subprocess.run(
         [workflow_bash() or "bash", "-e", "-c", steps[_step_index(steps, name)]["run"]],
         cwd=package,
+        env=runner_env(package.parent.with_name(f"{package.parent.name}-bin"), **env),
         check=False,
         capture_output=True,
         text=True,
-        **kwargs,
     )
 
 
@@ -913,7 +916,7 @@ def test_committed_build_check_fails_when_git_fails(tmp_path: Path) -> None:
     result = _run_step(
         package,
         BUILD_CHECK_NAME,
-        env={**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp_path)},
+        GIT_CEILING_DIRECTORIES=str(tmp_path),
     )
     assert result.returncode != 0
     assert "fresh build" not in result.stdout
@@ -1515,6 +1518,9 @@ EXPECTED_BENCHMARK_WORKFLOW = {
                         "fetch-depth": "0",
                     },
                 },
+                refusing_step(
+                    "benchmark.json benchmark_output.txt artifacts/benchmark-summary.json comparison"
+                ),
                 {
                     "name": "Set up Python 3.12",
                     "uses": "actions/setup-python",
@@ -1582,7 +1588,7 @@ EXPECTED_BENCHMARK_WORKFLOW = {
                 {
                     "name": "Upload benchmark results",
                     "uses": "actions/upload-artifact",
-                    "if": "always()",
+                    "if": f"always() && {NO_OUTPUTS}",
                     "with": {
                         "name": "benchmark-results",
                         "path": "benchmark.json\n"
@@ -1662,10 +1668,10 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
         "timeout-minutes": "15",
     }, "trust gate job context changed: job"
     steps = job["steps"]
-    assert len(steps) == 13, "trust gate job context changed: steps"
+    assert len(steps) == 15, "trust gate job context changed: steps"
     checkout = _assert_action(steps[0], "actions/checkout")
-    setup = _assert_action(steps[1], "actions/setup-python")
-    evidence = _assert_action(steps[11], "actions/upload-artifact")
+    setup = _assert_action(steps[2], "actions/setup-python")
+    evidence = _assert_action(steps[13], "actions/upload-artifact")
     # The secret scan and the evidence upload keep their `if` conditions from
     # before the gate could fail, and the last step fails the job on a
     # recorded failure.
@@ -1679,23 +1685,26 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
                 "persist-credentials": "false",
             },
         },
+        refusing_step("trust-baseline.json trust-conformance.json gitleaks-report.sarif"),
         {"name": "Set up Python", "uses": setup, "with": {"python-version": "3.11"}},
         {"name": "Install trust-test dependencies", "run": 'python -m pip install -e ".[dev]"'},
         {
             "name": "Structural identity, layout, and repository hygiene",
-            "env": {"BRANCH_NAME": "${{ github.head_ref || github.ref_name }}"},
-            "run": "python3 scripts/ci/trust_baseline.py \\\n"
+            "env": {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"},
+            "run": "python3 -S scripts/ci/trust_baseline.py \\\n"
             '  --base "${{ needs.changes.outputs.base }}" \\\n'
             '  --head "${{ needs.changes.outputs.head }}" \\\n'
-            '  --branch "$BRANCH_NAME"\n',
+            '  --branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"\n',
         },
         {
             "name": "Always-on release trust gates",
-            "run": "python3 scripts/release_check/release_check.py",
+            "env": {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"},
+            "run": "python3 -S scripts/release_check/release_check.py",
         },
         {
             "name": "Enforcing changed-file public-safety scan",
-            "run": "python3 scripts/release_gate/public_safety_scan.py \\\n"
+            "env": {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"},
+            "run": "python3 -S scripts/release_gate/public_safety_scan.py \\\n"
             "  --paths-from changed-files.txt \\\n"
             "  --root . \\\n"
             "  --profile release \\\n"
@@ -1703,7 +1712,8 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
         },
         {
             "name": "Full-tree public baseline scan",
-            "run": "python3 scripts/release_gate/public_safety_scan.py \\\n"
+            "env": {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"},
+            "run": "python3 -S scripts/release_gate/public_safety_scan.py \\\n"
             "  --git-tracked . \\\n"
             "  --profile baseline \\\n"
             "  --annotation warning \\\n"
@@ -1711,7 +1721,8 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
         },
         {
             "name": "License declaration policy",
-            "run": "python3 scripts/release_gate/license_policy_scan.py \\\n"
+            "env": {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"},
+            "run": "python3 -S scripts/release_gate/license_policy_scan.py \\\n"
             "  --paths-from changed-files.txt \\\n"
             "  --root . \\\n"
             "  --ledger decisions/ledger/license.md \\\n"
@@ -1760,8 +1771,21 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
             '  --report-format sarif --report-path "$workspace/gitleaks-report.sarif"\n',
         },
         {
+            "name": "Mask private terms in the secret scan report",
+            "if": f"always() && {NO_OUTPUTS}",
+            "env": {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"},
+            "run": "set -eo pipefail\n"
+            "# The report has the names of files. When the mask fails, there is no report to upload.\n"
+            "if [ -f gitleaks-report.sarif ]; then\n"
+            "  mv gitleaks-report.sarif unmasked.sarif\n"
+            "  python3 -S scripts/release_gate/private_terms.py --mask-json"
+            " < unmasked.sarif > masked.sarif\n"
+            "  mv masked.sarif gitleaks-report.sarif\n"
+            "fi\n",
+        },
+        {
             "name": "Upload trust evidence",
-            "if": "always()",
+            "if": f"always() && {NO_OUTPUTS}",
             "uses": evidence,
             "with": {
                 "name": "risk-selected-trust-baseline",
@@ -1792,15 +1816,16 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
         "timeout-minutes": "10",
     }, "trust gate job context changed: changes job"
     head = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
-    assert changes["steps"][:3] == [
+    assert changes["steps"][:4] == [
         {
             "name": "Checkout exact change head",
             "uses": _assert_action(changes["steps"][0], "actions/checkout"),
             "with": {"fetch-depth": "0", "ref": head},
         },
+        refusing_step("ci-selection.json"),
         {
             "name": "Set up Python",
-            "uses": _assert_action(changes["steps"][1], "actions/setup-python"),
+            "uses": _assert_action(changes["steps"][2], "actions/setup-python"),
             "with": {"python-version": "3.11"},
         },
         {
@@ -1873,9 +1898,9 @@ def _gate_target(workflow: dict, gate: str, level: str) -> dict:
         "regression": lambda: named[REGRESSION_STEP],
         "trust": lambda: named[TRUST_STEP],
         "final": lambda: named[BENCHMARK_FINAL_STEP if gate == "benchmark" else TRUST_FINAL_STEP],
-        "install": lambda: steps[2],
+        "install": lambda: steps[3],
         "checkout-inputs": lambda: steps[0].setdefault("with", {}),
-        "setup-inputs": lambda: steps[1]["with"],
+        "setup-inputs": lambda: steps[2]["with"],
         "comparison-inputs": lambda: named[REGRESSION_STEP]["env"],
     }
     return targets[level]()

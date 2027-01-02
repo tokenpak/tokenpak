@@ -278,6 +278,28 @@ ruff format --check .
 6. **Open a PR** with a clear description of what and why
 7. **Include** `git log --oneline -1` in your PR description
 
+### Public Language Rules
+
+Everything in this repository is public: code, comments, tests, fixtures,
+snapshots, images, commit messages, branch names, and pull request text.
+
+- Use neutral examples: `~/project`, `agent-1`, `192.168.1.20`, and mail
+  addresses at `example.com`. Do not use real names, computers, folders, or
+  private project and ticket names.
+- Remove keys, names, addresses, and request ids from logs, screenshots, and
+  benchmark results before you commit them.
+- The pre-commit hooks and the CI checks look for general patterns, such as
+  home folders and ticket ids. They also read a private term list that is not
+  in the repository: the secret `PRIVATE_TERMS` in CI, or the file
+  `.git/info/private-terms` on your computer. Without the list, for example in
+  a pull request from a fork, they check only the general patterns and a short
+  hashed list, and print `NOT COMPLETE`. The checks of a release stop without
+  the list. `python scripts/release_gate/private_terms.py --status` tells you if
+  the list is available. The format is in the docstring of that script.
+- These checks protect the list. Their output must not show that a term is on
+  it. An output can repeat text of a file that is public in the same commit, if
+  it does not mark a term there.
+
 ### Commit Message Format
 
 ```

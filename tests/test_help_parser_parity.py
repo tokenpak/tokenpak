@@ -1,4 +1,4 @@
-"""Help<->parser parity regression test (DISPATCH-P0-4-CLI-HELP-REGISTRY-PARITY).
+"""Help<->parser parity regression test.
 
 Guards the two honesty invariants behind the CLI help catalog:
 
@@ -25,7 +25,7 @@ REGISTRY_PATH = (
     Path(__file__).resolve().parent.parent / "tokenpak" / "core" / "registry" / "commands.json"
 )
 
-# The nine commands brought into the help catalog by DISPATCH-P0-4: ``pak`` plus
+# The nine commands brought into the help catalog: ``pak`` plus
 # its verb family, and the eight previously-invisible-but-invokable commands.
 P0_4_ADDED = {
     "pak",
@@ -38,7 +38,7 @@ P0_4_ADDED = {
     "setup",
 }
 
-# The eight phantom commands disposed by DISPATCH-P0-4 (default = REMOVE; none
+# The eight removed phantom commands (default = REMOVE; none
 # confirmed against the Pro catalog, none with near-term OSS roadmap evidence).
 # They must never reappear as advertised commands without becoming invokable.
 P0_4_DISPOSED = {
@@ -52,7 +52,7 @@ P0_4_DISPOSED = {
     "maintenance",
 }
 
-# Snapshot (as of DISPATCH-P0-4, 2026-06-11) of how many invokable verbs are
+# Snapshot (as of 2026-06-11) of how many invokable verbs are
 # intentionally kept OUT of the public help catalog: internal / dev /
 # experimental verbs and commands pending a separate cataloging decision. These
 # are NOT phantoms -- they all dispatch. The snapshot guards against a *new*

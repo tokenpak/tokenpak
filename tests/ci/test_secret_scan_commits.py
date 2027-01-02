@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from tests.ci._bash import workflow_bash
+from tests.ci._steps import NO_OUTPUTS, refusing_step
 
 ROOT = Path(__file__).resolve().parents[2]
 BASH = workflow_bash()
@@ -333,7 +334,9 @@ def _check_context(workflow: dict) -> None:
     job = workflow["jobs"]["gitleaks"]
     assert set(job) == {"name", "runs-on", "steps"}
     assert job["name"] == "Scan for committed secrets"
-    checkout, install, resolve, messages, detect, upload, rules = job["steps"]
+    checkout, refuse, install, resolve, messages, detect, upload, rules = job["steps"]
+    assert refuse == refusing_step("gitleaks-report.sarif")
+    assert upload["if"] == f"always() && {NO_OUTPUTS}"
     assert set(messages) == {"name", "if", "run"} and messages["name"] == MESSAGES
     assert messages["if"] == "github.event_name == 'pull_request'"
     assert "GITHUB_" not in messages["run"] and "exit" not in messages["run"]

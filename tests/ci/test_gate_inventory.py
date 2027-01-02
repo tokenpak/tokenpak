@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from scripts.ci.verify_selected_jobs import JOB_NAMES
-from tests.ci._bash import workflow_bash
+from tests.ci._bash import runner_env, workflow_bash
 
 if sys.version_info < (3, 11):
     import tomli as tomllib
@@ -354,6 +354,7 @@ def test_workflow_inventory_step(
         [BASH, "-e", "-s"],
         input=command.encode(),
         cwd=tmp_path,
+        env=runner_env(tmp_path / "bin"),
         capture_output=True,
         check=False,
     )
@@ -390,25 +391,33 @@ RISK_CHECKOUT = "${{ needs.changes.outputs.head }}"
 RISK_CONDITION = "${{ always() && needs.changes.outputs.run_workflow_release == 'true' }}"
 SYNTAX_AND_PINS = """\
 set -euo pipefail
-mapfile -t changed_workflows < <(
-  git diff --name-only --diff-filter=ACMRTUXB \\
-    "${{ needs.changes.outputs.base }}" \\
-    "${{ needs.changes.outputs.head }}" -- \\
-    '.github/workflows/*.yml' '.github/workflows/*.yaml'
-)
-if [[ ${#changed_workflows[@]} -eq 0 ]]; then
-  changed_workflows=(.github/workflows/risk-selected-ci.yml)
-fi
-go run github.com/rhysd/actionlint/cmd/actionlint@<commit> \\
-  -color "${changed_workflows[@]}"
-bash scripts/check-action-pins.sh
+{
+  unset PRIVATE_TERMS  # Only the mask needs it.
+  mapfile -t changed_workflows < <(
+    git -c core.quotePath=false diff --name-only --diff-filter=ACMRTUXB \\
+      "${{ needs.changes.outputs.base }}" \\
+      "${{ needs.changes.outputs.head }}" -- \\
+      '.github/workflows/*.yml' '.github/workflows/*.yaml'
+  )
+  if [[ ${#changed_workflows[@]} -eq 0 ]]; then
+    changed_workflows=(.github/workflows/risk-selected-ci.yml)
+  fi
+  go run github.com/rhysd/actionlint/cmd/actionlint@<commit> \\
+    -no-color "${changed_workflows[@]}"
+  bash scripts/check-action-pins.sh
+} 2>&1 | python3 -S scripts/release_gate/private_terms.py --mask
 """
 GUARD_TESTS = """\
 python -m pytest tests/release_gate/ tests/release_check/ tests/ci/ \\
   -q --tb=short --continue-on-collection-errors
-python scripts/release_gate/gen_workflow_steps.py --check
-python scripts/release_check/release_check.py
 """
+RELEASE_CHECKS = """\
+set -eo pipefail
+env -u PRIVATE_TERMS python scripts/release_gate/gen_workflow_steps.py --check 2>&1 \\
+  | python3 -S scripts/release_gate/private_terms.py --mask
+python -S scripts/release_check/release_check.py
+"""
+PRIVATE_LIST = {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"}
 
 
 def inventory_workflow(filename: str) -> dict:
@@ -473,16 +482,24 @@ def assert_inventory_job(filename: str, workflow: dict) -> None:
                 {
                     "name": "Validate workflow syntax and action pins",
                     "shell": "bash",
+                    "env": PRIVATE_LIST,
                     "run": SYNTAX_AND_PINS,
                 },
             ]
         )
-    verify = {"name": step_name, "run": "<tested by execution>"}
+    verify = {"name": step_name, "env": PRIVATE_LIST, "run": "<tested by execution>"}
     if not standalone:
         verify["shell"] = "bash"
     expected_steps.append(verify)
     if not standalone:
         expected_steps.append({"name": "Run workflow and release guard tests", "run": GUARD_TESTS})
+        expected_steps.append(
+            {
+                "name": "Run release checks on the workflow change",
+                "env": PRIVATE_LIST,
+                "run": RELEASE_CHECKS,
+            }
+        )
 
     actual_steps = []
     for step in job["steps"]:
@@ -656,7 +673,7 @@ def test_inventory_job_topology_rejects_changes(
 )
 def test_risk_selected_topology_rejects_guard_test_overrides(skip_option: str) -> None:
     workflow = inventory_workflow(RISK_SELECTED)
-    guard_step = workflow["jobs"]["workflow_release"]["steps"][-1]
+    guard_step = workflow["jobs"]["workflow_release"]["steps"][-2]
     guard_step["run"] = guard_step["run"].replace("--continue-on-collection-errors", skip_option)
     with pytest.raises(AssertionError):
         assert_inventory_job(RISK_SELECTED, workflow)

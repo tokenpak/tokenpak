@@ -5,12 +5,11 @@ Env-dependency markers (exclude these for a hermetic developer run):
   needs_proxy           — starts or connects to a real tokenpak ProxyServer/subprocess
   needs_webhook         — requires a live external API key (e.g. ANTHROPIC_API_KEY)
   needs_internal_alerts — requires tokenpak._internal.alerts (internal-only module)
-  needs_cali_env        — requires a specific dev-host layout (/home/<user>/tokenpak)
   needs_fast_host       — timing-sensitive benchmark assertions; fail on slow/shared hosts
 
 Hermetic developer run:
   pytest -m 'not needs_proxy and not needs_webhook and not needs_internal_alerts \\
-             and not needs_cali_env and not needs_fast_host' --tb=short -q
+             and not needs_fast_host' --tb=short -q
 
 See tests/TEST-ENV-MATRIX.md for the full dependency matrix.
 
@@ -316,6 +315,22 @@ _socketserver.BaseServer.serve_forever.__defaults__ = (0.02,)
 def _isolate_user_home():
     """Expose the import-time fake home (see module-level block above)."""
     yield _FAKE_HOME
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_private_term_list():
+    """No test loads the real private term list.
+
+    ``scripts/release_gate/private_terms.py`` finds it in the environment or in the Git
+    folder. A test that needs a list sets one with invented terms. ``PRIVATE_TERMS_SCANNER_FILE``
+    keeps the name of the real file for a scanner that a test starts as a separate process.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        if real := _os.environ.get("PRIVATE_TERMS_FILE"):
+            patch.setenv("PRIVATE_TERMS_SCANNER_FILE", real)
+        patch.delenv("PRIVATE_TERMS", raising=False)
+        patch.setenv("PRIVATE_TERMS_FILE", str(_FAKE_HOME / "no-private-terms"))
+        yield
 
 
 @pytest.fixture(autouse=True)

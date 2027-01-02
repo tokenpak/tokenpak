@@ -58,6 +58,16 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
 
+      - name: Refuse a change that contains an output file of this job
+        id: no_outputs
+        run: |
+          for name in ci-selection.json; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              echo "::error::The change contains $name. Remove it, because this job writes it."
+              exit 1
+            fi
+          done
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -151,10 +161,20 @@ jobs:
           exit 0
 
       - name: Display selection summary
-        run: python3 -m json.tool ci-selection.json
+        if: always() && steps.no_outputs.outcome == 'success'  # The upload also runs after a canceled step.
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          # The summary has the names of changed files. The log and the upload
+          # get only the masked copy, and no copy when the mask fails.
+          mv ci-selection.json unmasked.json
+          python3 -S scripts/release_gate/private_terms.py --mask-json < unmasked.json > masked.json
+          mv masked.json ci-selection.json
+          python3 -m json.tool ci-selection.json
 
       - name: Upload selection contract
-        if: always()
+        if: always() && steps.no_outputs.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: risk-selected-ci-contract
@@ -175,6 +195,16 @@ jobs:
           ref: ${{ needs.changes.outputs.head || github.sha }}
           persist-credentials: false
 
+      - name: Refuse a change that contains an output file of this job
+        id: no_outputs
+        run: |
+          for name in trust-baseline.json trust-conformance.json gitleaks-report.sarif; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              echo "::error::The change contains $name. Remove it, because this job writes it."
+              exit 1
+            fi
+          done
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -185,35 +215,43 @@ jobs:
 
       - name: Structural identity, layout, and repository hygiene
         env:
-          BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
-          python3 scripts/ci/trust_baseline.py \
+          python3 -S scripts/ci/trust_baseline.py \
             --base "${{ needs.changes.outputs.base }}" \
             --head "${{ needs.changes.outputs.head }}" \
-            --branch "$BRANCH_NAME"
+            --branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
 
       - name: Always-on release trust gates
-        run: python3 scripts/release_check/release_check.py
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: python3 -S scripts/release_check/release_check.py
 
       - name: Enforcing changed-file public-safety scan
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
-          python3 scripts/release_gate/public_safety_scan.py \
+          python3 -S scripts/release_gate/public_safety_scan.py \
             --paths-from changed-files.txt \
             --root . \
             --profile release \
             --annotation error
 
       - name: Full-tree public baseline scan
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
-          python3 scripts/release_gate/public_safety_scan.py \
+          python3 -S scripts/release_gate/public_safety_scan.py \
             --git-tracked . \
             --profile baseline \
             --annotation warning \
             --recommended
 
       - name: License declaration policy
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
-          python3 scripts/release_gate/license_policy_scan.py \
+          python3 -S scripts/release_gate/license_policy_scan.py \
             --paths-from changed-files.txt \
             --root . \
             --ledger decisions/ledger/license.md \
@@ -270,8 +308,21 @@ jobs:
             --redact --no-banner --exit-code 1 \
             --report-format sarif --report-path "$workspace/gitleaks-report.sarif"
 
+      - name: Mask private terms in the secret scan report
+        if: always() && steps.no_outputs.outcome == 'success'
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          # The report has the names of files. When the mask fails, there is no report to upload.
+          if [ -f gitleaks-report.sarif ]; then
+            mv gitleaks-report.sarif unmasked.sarif
+            python3 -S scripts/release_gate/private_terms.py --mask-json < unmasked.sarif > masked.sarif
+            mv masked.sarif gitleaks-report.sarif
+          fi
+
       - name: Upload trust evidence
-        if: always()
+        if: always() && steps.no_outputs.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: risk-selected-trust-baseline
@@ -467,6 +518,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.changes.outputs.head }}
+      - name: Refuse a change that contains an output file of this job
+        id: no_outputs
+        run: |
+          for name in dist; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              echo "::error::The change contains $name. Remove it, because this job writes it."
+              exit 1
+            fi
+          done
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -483,9 +543,15 @@ jobs:
           python -m build
           python -m twine check dist/*
       - name: Verify artifact contents and slim install
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
-          python scripts/check-dist-contents.py
-          bash scripts/slim-install-smoke.sh
+          set -eo pipefail
+          {
+            unset PRIVATE_TERMS  # Only the mask needs it.
+            python scripts/check-dist-contents.py
+            bash scripts/slim-install-smoke.sh
+          } 2>&1 | python3 -S scripts/release_gate/private_terms.py --mask
       - name: Upload candidate distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -579,10 +645,16 @@ jobs:
       - name: Install full validation shape
         run: python -m pip install -e ".[dev,full]"
       - name: Run migration guards
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
-          python scripts/check_schema_version.py
-          python scripts/check_config_migration.py
-          python scripts/release_gate/migration_multihop.py
+          set -eo pipefail
+          {
+            unset PRIVATE_TERMS  # Only the mask needs it.
+            python scripts/check_schema_version.py
+            python scripts/check_config_migration.py
+            python scripts/release_gate/migration_multihop.py
+          } 2>&1 | python3 -S scripts/release_gate/private_terms.py --mask
       - name: Run storage partitions
         run: |
           python -m pytest tests/config/ tests/telemetry/ -q --tb=short \
@@ -613,7 +685,9 @@ jobs:
             -q --tb=short --continue-on-collection-errors \
             -m "not slow and not needs_fast_host"
       - name: Run release trust baseline
-        run: python scripts/release_check/release_check.py
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: python -S scripts/release_check/release_check.py
 
   docs_claims:
     name: Documentation, links, and public claims
@@ -632,10 +706,16 @@ jobs:
       - name: Install documentation shape
         run: python -m pip install -e ".[dev,docs]"
       - name: Build documentation strictly
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
-          bash scripts/audit-docs.sh --release-gate
-          mkdocs build --strict
-          bash scripts/check-cli-docs.sh
+          set -eo pipefail
+          {
+            unset PRIVATE_TERMS  # Only the mask needs it.
+            bash scripts/audit-docs.sh --release-gate
+            mkdocs build --strict
+            bash scripts/check-cli-docs.sh
+          } 2>&1 | python3 -S scripts/release_gate/private_terms.py --mask
       - name: Run docs and headline-claim tests
         run: |
           python -m pytest \
@@ -684,11 +764,14 @@ jobs:
         run: npm run build
       - name: Verify committed build matches a fresh build
         if: ${{ matrix.package-directory == 'sdk' }}
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
+          mask() { python3 -S "$GITHUB_WORKSPACE/scripts/release_gate/private_terms.py" --mask; }
           # The whole repository, so build output that tsconfig sends outside dist
           # is compared too; only the installed dependencies are left out.
-          changes="$(git status --porcelain --ignored --untracked-files=all -- ':(top)' ':(top,exclude)sdk/node_modules')"
-          entries="$(git ls-files --stage --full-name -- dist)"
+          changes="$(git -c core.quotePath=false status --porcelain --ignored --untracked-files=all -- ':(top)' ':(top,exclude)sdk/node_modules')"
+          entries="$(git -c core.quotePath=false ls-files --stage --full-name -- dist)"
           # git status does not look inside a gitlink, so dist must hold plain files.
           not_files="$(printf '%s\n' "$entries" | awk '$1 != "100644"')"
           if [ -z "$entries" ]; then
@@ -696,11 +779,11 @@ jobs:
           fi
           if [ -n "$changes" ]; then
             echo "Files that differ from a fresh build:"
-            printf '%s\n' "$changes"
+            printf '%s\n' "$changes" | mask
           fi
           if [ -n "$not_files" ]; then
             echo "Committed entries in sdk/dist that are not plain files (mode 100644):"
-            printf '%s\n' "$not_files"
+            printf '%s\n' "$not_files" | mask
           fi
           if [ -n "$changes$not_files" ]; then
             echo "::error::sdk/dist does not match a fresh build of sdk/src; run \`npm run build\` in \`sdk/\` and commit \`sdk/dist\`."
@@ -775,60 +858,75 @@ jobs:
         run: python -m pip install -e ".[dev]"
       - name: Validate workflow syntax and action pins
         shell: bash
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
           set -euo pipefail
-          mapfile -t changed_workflows < <(
-            git diff --name-only --diff-filter=ACMRTUXB \
-              "${{ needs.changes.outputs.base }}" \
-              "${{ needs.changes.outputs.head }}" -- \
-              '.github/workflows/*.yml' '.github/workflows/*.yaml'
-          )
-          if [[ ${#changed_workflows[@]} -eq 0 ]]; then
-            changed_workflows=(.github/workflows/risk-selected-ci.yml)
-          fi
-          go run github.com/rhysd/actionlint/cmd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca \
-            -color "${changed_workflows[@]}"
-          bash scripts/check-action-pins.sh
+          {
+            unset PRIVATE_TERMS  # Only the mask needs it.
+            mapfile -t changed_workflows < <(
+              git -c core.quotePath=false diff --name-only --diff-filter=ACMRTUXB \
+                "${{ needs.changes.outputs.base }}" \
+                "${{ needs.changes.outputs.head }}" -- \
+                '.github/workflows/*.yml' '.github/workflows/*.yaml'
+            )
+            if [[ ${#changed_workflows[@]} -eq 0 ]]; then
+              changed_workflows=(.github/workflows/risk-selected-ci.yml)
+            fi
+            go run github.com/rhysd/actionlint/cmd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca \
+              -no-color "${changed_workflows[@]}"
+            bash scripts/check-action-pins.sh
+          } 2>&1 | python3 -S scripts/release_gate/private_terms.py --mask
       - name: Verify workflow inventory
         shell: bash
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
           set -euo pipefail
-          shopt -s nullglob dotglob
-          inventory=.github/gate-inventory
-          if [[ ! -d .github/workflows ]]; then
-            echo "::error::Workflow directory .github/workflows is missing."
-            exit 1
-          fi
-          workflows=(.github/workflows/*.{yml,yaml})
-          for workflow in "${workflows[@]}"; do
-            entry="$inventory/${workflow##*/}.sha256"
-            if [[ ! -f "$entry" || -L "$entry" ]]; then
-              echo "::error::Missing inventory entry $entry for $workflow."
+          {
+            shopt -s nullglob dotglob
+            inventory=.github/gate-inventory
+            if [[ ! -d .github/workflows ]]; then
+              echo "::error::Workflow directory .github/workflows is missing."
               exit 1
             fi
-            actual="$(sha256sum < "$workflow")"
-            if ! cmp -s "$entry" <(printf '%s  %s\n' "${actual%% *}" "$workflow"); then
-              echo "::error::Hash mismatch or invalid entry in $entry for $workflow."
+            workflows=(.github/workflows/*.{yml,yaml})
+            for workflow in "${workflows[@]}"; do
+              entry="$inventory/${workflow##*/}.sha256"
+              if [[ ! -f "$entry" || -L "$entry" ]]; then
+                echo "::error::Missing inventory entry $entry for $workflow."
+                exit 1
+              fi
+              actual="$(sha256sum < "$workflow")"
+              if ! cmp -s "$entry" <(printf '%s  %s\n' "${actual%% *}" "$workflow"); then
+                echo "::error::Hash mismatch or invalid entry in $entry for $workflow."
+                exit 1
+              fi
+            done
+            for entry in "$inventory"/*.{yml,yaml}.sha256; do
+              workflow=".github/workflows/${entry##*/}"
+              if [[ ! -f "${workflow%.sha256}" ]]; then
+                echo "::error::Inventory entry $entry has no workflow."
+                exit 1
+              fi
+            done
+            if (( ${#workflows[@]} == 0 )); then
+              echo "::error::No .yml or .yaml workflows found in .github/workflows."
               exit 1
             fi
-          done
-          for entry in "$inventory"/*.{yml,yaml}.sha256; do
-            workflow=".github/workflows/${entry##*/}"
-            if [[ ! -f "${workflow%.sha256}" ]]; then
-              echo "::error::Inventory entry $entry has no workflow."
-              exit 1
-            fi
-          done
-          if (( ${#workflows[@]} == 0 )); then
-            echo "::error::No .yml or .yaml workflows found in .github/workflows."
-            exit 1
-          fi
+          } 2>&1 | python3 -S "$GITHUB_WORKSPACE/scripts/release_gate/private_terms.py" --mask
       - name: Run workflow and release guard tests
         run: |
           python -m pytest tests/release_gate/ tests/release_check/ tests/ci/ \
             -q --tb=short --continue-on-collection-errors
-          python scripts/release_gate/gen_workflow_steps.py --check
-          python scripts/release_check/release_check.py
+      - name: Run release checks on the workflow change
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+        run: |
+          set -eo pipefail
+          env -u PRIVATE_TERMS python scripts/release_gate/gen_workflow_steps.py --check 2>&1 \
+            | python3 -S scripts/release_gate/private_terms.py --mask
+          python -S scripts/release_check/release_check.py
 
   ci_required:
     name: Risk-selected CI required

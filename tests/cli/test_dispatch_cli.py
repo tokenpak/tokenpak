@@ -564,7 +564,7 @@ def test_receipt_is_public_safe_sanitized(home):
     :func:`test_sanitizer_extra_terms_redacts_injected_names` — so it is not
     asserted here at the CLI surface, which passes no extra terms by default.)
     """
-    leaky = "Reviewed /home/operator/secret/path and approved task TSR-1234"
+    leaky = "Reviewed /home" + "/operator/secret/path and approved task ABC-1234"
     _seed_receipt(home, excerpt=leaky)
 
     # JSON path
@@ -574,7 +574,7 @@ def test_receipt_is_public_safe_sanitized(home):
     )
     assert rc == 0
     assert "/home/operator/" not in out
-    assert "TSR-1234" not in out
+    assert "ABC-1234" not in out
     assert "[redacted]" in out
 
     # Human path
@@ -584,7 +584,7 @@ def test_receipt_is_public_safe_sanitized(home):
     )
     assert rc == 0
     assert "/home/operator/" not in out
-    assert "TSR-1234" not in out
+    assert "ABC-1234" not in out
 
 
 def test_sanitizer_extra_terms_redacts_injected_names():
@@ -598,20 +598,20 @@ def test_sanitizer_extra_terms_redacts_injected_names():
         sanitize_public_text,
     )
 
-    leaky = "Sue reviewed /home/olduser/secret/path and approved task TSR-1234"
+    leaky = "Zorbot reviewed /home" + "/olduser/secret/path and approved task ABC-1234"
 
     # Default: paths + id-shaped tokens redacted; injected name still present.
     default_out = sanitize_public_text(leaky)
     assert "/home/olduser/" not in default_out
-    assert "TSR-1234" not in default_out
+    assert "ABC-1234" not in default_out
     assert "[redacted]" in default_out
-    assert "Sue" in default_out  # not redacted without extra_terms
+    assert "Zorbot" in default_out  # not redacted without extra_terms
 
     # With extra_terms: the injected name is redacted too.
-    injected_out = sanitize_public_text(leaky, extra_terms=["Sue"])
-    assert "Sue" not in injected_out
+    injected_out = sanitize_public_text(leaky, extra_terms=["Zorbot"])
+    assert "Zorbot" not in injected_out
     assert "/home/olduser/" not in injected_out
-    assert "TSR-1234" not in injected_out
+    assert "ABC-1234" not in injected_out
 
 
 # ---------------------------------------------------------------------------

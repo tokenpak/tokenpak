@@ -55,15 +55,20 @@ jobs:
           # same reason this workflow and public-layout-check.yml are: they are
           # full-tree scanners and intentionally contain forbidden-pattern
           # registers plus path-scoped allowlist literals.
-          git diff --name-only --diff-filter=AM "$base" "$head" > all-changed-files.txt
-          grep -vE "^(packages/tests/|tests/|sdk/dist/|scripts/release_gate/(check_release_leaks|public_safety_scan)\.py|\.github/workflows/identity-language-check\.yml|\.github/workflows/public-layout-check\.yml|\.pre-commit-config\.yaml)" all-changed-files.txt \
-            | grep -E '\.(md|py|yml|yaml|json|toml|sh|js|ts|tsx)$' \
-            > changed-files.txt || true
+          # -z: else Git puts a name with other letters, such as é, in quotes, and
+          # the filter drops it. The list has a zero byte after each name.
+          git diff -z --name-only --diff-filter=AM "$base" "$head" > all-changed-files.txt
+          # Only the status 1 of grep means that no name is left.
+          { grep -zavE "^(packages/tests/|tests/|sdk/dist/|scripts/release_gate/(check_release_leaks|public_safety_scan)\.py|\.github/workflows/identity-language-check\.yml|\.github/workflows/public-layout-check\.yml|\.pre-commit-config\.yaml)" all-changed-files.txt || [ $? -eq 1 ]; } \
+            | { grep -zaE '\.(md|py|yml|yaml|json|toml|sh|js|ts|tsx)$' || [ $? -eq 1 ]; } \
+            > changed-files.txt
           rm all-changed-files.txt
-          echo "Changed files (filtered):"
-          sed 's/^/  /' changed-files.txt
+          # Only the number: a name can hold a private term, and this step has no list.
+          echo "Changed files (filtered): $(tr -cd '\0' < changed-files.txt | wc -c)"
 
       - name: Scan for forbidden identity / language
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
           set -euo pipefail
           if [ ! -s changed-files.txt ]; then
@@ -74,9 +79,10 @@ jobs:
           # Patterns that must NEVER appear in newly added or modified
           # public-surface text. Existing legacy occurrences in
           # untouched files are tolerated as historical debt.
+          # Names, hosts and the prefixes of private ticket numbers are not
+          # in this file. scripts/release_gate/private_terms.py reads them
+          # from the repository secret PRIVATE_TERMS, see the end of this step.
           # Notes on word-boundary choice:
-          #   - \bSue\b matches the agent name but NOT product names
-          #     like "SuePak" (none currently).
           #   - "claude" without a hyphen would match user-facing
           #     "Claude Code" / "Claude API" — those are legitimate.
           #     We do NOT pattern-match bare "claude" here.
@@ -89,31 +95,13 @@ jobs:
           #     fleet grep via content_for_pattern() below; the rule
           #     still catches every internal-execution use.
           patterns=(
-            '\bSue\b'
-            '\bCali\b'
-            '\bTrix\b'
-            '\bSuki\b'
-            '\bAya\b'
-            '\bDee\b'
-            '\bReiPo\b'
             '\bopenclaw\b'
             '\bfleet\b'
-            'TSR-[0-9]'
-            'TPS-[0-9]'
-            'CCI-[0-9]'
-            'MTC-[0-9]'
-            'OAS-[0-9]'
-            'TIP7-[0-9]'
-            'TRIX-MTC'
-            'WS-[0-9]'
-            'CCG-[0-9]'
-            'CCP-[0-9]'
-            'VDS-[0-9]'
-            'FIN-[0-9]'
-            'TSG-[0-9]'
+            'TIP[0-9]-[0-9]'
             'TIP-[0-9][0-9]'
+            '([Tt]racked in|[Tt]icket|[Tt]ask|[Pp]acket|[Ii]nitiative) [A-Z]{2,8}[0-9]?-[0-9]'
             '\.claude/projects'
-            '/home/(sue|trix|cali|dee|aya|reipo|suki)/'
+            '/hom[e]/[a-z][a-z0-9_-]*/'
             '[~]/vault/[0-9][0-9]_'
             # Internal standard / section / artifact citations. Widened
             # 2026-06-28 (leak-gate Std/§ scanner extension) from the
@@ -126,7 +114,7 @@ jobs:
             '\bStd [0-9]{2}\b'
             '§[0-9]'
             'Standards[ ]Delta'
-            'Suki: auto-commit'
+            '[A-Z][a-z]+: auto-commit'
           )
 
           # Mask known-public uses of "fleet" before the fleet grep.
@@ -143,8 +131,7 @@ jobs:
           #   multi-instance-fleet         -> anchor-name form of above
           # Internal-execution senses ("agent fleet", "bot fleet",
           # "internal fleet", "fleet worker", "fleet workflow",
-          # "fleet orchestration", "Sue/Suki/Cali/Trix fleet") are
-          # NOT masked and remain forbidden.
+          # "fleet orchestration") are NOT masked and remain forbidden.
           # Narrow standards-implementation allowlist (maintainer standing override
           # 2026-05-16): release-gate implementation/test/workflow surfaces
           # legitimately reference Std 21 (Branching & Merge Policy) and
@@ -284,8 +271,8 @@ jobs:
           # openclaw.ai / openclaw.md documentation references. The extra
           # masks below are SCOPED to this exact hook surface (mirroring
           # is_openclaw_integration_path for the importable module surface)
-          # and mask ONLY those functional openclaw forms. OAS-/agent/
-          # private-home-path/Std/fleet patterns are NOT masked here and remain
+          # and mask ONLY those functional openclaw forms. Ticket/
+          # home-path/Std/fleet patterns and private terms are NOT masked here and remain
           # enforced; a bare `openclaw` on any path OUTSIDE this hook bundle
           # is still caught.
           is_openclaw_integration_hook_path() {
@@ -319,10 +306,9 @@ jobs:
               #     `tokenpak.creds.providers.openclaw`,
               #     `tokenpak.sdk.openclaw`, or bare provider-name strings)
               #
-              # Other patterns (agent names Sue/Cali/Trix/Suki/Aya/Dee/ReiPo,
-              # internal task IDs, private home paths, .claude/projects,
-              # other Std numbers, "Suki: auto-commit", etc.) remain
-              # enforced even in snapshot files.
+              # Other patterns (ticket references, home paths,
+              # .claude/projects, other Std numbers, etc.) and the private
+              # terms remain enforced even in snapshot files.
               # Snapshot-surface citation cite-list (Std 30 amendment — Class D;
               # mirror of RELGATE_SNAPSHOT_*_CITES in check_release_leaks.py):
               # the generated snapshot README + workflow-steps legitimately cite
@@ -339,13 +325,13 @@ jobs:
                 -e 's/§7(\.?[^0-9.]|\.$|$)/__PUBLIC_RELGATE_SNAP_SEC_7__\1/g' \
                 -e 's/\bopenclaw\b/__GENERATED_SYMBOL_OPENCLAW__/g' \
                 -e 's/\bfleet\b/__GENERATED_SYMBOL_FLEET__/g' \
-                "$file"
+                -- "$file"
             elif [ "$pat" = '\bfleet\b' ] && is_fleet_public_path "$file"; then
               # Path-scoped allowlist (see is_fleet_public_path): the public
               # fleet/dashboard feature + functional spend-guard fleet surface.
               # Every `fleet` here is the user-facing multi-instance capability,
               # so mask the whole word in these files only.
-              sed -E -e 's/\bfleet\b/__PUBLIC_FLEET_FEATURE__/g' "$file"
+              sed -E -e 's/\bfleet\b/__PUBLIC_FLEET_FEATURE__/g' -- "$file"
             elif [ "$pat" = '\bfleet\b' ]; then
               # Mask ONLY the public `tokenpak fleet` feature surface (the
               # multi-machine proxy fleet CLI/config command and its docs):
@@ -438,7 +424,7 @@ jobs:
                 -e 's/fleet is on\./__PUBLIC_PERMTIER_FLEET__ is on./g' \
                 -e 's/#[[:space:]]+fleet[[:space:]]+section[[:space:]]+near/# __PUBLIC_PERMTIER_FLEET__ section near/g' \
                 -e 's/\(fleet → TokenPak/(__PUBLIC_PERMTIER_FLEET__ → TokenPak/g' \
-                "$file"
+                -- "$file"
             elif is_release_gate_impl_path "$file"; then
               # Tier 1 — release-gate implementation/test/workflow surface.
               # Mask the EXPLICIT cite-list of Std NN / §N references the code
@@ -474,13 +460,13 @@ jobs:
                 -e 's/§13(\.?[^0-9.]|\.$|$)/__PUBLIC_RELGATE_SEC_13__\1/g' \
                 -e 's/§14\.1(\.?[^0-9.]|\.$|$)/__PUBLIC_RELGATE_SEC_14_1__\1/g' \
                 -e 's/§14(\.?[^0-9.]|\.$|$)/__PUBLIC_RELGATE_SEC_14__\1/g' \
-                "$file"
+                -- "$file"
             elif [ "$pat" = '\bopenclaw\b' ] && is_openclaw_public_path "$file"; then
               # Path-scoped allowlist (see is_openclaw_public_path): the
               # OpenClaw provider/SDK/integration subsystem — `openclaw` is the
               # legitimate public provider/module name in these files, so mask
               # the whole word here only.
-              sed -E -e 's/\bopenclaw\b/__INTEGRATION_OPENCLAW__/g' "$file"
+              sed -E -e 's/\bopenclaw\b/__INTEGRATION_OPENCLAW__/g' -- "$file"
             elif [ "$pat" = '\bopenclaw\b' ]; then
               # Functional-symbol mask (exact literals only). A few OpenClaw
               # references are real, non-renamable API/wire/CLI symbols: the SDK
@@ -508,9 +494,8 @@ jobs:
               # masked, so any other bare "openclaw" (prose, comments, new
               # identifiers) in a non-integration changed file is still caught.
               # Even on integration paths, ONLY the functional forms above are
-              # masked — other forbidden patterns (agent names like Suki, Sue,
-              # Cali; internal IDs; private home paths; .claude/projects; Std
-              # numbers) are checked through their own (unmasked) content and
+              # masked — other forbidden patterns (private terms; ticket
+              # references; home paths; .claude/projects; Std numbers) are checked through their own (unmasked) content and
               # remain enforced there too. Human-facing prose uses the
               # CamelCase "OpenClaw" brand, which the lowercase \bopenclaw\b
               # rule does not match and which needs no mask.
@@ -522,7 +507,7 @@ jobs:
                 -e 's/"openclaw"/"__FUNC_OPENCLAW_LITERAL__"/g' \
                 -e 's/openclaw:main/__FUNC_OPENCLAW_CALLER__:main/g' \
                 -e 's/openclaw\.json/__FUNC_OPENCLAW_CONFIG__.json/g' \
-                "$file")
+                -- "$file") || return
               if is_openclaw_integration_path "$file"; then
                 # Order matters: mask the more-specific `.openclaw-governor`
                 # before the generic `.openclaw` / `.openclaw*` forms.
@@ -538,7 +523,7 @@ jobs:
                 # openclaw product/runtime/config identifiers shipped in the
                 # adapter. Order: specific compounds first, then the path
                 # component, then dir/domain/doc/UA/CLI forms. Nothing else
-                # (OAS-/agent/path/Std/fleet) is masked here, so a real leak
+                # (ticket/path/Std/fleet) is masked here, so a real leak
                 # in these files is still caught.
                 printf '%s\n' "$masked" | sed -E \
                   -e 's/openclaw-adapter/__OCHOOK_ADAPTER__/g' \
@@ -563,7 +548,7 @@ jobs:
               # .claude/projects reference is still caught.
               sed -E \
                 -e 's#~/\.claude/projects#~/__FUNC_CLAUDE_TRANSCRIPT_DIR__#g' \
-                "$file"
+                -- "$file"
             elif [ "$pat" = '§[0-9]' ]; then
               # The exact "Apache-2.0 §6" license-section citation (e.g.
               # "Apache-2.0 §6 grants no trademark rights") is preserved
@@ -578,81 +563,94 @@ jobs:
               # of _mask_license_citations in check_release_leaks.py.
               sed -E \
                 -e 's/Apache-2\.0 §[0-9]+(\.[0-9]+)*/Apache-2.0 __PUBLIC_LICENSE_SEC__/g' \
-                "$file"
+                -- "$file"
+            elif [ "$pat" = '/hom[e]/[a-z][a-z0-9_-]*/' ]; then
+              # Neutral example homes. Mirror of NEUTRAL_HOMES in
+              # check_release_leaks.py.
+              sed -E \
+                -e 's#/hom[e]/(user|runner)/#__EXAMPLE_HOME__/#g' \
+                -- "$file"
             else
-              cat "$file"
+              cat -- "$file"
             fi
           }
 
           fail=0
-          while IFS= read -r f; do
+          while IFS= read -r -d '' f; do
             [ -f "$f" ] || continue
             for p in "${patterns[@]}"; do
-              if grep -nE "$p" <(content_for_pattern "$p" "$f") 2>/dev/null; then
-                # Print with file:line:match for clickable error annotation
-                while IFS= read -r line; do
-                  ln=$(echo "$line" | cut -d: -f1)
-                  echo "::error file=$f,line=$ln::Forbidden pattern '$p' in changed file."
-                done < <(grep -nE "$p" <(content_for_pattern "$p" "$f"))
+              # Only the status 1 of grep means that it found nothing. -a: a file with other
+              # bytes than UTF-8 is text too, else grep names it only on stderr.
+              hits=$(
+                content_for_pattern "$p" "$f" | grep -anHE --label="${f//[[:cntrl:]]/?}" "$p"
+                results=("${PIPESTATUS[@]}")
+                [ "${results[0]}" -eq 0 ] && [ "${results[1]}" -le 1 ]
+              ) || {
+                echo "::error::A changed file could not be searched."
+                fail=1
+              }
+              if [ -n "$hits" ]; then
+                # Only the place: the text of the line can hold a private term.
+                python3 scripts/release_gate/private_terms.py \
+                  --show "Forbidden pattern '$p' in changed file." <<< "$hits" || true
                 fail=1
               fi
             done
           done < changed-files.txt
 
-          # Personal names and host handles are matched through the hashed
-          # register (scripts/release_gate/private_terms.py), never by literal
-          # pattern, so the check itself carries no private words.
-          if ! tr '\n' '\0' < changed-files.txt | xargs -0 python3 scripts/release_gate/private_terms.py; then
+          # Names, hosts and private ticket prefixes come from the secret
+          # PRIVATE_TERMS and the hashed register, never from a pattern in
+          # this file, so the check itself carries no private words. A pull
+          # request from a fork has no secrets: the script then says that the
+          # result is not complete.
+          if ! xargs -0 python3 scripts/release_gate/private_terms.py -- < changed-files.txt; then
             fail=1
           fi
 
           if [ "$fail" -ne 0 ]; then
             echo
-            echo "One or more changed files contain forbidden identity / workflow language."
+            echo "One or more changed files contain forbidden identity / workflow language, or the check could not run."
             echo "See CONTRIBUTING.md → Public language rules."
             exit 1
           fi
-          echo "Identity / language check OK."
+          if python3 scripts/release_gate/private_terms.py --status; then
+            echo "Identity / language check OK."
+          else
+            echo "Identity / language check OK for the generic patterns only."
+          fi
 
   branch-name-identity:
-    # The content scan above only inspects CHANGED FILE contents, so an
-    # internal agent-named branch (e.g. "feat/foo-cali-2026") could still
-    # land its name on the public repo surface via the PR/branch ref. This
+    # The content scan above only inspects CHANGED FILE contents, so a branch
+    # that carries an internal name (e.g. "feat/foo-zorbot-2026") could still
+    # land that name on the public repo surface via the PR/branch ref. This
     # job closes that gap by scanning the PR head branch name (and the base
-    # ref name) for internal agent identifiers, and FAILS the check if any
-    # is present. It is intentionally blocking, mirroring the content scan.
+    # ref name) for the names, agents and hosts of the private list, and FAILS
+    # the check if any is present. It is intentionally blocking, mirroring the content scan.
     name: No internal identity in branch name
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
       - name: Scan PR head / base branch names for forbidden identifiers
         env:
-          HEAD_REF: ${{ github.head_ref }}
-          BASE_REF: ${{ github.base_ref }}
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
           set -euo pipefail
-          # Case-insensitive agent-name identifiers. The names are matched
-          # only when delimited by a non-alphanumeric character (branch
-          # separators like - _ / . or the string start/end) so real words
-          # that merely CONTAIN a name do not false-positive:
-          #   - "feat/matrix-thing"  -> "trix" is inside "matrix"        (OK)
-          #   - "feat/canonicality"  -> "cali" is inside "canonicality"  (OK)
-          #   - "feature/reipoint"   -> "reipo" is inside "reipoint"     (OK)
-          # while true tokens are caught:
-          #   - "feat/foo-cali-2026" -> delimited "cali"                 (FAIL)
-          #   - "trix/bar"           -> leading "trix"                   (FAIL)
-          pattern='(^|[^a-z0-9])(sue|suki|cali|trix|aya|dee|reipo)([^a-z0-9]|$)'
-          fail=0
-          for ref in "$HEAD_REF" "$BASE_REF"; do
-            [ -n "$ref" ] || continue
-            if printf '%s' "$ref" | grep -iqE "$pattern"; then
-              echo "::error::Branch name '$ref' contains a forbidden internal identifier."
-              fail=1
-            fi
-          done
-          if [ "$fail" -ne 0 ]; then
+          # The names come from the variables of the runner. The log shows the
+          # `env` of a step, so a branch name must not be there.
+          # The terms are matched in any case, and only when delimited by a
+          # non-alphanumeric character (branch separators like - _ / . or the
+          # string start/end), so a real word that merely CONTAINS a term is
+          # not a hit:
+          #   - "feat/zorbotics"         -> "zorbot" is inside a word  (OK)
+          #   - "feat/foo-zorbot-2026"   -> delimited "zorbot"         (FAIL)
+          #   - "zorbot/bar"             -> leading "zorbot"           (FAIL)
+          rc=0
+          python3 scripts/release_gate/private_terms.py --branch -- \
+            "${GITHUB_HEAD_REF:-}" "${GITHUB_BASE_REF:-}" || rc=$?
+          if [ "$rc" -eq 1 ]; then
             echo
             echo "The PR head or base branch name contains internal identity language."
             echo "Rename the branch (see CONTRIBUTING.md → Public language rules) and re-open the PR."
-            exit 1
           fi
-          echo "Branch name identity check OK."
+          exit "$rc"

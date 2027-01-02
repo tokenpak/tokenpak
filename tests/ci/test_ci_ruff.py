@@ -14,11 +14,22 @@ from scripts import ci_ruff
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
 LINT = "      - name: Lint and format with pinned Ruff\n"
-COMMAND = "run: python scripts/ci_ruff.py\n"
+COMMAND = "python scripts/ci_ruff.py 2>&1"
+PIPEFAIL = f"          set -eo pipefail\n          env -u PRIVATE_TERMS {COMMAND}"
 
 
 def _load(text: str) -> dict:
     return yaml.load(text, Loader=yaml.BaseLoader)
+
+
+def _masked(command: str, python: str = "python3") -> dict:
+    """The log does not show the names of private files that Ruff prints."""
+    return {
+        "env": {"PRIVATE_TERMS": "${{ secrets.PRIVATE_TERMS }}"},
+        "run": "set -eo pipefail\n"
+        f"env -u PRIVATE_TERMS {command} 2>&1 \\\n"
+        f"  | {python} -S scripts/release_gate/private_terms.py --mask\n",
+    }
 
 
 def _assert_lint_job(workflow: dict) -> None:
@@ -42,7 +53,10 @@ def _assert_lint_job(workflow: dict) -> None:
                 "uses": uses[1],
                 "with": {"python-version": "3.11", "cache": "pip"},
             },
-            {"name": "Lint and format with pinned Ruff", "run": "python scripts/ci_ruff.py"},
+            {
+                "name": "Lint and format with pinned Ruff",
+                **_masked("python scripts/ci_ruff.py"),
+            },
         ],
     }
 
@@ -54,14 +68,15 @@ def test_lint_job_runs_the_wrapper() -> None:
 @pytest.mark.parametrize(
     ("old", "new"),
     [
-        (COMMAND, COMMAND.replace("\n", " || true\n")),
-        (COMMAND, COMMAND.replace("\n", "; exit 0\n")),
-        (COMMAND, "run: ruff check tokenpak/\n"),
+        (COMMAND, f"{COMMAND} || true"),
+        (COMMAND, f"{COMMAND}; exit 0"),
+        (COMMAND, "ruff check tokenpak/ 2>&1"),
+        (PIPEFAIL, PIPEFAIL.replace("set -eo pipefail", "set -e")),
         (LINT, LINT + "        continue-on-error: true\n"),
         (LINT, LINT + "        if: ${{ false }}\n"),
         (LINT, LINT + "        shell: bash {0}\n"),
         (LINT, LINT + "        working-directory: docs\n"),
-        (LINT, LINT + "        env: {PATH: /tmp}\n"),
+        ("pins.\n        env:\n", "pins.\n        env:\n          PATH: /tmp\n"),
         (LINT, '      - run: echo /tmp >> "$GITHUB_PATH"\n' + LINT),
         ("  lint:\n", "  lint:\n    continue-on-error: true\n"),
         ("  lint:\n", "  lint:\n    if: ${{ false }}\n"),
@@ -100,12 +115,14 @@ def _assert_wrapper_job(workflow: dict) -> None:
             {"name": "Set up Python", "uses": uses[1], "with": {"python-version": "3.11"}},
             {
                 "name": "Run the wrapper with a temporary environment",
-                "run": "python scripts/ci_ruff.py --runner venv",
+                "shell": "bash",
+                **_masked("python scripts/ci_ruff.py --runner venv", "python"),
             },
             {"name": "Install uv", "run": 'python -m pip install "uv==0.9.30"'},
             {
                 "name": "Run the wrapper with uvx",
-                "run": "python scripts/ci_ruff.py --runner uvx",
+                "shell": "bash",
+                **_masked("python scripts/ci_ruff.py --runner uvx", "python"),
             },
         ],
     }
@@ -119,9 +136,9 @@ def test_wrapper_runs_on_linux_and_windows() -> None:
     ("old", "new"),
     [
         ("os: [ubuntu-latest, windows-latest]", "os: [ubuntu-latest]"),
-        ("--runner venv\n", "--runner venv || true\n"),
-        ("--runner uvx\n", "--runner uvx; exit 0\n"),
-        ("--runner uvx\n", "--runner venv\n"),
+        ("--runner venv 2>&1", "--runner venv 2>&1 || true"),
+        ("--runner uvx 2>&1", "--runner uvx 2>&1; exit 0"),
+        ("--runner uvx 2>&1", "--runner venv 2>&1"),
         ("  ruff-wrapper:\n", "  ruff-wrapper:\n    continue-on-error: true\n"),
         ("  ruff-wrapper:\n", "  ruff-wrapper:\n    if: ${{ false }}\n"),
         ("jobs:\n", "defaults: {run: {shell: 'bash {0}'}}\njobs:\n"),

@@ -88,7 +88,7 @@ def test_event_delta_reaches_the_real_license_scanner(commits, event):
     repo, base, head = commits
     result = compare(repo, event, base, head)
     assert result.returncode == 0, result.stderr
-    assert (repo / "changed-files.txt").read_text().splitlines() == ["LICENSE"]
+    assert (repo / "changed-files.txt").read_text() == "LICENSE\0"
     scan = subprocess.run(
         [
             sys.executable,

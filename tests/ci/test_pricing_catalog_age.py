@@ -109,7 +109,7 @@ def test_script_rejects_invalid_utf8_outside_date_metadata(script_repo, catalog)
     assert result.returncode == 1, result
     assert not result.stdout
     assert "Cannot read _meta.updated" in result.stderr
-    assert "utf-8" in result.stderr
+    assert "UnicodeDecodeError" in result.stderr
     with pytest.raises(UnicodeDecodeError):
         PricingCatalog.load(catalog)
 
@@ -183,6 +183,12 @@ def test_unsupported_catalog_values_fail(catalog, capsys, shape, value):
     catalog.write_text(json.dumps(raw[shape]), encoding="utf-8")
     assert check.main(UPDATED) == 1
     assert "Cannot read _meta.updated" in capsys.readouterr().err
+
+
+def test_an_error_does_not_show_the_value(catalog, capsys):
+    catalog.write_text('{"_meta": {"updated": "on zorbnode"}}', encoding="utf-8")
+    assert check.main(UPDATED) == 1
+    assert capsys.readouterr().err.rstrip().endswith("seed_catalog.json: ValueError")
 
 
 @pytest.mark.parametrize("payload", [None, b"{", b"\xff", b'{"_meta": {"updated": "2026-02-30"}}'])

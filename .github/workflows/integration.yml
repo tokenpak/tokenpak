@@ -25,6 +25,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Refuse a change that contains an output file of this job
+        id: no_outputs
+        run: |
+          for name in coverage-integration.xml; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              echo "::error::The change contains $name. Remove it, because this job writes it."
+              exit 1
+            fi
+          done
+
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -74,6 +84,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Refuse a change that contains an output file of this job
+        id: no_outputs
+        run: |
+          for name in coverage-chaos.xml; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              echo "::error::The change contains $name. Remove it, because this job writes it."
+              exit 1
+            fi
+          done
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -146,7 +166,7 @@ jobs:
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
         run: |
-          git worktree add --detach "$RUNNER_TEMP/pr-base" HEAD^1
+          git worktree add --quiet --detach "$RUNNER_TEMP/pr-base" HEAD^1
           python -I -B "$RUNNER_TEMP/pr-base/scripts/ci/lossless_replay.py" "$RUNNER_TEMP/pr-base" .
           python -m pip install -r "$RUNNER_TEMP/pr-base/tests/ci/requirements-properties.txt"
           python -c 'import hypothesis'
@@ -162,9 +182,15 @@ jobs:
         run: python scripts/check_config_migration.py
 
       - name: Enforce formatting, lint and import boundaries
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
-          python scripts/ci_ruff.py
-          lint-imports
+          set -eo pipefail
+          {
+            unset PRIVATE_TERMS  # Only the mask needs it.
+            python scripts/ci_ruff.py
+            lint-imports
+          } 2>&1 | python3 -S scripts/release_gate/private_terms.py --mask
 
       - name: Require strict typing on changes and no new diagnostics
         env:
@@ -183,6 +209,16 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+
+      - name: Refuse a change that contains an output file of this job
+        id: no_outputs
+        run: |
+          for name in coverage-combined.xml; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              echo "::error::The change contains $name. Remove it, because this job writes it."
+              exit 1
+            fi
+          done
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

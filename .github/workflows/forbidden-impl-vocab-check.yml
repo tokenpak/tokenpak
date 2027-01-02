@@ -43,5 +43,6 @@ jobs:
         continue-on-error: true
         env:
           GITHUB_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
         run: |
           python3 .github/scripts/check-forbidden-impl-vocab.py

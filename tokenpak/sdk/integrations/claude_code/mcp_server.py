@@ -250,7 +250,7 @@ TOOLS: List[Dict[str, Any]] = [
         "description": (
             "Composite tool. Builds a review-oriented bundle for a diff / branch / file. "
             "Internally calls all five atomic tools + applies tokenpak compaction policy "
-            "to keep the packet compact. Designed to satisfy MH-3 (<10 s on a real vault). "
+            "to keep the packet compact. Designed to take less than 10 s on a real vault. "
             "Output schema: {status, branch, diff_summary, file, "
             "corpus_hits: [{source_path, score, snippet}], "
             "entities: {decisions, deadlines, api_endpoints, glossary, file_paths, "
@@ -536,7 +536,7 @@ def _handle_prepare_review_packet(params: Dict[str, Any]) -> Dict[str, Any]:
     Composite: prepare_review_packet(branch, diff, file).
 
     Calls all five atomic tools + applies tokenpak.compression.budgets.policy for compaction.
-    Critical path for MH-3 (<10 s on real vault) — avoids redundant retrieval calls.
+    Critical path (<10 s on a real vault) — avoids redundant retrieval calls.
     """
     vault_root = _resolve_vault_root()
     if vault_root is None:

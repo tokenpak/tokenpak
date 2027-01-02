@@ -431,11 +431,12 @@ def main() -> int:
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     args = parser.parse_args()
     try:
-        print(json.dumps(run_matrix(args.manifest), sort_keys=True, indent=2))
+        # Not as ASCII: the workflow masks private terms line by line.
+        report = json.dumps(run_matrix(args.manifest), sort_keys=True, indent=2, ensure_ascii=False)
+        print(report.encode("utf-8", "backslashreplace").decode())
     except Exception as exc:
-        print(
-            json.dumps({"result": "FAIL", "error": f"{type(exc).__name__}: {exc}"}), file=sys.stderr
-        )
+        failure = {"result": "FAIL", "error": f"{type(exc).__name__}: {exc}"}
+        print(json.dumps(failure, ensure_ascii=False), file=sys.stderr)
         return 1
     return 0
 
