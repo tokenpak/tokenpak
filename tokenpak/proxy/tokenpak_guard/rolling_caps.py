@@ -15,15 +15,17 @@ guard returns a block with error.type=tokenpak_spend_guard_rolling_cap_blocked.
 Design notes:
 
 - Reads existing monitor.db columns only (timestamp, input_tokens,
-  output_tokens, cache_read_tokens, estimated_cost, session_id). No
-  schema change.
+  output_tokens, cache_read_tokens, estimated_cost, session_id, agent_id).
+  No schema change.
 - Agent attribution comes from the X-Tokenpak-Agent request header set
   by the calling client or worker wrapper. Sessions-without-header are bucketed to
   "unknown". Only the fleet-wide caps that the operator set restrain them
   (``SpendGuardConfig.fleet_cap``); the built-in values do not.
-- Session→agent mapping is maintained in-memory as requests flow.
-  After proxy restart, the mapping resets — that's degraded but safe
-  for attribution only (per-agent under-count briefly).
+- A recorded request counts for the agent that its row names, so a restart
+  or a request without a session ID loses nothing.
+- A row that names no agent counts for the agent of its session, while the
+  in-memory session→agent mapping knows that session. A restart resets the
+  mapping, and then nobody can say whose row it is.
 - Usage MEASUREMENT fails closed: if the usage DB exists but cannot be
   read (locked/corrupt/unreadable), caps block rather than evaluating
   against a phantom $0. A missing DB on a fresh install still allows.
@@ -98,10 +100,10 @@ class RollingUsage(TypedDict):
 _LEGACY_DEFAULT_MONITOR_DB = "<resolved by tokenpak._paths.monitor_db>"
 _DEFAULT_MONITOR_DB = _LEGACY_DEFAULT_MONITOR_DB
 
-# In-memory session→agent mapping. Populated as the proxy sees requests
-# (orchestrator calls record_session_agent at evaluate-time). Cleared
-# only on proxy restart. Bounded growth — sessions are TTL'd at the
-# window boundary on each lookup.
+# In-memory session→agent mapping, for recorded requests that name no agent.
+# Populated as the proxy sees requests (orchestrator calls record_session_agent
+# at evaluate-time). Cleared only on proxy restart. Bounded growth — sessions
+# are TTL'd at the window boundary on each lookup.
 _SESSION_AGENT_LOCK = threading.Lock()
 _SESSION_AGENT: dict[str, tuple[str, float]] = {}  # session_id → (agent_id, last_seen_epoch)
 
@@ -303,7 +305,7 @@ def record_session_agent(session_id: str, agent_id: str) -> None:
             moved = _SESSION_AGENT.pop(session_id, ("",))[0] != agent
             _SESSION_AGENT[session_id] = (agent, time.time())
         if moved:
-            # The recorded spend of the session counts for this agent from now on.
+            # Its recorded spend that names no agent counts for this one from now on.
             with _USAGE_CACHE_LOCK:
                 _USAGE_GENERATION += 1
                 _USAGE_CACHE.clear()
@@ -456,6 +458,9 @@ def _query_recorded_usage(
 ) -> RollingUsage:
     """One SQL definition for cap checks and native diagnostic snapshots.
 
+    The agent totals are the rows that name ``agent_id`` and the rows of ``sessions``.
+    With both, a row of a session counts only if it names no agent.
+
     Token totals leave cache reads out. The reservation store asks for
     ``all_input``, because its projections hold the whole input.
     """
@@ -471,17 +476,20 @@ def _query_recorded_usage(
         f"SELECT {columns} FROM requests WHERE timestamp >= ?", (cutoff_iso,)
     ).fetchone()
     agent = (0, 0, 0)
+    counted: list[str] = []
+    values: list[str] = []
     if agent_id is not None:
-        agent = conn.execute(
-            f"SELECT {columns} FROM requests WHERE timestamp >= ? AND lower(agent_id)=?",
-            (cutoff_iso, agent_id.lower()),
-        ).fetchone()
-    elif sessions:
+        counted.append("lower(agent_id)=?")
+        values.append(agent_id.lower())
+    if sessions:
+        unnamed = "COALESCE(agent_id, '')='' AND " if agent_id is not None else ""
         placeholders = ",".join("?" for _ in sessions)
+        counted.append(f"({unnamed}+session_id IN ({placeholders}))")
+        values += sessions
+    if counted:
         agent = conn.execute(
-            f"SELECT {columns} FROM requests WHERE timestamp >= ? "
-            f"AND +session_id IN ({placeholders})",
-            (cutoff_iso, *sessions),
+            f"SELECT {columns} FROM requests WHERE timestamp >= ? AND ({' OR '.join(counted)})",
+            (cutoff_iso, *values),
         ).fetchone()
     return {
         "agent_cost_usd": _usd(agent[0]),
@@ -548,7 +556,8 @@ def compute_rolling_usage(
 
     recorded = p.exists()
     mapping = _get_agents_for_window(window_seconds) if agent_id else {}
-    usage = _read_rolling_usage(mapping.get(agent_id.lower(), []), window_seconds, p, all_input)
+    sessions = mapping.get(agent_id.lower(), [])
+    usage = _read_rolling_usage(agent_id, sessions, window_seconds, p, all_input)
     if usage is not None and recorded:
         with _USAGE_CACHE_LOCK:
             if generation == _USAGE_GENERATION:
@@ -557,9 +566,12 @@ def compute_rolling_usage(
 
 
 def _read_rolling_usage(
-    sessions: list[str], window_seconds: int, p: Path, all_input: bool
+    agent_id: str, sessions: list[str], window_seconds: int, p: Path, all_input: bool
 ) -> Optional[RollingUsage]:
-    """Read the recorded usage of ``sessions`` and the fleet from the usage DB ``p``."""
+    """Read the recorded usage of the agent and the fleet from the usage DB ``p``.
+
+    ``sessions`` are those of the agent, for the rows that name no agent.
+    """
     blank: RollingUsage = {
         "agent_cost_usd": 0.0,
         "agent_tokens_total": 0,
@@ -582,7 +594,15 @@ def _read_rolling_usage(
     try:
         with closing(sqlite3.connect(readonly_uri(p), uri=True, timeout=2.0)) as conn:
             try:
-                return _query_recorded_usage(conn, cutoff_iso, sessions, all_input=all_input)
+                columns = conn.execute("SELECT * FROM requests LIMIT 0").description
+                named = any(column[0] == "agent_id" for column in columns)  # Not in old ones.
+                return _query_recorded_usage(
+                    conn,
+                    cutoff_iso,
+                    sessions,
+                    agent_id=agent_id if agent_id and named else None,
+                    all_input=all_input,
+                )
             except sqlite3.OperationalError:
                 if _is_new_ledger(conn):
                     return blank
@@ -846,7 +866,7 @@ def _check_rolling_caps(
             sessions = (
                 _sessions_with(preview_session, agent_id, config.window_seconds) if agent_id else []
             )
-            usage = _read_rolling_usage(sessions, config.window_seconds, path, False)
+            usage = _read_rolling_usage(agent_id, sessions, config.window_seconds, path, False)
     if usage is None:
         # Usage DB present but unreadable — measurement failed, block.
         return CapBreach(
