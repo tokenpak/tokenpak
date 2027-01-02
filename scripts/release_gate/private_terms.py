@@ -368,6 +368,9 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError:  # Its message can have a part of the text.
             print("::error::The input is not JSON.", file=sys.stderr)
             return 2
+        if not complete.count:
+            note = "NOT COMPLETE: the private term list is not available, so its terms are not masked."
+            print(note, file=sys.stderr)
         print(json.dumps(masked, indent=2))
         return 0
     if args.mask:

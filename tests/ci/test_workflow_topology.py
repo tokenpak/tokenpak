@@ -1756,6 +1756,7 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
             "  exit 1\n"
             "fi\n"
             'workspace="$PWD"\n'
+            "ignore_marks=false\n"
             'if [ "${{ github.event_name }}" = "pull_request" ]; then\n'
             "  # The event can retain an older base. Use the fetched target for rules.\n"
             '  revision="${PR_RULES_REF:-${{ github.event.pull_request.base.sha }}}"\n'
@@ -1763,9 +1764,11 @@ def _assert_trust_gate_topology(workflow: dict) -> None:
             '  git worktree add --quiet --detach "$rules" "$revision"\n'
             '  trap \'cd "$workspace" && git worktree remove -- "$rules"\' EXIT\n'
             '  cd "$rules"\n'
+            '  # A comment "gitleaks:allow" of the change does not count, as in secret-scan.yml.\n'
+            "  ignore_marks=true\n"
             "fi\n"
             "gitleaks detect \\\n"
-            "  --source . \\\n"
+            '  --source . --ignore-gitleaks-allow="$ignore_marks" \\\n'
             '  --log-opts="$range --remerge-diff" \\\n'
             "  --redact --no-banner --exit-code 1 \\\n"
             '  --report-format sarif --report-path "$workspace/gitleaks-report.sarif"\n',

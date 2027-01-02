@@ -65,6 +65,7 @@ GATES = {
     ("release.yml", "docs-gate"): [
         "Check the archives against their guides and the last public wheel"
     ],
+    ("secret-scan.yml", "gitleaks"): ["Mask private terms in the secret scan report"],
     ("repo-hygiene.yml", "hygiene"): [
         "Check for internal filenames",
         "Check for hardcoded internal IPs",
@@ -102,6 +103,7 @@ EVENTS = {
     "public-layout-check.yml": {"pull_request": MAIN, "push": MAIN},
     "release.yml": {"workflow_dispatch": "", "push": {"tags": ["v*"]}},
     "repo-hygiene.yml": {"pull_request": BOTH, "push": BOTH},
+    "secret-scan.yml": {"pull_request": BOTH, "push": BOTH},
 }
 TAG = "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}"
 STABLE = TAG.removesuffix(" }}") + "".join(
@@ -191,6 +193,7 @@ BEFORE_SETTINGS = {
     "Scan incoming commits for secrets": {
         "env": {"PR_RULES_REF": "refs/remotes/origin/${{ github.base_ref }}"}
     },
+    "Name the changes of the rules and exceptions": {"if": "github.event_name == 'pull_request'"},
     "Classify changed surfaces": {"shell": "bash"},
     "Detect uv.lock changes": {
         "shell": "bash",

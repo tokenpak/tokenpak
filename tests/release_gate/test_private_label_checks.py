@@ -192,8 +192,8 @@ WITHOUT_LIST = {
     ("release.yml", "Install gitleaks"): "a fixed download",
     ("release-rehearsal.yml", "Install gitleaks"): "a fixed download",
     ("secret-scan.yml", "Check that the scan finds each key form"): "names of key forms",
-    # The mask is a file of the change. It could replace the scanner before the scan.
-    ("secret-scan.yml", "Name the changes of the rules and exceptions"): "no file of the change",
+    # The mask is a file of the change, so this step before the scan cannot use it.
+    ("secret-scan.yml", "Name the changes of the rules and exceptions"): "a number, fixed names",
     # The coverage reports of the same workflow name each file of the package.
     ("integration.yml", "Require coverage of every changed executable package line"): "package",
     ("integration.yml", "Require strict typing on changes and no new diagnostics"): "package",
@@ -291,10 +291,9 @@ def test_each_uploaded_file_is_masked_or_public():
                 if "upload-artifact" in step.get("uses", ""):
                     uploads |= {(path.name, file) for file in step["with"]["path"].splitlines()}
     masked = {(key[0], UPLOADS[key[1]]) for key in LISTED if key[1] in UPLOADS}
-    assert len(masked) == len(UPLOADS)
-    # That workflow runs no file of the change before the scan, and it has no list.
+    assert {file for _, file in masked} == set(UPLOADS.values())
     public = {row for row in uploads if row[1] in PUBLIC_UPLOADS}
-    assert uploads - masked - public == {("secret-scan.yml", "gitleaks-report.sarif")}
+    assert uploads == masked | public
     assert {file for _, file in public} == set(PUBLIC_UPLOADS)
 
 
@@ -640,7 +639,7 @@ WEAKER = {
         lambda run: run.replace("--mask-json", "--mask"),
         lambda name, step: name in UPLOADS,
     ),
-    # In the jobs of the other two steps, only scripts of the repository run.
+    # In the jobs of the other three steps, only scripts of the repository run.
     "the list for all programs": (
         lambda run: (
             re.sub(r"(python3?) -S ", r"\1 ", run)
@@ -649,6 +648,7 @@ WEAKER = {
         ),
         lambda name, step: (
             name not in (SUMMARY, "Run doc audit script")
+            and step is not STEPS["secret-scan.yml", SCAN_REPORT]
             and re.search(r"python3? -S |-u PRIVATE_TERMS|unset PRIVATE", step["run"])
         ),
     ),
@@ -844,6 +844,17 @@ def test_an_upload_after_a_canceled_step_is_masked():
     for workflow, name in LISTED:
         if name in UPLOADS:
             assert LISTED[workflow, name].get("if") == f"always() && {NO_OUTPUTS}"
+
+
+@pytest.mark.parametrize("workflow", ["risk-selected-ci.yml", "secret-scan.yml"])
+def test_the_scan_report_without_the_list_repeats_only_the_change(repo, workflow):
+    """A fork has no list. Its report then has the names that the change shows itself."""
+    report = repo / UPLOADS[SCAN_REPORT]
+    report.write_text(json.dumps(IN_JSON), encoding="utf-8")
+    ran = _run_step(repo, STEPS[workflow, SCAN_REPORT], terms="")
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    assert ran.stdout == "" and ran.stderr.rstrip().endswith("so its terms are not masked.")
+    assert json.loads(report.read_text(encoding="utf-8")) == IN_JSON
 
 
 def test_a_wrong_list_holds_back_what_a_step_prints(full_repo):

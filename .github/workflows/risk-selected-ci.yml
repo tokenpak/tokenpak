@@ -294,6 +294,7 @@ jobs:
             exit 1
           fi
           workspace="$PWD"
+          ignore_marks=false
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             # The event can retain an older base. Use the fetched target for rules.
             revision="${PR_RULES_REF:-${{ github.event.pull_request.base.sha }}}"
@@ -301,9 +302,11 @@ jobs:
             git worktree add --quiet --detach "$rules" "$revision"
             trap 'cd "$workspace" && git worktree remove -- "$rules"' EXIT
             cd "$rules"
+            # A comment "gitleaks:allow" of the change does not count, as in secret-scan.yml.
+            ignore_marks=true
           fi
           gitleaks detect \
-            --source . \
+            --source . --ignore-gitleaks-allow="$ignore_marks" \
             --log-opts="$range --remerge-diff" \
             --redact --no-banner --exit-code 1 \
             --report-format sarif --report-path "$workspace/gitleaks-report.sarif"
