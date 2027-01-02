@@ -7,10 +7,12 @@ import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from tokenpak import _paths
+from tokenpak.telemetry._sqlite_uri import is_absent
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -69,6 +71,15 @@ def test_the_companion_reads_the_spend(folder):
         "INSERT INTO companion_costs VALUES ('s', 1, 'm', 2.5, '2026-01-02', 'actual')",
     )
     assert _sqlite.daily_spend_with_pending(folder / "budget.db", folder, "2026-01-02") == 2.5
+
+
+def test_only_a_missing_file_is_absent(folder, monkeypatch):
+    file = folder / "file"
+    file.write_text("")
+    assert not is_absent(folder) and not is_absent(file) and not is_absent(str(file))
+    assert is_absent(folder / "missing") and is_absent(file / "in a file")
+    monkeypatch.setattr(os, "stat", Mock(side_effect=PermissionError(13, "no")))
+    assert not is_absent(folder / "missing")
 
 
 def test_only_the_shared_function_writes_a_database_address():

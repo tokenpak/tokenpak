@@ -593,11 +593,18 @@ def test_a_session_named_like_a_file_is_found_alone(recording_proxy, tmp_path, r
 
 
 #: Names that the versions up to 1.37.0 gave, or that a user gave, and one of a new file.
-OLDER = ["old", "sk-" + SHORT_TOKEN * 3, name_of(SESSION_ID)[8:-9], "a.b"]
+# Keep the synthetic key out of pytest node IDs, arguments and assertion explanations.
+OLDER = {
+    "old": "old",
+    "key-shaped": "sk-" + SHORT_TOKEN * 3,
+    "current": name_of(SESSION_ID)[8:-9],
+    "dotted": "a.b",
+}
 
 
-@pytest.mark.parametrize("session", OLDER)
-def test_a_file_of_an_earlier_version_is_only_counted(recording_proxy, tmp_path, session):
+@pytest.mark.parametrize("case", OLDER)
+def test_a_file_of_an_earlier_version_is_only_counted(recording_proxy, tmp_path, case):
+    session = OLDER[case]
     folder = tmp_path / "home" / "paks" / "handoffs"
     old = old_file(folder, f"The older task with {AWS}", session)
     before = old.read_bytes(), old.stat().st_mtime_ns
@@ -621,7 +628,7 @@ def test_a_file_of_an_earlier_version_is_only_counted(recording_proxy, tmp_path,
     send_turn(recording_proxy, FIRST, session)
     ask(2)
     own = tools._load_local_reroute_handoff(session)
-    assert ("first.yaml" in own) == (not session.startswith("sk-")) and "older" not in own
+    assert ("first.yaml" in own) == (case != "key-shaped") and "older task" not in own
     assert (old.read_bytes(), old.stat().st_mtime_ns) == before
 
 
@@ -921,12 +928,14 @@ def test_a_value_that_the_scanner_does_not_know_is_kept(text):
 @pytest.mark.parametrize(
     "text",
     [
-        f"Authorization: Bearer {SHORT_TOKEN}kL2mN4pQ6rS8",
-        f"api_key={SHORT_TOKEN}kL2mN4pQ",
-        f"https://user:sk-{SHORT_TOKEN}@gw.example.com/v1",
-        r"{\"password\": \"" + SHORT_TOKEN + r"\"}",
-        "sk-" + SHORT_TOKEN * 3,
-        "123-45-" + "6789",
+        pytest.param(f"Authorization: Bearer {SHORT_TOKEN}kL2mN4pQ6rS8", id="bearer"),
+        pytest.param(f"api_key={SHORT_TOKEN}kL2mN4pQ", id="api-key"),
+        pytest.param(
+            "https://user:" + "sk-" + SHORT_TOKEN + "@gw" + ".example.com/v1", id="url-password"
+        ),
+        pytest.param(r"{\"password\": \"" + SHORT_TOKEN + r"\"}", id="json-password"),
+        pytest.param("sk-" + SHORT_TOKEN * 3, id="key-shaped"),
+        pytest.param("123-45-" + "6789", id="number"),
     ],
 )
 def test_what_the_outbound_scan_finds_gives_no_handoff(text):

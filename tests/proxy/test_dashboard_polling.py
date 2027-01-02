@@ -268,13 +268,13 @@ def test_the_page_names_who_caused_the_cache_reads():
     run_page("""
         const reads = { proxy: 0, client: 5, provider_auto: 12000, unknown: 7 };
         const body = {
-            summary: { requests: 3, cache_hit_requests: 3 },
-            window_24h: { cache_read_by_origin_detail: reads },
+            summary: { requests: 3, cache_hit_requests: 3, cache_read_by_origin_detail: reads },
         };
         answer = async () => ({ ok: true, status: 200, json: async () => body });
         vm.runInContext(js, context);
         await settle();
-        assert.equal(element("cache-origin-pill").textContent, "client 5 · provider 12.0k");
+        assert.equal(element("cache-origin-pill").textContent,
+            "TokenPak 0 · client 5 · provider 12.0k · origin unknown 7");
     """)
 
 
@@ -330,6 +330,8 @@ def test_the_totals_are_for_one_window(ledger):
         "available": True,
         "requests": 2,
         "spend_usd": 2.0,
+        "unpriced_requests": 0,
+        "subscription_usd": 0.0,
         "burn_usd_per_hr": 2.0,
         "errors": 0,
     }
@@ -380,7 +382,7 @@ def test_no_ledger_and_a_damaged_one(tmp_path):
     damaged.write_bytes(b"no database " * 100)
     answer = window_totals(str(damaged), None, time.time())
     assert answer["window"].pop("available") is False and answer["savings"] is None
-    assert len(answer["window"]) == 4 and set(answer["window"].values()) == {None}
+    assert len(answer["window"]) == 6 and set(answer["window"].values()) == {None}
     damaged.write_bytes(b"")
     assert window_totals(str(damaged), 24, time.time())["window"]["available"] is False
 

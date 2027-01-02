@@ -389,7 +389,7 @@ Session Reroute: compare continuing a warm/expired/cold cached session against c
 
 - `status`
   - `--hours` — Lookback window in hours (default 24) (default: 24)
-  - `--all` — Scan all recorded sessions
+  - `--all` — Scan the newest 100,000 answered requests with a session name
   - `--db` — Path to monitor.db
   - `--json` — Emit JSON output
 - `check`

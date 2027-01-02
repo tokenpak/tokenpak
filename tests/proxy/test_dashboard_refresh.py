@@ -99,6 +99,7 @@ async function run() {
     assert.match(text("kpi-spend-label"), /1h/);
     assert.match(text("kpi-cache-label"), /1h/);
     assert.equal(text("reroute-radar-wrap"), "Loading…");
+    assert.equal(text("compaction-grid"), "Loading…");
     assert.equal(element("mix-read").style.width, "0%");
     assert.match(text("last-update"), /Loading/);
     await refresh(168);

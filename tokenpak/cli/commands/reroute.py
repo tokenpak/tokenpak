@@ -37,9 +37,10 @@ def _clean_status_text(value: object) -> str:
 
 def _default_monitor_db() -> Path:
     from tokenpak import _paths
+    from tokenpak.proxy._monitor_usage import history_db
 
-    found = _paths.monitor_db()
-    return Path(found) if found is not None else _paths.under("monitor.db")
+    # A damaged default ledger is a read error, not an empty history.
+    return history_db(_paths.monitor_db()) or _paths.under("monitor.db")
 
 
 def _load_request_json(path_arg: Optional[str]) -> tuple[dict[str, Any], str]:
@@ -191,7 +192,17 @@ def cmd_reroute_status(args: argparse.Namespace) -> int:
     print(f"  Cache TTL if unknown: {cfg.cache_ttl_seconds:.0f}s")
     print(f"  Handoff Pak dir:      {cfg.resolved_handoff_dir()}")
     print()
+    if scan.get("available") is False:
+        print("Recent Session Scan: unavailable")
+        if scan.get("reason") == "no_request_times":
+            print("  The requests in the ledger have no times. Use --all to scan without a period.")
+        else:
+            print("  The request ledger cannot be read.")
+        return 0
     win = "all time" if hours <= 0 else f"last {hours}h"
+    if hours <= 0 and scan.get("complete") is False:
+        since = _clean_status_text(scan.get("scanned_from") or "an unknown time")
+        win = f"newest requests, since {since}"
     print(f"Recent Session Scan ({win}):")
     print(f"  Sessions scanned:     {scan['sessions_scanned']:,}")
     cand = int(scan["reroute_candidates"])
@@ -1126,7 +1137,11 @@ def build_reroute_parser(sub: Any) -> None:
     p_status.add_argument(
         "--hours", type=int, default=24, help="Lookback window in hours (default 24)"
     )
-    p_status.add_argument("--all", action="store_true", help="Scan all recorded sessions")
+    p_status.add_argument(
+        "--all",
+        action="store_true",
+        help="Scan the newest 100,000 answered requests with a session name",
+    )
     p_status.add_argument("--db", default=None, help="Path to monitor.db")
     p_status.add_argument("--json", action="store_true", help="Emit JSON output")
     p_status.set_defaults(func=cmd_reroute_status)

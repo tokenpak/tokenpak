@@ -89,7 +89,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -109,7 +109,6 @@ from tokenpak.cache.telemetry import CacheMetrics
 from tokenpak.cache.telemetry import get_collector as _get_cache_collector
 from tokenpak.core import _machine_name, shared_json
 from tokenpak.core._dlp_mode import _INVALID_DLP_MODE
-from tokenpak.core._ledger_sum import sum_sql
 from tokenpak.core.config import debug_log, get_stats_footer_enabled
 from tokenpak.core.reasoning import REASONING_EFFORTS
 from tokenpak.core.route_plan import (
@@ -2188,7 +2187,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if path == "/metrics/dashboard":
+        if path.partition("?")[0] == "/metrics/dashboard":
             self._handle_metrics_dashboard()
             return
         if path.startswith("/dashboard"):
@@ -2326,6 +2325,11 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             items = list(islice(read_saved_handoffs(hdir, sess_filter), limit_v))
             count = sum("omitted" not in item for item in items)
             answer = {"handoffs": items, "count": count, "handoff_dir": str(hdir)}
+            answer["available"] = True
+            try:
+                os.listdir(hdir)
+            except OSError as exc:  # Only a folder that is not there has no handoffs.
+                answer["available"] = isinstance(exc, FileNotFoundError)
             self._send_json({**answer, "older_files": older_files(hdir)})
             return
         if path == "/v1/reroute/scan" or path.startswith("/v1/reroute/scan?"):
@@ -2348,7 +2352,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError):
                 hours_rr = 24
             cfg = _rr_cfg_load2()
-            db_target = _handler_monitor_db_path(self)
+            _, db_target, doubt = _ledger_now(ps)
             try:
                 scan = _rr_scan(db_target, hours=hours_rr, config=cfg)
             except Exception as exc:
@@ -2373,11 +2377,16 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                         "cache_ttl_seconds": cfg.cache_ttl_seconds,
                     },
                     "scan": scan,
+                    "earlier_ledger_unreadable": doubt,
                 }
             )
             return
         if path.split("?")[0] == "/v1/dashboard/summary":
-            self._send_json({"status": ps.status(), **self._dashboard_summary()})
+            from tokenpak.proxy._dashboard_summary import retry_boundary_records, window_hours
+
+            totals = {"status": ps.status(), **self._dashboard_summary()}
+            totals["failed_sends"] = retry_boundary_records(window_hours(path))
+            self._send_json(totals)
             return
         if (
             path == "/v1/guard/summary"
@@ -2392,6 +2401,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from tokenpak.proxy.tokenpak_guard._explain import shown_events
             from tokenpak.proxy.tokenpak_guard.policy import load_config as _sg_load_cfg
             from tokenpak.proxy.tokenpak_guard.request_accounting import _admission_config
+            from tokenpak.telemetry._sqlite_uri import begin_read as _begin_sg
+            from tokenpak.telemetry._sqlite_uri import is_absent as _absent_sg
 
             summary = self._dashboard_summary()
             hours_sg = cast("int | None", summary["window_hours"])
@@ -2427,21 +2438,27 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                     audit_path = Path(_paths.write_home() / "spend_guard.db")
 
             # Read TokenPakGuard audit rows strictly read-only if DB exists.
-            counts = {
-                "blocks": 0,
-                "hard_blocks": 0,
-                "warns": 0,
-                "approvals": 0,
-                "cancels": 0,
-                "total": 0,
+            kinds = {
+                "blocks": "'block'",
+                "hard_blocks": "'hard_block'",
+                # A rolling or durable cap, and a limit of the user that cannot be measured.
+                "limit_blocks": "'rolling_cap_block', 'reservation_block', 'limit_unmeasurable'",
+                "warns": "'warn'",
+                "approvals": "'approve_yes', 'tip_bypass', 'replay'",
+                "cancels": "'cancel', 'cancel_no'",
             }
+            counts: dict[str, int | None] = dict.fromkeys((*kinds, "total"), 0)
             recent_events: list[dict[str, Any]] = []
+            audit_available = True
             cutoff_ts = (time.time() - hours_sg * 3600.0) if hours_sg else 0.0
-            if audit_path.is_file():
-                try:
+            try:
+                if not _absent_sg(audit_path):
                     with _closing_sg(_sq_sg.connect(str(audit_path), timeout=2.0)) as aconn:
                         aconn.execute("PRAGMA query_only = ON")
                         aconn.row_factory = _sq_sg.Row
+                        # One damaged text hides no other event.
+                        aconn.text_factory = lambda raw: raw.decode("utf-8", "replace")
+                        _begin_sg(aconn)  # The list is a part of the counted events.
                         tbls = {
                             str(r[0])
                             for r in aconn.execute(
@@ -2449,34 +2466,33 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                             ).fetchall()
                         }
                         if "spend_guard_audit" in tbls:
+                            sums = ", ".join(
+                                f"COUNT(CASE WHEN event_type IN ({names}) THEN 1 END)"
+                                for names in kinds.values()
+                            )
+                            found = aconn.execute(
+                                f"SELECT {sums}, COUNT(*) "  # nosec B608 - fixed names
+                                "FROM spend_guard_audit WHERE ts >= ?",
+                                (cutoff_ts,),
+                            ).fetchone()
                             arows = aconn.execute(
                                 "SELECT ts, session_id, event_type, decision, reason, "
                                 "projected_tokens, projected_cost_usd, extra_json "
-                                "FROM spend_guard_audit WHERE ts >= ? ORDER BY ts DESC LIMIT 200",
+                                "FROM spend_guard_audit WHERE ts >= ? ORDER BY ts DESC LIMIT 20",
                                 (cutoff_ts,),
                             ).fetchall()
-                            for r in arows:
-                                et = str(r["event_type"] or "")
-                                counts["total"] += 1
-                                if et == "block":
-                                    counts["blocks"] += 1
-                                elif et == "hard_block":
-                                    counts["hard_blocks"] += 1
-                                elif et == "warn":
-                                    counts["warns"] += 1
-                                elif et in ("approve_yes", "tip_bypass", "replay"):
-                                    counts["approvals"] += 1
-                                elif et in ("cancel", "cancel_no"):
-                                    counts["cancels"] += 1
-                            recent_events = shown_events(aconn, arows[:20])
-                except Exception:
-                    pass
+                            counts = dict(zip(counts, found, strict=True))
+                            recent_events = shown_events(aconn, arows)
+            except Exception:
+                audit_available = False
+                counts = dict.fromkeys(counts)
 
             self._send_json(
                 {
                     "config": cfg_out,
                     "window_hours": hours_sg,
                     "window": summary["window"],
+                    "audit_available": audit_available,
                     "counts": counts,
                     "recent_events": recent_events,
                     "model_limits": model_limits,
@@ -2507,7 +2523,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             from urllib.parse import urlparse as _up_rc
 
             if ps.monitor is None:
-                self._send_json({"requests": []})
+                self._send_json({"requests": [], "available": False})
                 return
             try:
                 limit_q = _pqs_rc(_up_rc(path).query).get("limit", ["20"])[0]
@@ -2517,7 +2533,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             try:
                 self._send_json({"requests": ps.monitor.recent(limit)})
             except Exception:
-                self._send_json({"requests": []})
+                self._send_json({"requests": [], "available": False})
             return
         if path == "/api/goals":
             # Get all goals with progress
@@ -8162,85 +8178,27 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         from tokenpak.proxy._dashboard_summary import window_hours, window_totals
 
         ps = self._ps
-        db_path = _handler_monitor_db_path(self)
-        return window_totals(db_path, window_hours(self.path), ps.session["start_time"])
+        _, db_path, doubt = _ledger_now(ps)
+        totals = window_totals(db_path, window_hours(self.path), ps.session["start_time"])
+        return {**totals, "earlier_ledger_unreadable": doubt}
 
     def _handle_metrics_dashboard(self) -> None:
         """GET /metrics/dashboard — dashboard JSON with top-20 sessions panel.
 
-        Returns a JSON object with a `sessions` array of the top 20 sessions
-        by request count. Each entry contains the columns documented in
-        Spec Component 11.
+        Returns a JSON object with a `sessions` array of the 20 sessions with the
+        highest estimated cost in the window ``hours`` of the address, or of all time
+        without one. Each entry contains the columns documented in Spec Component 11.
         """
-        import sqlite3 as _sqlite3
-        from contextlib import closing
+        from tokenpak.proxy._dashboard_summary import top_sessions, window_hours
 
-        ps = self._ps
-        monitor = ps.monitor
-        db_path = monitor.db_path if monitor is not None else str(_paths.under("monitor.db"))
-
+        monitor, db_path, doubt = _ledger_now(self._ps)
+        hours = window_hours(self.path) if "hours=" in self.path else None
         sessions: list[dict[str, object]] = []
+        sessions_available, locked = True, False
         try:
-            with closing(_sqlite3.connect(str(db_path), timeout=3.0)) as conn:
-                conn.execute("PRAGMA query_only = ON")
-                conn.row_factory = _sqlite3.Row
-                # Top 20 sessions by request count, with aggregated token/cost columns.
-                # The condition for an answered request is ANSWERED in core/_ledger_rows.py.
-                rows = conn.execute(f"""
-                    SELECT
-                        session_id,
-                        {sum_sql("input_tokens", "NULL")} AS input_tokens,
-                        {sum_sql("output_tokens", "NULL")} AS output_tokens,
-                        {sum_sql("cache_read_tokens", "NULL")} AS cache_read_input_tokens,
-                        {sum_sql("cache_creation_tokens", "NULL")} AS cache_creation_input_tokens,
-                        {sum_sql("estimated_cost", "NULL")} AS cost,
-                        COUNT(*)                    AS request_count,
-                        MAX(attribution_source)     AS platform
-                    FROM requests NOT INDEXED
-                    WHERE session_id IS NOT NULL AND session_id != ''
-                      AND (status_code IS NULL OR status_code BETWEEN 200 AND 299)
-                    GROUP BY session_id
-                    ORDER BY request_count DESC
-                    LIMIT 20
-                """).fetchall()  # nosec B608 - fixed column names
-
-                # Single batched latency scan instead of 20 separate per-session scans.
-                sids = [str(r["session_id"]) for r in rows]
-                lat_by_sid: dict[str, list[int]] = {sid: [] for sid in sids}
-                if sids:
-                    for lr in conn.execute(
-                        "SELECT session_id, latency_ms FROM requests "
-                        "WHERE session_id IS NOT NULL AND latency_ms IS NOT NULL "
-                        "AND (status_code IS NULL OR status_code BETWEEN 200 AND 299)"
-                    ).fetchall():
-                        sid_k = str(lr[0])
-                        if sid_k in lat_by_sid:
-                            lat_by_sid[sid_k].append(int(lr[1]))
-
-                for row in rows:
-                    sid = str(row["session_id"])
-                    vals = sorted(lat_by_sid.get(sid, []))
-                    if vals:
-                        n = len(vals)
-                        mid = n // 2
-                        p50 = vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) // 2
-                    else:
-                        p50 = 0
-
-                    sessions.append(
-                        {
-                            "session_id": sid,
-                            "input_tokens": row["input_tokens"] or 0,
-                            "output_tokens": row["output_tokens"] or 0,
-                            "cache_read_input_tokens": row["cache_read_input_tokens"] or 0,
-                            "cache_creation_input_tokens": row["cache_creation_input_tokens"] or 0,
-                            "cost": round(row["cost"] or 0.0, 6),
-                            "request_count": row["request_count"] or 0,
-                            "latency_p50": p50,
-                            "platform": row["platform"] or "unknown",
-                        }
-                    )
+            sessions = top_sessions(db_path, hours)
         except Exception as exc:
+            sessions_available, locked = False, "locked" in str(exc)
             import logging as _logging
 
             _logging.getLogger(__name__).warning("metrics/dashboard sessions query failed: %s", exc)
@@ -8252,7 +8210,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         # fabricated zero when the monitor is disabled or the query errors.
         compression_window: dict[str, object] = {"available": False}
         try:
-            if monitor is not None:
+            # A second wait for a locked ledger would take longer than the page waits.
+            if monitor is not None and not locked:
                 window_stats = monitor.get_stats(hours=24)
                 compression_window = {
                     "available": True,
@@ -8267,7 +8226,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 "metrics/dashboard window_24h query failed: %s", exc
             )
 
-        self._send_json({"sessions": sessions, "window_24h": compression_window})
+        self._send_json(
+            {
+                "sessions": sessions,
+                "sessions_available": sessions_available,
+                "window_hours": hours,
+                "window_24h": compression_window,
+                "earlier_ledger_unreadable": doubt,
+            }
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -8865,6 +8832,20 @@ def _handler_monitor_db_path(handler: object) -> str:
     from tokenpak.proxy import config as _proxy_cfg
 
     return str(_proxy_cfg.MONITOR_DB)
+
+
+def _ledger_now(ps: Any) -> tuple[Any, str, bool]:
+    """The monitor, the path of its ledger, and if requests can be missing in that ledger.
+
+    They can be when the proxy could not read the ledger that it prefers. All three are of
+    one moment, because the proxy can change its ledger while an answer is made.
+    """
+    from tokenpak.proxy import config as _proxy_cfg
+
+    with getattr(ps, "_ledger_lock", nullcontext()):
+        monitor, doubt = ps.monitor, getattr(ps, "_ledger_doubt", None)
+    path = _proxy_cfg.MONITOR_DB if monitor is None else monitor.db_path
+    return monitor, str(path), doubt is not None
 
 
 class ProxyServer:

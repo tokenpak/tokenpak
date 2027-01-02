@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 from tokenpak.core._ledger_time import requests_since
 from tokenpak.security.retention_policy import _redact_export_text
-from tokenpak.telemetry._sqlite_uri import connect_readonly
+from tokenpak.telemetry._sqlite_uri import connect_readonly, is_absent
 
 from .tokenpak_guard._context_window import get_model_max_context
 from .tokenpak_guard.policy import SpendGuardConfig, _user_fixed_limits
@@ -93,7 +93,7 @@ def recent_model_limits(
     found: list[dict[str, Any]] = []
     where, params = requests_since(hours * 3600.0) if hours else ("1", [])
     try:
-        if not Path(db_path).is_file():
+        if is_absent(db_path):
             return []
         with closing(connect_readonly(str(db_path), timeout=2.0)) as conn:
             rows = conn.execute(

@@ -22,7 +22,7 @@ from tokenpak.cli import _impl, fleet
 from tokenpak.cli.commands import cost, models, optimize, status
 from tokenpak.core import _ledger_rows
 from tokenpak.core._ledger_rows import answered_only, is_answered
-from tokenpak.proxy import _monitor_usage, app_endpoints, server
+from tokenpak.proxy import _dashboard_summary, _monitor_usage, app_endpoints, server
 from tokenpak.proxy.cache_audit import run_cache_audit
 from tokenpak.proxy.cache_stats import _get_cache_stats_by_window
 from tokenpak.proxy.monitor import Monitor
@@ -67,6 +67,7 @@ def dashboard(monitor):
     sent = []
     handler = SimpleNamespace(
         _ps=SimpleNamespace(monitor=monitor),
+        path="/metrics/dashboard",
         _send_json=lambda body, *a, **k: sent.append(body),
     )
     server._ProxyHandler._handle_metrics_dashboard(handler)
@@ -219,9 +220,12 @@ def test_a_restart_with_only_refused_requests_keeps_the_history_on_the_screen(tm
 
 
 def test_the_dashboard_queries_have_the_shared_condition():
-    """They are fixed texts, so they cannot take it from the shared rule."""
-    source = inspect.getsource(server._ProxyHandler._handle_metrics_dashboard)
-    assert source.count(_ledger_rows.ANSWERED) == 2 == source.count("FROM requests")
+    """The sessions and their latency take their rows from one text with the shared rule."""
+    assert "SELECT" not in inspect.getsource(server._ProxyHandler._handle_metrics_dashboard)
+    source = inspect.getsource(_dashboard_summary.top_sessions)
+    assert _dashboard_summary.ANSWERED is _ledger_rows.ANSWERED
+    assert source.count("FROM requests") == 1 == source.count("{ANSWERED}")
+    assert source.count("{usage}") == 2 == source.count("SELECT ")
 
 
 def test_the_session_info_names_the_refused_requests(monkeypatch):

@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """GET /metrics/dashboard sessions panel tests.
 
-Tests the _handle_metrics_dashboard() handler by exercising the query
-helper logic directly against a temporary SQLite database.  No running
-proxy is required.
+Tests ``top_sessions``, which the handler uses, against a temporary SQLite
+database.  No running proxy is required.
 """
 
 from __future__ import annotations
@@ -12,6 +11,8 @@ import os
 import sqlite3
 import tempfile
 from typing import Any, Dict, List
+
+from tokenpak.proxy._dashboard_summary import top_sessions
 
 # ---------------------------------------------------------------------------
 # Helpers: build a temp monitor.db with known fixture data
@@ -35,6 +36,7 @@ def _make_db(rows: List[Dict[str, Any]]) -> str:
             cache_creation_tokens INTEGER DEFAULT 0,
             estimated_cost REAL DEFAULT 0,
             latency_ms INTEGER DEFAULT 0,
+            status_code INTEGER,
             attribution_source TEXT DEFAULT 'unknown'
         )
     """)
@@ -63,57 +65,8 @@ def _make_db(rows: List[Dict[str, Any]]) -> str:
 
 
 def _query_sessions(db_path: str) -> List[Dict[str, Any]]:
-    """Run the same query logic used by _handle_metrics_dashboard()."""
-    conn = sqlite3.connect(db_path, timeout=3.0)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("""
-        SELECT
-            session_id,
-            SUM(input_tokens)           AS input_tokens,
-            SUM(output_tokens)          AS output_tokens,
-            SUM(cache_read_tokens)      AS cache_read_input_tokens,
-            SUM(cache_creation_tokens)  AS cache_creation_input_tokens,
-            SUM(estimated_cost)         AS cost,
-            COUNT(*)                    AS request_count,
-            MAX(attribution_source)     AS platform
-        FROM requests
-        WHERE session_id IS NOT NULL AND session_id != ''
-        GROUP BY session_id
-        ORDER BY request_count DESC
-        LIMIT 20
-    """).fetchall()
-
-    sessions = []
-    for row in rows:
-        sid = row["session_id"]
-        lat_rows = conn.execute(
-            "SELECT latency_ms FROM requests "
-            "WHERE session_id=? AND latency_ms IS NOT NULL "
-            "ORDER BY latency_ms",
-            (sid,),
-        ).fetchall()
-        if lat_rows:
-            vals = [r[0] for r in lat_rows]
-            n = len(vals)
-            mid = n // 2
-            p50 = vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) // 2
-        else:
-            p50 = 0
-        sessions.append(
-            {
-                "session_id": sid,
-                "input_tokens": row["input_tokens"] or 0,
-                "output_tokens": row["output_tokens"] or 0,
-                "cache_read_input_tokens": row["cache_read_input_tokens"] or 0,
-                "cache_creation_input_tokens": row["cache_creation_input_tokens"] or 0,
-                "cost": round(row["cost"] or 0.0, 6),
-                "request_count": row["request_count"] or 0,
-                "latency_p50": p50,
-                "platform": row["platform"] or "unknown",
-            }
-        )
-    conn.close()
-    return sessions
+    """The top sessions of all time."""
+    return top_sessions(db_path, None)
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +88,7 @@ class TestEmptyDatabase:
                 cache_creation_tokens INTEGER DEFAULT 0,
                 estimated_cost REAL DEFAULT 0,
                 latency_ms INTEGER DEFAULT 0,
+                status_code INTEGER,
                 attribution_source TEXT DEFAULT 'unknown'
             )
         """)
@@ -158,7 +112,24 @@ class TestEmptyDatabase:
 
 
 class TestTopSessionsOrdering:
-    def test_sessions_ordered_by_request_count_desc(self, tmp_path):
+    def test_sessions_ordered_by_cost_desc(self, tmp_path):
+        db = _make_db(
+            [
+                {"session_id": "none", "estimated_cost": None},
+                {"session_id": "often", "estimated_cost": 0.1},
+                {"session_id": "often", "estimated_cost": 0.1},
+                {"session_id": "dear", "estimated_cost": 5.0},
+            ]
+        )
+        sessions = _query_sessions(db)
+        assert [(s["session_id"], s["cost"]) for s in sessions] == [
+            ("dear", 5.0),
+            ("often", 0.2),
+            ("none", None),
+        ]
+        os.unlink(db)
+
+    def test_sessions_of_equal_cost_ordered_by_request_count_desc(self, tmp_path):
         db = _make_db(
             [
                 {"session_id": "a", "input_tokens": 5},
@@ -257,10 +228,10 @@ class TestLatencyP50:
         assert sessions[0]["latency_p50"] == 42
         os.unlink(db)
 
-    def test_p50_zero_when_no_latency(self, tmp_path):
+    def test_p50_unknown_when_no_latency(self, tmp_path):
         db = _make_db([{"session_id": "s", "latency_ms": None}])
         sessions = _query_sessions(db)
-        assert sessions[0]["latency_p50"] == 0
+        assert sessions[0]["latency_p50"] is None
         os.unlink(db)
 
 

@@ -868,7 +868,7 @@
       "description": "Prompt-cache forensics: hit rate, net cache savings, and invalidation root causes",
       "aliases": [],
       "usage": "/tokenpak cache-audit [--hours N | --all] [--model M] [--session S] [--json]",
-      "detail": "Inspect monitor.db read-only to report prompt-cache hit rates, net provider cache savings, per-model median TTFB and cache-read share, and top cache-invalidation causes.",
+      "detail": "Inspect monitor.db read-only to report prompt-cache hit rates, the net value of cache reads at list rates, per-model median TTFB and cache-read share, and top cache-invalidation causes.",
       "related": [
         "reroute",
         "status",
