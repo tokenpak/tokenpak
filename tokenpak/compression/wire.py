@@ -21,6 +21,7 @@ def pack(
 
     Expected block keys: ref, type, quality, tokens, content
     Each block gets a unique slice_id for citation tracking.
+    UTF-8 can encode the result, whatever the names of the files are.
     """
     metadata = metadata or {}
     used = sum(int(b.get("tokens", 0)) for b in blocks)
@@ -63,4 +64,5 @@ def pack(
         lines.extend(["---", header, content])
 
     lines.append("---")
-    return "\n".join(lines)
+    # Python has half of a surrogate pair, such as \udcff, for a byte that is not UTF-8.
+    return "\n".join(lines).encode("utf-8", "backslashreplace").decode("utf-8")
