@@ -1,92 +1,81 @@
 # Contributing to TokenPak
 
-Thank you for your interest in contributing! This guide covers how to get set up, our development workflow, and the branch protection rules that keep the codebase stable.
+Start a branch from the latest `main` and open a draft pull request against
+`main`. Keep one change and its tests together. If a pull request already
+covers the same work, coordinate there before starting another branch.
 
----
+## Set up a checkout
 
-## Prerequisites
-
-- Python 3.11, 3.12, or 3.13
-- `git`
-- A GitHub account with fork access to `tokenpak/tokenpak`
-
----
-
-## Local Setup
+Use Python 3.11, 3.12 or 3.13. If you work from a fork, clone your fork in
+the first step. Fetch the upstream branch before creating your working branch
+so you start from current code even if your fork is behind.
 
 ```bash
 git clone https://github.com/tokenpak/tokenpak.git
 cd tokenpak
-pip install -e ".[dev]"
+git fetch https://github.com/tokenpak/tokenpak.git main
+git switch -c fix/short-description FETCH_HEAD
+python -m venv .venv
 ```
 
----
+Activate the environment with `source .venv/bin/activate` on macOS or Linux,
+or `.\.venv\Scripts\Activate.ps1` in PowerShell. Install the development
+dependencies and run a focused check.
 
-## Development Workflow
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest -q tests/docs/test_contributing_guide.py
+```
 
-1. **Fork** the repository (first-time contributors)
-2. **Branch** off `main` or `oss-launch`:
- ```bash
- git checkout -b feat/your-feature-name
- ```
-3. **Make changes** and write/update tests
-4. **Run CI checks locally** before pushing:
- ```bash
- ruff check tokenpak/ tests/ # lint
- mypy tokenpak/ --ignore-missing-imports # type check
- pytest tests/ --cov=tokenpak --cov-fail-under=70 # tests + coverage
- ```
-5. **Push** your branch and open a Pull Request against `main` or `oss-launch`
+## Demonstrate the change
 
----
+For a fix, write a regression test first. Run it against the original behavior
+and confirm that it fails for the expected reason. Make the repair, then run
+the same test again. Include the exact test selector and both results in the
+[pull request template](https://github.com/tokenpak/tokenpak/blob/main/.github/PULL_REQUEST_TEMPLATE.md).
 
-## Branch Protection Rules
+Run the checks relevant to your change. The Ruff wrapper uses the version
+pinned in the development dependencies. To check documentation, install the
+documentation dependencies and build the site in strict mode.
 
-The following rules are enforced on `main` and `oss-launch`:
+```bash
+python scripts/ci_ruff.py
+python -m pip install -e ".[dev,docs]"
+python -m mkdocs build --strict
+python -m pytest -q tests/docs/
+```
 
-| Rule | Detail |
-|------|--------|
-| **CI must pass** | All CI jobs (Lint, Type Check, Test matrix) must be green before merge is allowed |
-| **No force-push** | Direct force-pushes to `main` and `oss-launch` are blocked |
-| **No direct commits** | All changes must go through a PR (no bypassing for regular contributors) |
-| **Coverage threshold** | Test coverage must be ≥ 70% — PRs that drop below this will fail CI |
+## Read the CI results
 
-> **PRs require CI green before merge.** If any job in the matrix fails — lint error, type error, test failure, or coverage drop — the merge button will be blocked until the issue is resolved.
+The [integration workflow](https://github.com/tokenpak/tokenpak/blob/main/.github/workflows/integration.yml)
+requires coverage of **100% of changed executable statements** in the Python
+package. A passing package average cannot compensate for an uncovered change.
 
----
+| Coverage check | Threshold | Effect | Scope |
+| --- | ---: | --- | --- |
+| Full package | 56% | Required | The integration job runs the full test suite against the package. |
+| Tier 1 | 50% | Required | The Python 3.11 unit job measures validation, error handling and cache code. |
+| Follow-up report | 45% | Advisory | The Python 3.11 unit job reuses the most recent Tier 1 coverage data and warns below this threshold. |
 
-## CI Overview
+The [Python unit workflow](https://github.com/tokenpak/tokenpak/blob/main/.github/workflows/python-unit.yml)
+runs tests on Python 3.11, 3.12 and 3.13. CI also checks types with strict
+mypy and runs deterministic replay and generated parser examples against
+the proposed merge. Check the individual job results on the pull request.
+If a required result is missing, resolve it before merging.
 
-CI runs automatically on every push and pull request targeting `main` or `oss-launch`. The pipeline:
+## Submit for review
 
-1. **Lint** — `ruff` checks all source and test files (zero-tolerance, exits non-zero on any error)
-2. **Type Check** — `mypy` validates type annotations in the `tokenpak/` package
-3. **Test Matrix** — `pytest` runs across Python 3.11, 3.12, and 3.13 with `--cov-fail-under=70`
-4. **Coverage Upload** — Coverage report uploaded to Codecov from the Python 3.11 run
+1. Sign off your commits with `git commit -s` as described in the
+   [contribution policy](https://github.com/tokenpak/tokenpak/blob/main/CONTRIBUTING.md).
+2. Describe the behavior, link any relevant issue and include a changelog
+   entry in the pull request description. Use `Changelog: none (tests only)`
+   for a tests-only change with no user-visible effect.
+3. Update the same branch when addressing review feedback. A change to the
+   head or base calls for fresh verification against current `main`.
+4. Wait for the required checks and independent review. Version changes
+   and release notes belong in a separate release pull request.
 
-CI badge: [![CI](https://github.com/tokenpak/tokenpak/actions/workflows/ci.yml/badge.svg)](https://github.com/tokenpak/tokenpak/actions)
-
----
-
-## Code Standards
-
-- **Formatting:** `black` (auto-format before committing)
-- **Linting:** `ruff` (enforced in CI)
-- **Type hints:** Required for all public functions and methods
-- **Tests:** All new features must have corresponding test coverage
-
----
-
-## Opening a Pull Request
-
-- Give your PR a clear title describing *what* changed
-- Reference any related issues (`Closes #123`)
-- Fill out the PR description template if provided
-- Wait for CI to pass before requesting review
-- Address all review comments before merge
-
----
-
-## Questions?
-
-Open an issue or start a discussion on GitHub.
+For setup help, [ask a question](https://github.com/tokenpak/tokenpak/issues/new?template=question.md)
+with a small synthetic example. Keep private data out of public reports.
+Follow the [security policy](https://github.com/tokenpak/tokenpak/blob/main/SECURITY.md)
+to report a vulnerability privately.
