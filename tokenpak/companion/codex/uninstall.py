@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import Callable as _Callable
 from typing import cast as _cast
 
 from tokenpak import _paths
+from tokenpak._codex_hook_cmd import SUPPORTED_TOKENPAK_BASH_HOOK_SCRIPTS as _BASH_HOOK_SCRIPTS
 from tokenpak.core import managed_sections as _managed_sections
 from tokenpak.core._verified_json import rewrite_problem as _rewrite_problem
 from tokenpak.core.runtime import _launch_lease
@@ -41,7 +43,7 @@ from .mcp_config import (
 from .mcp_config import (
     MCP_STATUS_UNAVAILABLE as _MCP_STATUS_UNAVAILABLE,
 )
-from .mcp_config import SERVER_NAME
+from .mcp_config import SERVER_NAME, _config_has_mcp_entry
 from .mcp_config import _unregister as mcp_unregister
 from .mcp_config import _unregister_status as _mcp_unregister_status
 from .rates_snapshot import default_snapshot_path
@@ -71,6 +73,32 @@ def _remove_mcp_status(codex_home: Path | None = None) -> str:
     return _mcp_unregister_status(codex_home)
 
 
+def _mcp_entry_can_stay(home: Path) -> bool:
+    """Whether the registration is still in *home*, or nobody can say that it is not."""
+    there = _config_has_mcp_entry(home)
+    try:
+        return _has(_OWN_SERVER, home / "config.toml") if there is None else there
+    except OSError:
+        return True
+
+
+#: What TokenPak writes, for a file that no program can read: the header of its table, and the
+#: module or the script in the command of its hooks. A backslash is there as two.
+_OWN_SERVER = re.compile(
+    rb"^[^\w#\n]*\[ *mcp_servers *\. *([\"']?)%s\1 *[].]" % SERVER_NAME.encode(), re.M
+)
+_OWN_HOOK = re.compile(
+    rb"tokenpak[.\\/]+companion[.\\/]+codex[.\\/]+"
+    rb"(hook_runner|%s)\b" % "|".join(map(re.escape, _BASH_HOOK_SCRIPTS)).encode(),
+    re.I,
+)
+
+
+def _has(own: re.Pattern[bytes], path: Path) -> bool:
+    """Whether *own* is in the file. Without the zeros, this also finds it in UTF-16."""
+    return bool(own.search(_files.read_bytes(path).replace(b"\0", b"")))
+
+
 def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
     """Strip tokenpak entries from hooks.json. All other hooks stay at their place.
 
@@ -83,7 +111,15 @@ def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
         text = _hooks._decode(_files.read_bytes(path))
         loaded: object = json.loads(text.removeprefix("\ufeff"))
     except ValueError as exc:
+        if _has(_OWN_HOOK, path):
+            raise ValueError(
+                f"invalid JSON, leaving alone: {exc}. {path} still has TokenPak hooks. Remove "
+                "them by hand, or repair the file and uninstall again"
+            ) from exc
         return False, f"invalid JSON, leaving alone: {exc}"
+    # Python reads only the last one of two equal names. Our hooks can be in the other one.
+    if (problem := _rewrite_problem(text)) and _has(_OWN_HOOK, path):
+        raise ValueError(f"{path} stays as it is, with the TokenPak hooks: {problem}")
     if not isinstance(loaded, dict):
         return False, "hooks.json root is not an object"
     data = _cast(dict[str, object], loaded)
@@ -107,7 +143,7 @@ def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
             return False, f"manual cleanup required for {path}{mixed_note}"
         return False, "no tokenpak entries to remove"
 
-    if problem := _rewrite_problem(text):
+    if problem:
         raise ValueError(f"{path} stays as it is, with the TokenPak hooks: {problem}")
     if cleaned == {"hooks": {}} and not path.is_symlink():
         path.unlink()
@@ -115,6 +151,27 @@ def clean_hooks_json(path: Path | None = None) -> "tuple[bool, str]":
 
     _files.write_text(path, json.dumps(cleaned, indent=2) + "\n", keep_mark=False)
     return True, f"stripped tokenpak entries from {path}{mixed_note}"
+
+
+def _has_own_hook(part: object) -> bool:
+    """Whether a hook of TokenPak is anywhere in this part of the file."""
+    if isinstance(part, dict):
+        return _hooks._is_pure_tokenpak_handler(part) or any(map(_has_own_hook, part.values()))
+    return isinstance(part, list) and any(map(_has_own_hook, part))
+
+
+def _clean_hooks(path: Path) -> "tuple[bool, str]":
+    """:func:`clean_hooks_json`, and an error if a hook stays at a place where none belongs."""
+    changed, detail = clean_hooks_json(path)
+    # If a file with such a text is no valid JSON, there was an error before.
+    if path.exists() and _has(_OWN_HOOK, path):
+        text = _hooks._decode(_files.read_bytes(path)).removeprefix("\ufeff")
+        if _has_own_hook(json.loads(text)):
+            raise ValueError(
+                f"{path} still has a TokenPak hook at a place where Codex expects none. Remove it "
+                f"by hand ({detail})"
+            )
+    return changed, detail
 
 
 def clean_agents_md(path: Path | None = None) -> "tuple[bool, str]":
@@ -374,6 +431,12 @@ def _run_selected(
             elif mcp_status == _MCP_STATUS_FAILED:
                 errors.append("MCP removal failed")
                 print(f"  [!!] MCP registration: removal failed ({SERVER_NAME})")
+            elif _mcp_entry_can_stay(paths.home):
+                errors.append("MCP registration")
+                print(
+                    f"  [!!] MCP registration: not checked. Remove {SERVER_NAME} from "
+                    f"{paths.config} by hand, or uninstall again when Codex works"
+                )
             else:
                 print(f"  [?] MCP registration: not checked ({SERVER_NAME})")
         except Exception:
@@ -382,7 +445,7 @@ def _run_selected(
             print("  [!!] MCP registration: unexpected error")
 
         cleaners: list[tuple[str, _Callable[[], tuple[bool, str]]]] = [
-            ("hooks.json", lambda: clean_hooks_json(paths.hooks)),
+            ("hooks.json", lambda: _clean_hooks(paths.hooks)),
             ("AGENTS.md", lambda: _clean_guidance(paths.agents)),
         ]
         # CODEX_HOME can also name a home that TokenPak made.

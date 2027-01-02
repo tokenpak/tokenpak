@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from tokenpak.companion.codex import _files, agents_md, doctor, hooks, uninstall
+from tokenpak.companion.codex import _files, agents_md, doctor, hooks, mcp_config, uninstall
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -996,3 +996,107 @@ def test_the_doctor_finds_hooks_that_cannot_start(windows, home):
 def test_the_doctor_with_an_odd_file(home, content):
     (home / "hooks.json").write_bytes(content)
     assert doctor.check_hooks_json()[0] is False
+
+
+# ── A file that nobody can read ──────────────────────────────────────────────
+
+
+@pytest.fixture
+def no_codex(monkeypatch):
+    monkeypatch.setattr(mcp_config, "_codex_executable", lambda: None)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+def test_the_uninstall_ends_with_an_error_if_it_cannot_remove_our_hooks(
+    home, no_codex, capsys, encoding
+):
+    """A mistake of an editor, or the coding that the ``>`` of Windows PowerShell writes."""
+    path = hooks._install_hooks(codex_home=home)
+    path.write_bytes((path.read_text("utf-8") + "}\n").encode(encoding))
+    before = path.read_bytes()
+    assert uninstall._run_home(home) == 1
+    assert path.read_bytes() == before
+    said = capsys.readouterr().out
+    assert "[!!] hooks.json: invalid JSON, leaving alone" in said
+    assert f"{path} still has TokenPak hooks. Remove them by hand" in said
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_each_command_that_we_write_is_found_in_a_damaged_file(home, no_codex, windows):
+    for event, script in COMMANDS.items():
+        text = json.dumps(hooks._hook_command(event, Path(script), windows=windows))
+        (home / "hooks.json").write_text('{"command": ' + text, "utf-8")
+        with pytest.raises(ValueError, match="still has TokenPak hooks"):
+            uninstall.clean_hooks_json(home / "hooks.json")
+
+
+COMMANDS = {
+    "SessionStart": "/opt/my venv/tokenpak/companion/codex/hooks_session_start.sh",
+    "UserPromptSubmit": "/opt/venv/tokenpak/companion/codex/hooks_pre_send.sh",
+    "PreToolUse": "/opt/venv/tokenpak/companion/codex/hooks_pre_tool_use.sh",
+    "PostToolUse": "C:\\venv\\tokenpak\\companion\\codex\\hooks_post_tool_use.sh",
+    "Stop": "/opt/venv/tokenpak/companion/codex/hooks_stop.sh",
+}
+
+
+@pytest.mark.parametrize("last", ['"hooks": {}', '"hooks": []', '"hooks": {"Stop": []}'])
+def test_hooks_that_a_second_name_hides_are_an_error(home, no_codex, capsys, last):
+    """For example after a merge. Python reads only the last ``hooks``."""
+    path = hooks._install_hooks(codex_home=home)
+    path.write_text(path.read_text("utf-8").rstrip().removesuffix("}") + f", {last}}}\n", "utf-8")
+    before = path.read_bytes()
+    assert uninstall._run_home(home) == 1
+    assert path.read_bytes() == before
+    said = capsys.readouterr().out
+    assert f"[!!] hooks.json: {path} stays as it is, with the TokenPak hooks" in said
+
+
+@pytest.mark.parametrize("form", ["event", "group", "list", "root"])
+def test_a_hook_at_a_wrong_place_is_an_error(home, no_codex, capsys, form):
+    """The file is valid JSON, but an edit took a list away. The other hooks are removed."""
+    path = hooks._install_hooks(codex_home=home)
+    document = json.loads(path.read_text("utf-8"))
+    (stop,) = document["hooks"]["Stop"]
+    if form == "event":
+        document["hooks"]["Stop"] = stop
+    elif form == "group":
+        document["hooks"]["Stop"] = stop["hooks"]
+    elif form == "list":
+        stop["hooks"] = stop["hooks"][0]
+    else:
+        document["hooks"] = [document["hooks"]]
+    path.write_text(json.dumps(document), "utf-8")
+    assert uninstall._run_home(home) == 1
+    said = capsys.readouterr().out
+    assert f"[!!] hooks.json: {path} still has a TokenPak hook at a place where" in said
+    if form != "root":
+        assert list(json.loads(path.read_text("utf-8"))["hooks"]) == ["Stop"]
+
+
+@pytest.mark.parametrize("command", ["mine", "bash /work/tokenpak-examples/hooks_stop.sh"])
+def test_a_hook_of_the_user_at_a_wrong_place_is_no_error(home, no_codex, command):
+    path = put(home, {"Stop": group(command)})
+    before = path.read_bytes()
+    assert uninstall._run_home(home) is None
+    assert path.read_bytes() == before
+
+
+def test_a_second_name_without_our_hooks_is_no_error(home, no_codex):
+    path = home / "hooks.json"
+    path.write_text('{"hooks": {"Stop": [{"hooks": [%s]}]}, "hooks": {}}' % MINE, "utf-8")
+    before = path.read_bytes()
+    assert uninstall._run_home(home) is None
+    assert path.read_bytes() == before
+
+
+MINE = '{"type": "command", "command": "bash /work/tokenpak-examples/hooks_stop.sh"}'
+
+
+@pytest.mark.parametrize("command", ["mine", "bash /work/tokenpak-examples/hooks_stop.sh"])
+def test_a_file_that_nobody_can_read_without_our_hooks_is_no_error(home, no_codex, capsys, command):
+    path = put(home, {"Stop": [group(command)]})
+    path.write_bytes(path.read_bytes() + b"}\n")
+    before = path.read_bytes()
+    assert uninstall._run_home(home) is None  # Only the registration is not checked.
+    assert path.read_bytes() == before
+    assert "[—] hooks.json: invalid JSON, leaving alone" in capsys.readouterr().out

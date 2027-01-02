@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -525,3 +526,59 @@ def test_concurrent_installs_never_expose_partial_skill(monkeypatch, tmp_path: P
     for name in ("a", "b", "c"):
         assert (target / name / "SKILL.md").exists()
         assert (target / name / "body.md").exists()
+
+
+def test_uninstall_removes_the_empty_folder_of_a_stopped_uninstall(tmp_path: Path):
+    """It was stopped between the last file of a skill and its folder."""
+    empty, custom = si.install_skills(tmp_path)[:2]
+    (empty / "SKILL.md").unlink()
+    (custom / "SKILL.md").write_text("mine", "utf-8")
+    with pytest.warns(RuntimeWarning, match="skipped customized or unknown") as said:
+        assert empty.name in si.uninstall_skills(tmp_path)
+    assert [str(custom) in str(warning.message) for warning in said] == [True]
+    assert [path.name for path in tmp_path.iterdir() if path.is_dir()] == [custom.name]
+    assert (custom / "SKILL.md").read_text("utf-8") == "mine"
+
+
+def test_uninstall_leaves_a_link_to_an_empty_folder(tmp_path: Path):
+    root, mine = tmp_path / "skills", tmp_path / "mine"
+    mine.mkdir()
+    link = si.install_skills(root)[0]
+    shutil.rmtree(link)
+    try:
+        link.symlink_to(mine, target_is_directory=True)
+    except OSError:
+        pytest.skip("no right to make links")
+    with pytest.warns(RuntimeWarning, match="skipped customized or unknown"):
+        assert link.name not in si.uninstall_skills(root)
+    assert link.is_symlink() and mine.is_dir()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows has junctions")
+def test_uninstall_leaves_a_junction_to_an_empty_folder(tmp_path: Path):
+    import _winapi
+
+    root, mine = tmp_path / "skills", tmp_path / "mine"
+    mine.mkdir()
+    link = si.install_skills(root)[0]
+    shutil.rmtree(link)
+    _winapi.CreateJunction(str(mine), str(link))
+    with pytest.warns(RuntimeWarning, match="skipped customized or unknown"):
+        assert link.name not in si.uninstall_skills(root)
+    assert link.exists() and mine.is_dir()
+
+
+def test_uninstall_leaves_a_folder_that_it_cannot_read(monkeypatch, tmp_path: Path):
+    closed = si.install_skills(tmp_path)[0]
+    (closed / "SKILL.md").unlink()
+    iterdir = Path.iterdir
+
+    def refuse(path):
+        if path == closed:
+            raise PermissionError("no right to read")
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", refuse)
+    with pytest.warns(RuntimeWarning, match="skipped customized or unknown"):
+        assert closed.name not in si.uninstall_skills(tmp_path)
+    assert closed.is_dir()

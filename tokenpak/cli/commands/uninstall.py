@@ -2812,6 +2812,9 @@ def _unroute_file() -> "tuple[str, str]":
                     del env[key]
                 else:
                     env[key] = value
+            if install._UNKNOWN_MODE_NOTE in mode_note:
+                # If this run is stopped after the change, the next one cannot know this.
+                print(install._UNKNOWN_MODE_NOTE, file=sys.stderr, flush=True)
             try:
                 install._atomic_write_settings(data, settings_path, expected_bytes=expected_bytes)
             except (OSError, install._SettingsChangedError) as exc:

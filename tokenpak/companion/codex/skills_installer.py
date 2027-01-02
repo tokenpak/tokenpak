@@ -48,6 +48,7 @@ from typing import Callable, cast
 from tokenpak.core import _parts
 from tokenpak.core import managed_sections as _managed_sections
 from tokenpak.core.atomic_config_io import atomic_write_bytes
+from tokenpak.core.runtime._storage_safety import is_link as _is_link
 
 from . import _files
 
@@ -183,6 +184,13 @@ def _is_known_shipped_copy(path: Path, name: str) -> bool:
     except OSError:
         return False
     return False
+
+
+def _is_empty_folder(path: Path) -> bool:
+    try:
+        return path.is_dir() and not _is_link(path) and not any(path.iterdir())
+    except OSError:
+        return False
 
 
 def _report_conflict(action: str, path: Path) -> None:
@@ -448,10 +456,13 @@ def uninstall_skills(target_dir: Path | None = None) -> list[str]:
         for target in targets:
             dst = target / name
             if dst.exists() or dst.is_symlink():
-                if not _is_known_shipped_copy(dst, name):
+                if _is_known_shipped_copy(dst, name):
+                    shutil.rmtree(dst)
+                elif _is_empty_folder(dst):
+                    dst.rmdir()  # An uninstall was stopped after it deleted the file.
+                else:
                     _report_conflict("uninstall", dst)
                     continue
-                shutil.rmtree(dst)
                 was_removed = True
         if was_removed:
             removed.append(name)

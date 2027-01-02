@@ -229,3 +229,89 @@ def test_unchecked_mcp_does_not_hide_other_cleanup_errors(home, monkeypatch, cap
     captured = capsys.readouterr()
     assert "not checked" in _safe(captured)
     assert json.loads(captured.out)["errors"] == 1
+
+
+_NAME = mcp_config.SERVER_NAME
+
+
+def _codex_config(home, text: str) -> Path:
+    file = home / "codex" / "config.toml"
+    file.parent.mkdir()
+    file.write_bytes(text.encode("utf-8"))
+    return file
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        f'[mcp_servers.{_NAME}]\ncommand = "x"\n',
+        f'[mcp_servers.{_NAME}]\ncommand = "x"\nbroken = [\n',
+        f'\ufeff[mcp_servers."{_NAME}"]\r\ncommand = "x"\r\n',
+        f'[mcp_servers]\n{_NAME} = {{ command = "x" }}\n',
+        f"\ufeff[mcp_servers.{_NAME}.env]\nbroken = [\n",
+        f'[mcp_servers."{_NAME}".env]\nbroken = [\n',
+    ],
+    ids=[
+        "as Codex writes it",
+        "not valid",
+        "with a mark and quotes",
+        "in one line",
+        "with a mark, not valid",
+        "with quotes, not valid",
+    ],
+)
+@pytest.mark.parametrize("codex", ["missing", "no answer"])
+def test_a_registration_that_stays_is_an_error_of_the_uninstall(
+    home, monkeypatch, capsys, codex, config
+):
+    """Codex cannot be asked, but its file still has the entry. This is no success."""
+    _stub(monkeypatch, "get", subprocess.TimeoutExpired)
+    if codex == "missing":
+        monkeypatch.setattr(mcp_config, "_codex_executable", lambda: None)
+    file = _codex_config(home, config)
+    before = file.read_bytes()
+    assert cli.run_uninstall(soft=True) == 1
+    output = capsys.readouterr().out
+    assert f"[!!] MCP registration: not checked. Remove {_NAME} from {file} by hand" in output
+    assert "codex companion install reversed" not in output
+    assert file.read_bytes() == before
+
+
+def test_a_configuration_that_cannot_be_opened_is_an_error_too(home, monkeypatch, capsys):
+    monkeypatch.setattr(mcp_config, "_codex_executable", lambda: None)
+    (home / "codex" / "config.toml").mkdir(parents=True)
+    assert cli.run_uninstall(soft=True) == 1
+    assert "[!!] MCP registration: not checked" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        'model = "mine"\n',
+        "broken = [\n",
+        f'[mcp_servers.{_NAME}-mine]\ncommand = "x"\n',
+        f'\ufeff[mcp_servers.{_NAME}-mine]\ncommand = "x"\n',
+        f"[mcp_servers.{_NAME}-mine]\nbroken = [\n",
+        f'[mcp_servers."{_NAME}.local"]\nbroken = [\n',
+        f"# [mcp_servers.{_NAME}]\nbroken = [\n",
+        f'notes = """\n[mcp_servers.{_NAME}]\n"""\n',
+    ],
+    ids=[
+        "no file",
+        "no servers",
+        "not valid",
+        "a similar name",
+        "a similar name and a mark",
+        "a similar name, not valid",
+        "a similar name with a dot, not valid",
+        "a comment, not valid",
+        "only in a text",
+    ],
+)
+def test_no_registration_and_no_codex_is_no_error(home, monkeypatch, capsys, config):
+    monkeypatch.setattr(mcp_config, "_codex_executable", lambda: None)
+    if config is not None:
+        _codex_config(home, config)
+    assert cli.run_uninstall(soft=True) == 0
+    assert "[?] MCP registration: not checked" in capsys.readouterr().out
